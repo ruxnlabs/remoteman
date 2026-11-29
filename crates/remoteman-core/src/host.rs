@@ -850,23 +850,33 @@ pub const CLOSE_REVOKED: u32 = 3;
 async fn accept_loop(endpoint: remoteman_transport::Endpoint, trust: Arc<Trust>, options: HostOptions, calls: mpsc::Sender<Call>, current_link: Arc<Mutex<Option<Link>>>, who: Who, features: Arc<Mutex<Vec<String>>>, confirm: Arc<Confirm>, state: Arc<State>, lead_slot: LeadSlot) {
     let options = Arc::new(options);
     let mut current: Option<(tokio::task::JoinHandle<()>, Connection)> = None;
-    while let Some(incoming) = endpoint.accept().await {
-        // A stranger is refused inside the handshake; this only fails for them.
-        let Ok(conn) = incoming.await else { continue };
-        let Some(fingerprint) = peer_fingerprint(&conn) else { continue };
-        // Only reachable while pairing: a device nobody knows. It is trusted here and now,
-        // or held until the host's owner has confirmed it (in `serve`, once it has said its name).
-        let mut held = None;
-        let mut fresh = false;
-        if !trust.contains(&fingerprint) {
-            trust.set_pairing(false);
-            if confirm.wanted.load(std::sync::atomic::Ordering::Relaxed) {
-                held = Some(confirm.clone());
-            } else {
-                let _ = trust.add(&fingerprint, &conn.remote_address().ip().to_string());
-                fresh = true;
+    // Devices that were held for the owner's word and got a yes: they come back here to take
+    // over, with the hello they have already said.
+    let (confirmed_tx, mut confirmed) = tokio::sync::mpsc::unbounded_channel::<(Connection, String, Greeted)>();
+    loop {
+        let (conn, fingerprint, mut held, fresh, greeted) = tokio::select! {
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                // A stranger is refused inside the handshake; this only fails for them.
+                let Ok(conn) = incoming.await else { continue };
+                let Some(fingerprint) = peer_fingerprint(&conn) else { continue };
+                // Only reachable while pairing: a device nobody knows. It is trusted here and now,
+                // or held until the host's owner has confirmed it (once it has said its name).
+                let mut held = None;
+                let mut fresh = false;
+                if !trust.contains(&fingerprint) {
+                    trust.set_pairing(false);
+                    if confirm.wanted.load(std::sync::atomic::Ordering::Relaxed) {
+                        held = Some(confirm.clone());
+                    } else {
+                        let _ = trust.add(&fingerprint, &conn.remote_address().ip().to_string());
+                        fresh = true;
+                    }
+                }
+                (conn, fingerprint, held, fresh, None)
             }
-        }
+            Some((conn, fingerprint, greeted)) = confirmed.recv() => (conn, fingerprint, None, false, Some(greeted)),
+        };
         // With the host set to `watch` or `control`, a device that isn't the lead's own joins
         // the lead's session instead of ending it (docs/PROTOCOL.md, "More than one device").
         let second = state.second_device();
@@ -876,10 +886,41 @@ async fn accept_loop(endpoint: remoteman_transport::Endpoint, trust: Arc<Trust>,
             let offered = features.lock().unwrap().clone();
             let (lead_slot, current_link) = (lead_slot.clone(), current_link.clone());
             tokio::spawn(async move {
-                let started = serve(&conn, fingerprint, &options, &calls, &current_link, &lead_slot, &trust, &state, offered, held, fresh, Some((lead, second == SecondDevice::Control))).await;
+                let started = serve(&conn, fingerprint, &options, &calls, &current_link, &lead_slot, &trust, &state, offered, held, fresh, Some((lead, second == SecondDevice::Control)), greeted).await;
                 if let Err((_, e)) = started {
                     if conn.close_reason().is_none() {
                         conn.close(1u32.into(), format!("{e:#}").as_bytes());
+                    }
+                }
+            });
+            continue;
+        }
+        // A device still held for the owner's word takes nothing over yet: the session in use
+        // goes on until the yes (a device nobody has confirmed must not be able to end it, and
+        // the device it would have ended, coming back, must not end the wait). It waits by
+        // itself and comes back through `confirmed`.
+        if let Some(confirm) = held.take() {
+            let (trust, state, calls, confirmed_tx) = (trust.clone(), state.clone(), calls.clone(), confirmed_tx.clone());
+            tokio::spawn(async move {
+                let record = |event: ConnectionEvent| {
+                    state.log.append(&event);
+                    let _ = calls.send(Call::Notice(event));
+                };
+                let waited = async {
+                    let (mut send, recv, hello) = greet(&conn).await?;
+                    let Message::ClientHello { name, .. } = &hello else { bail!("the first message wasn't client_hello") };
+                    let name = name.trim().to_owned();
+                    confirm_held(&conn, &confirm, &fingerprint, &name, &mut send, &trust, &record).await?;
+                    Ok((send, recv, hello))
+                };
+                match waited.await {
+                    Ok(greeted) => {
+                        let _ = confirmed_tx.send((conn, fingerprint, greeted));
+                    }
+                    Err(e) => {
+                        if conn.close_reason().is_none() {
+                            conn.close(1u32.into(), format!("{e:#}").as_bytes());
+                        }
                     }
                 }
             });
@@ -895,13 +936,13 @@ async fn accept_loop(endpoint: remoteman_transport::Endpoint, trust: Arc<Trust>,
         let session_conn = conn.clone();
         *who.lock().unwrap() = Some((fingerprint.clone(), conn.clone()));
         // Revoked between its handshake and here: it doesn't get a session.
-        if held.is_none() && !trust.contains(&fingerprint) {
+        if !trust.contains(&fingerprint) {
             conn.close(CLOSE_REVOKED.into(), b"this device is no longer trusted here");
         }
         let (who, trust, state) = (who.clone(), trust.clone(), state.clone());
         let offered = features.lock().unwrap().clone();
         current = Some((tokio::spawn(async move {
-            let started = serve(&conn, fingerprint, &options, &calls, &current_link, &lead_slot, &trust, &state, offered, held, fresh, None).await;
+            let started = serve(&conn, fingerprint, &options, &calls, &current_link, &lead_slot, &trust, &state, offered, None, fresh, None, greeted).await;
             {
                 let mut who = who.lock().unwrap();
                 if who.as_ref().is_some_and(|(_, c)| c.stable_id() == conn.stable_id()) {
@@ -1044,7 +1085,67 @@ const REPEAT_AFTER: Duration = Duration::from_millis(100);
 
 /// One client's session. The flag in the result says whether the handler's `connected` ran (and
 /// so whether `left` is owed).
-async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, calls: &mpsc::Sender<Call>, current_link: &Mutex<Option<Link>>, lead_slot: &LeadSlot, trust: &Trust, state: &Arc<State>, features: Vec<String>, held: Option<Arc<Confirm>>, fresh: bool, join: Option<(Arc<Lead>, bool)>) -> Result<bool, (bool, anyhow::Error)> {
+/// A device's control stream and its first message.
+type Greeted = (remoteman_transport::SendStream, RecvStream, Message);
+
+/// Take the device's control stream and read its first message.
+async fn greet(conn: &Connection) -> Result<Greeted> {
+    let (send, mut recv) = conn.accept_bi().await.context("control stream")?;
+    let hello = read_message(&mut recv).await?.context("the first message wasn't client_hello")?;
+    Ok((send, recv, hello))
+}
+
+/// Hold a new device for the owner's word: it is told to wait (and can show the code), and is
+/// trusted only after a yes. Anything else is said to it, written down, and its connection closed.
+async fn confirm_held(conn: &Connection, confirm: &Confirm, fingerprint: &str, name: &str, send: &mut remoteman_transport::SendStream, trust: &Trust, record: &(dyn Fn(ConnectionEvent) + Sync)) -> Result<()> {
+    let address = conn.remote_address().to_string();
+    let device = PendingDevice { name: name.to_owned(), fingerprint: fingerprint.to_owned(), code: remoteman_transport::pair_code(&confirm.own, fingerprint), seconds: CONFIRM_SECONDS };
+    let (answer, answered) = tokio::sync::oneshot::channel::<bool>();
+    *confirm.waiting.lock().unwrap() = Some((device, Instant::now(), answer));
+    write_message(send, &Message::Pairing { seconds: CONFIRM_SECONDS }).await?;
+    // What came of it: the owner's word, or why there was none.
+    enum Outcome {
+        Said(bool),
+        Late,
+        Nobody,
+        Gone,
+    }
+    let outcome = tokio::select! {
+        said = tokio::time::timeout(Duration::from_secs(CONFIRM_SECONDS as u64), answered) => match said { Ok(Ok(yes)) => Outcome::Said(yes), Ok(Err(_)) => Outcome::Said(false), Err(_) => Outcome::Late },
+        _ = conn.closed() => Outcome::Gone,
+        _ = nobody_asks(confirm, Instant::now()) => Outcome::Nobody,
+    };
+    // Whatever came of it, nobody is waiting any more (unless a newer device already is).
+    {
+        let mut waiting = confirm.waiting.lock().unwrap();
+        if waiting.as_ref().is_some_and(|(d, _, _)| d.fingerprint == fingerprint) {
+            waiting.take();
+        }
+    }
+    let message = match outcome {
+        Outcome::Said(true) => {
+            trust.add(fingerprint, name)?;
+            record(ConnectionEvent::new("paired", name, fingerprint, &address));
+            return Ok(());
+        }
+        Outcome::Said(false) => "pairing was declined on the computer",
+        Outcome::Nobody => "Nobody is signed in on this PC to accept the device",
+        Outcome::Late => "nobody confirmed the pairing on the computer in time",
+        // Nobody said no: the device left (or its connection went) while it waited.
+        Outcome::Gone => "the device went away before the pairing was confirmed",
+    };
+    let mut event = ConnectionEvent::new("refused", name, fingerprint, &address);
+    event.reason = message.into();
+    record(event);
+    let _ = write_message(send, &Message::Error { code: "not_paired".into(), message: message.into() }).await;
+    let _ = send.finish();
+    // (Time for the reason to arrive before the connection goes.)
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    conn.close(CLOSE_REVOKED.into(), message.as_bytes());
+    bail!("a new device was not confirmed")
+}
+
+async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, calls: &mpsc::Sender<Call>, current_link: &Mutex<Option<Link>>, lead_slot: &LeadSlot, trust: &Trust, state: &Arc<State>, features: Vec<String>, held: Option<Arc<Confirm>>, fresh: bool, join: Option<(Arc<Lead>, bool)>, greeted: Option<Greeted>) -> Result<bool, (bool, anyhow::Error)> {
     let no = |e: anyhow::Error| (false, e);
     let gate = Gate { state: state.clone(), fingerprint: fingerprint.clone() };
     let address = conn.remote_address().to_string();
@@ -1056,48 +1157,18 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         }
     };
     let clock = Instant::now();
-    let (mut send, mut recv) = conn.accept_bi().await.context("control stream").map_err(no)?;
-    let Some(Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity }) = read_message(&mut recv).await.map_err(no)? else {
+    // A device that was held and confirmed has said its hello already ([`greet`]).
+    let (mut send, mut recv, hello) = match greeted {
+        Some(g) => g,
+        None => greet(conn).await.map_err(no)?,
+    };
+    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity } = hello else {
         return Err(no(anyhow::anyhow!("the first message wasn't client_hello")));
     };
     // A new device, held for the owner's word: it is told to wait (and can show the code),
     // and gets its hello only after a yes.
     if let Some(confirm) = held {
-        let device = PendingDevice { name: name.trim().to_owned(), fingerprint: fingerprint.clone(), code: remoteman_transport::pair_code(&confirm.own, &fingerprint), seconds: CONFIRM_SECONDS };
-        let (answer, answered) = tokio::sync::oneshot::channel::<bool>();
-        *confirm.waiting.lock().unwrap() = Some((device, Instant::now(), answer));
-        write_message(&mut send, &Message::Pairing { seconds: CONFIRM_SECONDS }).await.map_err(no)?;
-        let mut nobody = false;
-        let decision = tokio::select! {
-            said = tokio::time::timeout(Duration::from_secs(CONFIRM_SECONDS as u64), answered) => said.ok().and_then(|s| s.ok()),
-            _ = conn.closed() => Some(false),
-            _ = nobody_asks(&confirm, Instant::now()) => { nobody = true; None }
-        };
-        // Whatever came of it, nobody is waiting any more (unless a newer device already is).
-        {
-            let mut waiting = confirm.waiting.lock().unwrap();
-            if waiting.as_ref().is_some_and(|(d, _, _)| d.fingerprint == fingerprint) {
-                waiting.take();
-            }
-        }
-        match decision {
-            Some(true) => {
-                trust.add(&fingerprint, name.trim()).map_err(no)?;
-                record(ConnectionEvent::new("paired", name.trim(), &fingerprint, &address));
-            }
-            other => {
-                let message = if other.is_some() { "pairing was declined on the computer" } else if nobody { "Nobody is signed in on this PC to accept the device" } else { "nobody confirmed the pairing on the computer in time" };
-                let mut event = ConnectionEvent::new("refused", name.trim(), &fingerprint, &address);
-                event.reason = message.into();
-                record(event);
-                let _ = write_message(&mut send, &Message::Error { code: "not_paired".into(), message: message.into() }).await;
-                let _ = send.finish();
-                // (Time for the reason to arrive before the connection goes.)
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                conn.close(CLOSE_REVOKED.into(), message.as_bytes());
-                return Err(no(anyhow::anyhow!("a new device was not confirmed")));
-            }
-        }
+        confirm_held(conn, &confirm, &fingerprint, name.trim(), &mut send, trust, &record).await.map_err(no)?;
     }
     if fresh {
         record(ConnectionEvent::new("paired", name.trim(), &fingerprint, &address));
