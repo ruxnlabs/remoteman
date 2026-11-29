@@ -191,7 +191,7 @@ mod windows_main {
 
     pub fn main() -> Result<()> {
         let mut listen: SocketAddr = format!("0.0.0.0:{}", remoteman_core::PORT).parse()?;
-        let (mut pair, mut state, mut bitrate, mut drop_one_in) = (false, state_dir(), 40u32, None::<u32>);
+        let (mut pair, mut state, mut bitrate, mut drop_one_in) = (false, state_dir(), 150u32, None::<u32>);
         let (mut name, mut log, mut seconds, mut probing, mut fit) = (None::<String>, None::<PathBuf>, None::<u64>, None::<bool>, Fit::Any);
         let mut test_hdr = None::<u64>;
         let (mut probe_av1, mut probe_av1_encode, mut probe_size) = (false, None::<PathBuf>, (1920u32, 1088u32));

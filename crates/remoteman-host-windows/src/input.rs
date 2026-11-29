@@ -199,11 +199,14 @@ pub struct Injector {
     gamepad: crate::gamepad::Gamepad,
     /// Events Windows didn't take, and whether that has been said.
     refused: u32,
+    /// Relative moves since `moves.2`, for the log: how many, and the longest gap between two
+    /// (under 100 ms, so pauses don't count), and when the last came.
+    moves: (u32, f32, std::time::Instant, Option<std::time::Instant>),
 }
 
 impl Injector {
     pub fn new(area: Arc<Mutex<Area>>) -> Self {
-        Self { area, keys: BTreeSet::new(), buttons: BTreeSet::new(), moved: (0.0, 0.0), scrolled: (0.0, 0.0), touches: BTreeMap::new(), touch: None, pen_device: None, pen_failed: false, pen_state: PenState::Away, gamepad: Default::default(), refused: 0 }
+        Self { area, keys: BTreeSet::new(), buttons: BTreeSet::new(), moved: (0.0, 0.0), scrolled: (0.0, 0.0), touches: BTreeMap::new(), touch: None, pen_device: None, pen_failed: false, pen_state: PenState::Away, gamepad: Default::default(), refused: 0, moves: (0, 0.0, std::time::Instant::now(), None) }
     }
 
     /// Show the pointer if Windows has hidden it (after typing, or after touch or pen input,
@@ -245,6 +248,18 @@ impl Injector {
                 self.send(&[mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, unit(p.x, left, width), unit(p.y, top, height), 0)]);
             }
             Event::PointerBy { dx, dy } => {
+                // How fast relative moves come (a game's mouse): said every ten seconds of them.
+                let now = std::time::Instant::now();
+                self.moves.0 += 1;
+                if let Some(gap) = self.moves.3.map(|last| now.duration_since(last).as_secs_f32() * 1000.0).filter(|g| *g < 100.0) {
+                    self.moves.1 = self.moves.1.max(gap);
+                }
+                self.moves.3 = Some(now);
+                let secs = now.duration_since(self.moves.2).as_secs_f32();
+                if secs >= 10.0 {
+                    tracing::info!(moves = self.moves.0, per_second = format!("{:.0}", self.moves.0 as f32 / secs), longest_gap_ms = format!("{:.1}", self.moves.1), "relative pointer moves since the last such line");
+                    self.moves = (0, 0.0, now, Some(now));
+                }
                 // Whole pixels now, the rest with the next move. (Windows applies the user's
                 // pointer speed and acceleration to relative moves, as it does to a mouse.)
                 self.moved = (self.moved.0 + dx, self.moved.1 + dy);
