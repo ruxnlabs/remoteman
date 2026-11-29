@@ -520,6 +520,11 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
     // How long each new picture took from being taken up (converted) to being encoded, in
     // milliseconds; said every ten seconds and at the end.
     let mut took: Vec<f32> = Vec::new();
+    // Its parts, for the same log line: taking the frame (the conversion queued with it) and
+    // encoding it to its bitstream; and the driver's frame count when the ten seconds began, so
+    // frames Windows drew can be set beside frames encoded.
+    let (mut took_take, mut took_encode): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
+    let mut driver_at = p.source.counts().map_or(0, |c| c.0);
     let mut took_all: Vec<f32> = Vec::new();
     let mut said_at = Instant::now();
     let mut taken_at = None::<Instant>;
@@ -629,6 +634,9 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
                 link.now_us().saturating_sub(age_us(meta))
             })?
         };
+        if matches!(taken, Take::Frame(_)) {
+            took_take.push(before.elapsed().as_secs_f32() * 1000.0);
+        }
         let stamp = match taken {
             Take::Frame(us) => {
                 p.have = true;
@@ -717,12 +725,13 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         let idr = control.keyframe.swap(false, Ordering::Relaxed);
         let reported = control.lost.lock().unwrap().take();
         let (p_mode, p_hdr, p_size) = (p.mode, p.hdr.is_some(), (p.width, p.height));
-        let Picture { encoder, recovery, .. } = &mut p;
+        let Picture { encoder, recovery, source, .. } = &mut p;
         let n = recovery.number();
         let plan = recovery.plan(idr, reported, &mut |t| encoder.invalidate(t).inspect_err(|e| tracing::debug!(t, "invalidate: {e:#}")));
         if reported.is_some() {
             tracing::debug!(?reported, n, ?plan, "loss report");
         }
+        let encode_at = Instant::now();
         let made = if refining { encoder.encode_refined(0, n, plan.how, REFINE_FACTOR, refine_qp(p_size.0, p_size.1)) } else { encoder.encode_how(0, n, plan.how) }.context("encode")?;
         if refining {
             refines += 1;
@@ -731,12 +740,38 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         } else {
             motion.add(made.data.len(), made.qp);
         }
+        if !refining {
+            took_encode.push(encode_at.elapsed().as_secs_f32() * 1000.0);
+        }
         if let Some(at) = taken_at.take() {
             took.push(at.elapsed().as_secs_f32() * 1000.0);
         }
         if said_at.elapsed() >= Duration::from_secs(10) && !took.is_empty() {
             took.sort_by(f32::total_cmp);
-            tracing::info!(pictures = took.len(), median_ms = format!("{:.2}", took[took.len() / 2]), p99_ms = format!("{:.2}", took[took.len() * 99 / 100]), worst_ms = format!("{:.2}", took[took.len() - 1]), mode = ?p_mode, hdr = p_hdr, "convert and encode, in the last ten seconds");
+            // Median and 99th percentile of a part, emptied for the next ten seconds.
+            let part = |v: &mut Vec<f32>| -> String {
+                if v.is_empty() {
+                    return "-".into();
+                }
+                v.sort_by(f32::total_cmp);
+                let said = format!("{:.2}/{:.2}", v[v.len() / 2], v[v.len() * 99 / 100]);
+                v.clear();
+                said
+            };
+            let driver_now = source.counts().map_or(0, |c| c.0);
+            tracing::info!(
+                pictures = took.len(),
+                median_ms = format!("{:.2}", took[took.len() / 2]),
+                p99_ms = format!("{:.2}", took[took.len() * 99 / 100]),
+                worst_ms = format!("{:.2}", took[took.len() - 1]),
+                drawn = driver_now.saturating_sub(driver_at),
+                take_ms = part(&mut took_take),
+                encode_ms = part(&mut took_encode),
+                mode = ?p_mode,
+                hdr = p_hdr,
+                "convert and encode, in the last ten seconds (take and encode: median/p99; drawn: frames Windows gave the driver)"
+            );
+            driver_at = driver_now;
             took_all.append(&mut took);
             said_at = Instant::now();
         }
