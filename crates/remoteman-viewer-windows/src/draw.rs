@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HANDLE, HWND};
+use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2DARRAY, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -423,6 +423,9 @@ struct Drawer {
     /// lets it tear.
     flags: DXGI_SWAP_CHAIN_FLAG,
     tears: bool,
+    /// Wait for room before anything else and present every picture as it comes
+    /// (`REMOTEMAN_PRESENT=fifo`: as before 2026-11-29, for measuring), not hold one back.
+    fifo: bool,
     cadence: Cadence,
     /// Full screen's own presenting device and the stage the picture is drawn into.
     presenter: Option<Presenter>,
@@ -850,6 +853,7 @@ impl Drawer {
                 }
             };
             let now = swap.GetDesc1()?;
+            let fifo = std::env::var("REMOTEMAN_PRESENT").as_deref() == Ok("fifo");
             let room = if now.Flags & WAITABLE.0 as u32 != 0 {
                 let latency: IDXGISwapChain2 = swap.cast()?;
                 latency.SetMaximumFrameLatency(1)?;
@@ -908,6 +912,7 @@ impl Drawer {
                 pq: false,
                 flags,
                 tears,
+                fifo,
                 cadence: Cadence::default(),
                 presenter: full,
                 pointer,
@@ -1393,8 +1398,14 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
     // When the picture being presented began to be drawn (QPC ticks), for the cadence's line.
     let mut drawing_at = 0i64;
     let timed = |phase: &mut u64, began: Instant| *phase += began.elapsed().as_micros() as u64;
+    // A picture held back, and since when; pictures in a row that found no room; the last
+    // time one was held (see below, where it is held).
+    let mut held = None::<Instant>;
+    let (mut waited_in_a_row, mut last_hold) = (0u32, None::<Instant>);
     while !scene.quit.load(Ordering::Relaxed) && !scene.stop_draw.load(Ordering::Relaxed) {
-        if !room {
+        // A refresh: how long a held picture waits for a newer one.
+        let period = Duration::from_micros(1_000_000 / scene.refresh_hz.load(Ordering::Relaxed).max(1) as u64);
+        if !room && drawer.fifo {
             // Not for ever: a window that is covered may never be given room.
             let began = Instant::now();
             // SAFETY: the handle is the swap chain's and lives as long as it.
@@ -1404,7 +1415,7 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
         }
         // Wait for a picture or a change to the interface, but not for ever: the window may
         // have changed size meanwhile.
-        scene.wait(&mut pokes, Duration::from_millis(50));
+        scene.wait(&mut pokes, held.map_or(Duration::from_millis(50), |since| period.saturating_sub(since.elapsed())));
         let session = scene.session.lock().unwrap().clone();
         let now_of = session.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
         let mut changed = false;
@@ -1450,9 +1461,14 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
         });
         changed |= pointer != drawn_pointer;
         drawn_pointer = pointer.clone();
-        let new = fresh.is_some();
+        let arrived = fresh.is_some();
         if let Some(picture) = fresh {
             drawer.shown = Some(picture);
+        }
+        // A held picture that no newer one came to replace is shown now.
+        let new = arrived || held.is_some_and(|since| since.elapsed() >= period);
+        if new {
+            held = None;
         }
         // A picture of the window that was asked for, once what it should show is drawn.
         let wanted = scene.shot.lock().unwrap().as_ref().is_some_and(|(_, serial)| drawn.as_ref().is_some_and(|d| d.serial >= *serial));
@@ -1462,6 +1478,42 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
         let draws = session.is_some() && (new || changed || wanted);
         if !draws && !painted && !wanted {
             continue;
+        }
+        // Room for the picture. Presented with the swap chain still holding the one before for
+        // its refresh, a picture is shown a refresh after that one; and while the stream's
+        // rate is the display's, every picture after it arrives the same way, each a whole
+        // refresh late (measured on 60 and 144 Hz displays: present to screen one refresh,
+        // every picture, after waiting for room). Presenting it later only moves the lock along,
+        // so once three pictures in a row have waited, the one that waited is held for up to a
+        // refresh: the next picture, which arrives into an empty queue, takes its place and is
+        // shown at the refresh the held one would have had, and every one after it a refresh
+        // sooner. One picture is not shown. If no newer one comes, the held one is shown after
+        // all. Not when the wait was under a millisecond (a picture that close to a refresh
+        // can't make it anyway), nor more than four times a second (a stream's jitter would
+        // otherwise cost a picture each time).
+        if draws && !drawer.fifo && !room {
+            // SAFETY: the handle is the swap chain's and lives as long as it.
+            let free = drawer.room.is_invalid() || unsafe { WaitForSingleObject(drawer.room, 0) } == WAIT_OBJECT_0;
+            let mut waited = Duration::ZERO;
+            if !free {
+                let began = Instant::now();
+                // SAFETY: as above. Not for ever: a covered window may never be given room.
+                let _ = unsafe { WaitForSingleObject(drawer.room, 100) };
+                timed(&mut phases[0], began);
+                waited = began.elapsed();
+            }
+            room = true;
+            if arrived {
+                waited_in_a_row = if free { 0 } else { waited_in_a_row + 1 };
+            }
+            let tearing = drawer.tears && scene.variable_refresh.load(Ordering::Relaxed);
+            let locked = waited_in_a_row >= 3 && last_hold.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250));
+            if !free && arrived && locked && waited >= Duration::from_millis(1) && !tearing && !painted && !wanted {
+                held = Some(Instant::now());
+                last_hold = held;
+                waited_in_a_row = 0;
+                continue;
+            }
         }
         let picture = drawer.shown.take();
         // An HDR stream: fitted to the screen where it is HDR, tone-mapped where it isn't.
