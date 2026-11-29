@@ -70,6 +70,13 @@ pub struct App {
     pub last_tick: Cell<Option<std::time::Instant>>,
     pub tick_gap_max: Cell<u32>,
     pub wait_max: Cell<u32>,
+    /// Pictures shown and not yet known to have reached the screen: the frame clock's counter
+    /// of the frame that drew each, and when its frame arrived (GLib's monotonic clock, µs).
+    to_screen_pending: RefCell<std::collections::VecDeque<(i64, i64)>>,
+    /// From a frame's arrival to the screen showing its picture, in ms, since last logged; and
+    /// pictures whose frame GTK gave no presentation time for.
+    to_screen: RefCell<Vec<f64>>,
+    unpresented: Cell<u32>,
     pub loop_gap_max: Cell<u32>,
     pub second_max: Cell<u32>,
     pub drawn_window: Cell<u32>,
@@ -852,6 +859,43 @@ impl App {
     }
 
     /// Once per frame of this window: show the newest picture, and notice the session ending.
+    /// The pictures whose frames GTK now knows the presentation time of: from their frame's
+    /// arrival to then. (GTK has it from the compositor's presentation feedback; a compositor
+    /// that doesn't give it leaves it at 0, and those are only counted.)
+    fn presented(&self) {
+        let Some(clock) = self.window.frame_clock() else { return };
+        let mut pending = self.to_screen_pending.borrow_mut();
+        while let Some(&(counter, arrived)) = pending.front() {
+            let Some(timings) = clock.timings(counter) else {
+                // Too old for the clock to keep: never to be known.
+                pending.pop_front();
+                self.unpresented.set(self.unpresented.get() + 1);
+                continue;
+            };
+            if !timings.is_complete() {
+                break;
+            }
+            pending.pop_front();
+            match timings.presentation_time() {
+                0 => self.unpresented.set(self.unpresented.get() + 1),
+                shown => self.to_screen.borrow_mut().push((shown - arrived) as f64 / 1000.0),
+            }
+        }
+    }
+
+    /// From arrival to the screen since last asked: median, 95th percentile and most (ms), how
+    /// many, and how many had no presentation time.
+    fn to_screen_figures(&self) -> String {
+        let mut v = self.to_screen.replace(Vec::new());
+        let missing = self.unpresented.replace(0);
+        if v.is_empty() {
+            return format!("no picture timed to the screen ({missing} without a presentation time)");
+        }
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        format!("{:.1} / {:.1} / {:.1} ms from arrival to the screen (median / 95th / most, {} pictures, {missing} without a presentation time)", at(0.5), at(0.95), v[v.len() - 1], v.len())
+    }
+
     fn tick(self: &Rc<Self>) {
         // How long since this window's last frame: the longest is in the log.
         let now = std::time::Instant::now();
@@ -860,6 +904,7 @@ impl App {
         }
         self.arrivals();
         self.tick_second();
+        self.presented();
         // A captured pointer's movement since the last frame.
         let moved = self.capture.borrow_mut().as_mut().map(|c| c.take());
         if let Some(((dx, dy), _)) = moved {
@@ -919,6 +964,17 @@ impl App {
             }
         }
         if let Some(p) = picture {
+            // When its frame arrived, to be set against when the frame that shows it reaches
+            // the screen (GTK's frame timings say so a few frames later).
+            if let Some(arrived) = self.session.borrow().as_ref().and_then(|s| s.shared.picture_arrived.lock().unwrap().take())
+                && let Some(clock) = self.window.frame_clock()
+            {
+                let mut pending = self.to_screen_pending.borrow_mut();
+                pending.push_back((clock.frame_counter(), arrived));
+                while pending.len() > 64 {
+                    pending.pop_front();
+                }
+            }
             // How long it waited for this window to take it.
             if let Some(at) = self.session.borrow().as_ref().and_then(|s| s.shared.picture_at.lock().unwrap().take()) {
                 self.wait_max.set(self.wait_max.get().max(at.elapsed().as_micros() as u32));
@@ -1020,6 +1076,7 @@ impl App {
                 self.second_max.replace(0) as f64 / 1000.0,
             );
             let _ = drawn;
+            eprintln!("remoteman: in those ten seconds, {}", self.to_screen_figures());
         }
         self.view.figures.set(&[
             shown.to_string(),
@@ -1114,6 +1171,9 @@ pub fn build(application: &adw::Application, args: Args) {
         last_tick: Cell::new(None),
         tick_gap_max: Cell::new(0),
         wait_max: Cell::new(0),
+        to_screen_pending: RefCell::new(std::collections::VecDeque::new()),
+        to_screen: RefCell::new(Vec::new()),
+        unpresented: Cell::new(0),
         loop_gap_max: Cell::new(0),
         second_max: Cell::new(0),
         drawn_window: Cell::new(0),
