@@ -400,7 +400,7 @@ struct HostSettings: View {
                         .labelsHidden().fixedSize()
                     }
                     Row(
-                        "Encoder", caption: "Every device receives HEVC 4:2:0 from this Mac. Its hardware encoder has no 4:4:4, so sharp text isn't offered here.",
+                        "Encoder", caption: HostEncoder.has444 ? "Devices receive HEVC 4:2:0 from this Mac, or 4:4:4 when they ask for sharp text. This Mac has no AV1 encoder." : "Every device receives HEVC 4:2:0 from this Mac. Its hardware encoder has no 4:4:4, so sharp text isn't offered here.",
                         value: "HEVC, hardware (VideoToolbox)")
                     Row("10-bit colour", caption: "Off, the picture is sent with 8 bits a colour. Applies from the next connection.") {
                         Toggle("10-bit colour", isOn: Binding(get: { controller.tenBit }, set: { controller.setTenBit($0) })).labelsHidden().toggleStyle(.switch)

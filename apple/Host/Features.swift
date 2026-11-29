@@ -22,8 +22,9 @@ enum Features {
     static let sound = true
     /// "Bitrate limit".
     static let bitrateLimit = true
-    /// Sharp text (4:4:4): the Mac's hardware encoder has no 4:4:4 HEVC, so this is never offered.
-    static let sharpText = false
+    /// Sharp text (4:4:4): sent to a device that asks for it first, where the Mac's hardware
+    /// encoder has 4:4:4 HEVC (`HostEncoder.has444`; an M5 Max has, asked 2026-11-28).
+    static var sharpText: Bool { HostEncoder.has444 }
     /// "10-bit colour" as a choice (the picture is always 10-bit today).
     static let tenBitChoice = true
 }
