@@ -110,7 +110,7 @@ final class RefreshMeter {
         override func resetCursorRects() {
             // With the pointer drawn by the computer (in the picture) there is none of this Mac's.
             if index != 0 { return addCursorRect(bounds, cursor: Self.noCursor) }
-            addCursorRect(bounds, cursor: hostCursor ?? (InputSettings.localPointer || session.input == nil ? .arrow : Self.noCursor))
+            addCursorRect(bounds, cursor: hostCursor ?? (session.pointerHere || session.input == nil ? .arrow : Self.noCursor))
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -225,11 +225,18 @@ final class RefreshMeter {
         private func flushPointer() {
             guard let p = pendingPointer else { return }
             pendingPointer = nil
+            pointerSentAt = CACurrentMediaTime()
             session.aim(index)
             session.input?.pointerTo(x: p.0, y: p.1)
         }
 
-        /// Pointer moves are kept to one per refresh, and sent ahead of any click or key.
+        /// When the last pointer place went to the computer.
+        private var pointerSentAt: CFTimeInterval = 0
+
+        /// A pointer move goes at once, and no more often than once a millisecond (as the Windows
+        /// viewer paces them); one that came sooner waits for the next move or the next refresh,
+        /// and is sent ahead of any click or key. (Held for the refresh, a move waited up to 7 ms
+        /// on a 144 Hz screen before it left.)
         private func moved(_ e: NSEvent) {
             guard let r = renderer else { return }
             let p = convert(e.locationInWindow, from: nil)
@@ -244,6 +251,8 @@ final class RefreshMeter {
             let x = min(max((p.x - rect.minX) / rect.width, 0), 1)
             let y = min(max((p.y - rect.minY) / rect.height, 0), 1)
             pendingPointer = (Float(x), Float(y))
+            let now = CACurrentMediaTime()
+            if now - pointerSentAt >= 0.001 { flushPointer() }
         }
 
         private func button(_ e: NSEvent, _ b: UInt8, down: Bool) {

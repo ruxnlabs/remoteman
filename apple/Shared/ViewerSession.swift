@@ -68,8 +68,18 @@ final class ViewerSession: ObservableObject {
             case .lines1080: return "Up to 1080 lines"
             }
         }
+        /// The choice remembered for a computer. Where none was made, the Mac's window is
+        /// followed (as the Windows viewer does): a window that is resized and keeps its old
+        /// picture reads as resizing not working.
         static func saved(for host: String) -> PictureSize {
-            PictureSize(rawValue: UserDefaults.standard.integer(forKey: "pictureSize." + host)) ?? .own
+            guard let v = UserDefaults.standard.object(forKey: "pictureSize." + host) as? Int else {
+                #if os(macOS)
+                return .window
+                #else
+                return .own
+                #endif
+            }
+            return PictureSize(rawValue: v) ?? .own
         }
         func save(for host: String) { UserDefaults.standard.set(rawValue, forKey: "pictureSize." + host) }
         func fit(_ d: Display) -> Display {
@@ -327,6 +337,10 @@ final class ViewerSession: ObservableObject {
     }
     /// nil until the host has sent a shape; `.some(nil)` when the host has no cursor to show.
     private(set) var hostCursor: HostCursor??
+    /// Who draws the pointer in this session, as the computer was told when it began: this
+    /// device (true), or the computer, into the picture. The setting itself may have changed
+    /// since ("from the next connection"), and following it mid-session would show two pointers.
+    private(set) var pointerHere = true
     private(set) var hostCursorAt: (x: Float, y: Float, visible: Bool)?
     var cursorShapeChanged: (() -> Void)?
     var cursorMoved: ((Float, Float, Bool) -> Void)?
@@ -758,7 +772,9 @@ final class ViewerSession: ObservableObject {
                             ageUs: ageUs)
                     }
                     // Without this the host draws its cursor into the picture.
-                    if InputSettings.localPointer {
+                    let here = InputSettings.localPointer
+                    DispatchQueue.main.async { [weak self] in if self?.generation == gen { self?.pointerHere = here } }
+                    if here {
                     c.onCursorShape = { [weak self] image, hotX, hotY in
                         DispatchQueue.main.async {
                             guard let self, self.generation == gen else { return }
@@ -1138,6 +1154,9 @@ final class ViewerSession: ObservableObject {
         out += "  gap between frames shown ms: median \(pct(gaps, 0.5)) p99 \(pct(gaps, 0.99)) max \(pct(gaps, 1.0))\n"
         let onScreen = renderer?.takeOnScreenLog() ?? []
         out += "  arrival to on screen ms: median \(pct(onScreen, 0.5)) p95 \(pct(onScreen, 0.95)) p99 \(pct(onScreen, 0.99)) (\(onScreen.count) frames; drawn \(VideoRenderer.onArrival ? "as they arrive" : "at the display's tick"))\n"
+        if let st = renderer?.takeStageLogs(), !st.commit.isEmpty {
+            out += "  of that, arrival to handed to the GPU ms: median \(pct(st.commit, 0.5)) p95 \(pct(st.commit, 0.95)); to the GPU done: median \(pct(st.gpu, 0.5)) p95 \(pct(st.gpu, 0.95))\n"
+        }
         statsLock.lock()
         let beats = rhythmSeen
         statsLock.unlock()

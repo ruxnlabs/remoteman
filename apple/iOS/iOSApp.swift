@@ -281,6 +281,13 @@ struct RootView: View {
                 }
                 return
             }
+            // --computer-name NAME: the session's computer, as if chosen from the list under that name
+            // (otherwise the bar names whatever computer this app had open last).
+            if let i = CommandLine.arguments.firstIndex(of: "--computer-name"), i + 1 < CommandLine.arguments.count,
+                let j = CommandLine.arguments.firstIndex(of: "--host"), j + 1 < CommandLine.arguments.count
+            {
+                model.current = Computer(name: CommandLine.arguments[i + 1], address: CommandLine.arguments[j + 1])
+            }
             Automation.run(session: session, display: d)
         }
     }
