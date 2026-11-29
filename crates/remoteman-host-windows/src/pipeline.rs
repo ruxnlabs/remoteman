@@ -258,7 +258,9 @@ fn wait_for_channel(s: &Settings, patience: Duration) -> Result<crate::vdd::Chan
             // Not the size the monitor is in now: the channel of the swap chain Windows is
             // about to take away. Give the new one three seconds, then take what there is.
             if s.expect.is_none() || size == s.expect || began.elapsed() > Duration::from_secs(3) {
-                if tries > 0 {
+                if s.expect.is_some() && size != s.expect {
+                    tracing::warn!(after_ms = began.elapsed().as_millis() as u64, ?size, expected = ?s.expect, "the frame channel isn't the monitor's size: Windows may be scaling the desktop onto another mode");
+                } else if tries > 0 {
                     tracing::info!(after_ms = began.elapsed().as_millis() as u64, tries, ?size, "the frame channel is there");
                 }
                 return Ok(channel);

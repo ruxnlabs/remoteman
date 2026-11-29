@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, bail};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE, DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
-    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCALING_PREFERRED, DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+    DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_RATIONAL, DISPLAYCONFIG_ROTATION_IDENTITY, DISPLAYCONFIG_SCALING_IDENTITY, DISPLAYCONFIG_SCALING_PREFERRED, DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
     DISPLAYCONFIG_SOURCE_MODE, DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig,
     SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
@@ -220,7 +220,31 @@ pub fn arrange(wants: &[Want]) -> Result<()> {
             tracing::warn!("{e:#}");
         }
     }
-    check(wants)
+    check(wants)?;
+    check_unscaled(wants)
+}
+
+/// Is this one of the display driver's monitors?
+fn driver_want(w: &Want) -> bool {
+    crate::vdd::MONITOR_HINTS.iter().any(|h| w.monitor.contains(h))
+}
+
+/// Does each of the driver's monitors in `wants` get a signal of its desktop's size? ([`check`]
+/// reads back the desktop, which looks right while Windows scales it onto a bigger mode.)
+fn check_unscaled(wants: &[Want]) -> Result<()> {
+    let c = query(QDC_ONLY_ACTIVE_PATHS)?;
+    for w in wants.iter().filter(|w| driver_want(w)) {
+        for p in c.paths.iter().filter(|p| source_name(p.sourceInfo.adapterId, p.sourceInfo.id).is_some_and(|n| n.eq_ignore_ascii_case(&w.device))) {
+            // SAFETY: as in `source_mode`.
+            let signal = unsafe { c.modes.get(p.targetInfo.Anonymous.modeInfoIdx as usize).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET).map(|m| m.Anonymous.targetMode.targetVideoSignalInfo.activeSize) };
+            if let Some(t) = signal {
+                if (t.cx, t.cy) != (w.width, w.height) {
+                    bail!("after arranging, {} shows a {}x{} desktop on a {}x{} signal (Windows scales it): {w:?}", w.device, w.width, w.height, t.cx, t.cy);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How an arrangement is given to Windows: all of it, and Windows may choose what it isn't told.
@@ -282,6 +306,14 @@ fn supplied(wants: &[Want]) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAY
         }
         if path.targetInfo.scaling.0 == 0 {
             path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+        }
+        // One of the driver's monitors: its signal is the desktop's size, never scaled. Left to
+        // choose, Windows drove one at another of the monitor's modes and scaled the desktop
+        // onto it (2026-11-28: a 2560x1496 desktop made the main display went out on a
+        // 3840x2160 target, so the driver's swap chain, and the picture, was 3840x2160, or none
+        // came in 6 s). Identity has Windows pick a target mode of the source's size.
+        if driver_want(w) {
+            path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
         }
         paths.push(path);
     }
