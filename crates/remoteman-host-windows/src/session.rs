@@ -537,8 +537,26 @@ impl HostHandler for Host {
         self.unlock_for(client)?;
         let screen = client.display;
         tracing::info!(name = %client.name, ?screen, decoders = ?client.decoders, cursor_apart = client.cursor, "client");
-        let accepted = self.start(client.name.clone(), screen, client.decoders.clone(), client.cursor, 0, link, false).inspect_err(|e| tracing::error!("couldn't start the picture: {e}"))?;
+        // The PC and its screens kept awake from now, not from when the picture has started:
+        // a picture needs the desktop drawn. And screens that have already gone dark for want
+        // of input are woken, which a request to keep them on doesn't do (seen 2026-11-28: after
+        // the PC's 5 minutes, every device that came failed for want of a first frame).
+        let asleep = crate::awake::displays_asleep();
         self.awake = crate::awake::Awake::new();
+        if let Some((idle, timeout)) = asleep {
+            tracing::info!(idle_s = idle, timeout_s = timeout, "the PC's displays are asleep (no input for longer than their timeout): waking them");
+            crate::awake::wake_displays();
+            // Monitors take a moment to come back (DisplayPort ones may have dropped off).
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        let accepted = self.start(client.name.clone(), screen, client.decoders.clone(), client.cursor, 0, link, false).map_err(|e| match asleep {
+            Some((idle, _)) if e.contains("frame channel didn't appear") => format!("this computer's displays were asleep (no input for {} min) and didn't wake to draw the picture: {e}", idle / 60),
+            _ => e,
+        });
+        let accepted = accepted.inspect_err(|e| {
+            tracing::error!("couldn't start the picture: {e}");
+            self.awake = None;
+        })?;
         Ok(accepted)
     }
 
