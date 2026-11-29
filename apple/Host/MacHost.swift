@@ -443,7 +443,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         // The core follows loss: it lowers the rate when the device reports losses and raises it
         // again while all is well, up to the device's ceiling or this; the encoder takes it live.
         if options.followLoss {
-            rm_host_set_bitrate_callback(h, 40_000_000, { ctx, bits in
+            rm_host_set_bitrate_callback(h, 150_000_000, { ctx, bits in
                 Unmanaged<MacHost>.fromOpaque(ctx!).takeUnretainedValue().followRate(Int(bits))
             }, Unmanaged.passUnretained(self).toOpaque())
         }
@@ -612,7 +612,9 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var limit = 0
 
     private func bitrate(for p: Picture) -> Int {
-        let own = options.bitrate > 0 ? options.bitrate : (p.width * p.height >= 3840 * 2160 ? 40_000_000 : 25_000_000)
+        // Left to this host, up to 150 Mbit/s: a ceiling, under which the encoder uses what the
+        // picture needs and the core follows the network down.
+        let own = options.bitrate > 0 ? options.bitrate : 150_000_000
         // A device's ceiling is taken up to 300 Mbit/s: it may ask for more than this host would
         // choose by itself, and the encoder uses what the picture needs under it.
         return limit > 0 ? max(500_000, min(limit, 300_000_000)) : own

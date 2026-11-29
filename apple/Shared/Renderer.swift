@@ -158,6 +158,16 @@ final class VideoRenderer {
     /// The size the layer is drawn at, set on the main thread only (CAMetalLayer's own is read off it).
     private var layerSize = CGSize.zero
 
+    /// The same, since last asked: for the figures kept each second.
+    private var onScreenRecent: [Double] = []
+    func takeOnScreenRecent() -> [Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        let l = onScreenRecent
+        onScreenRecent = []
+        return l
+    }
+
     func takeOnScreenLog() -> [Double] {
         lock.lock()
         defer { lock.unlock() }
@@ -393,6 +403,7 @@ final class VideoRenderer {
                 let ms = (d.presentedTime * 1e9 - Double(came)) / 1e6
                 self.lock.lock()
                 if self.onScreenLog.count < 200_000 { self.onScreenLog.append(ms) }
+                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(ms) }
                 self.lock.unlock()
             }
         }

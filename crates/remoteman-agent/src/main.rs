@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     let level = if std::env::var_os("REMOTEMAN_DEBUG").is_some() { tracing::Level::DEBUG } else { tracing::Level::INFO };
     tracing_subscriber::fmt().with_max_level(level).init();
     let mut listen: SocketAddr = format!("0.0.0.0:{}", remoteman_core::PORT).parse()?;
-    let (mut pair, mut state, mut bitrate, mut drop_one_in) = (false, state_dir(), 40u32, None::<u32>);
+    let (mut pair, mut state, mut bitrate, mut drop_one_in) = (false, state_dir(), 150u32, None::<u32>);
     let (mut daemon, mut socket) = (false, None::<PathBuf>);
     let (mut advertise, mut advertise_as) = (None::<bool>, None::<String>);
     let mut refs = None::<(u32, u32)>;
