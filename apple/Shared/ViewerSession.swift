@@ -1177,6 +1177,49 @@ final class ViewerSession: ObservableObject {
 
     // MARK: Stats
 
+    #if os(macOS)
+        /// The figures (⌥⌘I) kept once a second while a picture is coming, in
+        /// ~/Library/Logs/remoteman-viewer.log: what this Mac adds can then be set beside the
+        /// computer's own log. Started afresh when it passes 4 MB.
+        final class FiguresLog {
+            private let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/remoteman-viewer.log")
+            private var handle: FileHandle?
+            private var half = false
+            private var mouse = (said: 0, sent: 0)
+            private let stamp: ISO8601DateFormatter = {
+                let f = ISO8601DateFormatter()
+                f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                return f
+            }()
+
+            func add(_ s: Snapshot, streaming: Bool) {
+                // Every other half second, and nothing while there is no stream.
+                half.toggle()
+                // (A captured mouse's reports and what was sent of them, over the second.)
+                if half { mouse = RawMouse.takeCounts() }
+                guard streaming, half, s.receivedFps > 0 || s.shownFps > 0 else { return }
+                func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "-" : String(format: "%.\(digits)f", x) }
+                let line =
+                    "\(stamp.string(from: Date())) \(s.size.replacingOccurrences(of: " × ", with: "x")) \(s.codec.replacingOccurrences(of: " ", with: "-")) \(s.chroma)"
+                    + " received=\(f(s.receivedFps, 0))fps shown=\(f(s.shownFps, 0))fps mbit=\(f(s.megabitsPerSecond))"
+                    + " host_target=\(s.hostBitrate / 1_000_000) decode_median=\(f(s.decodeMedianMs, 2))ms decode_max=\(f(s.decodeMaxMs, 2))ms"
+                    + " age_at_present=\(f(s.ageMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
+                    + " replaced_unseen=\(s.replaced) decode_errors=\(s.decodeErrors)"
+                    + " arrival_to_screen_median=\(f(s.onScreenMedianMs))ms arrival_to_screen_p95=\(f(s.onScreenP95Ms))ms"
+                    + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
+                if handle == nil {
+                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+                    if size > 4_000_000 { try? FileManager.default.removeItem(at: url) }
+                    if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
+                    handle = try? FileHandle(forWritingTo: url)
+                    _ = try? handle?.seekToEnd()
+                }
+                try? handle?.write(contentsOf: Data(line.utf8))
+            }
+        }
+        private let figuresLog = FiguresLog()
+    #endif
+
     struct Snapshot {
         var label = ""
         var shownFps = 0.0
@@ -1192,6 +1235,9 @@ final class ViewerSession: ObservableObject {
         var lastError = ""
         var wifiPausing = false
         var megabitsPerSecond = Double.nan
+        /// From a picture's coming here to the screen showing it (the window server says when).
+        var onScreenMedianMs = Double.nan
+        var onScreenP95Ms = Double.nan
         /// "AV1 10-bit" and "4:2:0", once the stream is known.
         var codec = ""
         var chroma = ""
@@ -1252,6 +1298,10 @@ final class ViewerSession: ObservableObject {
         }
         s.replaced = counters.1
         if counters.2 >= 0 { s.ageMs = Double(counters.2) / 1000 }
+        if let shown = renderer?.takeOnScreenRecent().sorted(), !shown.isEmpty {
+            s.onScreenMedianMs = shown[shown.count / 2]
+            s.onScreenP95Ms = shown[min(shown.count - 1, shown.count * 95 / 100)]
+        }
         pipeLock.lock()
         s.label = info?.label ?? "waiting for the stream"
         if let info {
@@ -1287,6 +1337,9 @@ final class ViewerSession: ObservableObject {
             let snapshot = self.takeStats()
             self.stats = snapshot
             self.statsText = snapshot.text
+            #if os(macOS)
+                self.figuresLog.add(snapshot, streaming: { if case .streaming = self.state { true } else { false } }())
+            #endif
         }
     }
 }
