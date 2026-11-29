@@ -261,7 +261,7 @@ impl Agent {
     /// picture, and is told of the new one before its first frame (see [`Self::start_picture`]).
     #[allow(clippy::too_many_arguments)]
     fn start(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor: bool, ceiling: u32, link: Link, tell: bool) -> Result<Accept, String> {
-        let started = self.start_picture(name, screen, decoders, cursor, ceiling, link, tell);
+        let started = self.start_picture(name, screen, decoders, cursor, ceiling, link, tell, false);
         // Unlocked for a device that then got no picture: not left unlocked for nobody.
         if started.is_err() && self.live.is_none() {
             self.relock();
@@ -272,8 +272,12 @@ impl Agent {
     /// `tell`: the client is told of each mode tried just before its pipeline starts, so the
     /// first frame follows the news of the picture it belongs to (a new client hears of it in
     /// the `Accept` returned).
+    ///
+    /// `strict`: a display that can't be given the size, rate and scale asked for fails the
+    /// picture (for a configure, which then goes back to the picture before) rather than going
+    /// on with what the monitor is.
     #[allow(clippy::too_many_arguments)]
-    fn start_picture(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor: bool, ceiling: u32, link: Link, tell: bool) -> Result<Accept, String> {
+    fn start_picture(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor: bool, ceiling: u32, link: Link, tell: bool, strict: bool) -> Result<Accept, String> {
         // The client's order of preference decides, among the modes the encoder opens for.
         let modes = common(&decoders);
         if modes.is_empty() {
@@ -316,6 +320,10 @@ impl Agent {
         }
         // (KDE: before the stream connects, or it is held to the monitor's first 60 Hz.)
         if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+            if strict {
+                self.runtime.block_on(desktop.close());
+                return Err(format!("the display couldn't be given its size, refresh rate and scale: {e:#}"));
+            }
             tracing::warn!("couldn't give the display its refresh rate and scale: {e:#}");
         }
         let (node, bitrate, refs) = (desktop.node(), self.rate(ceiling), self.refs);
@@ -809,7 +817,7 @@ impl Agent {
         self.runtime.block_on(old.desktop.close());
         // (Not `start`, which locks a computer that was unlocked for a device left with no
         // picture: this device is still here, and gets the picture it had back.)
-        if let Err(e) = self.start_picture(name.clone(), screen, decoders, cursor, ceiling, link.clone(), true) {
+        if let Err(e) = self.start_picture(name.clone(), screen, decoders, cursor, ceiling, link.clone(), true, true) {
             // Back to what worked, rather than leave the client with nothing.
             tracing::warn!("couldn't start that picture ({e}); going back to the one before");
             if let Err(e) = self.start(name, was_screen, was_decoders, cursor, ceiling, link, true) {

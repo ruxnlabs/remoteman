@@ -42,6 +42,9 @@ pub struct Shared {
     pub last_frame: Mutex<Option<std::time::Instant>>,
     pub frame_gap_max: AtomicU32,
     pub picture_at: Mutex<Option<std::time::Instant>>,
+    /// When the frame of the picture now waiting for the window arrived from the core, on
+    /// GLib's monotonic clock (microseconds), the clock GTK's frame timings use.
+    pub picture_arrived: Mutex<Option<i64>>,
     /// Pictures the window never showed because a newer one arrived first.
     pub replaced: AtomicU32,
     /// The newest frame's age when it was decoded, in microseconds (0: not known yet).
@@ -94,7 +97,9 @@ pub struct Shared {
 
 enum Msg {
     Stream(StreamInfo),
-    Frame(Vec<u8>, Option<i64>),
+    /// The frame, its age when it arrived (if known), and when it arrived on GLib's
+    /// monotonic clock.
+    Frame(Vec<u8>, Option<i64>, i64),
 }
 
 struct Feed {
@@ -124,7 +129,7 @@ impl Handler for Feed {
         if let Some(before) = self.shared.last_frame.lock().unwrap().replace(now) {
             self.shared.frame_gap_max.fetch_max((now - before).as_micros().min(u32::MAX as u128) as u32, Ordering::Relaxed);
         }
-        let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us));
+        let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us, gtk::glib::monotonic_time()));
     }
 
     fn stream2(&mut self, info: &StreamInfo) {
@@ -132,7 +137,7 @@ impl Handler for Feed {
     }
 
     fn frame2(&mut self, frame: &Frame, age_us: Option<i64>) {
-        let _ = self.tx2.send(Msg::Frame(frame.data.clone(), age_us));
+        let _ = self.tx2.send(Msg::Frame(frame.data.clone(), age_us, gtk::glib::monotonic_time()));
     }
 
     fn pairing(&mut self, code: &str, seconds: u32) {
@@ -235,7 +240,7 @@ fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
                         return;
                     }
                 },
-                Msg::Frame(data, age) => {
+                Msg::Frame(data, age, arrived) => {
                     let Some(d) = decoder.as_mut() else { continue };
                     if s.no_dmabuf.load(Ordering::Relaxed) {
                         d.stop_exporting();
@@ -254,6 +259,7 @@ fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
                                 s.age_us.store((a.max(0) as u64) + took as u64, Ordering::Relaxed);
                             }
                             *s.picture_at.lock().unwrap() = Some(std::time::Instant::now());
+                            *s.picture_arrived.lock().unwrap() = Some(arrived);
                             if s.picture.lock().unwrap().replace(picture).is_some() {
                                 s.replaced.fetch_add(1, Ordering::Relaxed);
                             }

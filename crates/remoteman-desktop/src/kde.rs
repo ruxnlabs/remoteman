@@ -290,14 +290,32 @@ impl VirtualDisplay {
         *self.want_scale.lock().unwrap() = scale;
         let ours = wait_for(&self.output).await?;
         let mut args = vec![format!("output.{}.scale.{scale}", ours.id)];
-        if refresh > 60 || ours.pixels != (width as i32, height as i32) {
+        let wanted = (width as i32, height as i32);
+        // A mode is set for another size or a rate above the 60 Hz the monitor starts at.
+        let set_mode = refresh > 60 || ours.pixels != wanted;
+        if set_mode {
             if find_mode(&self.output, width, height, refresh).await?.is_none() {
                 kscreen(&[format!("output.{}.addCustomMode.{width}.{height}.{}.full", ours.id, refresh * 1000)]).await?;
             }
             let mode = find_mode(&self.output, width, height, refresh).await?.context("KScreen didn't add the mode")?;
             args.push(format!("output.{}.mode.{mode}", ours.id));
         }
-        kscreen(&args).await.map(|_| ())
+        kscreen(&args).await?;
+        // Read back what the monitor is now: KScreen says nothing when a change doesn't take,
+        // and a monitor left at another size would give a picture of the wrong size (as the
+        // Windows host found with its own monitors, 2026-11-28). KWin applies the change a
+        // moment after kscreen-doctor returns.
+        let mut now = ours;
+        for _ in 0..20 {
+            now = wait_for(&self.output).await?;
+            // (A mode made for 120 Hz runs at 119.95, as in `find_mode`.)
+            let rate_right = !set_mode || (now.refresh - refresh as f64).abs() < 1.0;
+            if now.pixels == wanted && rate_right && (now.scale - scale).abs() < 0.01 {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        bail!("the virtual monitor is {}x{} at {:.2} Hz and scale {}, not {width}x{height} at {refresh} Hz and scale {scale} as set", now.pixels.0, now.pixels.1, now.refresh, now.scale)
     }
 
     fn place_at(&self, placement: Placement, side: Side) -> impl Future<Output = Result<()>> + Send + 'static {
@@ -396,6 +414,18 @@ impl VirtualDisplay {
         }
         if let Ok(s) = Proxy::new(&self.conn, PORTAL, self.session.as_str(), "org.freedesktop.portal.Session").await {
             let _ = s.call::<_, _, ()>("Close", &()).await;
+        }
+        // The virtual monitor gone before anything else is made: the next session's monitor
+        // has the same name, and `wait_for` would take this one, still listed, for it. (A
+        // mirrored monitor is the computer's own, and stays.)
+        if self.mirrored.is_none() {
+            for _ in 0..30 {
+                match outputs().await {
+                    Ok(list) if list.iter().any(|o| o.name == self.output) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    _ => return,
+                }
+            }
+            tracing::warn!(output = %self.output, "the virtual monitor was still listed 3 s after its session was closed");
         }
     }
 }
