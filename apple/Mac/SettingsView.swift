@@ -293,7 +293,7 @@ struct ComputerSettings: View {
                         }
                         .labelsHidden().fixedSize().id(sideChanged)
                     }
-                    Row("Bitrate, at most", caption: "Automatic lets the computer choose (25 to 40 Mbit/s from a Mac). More can look better on a fast network when the whole screen moves; it does not make a still desktop sharper.") {
+                    Row("Bitrate, at most", caption: "Automatic lets the computer choose (up to 150 Mbit/s, less when the network loses frames). More can look better on a fast network when the whole screen moves; it does not make a still desktop sharper.") {
                         Picker("Bitrate, at most", selection: Binding(
                             get: { ViewerSession.BitrateCap.saved(for: ViewerSession.key(for: c.address)) },
                             set: { ViewerSession.BitrateCap.save($0, for: ViewerSession.key(for: c.address)); sideChanged += 1 })

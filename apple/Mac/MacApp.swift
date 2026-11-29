@@ -101,7 +101,7 @@ final class AppModel: ObservableObject {
                 self.session.has("configure"), self.pictureSize.width > 0
             else { return }
             let d = self.capped(DeviceDisplay.current(
-                for: self.pictureSize, displayScale: self.window?.backingScaleFactor ?? 2, measured: self.session.refreshMeter.rate))
+                for: self.pictureSize, displayScale: DeviceDisplay.panelScale(of: self.window?.screen), measured: self.session.refreshMeter.rate))
             // Not for a pixel or two (the window's chrome coming and going).
             if let r = self.requested, abs(r.width - d.width) < 8, abs(r.height - d.height) < 8 { return }
             self.reconnect()
@@ -328,12 +328,13 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// A display the size of the window's picture, at the window's screen's scale.
+    /// A display the size of the window's picture, in the pixels its screen's panel has.
     private func askForSecondDisplay() {
         guard let w = secondWindow, let view = w.contentView, view.bounds.width > 50 else { return }
-        let scale = w.backingScaleFactor
+        let scale = DeviceDisplay.panelScale(of: w.screen)
         let d = ViewerSession.Display(
-            width: max(640, Int(view.bounds.width * scale) & ~1), height: max(360, Int(view.bounds.height * scale) & ~1), scale: Float(scale),
+            width: max(640, Int((view.bounds.width * scale).rounded()) & ~1), height: max(360, Int((view.bounds.height * scale).rounded()) & ~1),
+            scale: Float(scale),
             refresh: min(ViewerPrefs.fullRefresh ? 240 : 60, w.screen?.maximumFramesPerSecond ?? 60))
         if d != session.secondDisplay { session.setSecondDisplay(d) }
     }
@@ -375,7 +376,7 @@ final class AppModel: ObservableObject {
         guard let c = store[id] else { return }
         let size = pictureSize.width > 0 ? pictureSize : CGSize(width: 1280, height: 748)
         let display = capped(DeviceDisplay.current(
-            for: size, displayScale: window?.backingScaleFactor ?? 2, measured: session.refreshMeter.rate))
+            for: size, displayScale: DeviceDisplay.panelScale(of: window?.screen), measured: session.refreshMeter.rate))
         // A computer that can change it in place does; the picture starts afresh by itself.
         if !rejoin, session.reconfigure(display: display, placement: c.place) {
             requested = display
@@ -500,7 +501,7 @@ final class AppModel: ObservableObject {
             }
         }
         return capped(DeviceDisplay.current(
-            for: size, displayScale: window?.backingScaleFactor ?? 2, measured: session.refreshMeter.rate))
+            for: size, displayScale: DeviceDisplay.panelScale(of: window?.screen), measured: session.refreshMeter.rate))
     }
 
     /// The session's controls are drawn over the picture, not in a title bar.
@@ -591,7 +592,6 @@ private struct UnlockPrompt: ViewModifier {
 struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var session: ViewerSession
-    @Environment(\.displayScale) private var displayScale
     @State private var started = false
 
     var body: some View {
@@ -619,7 +619,8 @@ struct RootView: View {
                     if CommandLine.arguments.contains("--follow-test") { return model.followTest() }
                     Automation.run(
                         session: session,
-                        display: DeviceDisplay.current(for: size, displayScale: displayScale, measured: session.refreshMeter.rate))
+                        display: DeviceDisplay.current(
+                            for: size, displayScale: DeviceDisplay.panelScale(of: model.window?.screen), measured: session.refreshMeter.rate))
                 }
             }
         }

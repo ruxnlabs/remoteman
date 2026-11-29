@@ -23,12 +23,28 @@ final class RefreshMeter {
         guard abs(a - b) / hz < 0.02 else { return }
         // Snap to the rate it is evidently aiming for.
         let common = [24, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240]
-        rate = common.first { abs(Double($0) - hz) / Double($0) < 0.04 } ?? Int(hz.rounded())
+        let now = common.first { abs(Double($0) - hz) / Double($0) < 0.04 } ?? Int(hz.rounded())
+        #if os(macOS)
+            // The most seen on this screen. With a picture up the link follows what is drawn
+            // (a variable-rate monitor showing a game at 130-odd frames a second ticks at
+            // 130-odd), and a rate asked for anew each time is a new display for the computer
+            // to make, seconds without a picture. A link never ticks faster than its screen.
+            rate = max(rate ?? 0, now)
+        #else
+            rate = now
+        #endif
+    }
+
+    /// Another screen, or another mode on this one: measured afresh.
+    func reset() {
+        stamps.removeAll()
+        rate = nil
     }
 }
 
 #if os(macOS)
     import AppKit
+    import GameController
 
     /// An invisible view that runs a display link to feed the meter while the connect form is up.
     final class RefreshProbeView: NSView {
@@ -43,18 +59,147 @@ final class RefreshMeter {
             super.viewDidMoveToWindow()
             link?.invalidate()
             link = nil
-            guard window != nil else { return }
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
             let l = displayLink(target: self, selector: #selector(tick(_:)))
             l.add(to: .main, forMode: .common)
             link = l
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(screenChanged), name: NSWindow.didChangeScreenNotification, object: window)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+            screenChanged()
         }
         @objc private func tick(_ l: CADisplayLink) { meter.tick(l.timestamp) }
+        /// Which screen, and the rate its mode says. The notifications also come when nothing
+        /// of the kind changed (full screen, HDR, the Dock), and a rate measured afresh with a
+        /// picture up is the picture's, not the screen's.
+        private var measuredOn = ""
+        @objc private func screenChanged() {
+            guard let screen = window?.screen else { return }
+            let now = "\(screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] ?? 0) \(screen.maximumFramesPerSecond)"
+            if now != measuredOn {
+                if !measuredOn.isEmpty { meter.reset() }
+                measuredOn = now
+            }
+        }
     }
 
     struct RefreshProbe: NSViewRepresentable {
         let meter: RefreshMeter
         func makeNSView(context: Context) -> RefreshProbeView { RefreshProbeView(meter: meter) }
         func updateNSView(_ v: RefreshProbeView, context: Context) {}
+    }
+
+    /// A captured mouse's movement as the mouse counted it, taken off the main thread.
+    /// AppKit's events are no good for aiming: their movement has this Mac's pointer
+    /// acceleration in it (how far the aim turns then depends on how fast the hand went), they
+    /// are joined into about one a refresh, and they wait their turn on the main thread behind
+    /// the drawing. The computer is sent the counts as they are, one for one, as from a mouse
+    /// plugged into it: a game puts its own sensitivity on those.
+    /// Only mice: a trackpad isn't one of these, and goes by AppKit's events as before.
+    final class RawMouse {
+        private let queue = DispatchQueue(label: "remoteman.raw-mouse", qos: .userInteractive)
+        private let lock = NSLock()
+        private var client: CoreClient?
+        private var lastNs: UInt64 = 0
+        private var connected: NSObjectProtocol?
+        private var on = false
+
+        /// Main thread. `client` again whenever it may have changed (a session started anew).
+        func start(_ client: CoreClient?) {
+            aim(client)
+            guard !on else { return }
+            on = true
+            GCMouse.mice().forEach(attach)
+            connected = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] n in
+                if let m = n.object as? GCMouse, self?.on == true { self?.attach(m) }
+            }
+        }
+
+        func aim(_ client: CoreClient?) {
+            lock.lock()
+            self.client = client
+            lock.unlock()
+        }
+
+        func stop() {
+            guard on else { return }
+            on = false
+            if let c = connected { NotificationCenter.default.removeObserver(c) }
+            connected = nil
+            GCMouse.mice().forEach { $0.mouseInput?.mouseMovedHandler = nil }
+            aim(nil)
+            lock.lock()
+            sum = (0, 0)
+            lock.unlock()
+        }
+
+        /// Whether a mouse is saying its own movement just now: AppKit's events for the same
+        /// movement are then left out.
+        var speaking: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return lastNs != 0 && DispatchTime.now().uptimeNanoseconds - lastNs < 250_000_000
+        }
+
+        /// Movement not sent yet, when the last went, and whether a send is already due.
+        private var sum: (Float, Float) = (0, 0)
+        private var sentNs: UInt64 = 0
+        private var due = false
+        /// What the mice said and what was sent, since last asked (the figures log, each second).
+        private static let countLock = NSLock()
+        private static var counts = (said: 0, sent: 0)
+        static func takeCounts() -> (said: Int, sent: Int) {
+            countLock.lock()
+            defer { countLock.unlock() }
+            let c = counts
+            counts = (0, 0)
+            return c
+        }
+
+        private func attach(_ mouse: GCMouse) {
+            mouse.handlerQueue = queue
+            mouse.mouseInput?.mouseMovedHandler = { [weak self] _, dx, dy in
+                guard let self, dx != 0 || dy != 0 else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                Self.countLock.lock()
+                Self.counts.said += 1
+                Self.countLock.unlock()
+                self.lock.lock()
+                self.lastNs = now
+                // Up is positive here; down is on the computer.
+                self.sum.0 += dx
+                self.sum.1 -= dy
+                // One a millisecond at most, the movement between added up: a mouse may speak
+                // 8000 times a second, and messages sent that fast wait in line for seconds.
+                let wait = self.sentNs &+ 1_000_000 > now ? self.sentNs &+ 1_000_000 - now : 0
+                let schedule = wait > 0 && !self.due
+                if schedule { self.due = true }
+                self.lock.unlock()
+                if wait == 0 {
+                    self.flush()
+                } else if schedule {
+                    self.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(wait))) { [weak self] in self?.flush() }
+                }
+            }
+        }
+
+        /// Send what has added up. Also before a click or a key, so that it lands after the move.
+        func flush() {
+            lock.lock()
+            let (dx, dy) = sum
+            sum = (0, 0)
+            due = false
+            let c = client
+            if dx != 0 || dy != 0 { sentNs = DispatchTime.now().uptimeNanoseconds }
+            lock.unlock()
+            guard dx != 0 || dy != 0 else { return }
+            Self.countLock.lock()
+            Self.counts.sent += 1
+            Self.countLock.unlock()
+            c?.pointerBy(dx: dx, dy: dy)
+        }
     }
 
     final class ViewerView: NSView {
@@ -176,7 +321,10 @@ final class RefreshMeter {
                 cursorVideoSize = v
                 updateCursor()
             }
-            if capturing { placeCapturedCursor() }
+            if capturing {
+                placeCapturedCursor()
+                rawMouse.aim(session.input)
+            }
         }
 
         // MARK: A captured pointer (raw movement, for 3D apps and games)
@@ -186,12 +334,17 @@ final class RefreshMeter {
         /// losing the keyboard or the session ending lets go.
         private(set) var capturing = false
         private let capturedCursor = NSImageView()
+        private let rawMouse = RawMouse()
 
         private func capture(_ on: Bool) {
             guard on != capturing else { return }
             capturing = on
             CGAssociateMouseAndMouseCursorPosition(on ? 0 : 1)
             if on { NSCursor.hide() } else { NSCursor.unhide() }
+            // Every move its own event while captured (for a trackpad, and a mouse that isn't
+            // heard from directly).
+            NSEvent.isMouseCoalescingEnabled = !on
+            if on { rawMouse.start(session.input) } else { rawMouse.stop() }
             pendingPointer = nil
             if on, capturedCursor.superview == nil {
                 capturedCursor.imageScaling = .scaleAxesIndependently
@@ -223,6 +376,7 @@ final class RefreshMeter {
         // MARK: Pointer
 
         private func flushPointer() {
+            if capturing { rawMouse.flush() }
             guard let p = pendingPointer else { return }
             pendingPointer = nil
             pointerSentAt = CACurrentMediaTime()
@@ -243,6 +397,8 @@ final class RefreshMeter {
             let rect = r.videoRect(in: bounds.size)
             guard rect.width > 0, rect.height > 0 else { return }
             if capturing {
+                // A mouse's own counts have gone already (RawMouse).
+                if rawMouse.speaking { return }
                 // Points moved here, as the computer's pixels.
                 let k = (r.videoSize?.width ?? rect.width) / rect.width
                 if e.deltaX != 0 || e.deltaY != 0 { session.input?.pointerBy(dx: Float(e.deltaX * k), dy: Float(e.deltaY * k)) }
