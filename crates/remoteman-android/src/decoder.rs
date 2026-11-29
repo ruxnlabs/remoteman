@@ -151,10 +151,13 @@ impl Decoder {
             Codec::Av1 => "video/av01",
         };
         let chosen = CHOSEN.lock().unwrap().iter().find(|(m, _)| m == mime).map(|(_, n)| n.clone());
-        let codec = match &chosen {
-            Some(name) => MediaCodec::from_codec_name(name).ok_or_else(|| anyhow::anyhow!("no decoder called {name}"))?,
-            None => MediaCodec::from_decoder_type(mime).ok_or_else(|| anyhow::anyhow!("this device has no {mime} decoder"))?,
+        let make = || -> anyhow::Result<MediaCodec> {
+            match &chosen {
+                Some(name) => MediaCodec::from_codec_name(name).ok_or_else(|| anyhow::anyhow!("no decoder called {name}")),
+                None => MediaCodec::from_decoder_type(mime).ok_or_else(|| anyhow::anyhow!("this device has no {mime} decoder")),
+            }
         };
+        let mut codec = make()?;
         let mut format = MediaFormat::new();
         format.set_str("mime", mime);
         format.set_i32("width", info.width as i32);
@@ -170,7 +173,38 @@ impl Decoder {
                 format.set_buffer("csd-0", &sets);
             }
         }
-        codec.configure(&format, Some(&self.window), MediaCodecDirection::Decoder).map_err(|e| anyhow::anyhow!("configure {mime}: {e:?}"))?;
+        // The same wish in the words some makers' decoders listen to instead of (or before
+        // Android 11, in place of) "low-latency": Qualcomm, HiSilicon, Samsung, MediaTek. A
+        // decoder that doesn't know a key takes no notice of it; one that refuses to be set up
+        // with them is set up again without.
+        let mut eager = MediaFormat::new();
+        eager.set_str("mime", mime);
+        eager.set_i32("width", info.width as i32);
+        eager.set_i32("height", info.height as i32);
+        eager.set_i32("max-input-size", 8 << 20);
+        eager.set_i32("low-latency", 1);
+        eager.set_i32("priority", 0);
+        eager.set_i32("vendor.qti-ext-dec-low-latency.enable", 1);
+        eager.set_i32("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1);
+        eager.set_i32("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy", -1);
+        eager.set_i32("vendor.rtc-ext-dec-low-latency.enable", 1);
+        eager.set_i32("vendor.low-latency.enable", 1);
+        // How many pictures a second to be ready for: the stream's rate.
+        if info.refresh > 0 {
+            eager.set_i32("operating-rate", info.refresh as i32);
+        }
+        if info.mode.codec == Codec::Hevc {
+            let sets = parameter_sets(&first.data);
+            if !sets.is_empty() {
+                eager.set_buffer("csd-0", &sets);
+            }
+        }
+        if let Err(e) = codec.configure(&eager, Some(&self.window), MediaCodecDirection::Decoder) {
+            log::warn!("configure {mime} with the makers' low-latency keys: {e:?}; again without them");
+            // (A decoder that refused may be left in a state that takes nothing more: a new one.)
+            codec = make()?;
+            codec.configure(&format, Some(&self.window), MediaCodecDirection::Decoder).map_err(|e| anyhow::anyhow!("configure {mime}: {e:?}"))?;
+        }
         codec.start().map_err(|e| anyhow::anyhow!("start {mime}: {e:?}"))?;
         let name = codec.name().unwrap_or_default();
         log::info!("decoding {mime} {}x{} with {name}", info.width, info.height);
