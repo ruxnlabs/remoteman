@@ -28,7 +28,7 @@ use windows::Win32::Devices::Display::{
     SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SET_DISPLAY_CONFIG_FLAGS, SetDisplayConfig,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL};
-use windows::Win32::Graphics::Gdi::{CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+use windows::Win32::Graphics::Gdi::{CDS_RESET, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::core::HSTRING;
 
 const PATH_ACTIVE: u32 = 1;
@@ -221,7 +221,50 @@ pub fn arrange(wants: &[Want]) -> Result<()> {
         }
     }
     check(wants)?;
+    // A driver's monitor whose signal kept another size (seen 2026-11-28 when a device's
+    // monitor already on the desktop was given a new size: Windows kept the old target mode, or
+    // the monitor's largest, and scaled the desktop onto it, identity scaling or not): a full mode
+    // set of the desktop's size, which Windows carries out even though the desktop is that size
+    // already (seen: a rate change made that way put a 3840x2160 signal right at once).
+    let wrong = scaled(wants)?;
+    if !wrong.is_empty() {
+        for (w, (cx, cy)) in &wrong {
+            tracing::info!(device = %w.device, desktop = format!("{}x{}", w.width, w.height), signal = format!("{cx}x{cy}"), "the device's monitor has a signal of another size: setting its mode outright");
+            if let Err(e) = set_mode(w) {
+                tracing::warn!("{e:#}");
+            }
+        }
+        // (What Windows reports may lag a moment behind the mode set.)
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < std::time::Duration::from_secs(1) && !scaled(wants)?.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    check(wants)?;
     check_unscaled(wants)
+}
+
+/// An output's whole mode, the desktop's size and rate, set through `ChangeDisplaySettingsEx`
+/// even if it is that already (`CDS_RESET`), so that its monitor's signal follows.
+fn set_mode(w: &Want) -> Result<()> {
+    crate::desk::follow();
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let name = HSTRING::from(w.device.as_str());
+    // SAFETY: `dm` is sized as the call wants.
+    if !unsafe { EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool() {
+        bail!("Windows wouldn't say what mode {} is in", w.device);
+    }
+    (dm.dmPelsWidth, dm.dmPelsHeight) = (w.width, w.height);
+    if w.refresh != 0 {
+        dm.dmDisplayFrequency = w.refresh;
+    }
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+    // SAFETY: a whole DEVMODE; no window, no parameters.
+    let r = unsafe { ChangeDisplaySettingsExW(&name, Some(&dm), None, CDS_UPDATEREGISTRY | CDS_RESET, None) };
+    if r != DISP_CHANGE_SUCCESSFUL {
+        bail!("Windows refused {}x{} at {} Hz on {} (ChangeDisplaySettingsEx: {})", w.width, w.height, dm.dmDisplayFrequency, w.device, r.0);
+    }
+    Ok(())
 }
 
 /// Is this one of the display driver's monitors?
@@ -229,20 +272,27 @@ fn driver_want(w: &Want) -> bool {
     crate::vdd::MONITOR_HINTS.iter().any(|h| w.monitor.contains(h))
 }
 
-/// Does each of the driver's monitors in `wants` get a signal of its desktop's size? ([`check`]
-/// reads back the desktop, which looks right while Windows scales it onto a bigger mode.)
-fn check_unscaled(wants: &[Want]) -> Result<()> {
+/// The driver's monitors in `wants` whose signal isn't their desktop's size, with that signal.
+fn scaled(wants: &[Want]) -> Result<Vec<(&Want, (u32, u32))>> {
     let c = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let mut out = Vec::new();
     for w in wants.iter().filter(|w| driver_want(w)) {
         for p in c.paths.iter().filter(|p| source_name(p.sourceInfo.adapterId, p.sourceInfo.id).is_some_and(|n| n.eq_ignore_ascii_case(&w.device))) {
             // SAFETY: as in `source_mode`.
             let signal = unsafe { c.modes.get(p.targetInfo.Anonymous.modeInfoIdx as usize).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET).map(|m| m.Anonymous.targetMode.targetVideoSignalInfo.activeSize) };
-            if let Some(t) = signal {
-                if (t.cx, t.cy) != (w.width, w.height) {
-                    bail!("after arranging, {} shows a {}x{} desktop on a {}x{} signal (Windows scales it): {w:?}", w.device, w.width, w.height, t.cx, t.cy);
-                }
+            if let Some(t) = signal.filter(|t| (t.cx, t.cy) != (w.width, w.height)) {
+                out.push((w, (t.cx, t.cy)));
             }
         }
+    }
+    Ok(out)
+}
+
+/// Does each of the driver's monitors in `wants` get a signal of its desktop's size? ([`check`]
+/// reads back the desktop, which looks right while Windows scales it onto a bigger mode.)
+fn check_unscaled(wants: &[Want]) -> Result<()> {
+    if let Some((w, (cx, cy))) = scaled(wants)?.into_iter().next() {
+        bail!("after arranging, {} shows a {}x{} desktop on a {cx}x{cy} signal (Windows scales it): {w:?}", w.device, w.width, w.height);
     }
     Ok(())
 }
