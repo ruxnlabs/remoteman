@@ -111,3 +111,87 @@ fn a_new_device_waits_for_the_owners_word() {
     host.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Says the code it was shown, and when its session is closed.
+struct Watched {
+    shown: mpsc::Sender<String>,
+    closed: mpsc::Sender<String>,
+}
+
+impl Handler for Watched {
+    fn stream(&mut self, _info: &StreamInfo) {}
+    fn frame(&mut self, _frame: &Frame, _age_us: Option<i64>) {}
+    fn pairing(&mut self, code: &str, _seconds: u32) {
+        let _ = self.shown.send(code.to_owned());
+    }
+    fn closed(&mut self, reason: &str) {
+        let _ = self.closed.send(reason.to_owned());
+    }
+}
+
+/// With the host set so that the newest device takes over (the default), a device still
+/// waiting for the owner's word ends nobody's session: it takes over only after the yes, and
+/// not at all after a no.
+#[test]
+fn a_device_waiting_to_be_confirmed_ends_no_session() {
+    let dir = std::env::temp_dir().join(format!("remoteman-pairing-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None }, Desk).unwrap();
+    let address = host.address.to_string();
+    let options = |state: &str, name: &str| Options {
+        host: address.clone(),
+        state: dir.join(state),
+        name: name.into(),
+        pair: true,
+        display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
+        decoders: vec![MODE],
+        test_drop_one_in: None,
+        test_delay_lost_ms: None,
+        cursor: false,
+        unlock: None,
+        attach_only: false,
+    };
+    // The device in use: paired without a question, and connected.
+    host.set_confirm(false);
+    host.set_pairing(true);
+    let (tx, _shown) = mpsc::channel();
+    let (closed_tx, pad_closed) = mpsc::channel();
+    let pad = Client::connect(options("pad", "the pad"), Watched { shown: tx, closed: closed_tx }).expect("the first device was not let in");
+
+    // A new device asks, and is declined: the pad's session was never touched.
+    host.set_confirm(true);
+    host.set_pairing(true);
+    let (tx, shown) = mpsc::channel();
+    let (closed_tx, _phone_closed) = mpsc::channel();
+    let refused = std::thread::scope(|s| {
+        let trying = s.spawn(|| Client::connect(options("phone", "the phone"), Watched { shown: tx, closed: closed_tx }));
+        shown.recv_timeout(Duration::from_secs(5)).expect("the new device wasn't told to wait");
+        assert!(host.pending().is_some());
+        assert!(pad_closed.recv_timeout(Duration::from_millis(700)).is_err(), "a device nobody had confirmed ended the session in use");
+        assert!(host.decide(false));
+        trying.join().unwrap()
+    });
+    assert!(refused.err().is_some_and(|e| e.to_string().contains("declined")));
+    assert!(pad_closed.recv_timeout(Duration::from_millis(500)).is_err(), "a declined device ended the session in use");
+
+    // Another asks, and is accepted: until the yes the pad stays; after it, the new device takes over.
+    host.set_pairing(true);
+    let (tx, shown) = mpsc::channel();
+    let (closed_tx, _watch_closed) = mpsc::channel();
+    let watch = std::thread::scope(|s| {
+        let trying = s.spawn(|| Client::connect(options("watch", "the watch"), Watched { shown: tx, closed: closed_tx }));
+        shown.recv_timeout(Duration::from_secs(5)).expect("the new device wasn't told to wait");
+        assert!(pad_closed.recv_timeout(Duration::from_millis(700)).is_err(), "the session in use ended before the owner's yes");
+        assert!(host.decide(true));
+        trying.join().unwrap()
+    })
+    .expect("an accepted device got no session");
+    let why = pad_closed.recv_timeout(Duration::from_secs(5)).expect("the confirmed device didn't take over");
+    assert!(why.contains("took over"), "{why}");
+    assert_eq!(host.devices().len(), 2);
+
+    watch.close();
+    drop(pad);
+    host.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

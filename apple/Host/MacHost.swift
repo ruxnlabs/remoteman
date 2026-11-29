@@ -564,6 +564,8 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
             width: Int(c.width), height: Int(c.height), fps: Int(c.refresh), hiDPI: c.scale >= 1.5, cursorApart: c.cursor_apart != 0,
             placement: c.placement == 3 ? 1 : placed(Int(c.placement))), mirror: c.placement == 3)
         p.hdr = c.hdr != 0 && c.placement != 3
+        // Sharp text: 4:4:4 for a device that puts it first, on a Mac whose encoder has it.
+        p.sharp = decoders.first == "hevc444" && HostEncoder.has444
         if p.hdr { hostLog("host: the device's screen shows HDR, headroom \(c.headroom)") }
         mirroring = c.placement == 3
         limit = 0
@@ -592,6 +594,8 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         var hdr = false
         /// The Mac's own main screen is captured; no display is made.
         var ownScreen = false
+        /// Sent as 4:4:4 (the device asked for sharp text and this Mac's encoder has it).
+        var sharp = false
         init(width: Int, height: Int, fps: Int, hiDPI: Bool, cursorApart: Bool, placement: Int) {
             self.width = min(7680, max(640, width & ~1))
             self.height = min(4320, max(360, height & ~1))
@@ -617,7 +621,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private func fill(_ accept: UnsafeMutablePointer<rm_accept>, _ p: Picture) {
         accept.pointee.codec = 0
         accept.pointee.depth = options.tenBit ? 10 : 8
-        accept.pointee.chroma = 420
+        accept.pointee.chroma = p.sharp ? 444 : 420
         accept.pointee.width = UInt32(p.width)
         accept.pointee.height = UInt32(p.height)
         accept.pointee.refresh = UInt32(p.fps)
@@ -639,11 +643,12 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     /// the device: the login window is only dependably on a screen the Mac already has.
     private func atLoginWindow(_ p: Picture, mirror: Bool = false) -> Picture {
         guard mirror || options.loginWindow || options.ownScreen, let m = CGDisplayCopyDisplayMode(CGMainDisplayID()), m.pixelWidth >= 640, m.pixelHeight >= 360 else { return p }
-        var p = Picture(
+var own = Picture(
             width: m.pixelWidth, height: m.pixelHeight, fps: m.refreshRate >= 24 ? Int(m.refreshRate.rounded()) : 60, hiDPI: m.pixelWidth > m.width,
             cursorApart: p.cursorApart, placement: 1)
-        p.ownScreen = true
-        return p
+        own.ownScreen = true
+        own.sharp = p.sharp
+        return own
     }
 
     /// The place a device gets when it asks for `asked`: that one if the owner allows it,
@@ -694,7 +699,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
             Task { @MainActor in
                 failure = await self.setUp(
                     width: p.width, height: p.height, fps: p.fps, hiDPI: p.hiDPI, cursorApart: p.cursorApart, placement: p.placement,
-                    bitrate: rate, gen: gen, ownScreen: p.ownScreen, inPlace: inPlace, wantsHDR: p.hdr)
+                    bitrate: rate, gen: gen, ownScreen: p.ownScreen, inPlace: inPlace, wantsHDR: p.hdr, sharp: p.sharp)
                 done.signal()
             }
         }
@@ -860,10 +865,12 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
             mirroring = s == "mirror"
             placement = mirroring ? 1 : placed(["extend": 0, "main": 1, "only": 2][s] ?? placement)
         }
-        var new = atLoginWindow(Picture(
+        var asked = Picture(
             width: int("width", old.width), height: int("height", old.height), fps: int("refresh", old.fps),
             hiDPI: (d["scale"] as? NSNumber).map { $0.doubleValue >= 1.5 } ?? old.hiDPI, cursorApart: old.cursorApart,
-            placement: max(placement, options.makeMain ? 1 : 0)), mirror: mirroring)
+            placement: max(placement, options.makeMain ? 1 : 0))
+        asked.sharp = old.sharp
+        var new = atLoginWindow(asked, mirror: mirroring)
         // A display without the word is an SDR one, as in the hello.
         new.hdr = (d["hdr"] as? Bool ?? false) && !mirroring
         guard new != old else { return }
@@ -1035,7 +1042,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor
     private func setUp(
         width: Int, height: Int, fps: Int, hiDPI: Bool, cursorApart: Bool, placement: Int, bitrate: Int, gen: Int, ownScreen: Bool = false,
-        inPlace: Bool = false, wantsHDR: Bool = false
+        inPlace: Bool = false, wantsHDR: Bool = false, sharp: Bool = false
     ) async -> String? {
         let hdr = MacHost.hdrCapture && (options.hdr || wantsHDR) && options.tenBit && !ownScreen
         holdAwake()
@@ -1096,14 +1103,14 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         guard gen == generation else { return "replaced by a newer client" }
 
         let enc: HostEncoder
-        do { enc = try HostEncoder(width: width, height: height, fps: fps, bitrate: bitrate, tenBit: options.tenBit, hdr: hdr) } catch {
+        do { enc = try HostEncoder(width: width, height: height, fps: fps, bitrate: bitrate, tenBit: options.tenBit, hdr: hdr, chroma444: sharp) } catch {
             return "no HEVC Main10 hardware encoder for \(width)×\(height) (\(error.localizedDescription))"
         }
         enc.maxInFlight = max(1, options.inFlight)
         enc.queue = frames
         enc.onFrame = { [weak self] o in self?.send(o) }
 
-        let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart, hdr: hdr)
+        let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart, hdr: hdr, sharp: sharp)
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.queueDepth = 3
         captureConfig = config
@@ -1152,18 +1159,20 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         }
-        firstFrame(d, width: width, height: height, cursorApart: cursorApart, gen: gen)
-        hostLog("host: sending \(width)×\(height) at \(fps) Hz, HEVC \(options.tenBit ? "Main10" : "Main (8-bit)") 4:2:0\(hdr ? " HDR (BT.2020, PQ)" : ""), \(bitrate / 1000) kbit/s, capture \(options.tenBit ? options.capture : "420v"), cursor \(cursorApart ? "apart" : "in the picture"), \(width * height * fps / 1_000_000) megapixels a second")
+        firstFrame(d, width: width, height: height, cursorApart: cursorApart, sharp: sharp, gen: gen)
+        hostLog("host: sending \(width)×\(height) at \(fps) Hz, HEVC \(options.tenBit ? "Main10" : "Main (8-bit)") \(sharp ? "4:4:4" : "4:2:0")\(hdr ? " HDR (BT.2020, PQ)" : ""), \(bitrate / 1000) kbit/s, capture \(sharp ? (options.tenBit ? "x444" : "444v") : options.tenBit ? options.capture : "420v"), cursor \(cursorApart ? "apart" : "in the picture"), \(width * height * fps / 1_000_000) megapixels a second")
         return nil
     }
 
-    private func captureConfiguration(width: Int, height: Int, cursorApart: Bool, hdr: Bool = false) -> SCStreamConfiguration {
+    private func captureConfiguration(width: Int, height: Int, cursorApart: Bool, hdr: Bool = false, sharp: Bool = false) -> SCStreamConfiguration {
+        // 4:4:4 frames from the capture itself, so the colour detail is never halved on the way.
+        let full = options.tenBit ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
         if hdr, #available(macOS 15.0, *) {
             // HDR10 as any HDR screen expects it ("canonical"), not as this Mac's own display would show it.
             let config = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
             config.width = width
             config.height = height
-            config.pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            config.pixelFormat = sharp ? full : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             // What the stream says it is: BT.2020 primaries and matrix, the PQ curve (the preset
             // by itself gives P3 primaries and the BT.709 matrix).
             config.colorSpaceName = CGColorSpace.itur_2100_PQ
@@ -1184,6 +1193,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
             case "l10r": kCVPixelFormatType_ARGB2101010LEPacked
             default: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             }
+        if sharp { config.pixelFormat = full }
         config.colorSpaceName = CGColorSpace.sRGB
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.showsCursor = !cursorApart
@@ -1197,13 +1207,13 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// ScreenCaptureKit sends nothing while the screen doesn't change, so without a frame soon
     /// after the start, a screenshot is encoded instead: the client always gets a picture.
-    private func firstFrame(_ d: SCDisplay, width: Int, height: Int, cursorApart: Bool, gen: Int) {
+    private func firstFrame(_ d: SCDisplay, width: Int, height: Int, cursorApart: Bool, sharp: Bool, gen: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
             lock.lock()
             let enc = encoder, have = lastBuffer != nil
             lock.unlock()
             guard gen == generation, let enc, !have, stream != nil else { return }
-            let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart)
+            let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart, sharp: sharp)
             SCScreenshotManager.captureSampleBuffer(
                 contentFilter: SCContentFilter(display: d, excludingWindows: []), configuration: config
             ) { [weak self] sb, error in

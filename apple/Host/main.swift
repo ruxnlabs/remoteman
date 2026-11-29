@@ -22,6 +22,7 @@ var unattended = false
 var installCamera = false
 var probeDisplay = false
 var testPanel = false
+var testPanelDelay = 2.0
 var installMicrophone = false
 var showSettings = false
 var installLogin: Bool?
@@ -32,7 +33,10 @@ while !args.isEmpty {
     func yes() -> Bool { ["yes", "1", "true"].contains(value()) }
     // Asking macOS to install the camera is something the owner does by hand; it starts nothing else.
     if a == "--test-panel" {
-        testPanel = yes()
+        // yes, or a number of seconds to wait first (to show the panel during a session).
+        let v = value()
+        testPanel = ["yes", "1", "true"].contains(v) || Double(v) != nil
+        testPanelDelay = Double(v).map { max($0, 2) } ?? 2
         continue
     }
     if a == "--settings" {
@@ -149,7 +153,7 @@ let controller = HostController(options: options, unattended: unattended)
 let delegate = HostAppDelegate(controller: controller)
 app.delegate = delegate
 if showSettings { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { delegate.showSettings() } }
-if testPanel { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { delegate.testPanel() } }
+if testPanel { DispatchQueue.main.asyncAfter(deadline: .now() + testPanelDelay) { delegate.testPanel() } }
 if probeDisplay { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { DisplayProbe.run() } }
 if installMicrophone {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1) {

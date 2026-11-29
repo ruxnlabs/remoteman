@@ -62,6 +62,7 @@ enum Automation {
         var decoders = ViewerSession.decoders
         var bench: String?
         var exitAfter = false
+        var deviceName: String?
         var script: String?
         var verbose = false
         var frameLog: String?
@@ -83,6 +84,14 @@ enum Automation {
             case "--refresh": display.refresh = Int(value()) ?? display.refresh
             case "--decoders": decoders = value()
             case "--present": VideoRenderer.onArrival = value() != "tick"  // arrival (default) or tick
+            // For measuring: how many pictures the layer may hold ahead of the screen (2 or 3), and
+            // whether presenting waits for the screen's refresh (the Mac only).
+            case "--drawables": if let n = Int(value()) { session.renderer?.layer.maximumDrawableCount = min(max(n, 2), 3) }
+            case "--vsync":
+                let on = ["yes", "1", "true"].contains(value())
+                #if os(macOS)
+                    session.renderer?.layer.displaySyncEnabled = on
+                #endif
             case "--hdr": ViewerSession.forcedHeadroom = Float(value())  // as if the screen had this headroom
             case "--second-factor": ViewerSession.automaticCode = value()
             case "--gamepad-debug": Gamepads.debug = ["yes", "1", "true"].contains(value())
@@ -128,13 +137,14 @@ enum Automation {
                 // Send the wake signal to these cards (comma-separated) and say how many packets left.
                 print("remoteman: wake: \(Wake.send(macs: value().split(separator: ",").map(String.init))) packets sent")
             case "--exit": exitAfter = ["yes", "1", "true"].contains(value())
+            case "--device-name": deviceName = value()  // the name the host is told, instead of this device's
             default: break
             }
         }
         #if os(macOS)
-            let name = Host.current().localizedName ?? "Mac"
+            let name = deviceName ?? Host.current().localizedName ?? "Mac"
         #else
-            let name = UIDevice.current.name
+            let name = deviceName ?? UIDevice.current.name
         #endif
         if let bench {
             runBenchmarks(in: resolve(bench), session: session, exitAfter: exitAfter)
@@ -206,6 +216,12 @@ enum Automation {
             // Wait for the stream and its first picture (longer when the computer first logs in).
             for _ in 0..<450 {
                 if session.renderer?.videoSize != nil { break }
+                // A refusal (or a close) before the picture: say why at once rather than wait it out.
+                if case .failed(let reason) = DispatchQueue.main.sync(execute: { session.state }) {
+                    print("remoteman: failed: \(reason)")
+                    DispatchQueue.main.async { exit(1) }
+                    return
+                }
                 usleep(100_000)
             }
             guard var c = session.client, session.renderer?.videoSize != nil else {
@@ -270,6 +286,14 @@ enum Automation {
                         print("remoteman: placement \(p.rawValue): \(session.reconfigure(placement: p) ? "asked" : "host can't")")
                     }
                 case "sound": DispatchQueue.main.sync { session.setSound(arg.contains("on")) }
+                case "figures": DispatchQueue.main.sync { session.showStats = arg.contains("on") }  // the figures over the picture
+                case "controls":  // as a tap on the session's button does
+                    let had = DispatchQueue.main.sync { () -> Bool in
+                        guard let t = session.toggleControls else { return false }
+                        t()
+                        return true
+                    }
+                    print("remoteman: controls \(had ? "toggled" : "not shown: no session screen")")
                 case "mic": DispatchQueue.main.sync { session.setMic(arg.contains("on")) }
                 case "clipboard": DispatchQueue.main.sync { session.setClipboard(arg.contains("on")) }
                 case "file": DispatchQueue.main.sync { session.send(file: resolve(arg.trimmingCharacters(in: .whitespaces))) }
@@ -321,6 +345,23 @@ enum Automation {
                             print("remoteman: window now \(Int(w.frame.width))x\(Int(w.frame.height))")
                         } else { print("remoteman: no window to resize") }
                     }
+                case "fullscreen":
+                    // The window into full screen, or out of it.
+                    DispatchQueue.main.sync {
+                        guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) else { return print("remoteman: no window") }
+                        w.toggleFullScreen(nil)
+                        print("remoteman: full screen toggled")
+                    }
+                case "frame" where n.count == 4:
+                    // frame:x,y,w,h puts the window there, in points from the top left of the
+                    // screen that isn't the main one (or the main one if there is no other).
+                    DispatchQueue.main.sync {
+                        guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) else { return print("remoteman: no window to place") }
+                        let screen = NSScreen.screens.first { $0 != NSScreen.main } ?? NSScreen.main!
+                        let s = screen.frame
+                        w.setFrame(NSRect(x: s.minX + CGFloat(n[0]), y: s.maxY - CGFloat(n[1]) - CGFloat(n[3]), width: CGFloat(n[2]), height: CGFloat(n[3])), display: true)
+                        print("remoteman: window now \(w.frame) on \(screen.localizedName)")
+                    }
                 #endif
                 case "probe" where n.count == 2:
                     // probe:x,y prints the picture's light there (1.0 is SDR white).
@@ -359,10 +400,19 @@ enum Automation {
                     } else {
                         print("remoteman: shot: no picture")
                     }
+                case "shot2":
+                    // The second display's picture.
+                    if let image = session.renderer2?.snapshot() {
+                        let ok = writePNG(image, to: resolve(arg))
+                        print("remoteman: shot2 \(image.width)x\(image.height) \(ok ? "saved to" : "NOT saved to") \(arg)")
+                    } else {
+                        print("remoteman: shot2: no picture")
+                    }
                 default: print("remoteman: script: bad step \(step)")
                 }
             }
             DispatchQueue.main.async {
+                print("remoteman: \(session.summary(skip: 3))")
                 print("remoteman: script done\n\(session.takeStats().text)")
                 session.disconnect()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exit(0) }

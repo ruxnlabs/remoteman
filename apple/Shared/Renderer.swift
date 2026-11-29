@@ -129,6 +129,13 @@ final class VideoRenderer {
     private var shownLog: [(UInt64, Int64)] = []
     /// For each frame, ms from its arrival here to the moment the screen showed it.
     private var onScreenLog: [Double] = []
+    /// From a picture's coming to its drawing being handed to the GPU, and to the GPU finishing it.
+    private var commitLog: [Double] = [], gpuDoneLog: [Double] = []
+    func takeStageLogs() -> (commit: [Double], gpu: [Double]) {
+        lock.lock()
+        defer { commitLog = []; gpuDoneLog = []; lock.unlock() }
+        return (commitLog, gpuDoneLog)
+    }
 
     /// Each frame is drawn and presented the moment it is handed over, instead of at the next tick of
     /// the display link: it reaches the screen at the screen's next refresh, up to a whole tick
@@ -137,7 +144,16 @@ final class VideoRenderer {
     /// sooner (median 15.0 against 14.3 ms) and the slowest 5% a frame later (30 against 20 ms):
     /// presented at a random moment it often misses the compositor's deadline for the coming
     /// refresh, where the display link's tick comes just after one. `--present arrival` to compare.
-    static var onArrival = false
+    /// Draw each picture as it comes (true), or the newest at each refresh of the screen.
+    /// On the Mac as it comes, and the layer doesn't wait for the refresh to hand it over:
+    /// measured 2026-11-28 from a Windows host at 2560x1440 and 144 Hz, a picture was on screen
+    /// 10 ms after it came (median; 14 at the 95th percentile) and all 141 a second were shown,
+    /// against 37 ms and 116 a second drawn at the refresh, and 40 ms as it comes with the wait.
+    #if os(macOS)
+        static var onArrival = true
+    #else
+        static var onArrival = false
+    #endif
     private let presentQueue = DispatchQueue(label: "remoteman.present", qos: .userInteractive)
     /// The size the layer is drawn at, set on the main thread only (CAMetalLayer's own is read off it).
     private var layerSize = CGSize.zero
@@ -194,6 +210,10 @@ final class VideoRenderer {
         layer.framebufferOnly = true
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.isOpaque = true
+        #if os(macOS)
+            // Handed to the window server at once, not held for the next refresh (see `onArrival`).
+            layer.displaySyncEnabled = false
+        #endif
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
     }
 
@@ -382,11 +402,25 @@ final class VideoRenderer {
         // With no picture left to show, the decoded pictures the texture cache still holds go
         // back once this (black) frame is done.
         let cache = frame == nil ? self.cache : nil
-        cb.addCompletedHandler { _ in
+        let came = fresh?.receivedNs
+        cb.addCompletedHandler { [weak self] done in
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
+            // When the GPU had finished drawing it, against when it came.
+            if let came, let self, done.gpuEndTime > 0 {
+                let ms = (done.gpuEndTime * 1e9 - Double(came)) / 1e6
+                self.lock.lock()
+                if self.gpuDoneLog.count < 200_000 { self.gpuDoneLog.append(ms) }
+                self.lock.unlock()
+            }
         }
         cb.commit()
+        if let came {
+            let ms = Double(DispatchTime.now().uptimeNanoseconds - came) / 1e6
+            lock.lock()
+            if commitLog.count < 200_000 { commitLog.append(ms) }
+            lock.unlock()
+        }
         if let fresh {
             let now = DispatchTime.now().uptimeNanoseconds
             lock.lock()

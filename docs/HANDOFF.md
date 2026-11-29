@@ -215,3 +215,52 @@ The tester's Radeon 780M in a GPU-PV guest: `--probe-av1` said Direct3D 12 encod
 ## 2026-11-25: the viewer crashed on a title-bar drag after a session (Reactor patch 10)
 
 The installed viewer crashed now and then: Windows' event log has `remoteman.exe` access violations in `Microsoft.UI.Xaml.Controls.dll` at the same place since 11/21 (three on 11/25). Both crash dumps looked at (`%LOCALAPPDATA%\CrashDumps`, read with `cdbX64.exe` from WinDbg's package and Microsoft's symbols) show the same stack: a press on the title bar starts Windows' move loop, the window's `WindowRectChanged` runs WinUI's `TitleBar::UpdateIconRegion`, and `TitleBar::GetAppWindowId` reads a freed TitleBar (its inner pointer `0x1`). The app drops its `TitleBar` from the tree for a session (`app.rs`, `view`) and makes a new one after; WinUI's TitleBar never removes its `WindowRectChanged` handler, so a freed one is called on the next move, which crashes or not depending on what has taken its memory. Fixed in the vendored Reactor (VENDORED.md, patch 10): a destroyed TitleBar's element is kept for the life of the UI thread; out of the tree its `XamlRoot` is null, which `GetAppWindowId` checks (seen in its code), so the old handler does nothing. One element per session is kept.
+
+## 2026-11-28: a device asking to pair ended the session in use, and was then knocked off itself (fixed the same night)
+
+**Seen** on the Mac mini's host (`~/Library/Logs/remoteman-host.log`, `connections.log`), set to "It takes over", with the iPad connected and the Mac Studio's viewer pairing for the first time:
+- 19:45:58 pairing on; 19:46:03 the iPad's session closed; 19:46:04 "Nick's Mac Studio asks to pair, code 514 082"; 19:46:07 refused, "pairing was declined on the computer", with no "turned away" line (nobody pressed Don't Pair); 19:46:08 the iPad connected again.
+
+**Why** (read from the code, not reproduced in a test). In `accept_loop` (`crates/remoteman-core/src/host.rs`, "The newest client takes over") a device that is still held for the owner's yes is treated like any new client when the second-device setting is `take_over`: it closes the current session before anyone has confirmed it. The iPad's viewer comes back by itself, and that connection in turn closes the held one. `serve` sees `conn.closed()` while waiting for the answer and records it as declined. So a new device can't be paired while another device that reconnects is using the host, and any unknown device that reaches a host in pairing mode can end the owner's session without being let in.
+
+**Fixed** (`accept_loop`, `confirm_held`; test `a_device_waiting_to_be_confirmed_ends_no_session` in `tests/pairing.rs`, which fails on the code before). As was planned: a held device waits without touching `current`; it takes over (or joins) only after `decide(true)`. Also give a held connection that goes away by itself its own reason, not "declined". Add a test beside `crates/remoteman-core/tests/pairing.rs` / `second_device.rs`: lead connected, an unknown device asks, the lead's session is still up until the yes.
+
+**Until then:** set "When a second device connects" to "It watches" or "It can control too" before pairing (the held device then goes down the lead's path and ends nothing; expected from the code, not tried), or pair with no other device connected. The Mac Studio (fingerprint a2a12c20…) was not paired with the mini when this was written; `connections.log` shows it connected at 19:50 and 19:51, so it was paired later that evening.
+
+## 2026-11-28: a resize on the Linux host may leave the display at another size than the viewer is told (read from the code, not run)
+
+**Why it is suspected.** The Windows host had exactly this until today: in Main placement Windows drove the driver's monitor at 3840x2160 under a 2560x1496 desktop, the host checked only the desktop's size, and the viewer got a scaled picture with the pointer in another place and resizes that did nothing (fixed on the owner's PC by the local branch `win-main-unscaled`: identity scaling for the driver's monitors in `ccd::arrange`, a read-back of the target's size, a warning when the frame channel has another size). The owner saw two pointers and no resize from the Mac viewer against the Linux host (blackbox-arch, placement main) the same evening, and no Linux machine was at hand to look. Nothing below was reproduced.
+
+**Where** (`crates/remoteman-agent/src/session.rs`, `crates/remoteman-desktop/src/kde.rs`):
+- `configure` closes the display and makes a new one; on KDE the new output has the same name as the old ("ours always has the same name"). `prepare` then finds the output with `wait_for(&self.output)`, by name. If KScreen still lists the old output for a moment, the mode and scale are given to the one that is going, and the new one keeps the size the portal made it with.
+- A failed `prepare` is only a warning ("couldn't give the display its refresh rate and scale"); the picture starts all the same and the client is told the size it asked for (`Accept`, or `link.restart`), whatever the output really has. Nothing reads the output's pixels back.
+- A new picture that fails to start goes back to the one before ("couldn't start that picture"), and the client isn't told why.
+- Nothing was found that puts the pointer into the picture while the client draws it: `cursor_mode` is metadata (4) on KDE and 2 on Mutter whenever the client asked, on every placement and after a configure. Neither file checks which mode the compositor granted.
+
+**To do with a Linux machine:** resize from the Mac viewer (it now follows the window by default) and read the agent's log for "the client asked for another picture" and the warnings above; compare the output's size in `kscreen-doctor -o` with the size in the `stream` message. If it differs: wait for the old output to be gone before the new session is made, read the output's pixels back after `prepare`, and fail the configure with its reason instead of streaming another size. Check Mutter the same way.
+
+## 2026-11-28: the Mac viewer held each picture for refreshes before showing it (fixed); what the other viewers do
+
+**Measured** from the Windows host (RTX 5090) to the Mac Studio's viewer, 2560x1440 AV1, a Direct3D pattern changing every frame, 35 to 45 s a run, no loss. "On screen" is Metal's `presentedTime` against the frame's arrival.
+
+| Mac's display | Stream | Window | Way of presenting | Arrival to on screen, median / p95 | Shown a second |
+|---|---|---|---|---|---|
+| 144 Hz | 144 | window | at the display's tick, layer synced (as it was) | 37 to 47 / 45 to 56 ms | 99 to 116 |
+| 144 Hz | 144 | window | as it arrives, layer synced | 40.5 / 48 | 119 |
+| 144 Hz | 144 | window | at the tick, not synced | 13.5 / 18 | 128 |
+| 144 Hz | 144 | window | **as it arrives, not synced (now the Mac's way)** | **9.4 / 14.7** | 144 |
+| 144 Hz | 144 | full screen | the same | 8.4 / 9.9 | 144 |
+| 240 Hz | 240 | full screen | the same | 7.1 to 9.0 / 11 to 12 | 237 |
+| 240 Hz | 240 | window | the same | 22.5 / 22.8 | 181 |
+| 240 Hz | 240 | window | as it was | 30.6 / 35 | 146 |
+| 240 Hz | 120 | window | the same as now | 7.1 / 11.3 | all |
+
+The host's side of the same runs: convert and encode 3.0 to 3.8 ms median, 4.3 at p99; capture to the Mac's renderer 5 to 6 ms median. In full screen at 240 Hz a picture is handed to the GPU 2 ms after it comes and the GPU is done at 3 ms; the rest is macOS. A 240-a-second stream in a window is more than the window server composes at 4K (about 180 a second get through, and drawables run out: 7 ms waiting for one). The owner chose not to cap the rate asked for in a window. `--present tick|arrival`, `--vsync yes|no` and `--drawables 2|3` choose the way for a run; the summary now has the two stages. Pointer moves leave at once, at most one a millisecond (they were held for the refresh); not measured.
+
+**The other viewers** (2026-11-28):
+- **iPad** (measured against a Mac test host, 2400x1800 at 120): at the tick 15.5 to 15.8 ms median, 19 at p95; as it arrives 14.5 to 15.1, 28 to 30 at p95. Left at the tick. Its trouble is Wi-Fi pausing about twice a second (frames 70 to 300 ms old); the iPhone on the same network showed none. Not looked into.
+- **Android** (read, not run): each picture is released to the SurfaceView as soon as it is decoded; nothing to take out. Added, not built: the makers' low-latency decoder keys and the stream's rate, and the surface's frame rate.
+- **Linux** (read, not run): a new picture is taken up only at GTK's frame-clock tick, up to a refresh; nothing measures when it is on screen.
+- **Windows** (the 2026-11-20 measurements above): one refresh held when the stream's rate equals the display's with variable refresh off.
+
+**Also seen:** the Windows host can't start a picture once the PC's displays have gone to sleep (the Awake request is taken only after the picture starts, and doesn't wake a display that is off): "the driver's frame channel didn't appear in 6 s". And Windows composes the driver's monitor at the PC's own screen's rate at times (144 for a 240 Hz monitor).
