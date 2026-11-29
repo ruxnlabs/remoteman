@@ -52,7 +52,39 @@ final class HostEncoder {
     /// Called on VideoToolbox's thread; the encoder takes no new frame until it returns.
     var onFrame: ((Output) -> Void)?
 
-    init(width: Int, height: Int, fps: Int, bitrate: Int, tenBit: Bool = true, hdr: Bool = false) throws {
+    /// Whether this Mac's hardware encodes HEVC 4:4:4 (asked once: one small frame goes through
+    /// the encoder and its parameter sets are read). Macs differ, so it is asked, not assumed.
+    static let has444: Bool = {
+        var s: VTCompressionSession?
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
+        guard
+            VTCompressionSessionCreate(
+                allocator: nil, width: 640, height: 360, codecType: kCMVideoCodecType_HEVC, encoderSpecification: spec,
+                imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr,
+            let s
+        else { return false }
+        defer { VTCompressionSessionInvalidate(s) }
+        var pb: CVPixelBuffer?
+        CVPixelBufferCreate(
+            nil, 640, 360, kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange, [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary, &pb)
+        guard let pb else { return false }
+        var chroma = 0
+        let st = VTCompressionSessionEncodeFrame(s, imageBuffer: pb, presentationTimeStamp: .zero, duration: .invalid, frameProperties: nil, infoFlagsOut: nil) { status, _, sb in
+            guard status == noErr, let d = sb?.formatDescription,
+                let atoms = CMFormatDescriptionGetExtension(d, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any],
+                let hvcc = atoms["hvcC"] as? Data, hvcc.count > 16
+            else { return }
+            // hvcC's chroma_format_idc: 1 is 4:2:0, 3 is 4:4:4.
+            chroma = Int(hvcc[hvcc.startIndex + 16] & 3)
+        }
+        guard st == noErr else { return false }
+        // The frame's handler has run by the time this returns.
+        VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
+        return chroma == 3
+    }()
+
+    /// `chroma444`: the frames given are 4:4:4 and are to stay so (only where `has444`).
+    init(width: Int, height: Int, fps: Int, bitrate: Int, tenBit: Bool = true, hdr: Bool = false, chroma444: Bool = false) throws {
         self.width = width
         self.height = height
         var s: VTCompressionSession?
@@ -78,13 +110,15 @@ final class HostEncoder {
             (kVTCompressionPropertyKey_DataRateLimits, [bitrate * 3 / 16, 1] as CFArray),
             // Keyframes only when the client asks.
             (kVTCompressionPropertyKey_MaxKeyFrameInterval, Int(Int32.max)),
-            (kVTCompressionPropertyKey_ProfileLevel, tenBit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel),
             (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true),
             // What the stream says it is: BT.709, limited range.
             (kVTCompressionPropertyKey_ColorPrimaries, hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2),
             (kVTCompressionPropertyKey_TransferFunction, hdr ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2),
             (kVTCompressionPropertyKey_YCbCrMatrix, hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2),
         ] + (hdr ? [(kVTCompressionPropertyKey_HDRMetadataInsertionMode, kVTHDRMetadataInsertionMode_Auto as Any)] : [])
+            // 4:4:4 has no profile to name: left alone, the encoder takes the one the frames need
+            // (range extensions). Naming Main or Main10 would make it 4:2:0.
+            + (chroma444 ? [] : [(kVTCompressionPropertyKey_ProfileLevel, (tenBit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as Any)])
         for (k, v) in props {
             let st = VTSessionSetProperty(s, key: k, value: v as CFTypeRef)
             if st != noErr { hostLog("encoder: property \(k) refused (\(st))") }
