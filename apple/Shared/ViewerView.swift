@@ -472,7 +472,9 @@ final class RefreshMeter {
             session.hardKey(usage, down: down)
         }
 
-        override func keyDown(with e: NSEvent) { if !e.isARepeat { key(e, down: true) } }
+        /// A key held down repeats here, and the repeats are sent, as the Windows and Linux viewers
+        /// do: Windows doesn't repeat a key it was sent, so a held ⌫ would delete only once.
+        override func keyDown(with e: NSEvent) { key(e, down: true) }
         override func keyUp(with e: NSEvent) { key(e, down: false) }
 
         /// ⌘ shortcuts go to the host too, except ⌘Q, which stays with this app. Not with right ⌘
@@ -480,7 +482,7 @@ final class RefreshMeter {
         override func performKeyEquivalent(with e: NSEvent) -> Bool {
             guard let input = session.input, window?.firstResponder === self, e.type == .keyDown else { return false }
             if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q", !altGrHeld(e, hostOS: input.host.os) { return false }
-            if !e.isARepeat { key(e, down: true) }
+            key(e, down: true)
             return true
         }
 
