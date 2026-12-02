@@ -11,6 +11,8 @@ final class SystemKeys {
 
     /// Whether the keys should go to the computer right now, and the way to send one.
     var active: () -> Bool = { false }
+    /// The session's computer has the PC keyboard: every key goes to it, not only these four.
+    var everyKey: () -> Bool = { false }
     var send: (_ usage: UInt16, _ down: Bool) -> Void = { _, _ in }
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -25,7 +27,7 @@ final class SystemKeys {
 
     /// Start or stop catching, as the setting and the permission stand.
     func refresh() {
-        let want = Self.wanted && AXIsProcessTrusted()
+        let want = (Self.wanted || InputSettings.anyWindowsKeyboard) && AXIsProcessTrusted()
         if want, tap == nil {
             let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
             let me = Unmanaged.passUnretained(self).toOpaque()
@@ -57,13 +59,24 @@ final class SystemKeys {
     /// True if the key was sent to the computer and is not for this Mac.
     private func took(_ type: CGEventType, _ event: CGEvent) -> Bool {
         let code = event.getIntegerValueField(.keyboardEventKeycode)
-        guard let usage = Self.codes[code] else { return false }
         if type == .keyUp {
-            guard held.remove(code) != nil else { return false }
+            // A key let go that the computer was told is down, wherever the keyboard is now.
+            guard held.remove(code) != nil, let usage = hidUsage(forMacKeyCode: UInt16(code)) else { return false }
             send(usage, false)
             return true
         }
-        guard active(), event.flags.contains(.maskCommand) else { return false }
+        guard active() else { return false }
+        if everyKey() {
+            // ⌃⌘F (full screen) and ⌥⌘I (figures) stay this Mac's: the way out.
+            let f = event.flags
+            if f.contains(.maskCommand), (f.contains(.maskControl) && code == 3) || (f.contains(.maskAlternate) && code == 34) { return false }
+            guard let usage = hidUsage(forMacKeyCode: UInt16(code)) else { return false }
+            // A key held down repeats, and so do its repeats on the computer.
+            held.insert(code)
+            send(usage, true)
+            return true
+        }
+        guard let usage = Self.codes[code], event.flags.contains(.maskCommand) else { return false }
         if held.insert(code).inserted { send(usage, true) }
         return true
     }

@@ -190,6 +190,10 @@ final class AppModel: ObservableObject {
             return self.active != nil && self.hasPicture && self.fullScreen && w.isKeyWindow && NSApp.isActive
         }
         systemKeys.send = { [weak self] usage, down in self?.session.hardKey(usage, down: down) }
+        systemKeys.everyKey = { [weak self] in
+            guard let self, let c = self.session.input else { return false }
+            return c.host.os != "macos" && self.session.pcKeyboard
+        }
         if !automated { systemKeys.refresh() }
         updater.idle = { [weak self] in self?.active == nil }
         updater.askedInstall = { [weak self] in self?.installUpdate() }
@@ -203,6 +207,19 @@ final class AppModel: ObservableObject {
             guard let self else { return e }
             return self.intercept(e)
         }
+    }
+
+    /// A computer with the PC keyboard: every key in full screen goes to it, which takes
+    /// Accessibility. Asked for once a run, at the first such session; the catching starts as soon
+    /// as it is allowed (checked again at each session).
+    private var askedAccessForPC = false
+    private func catchKeysForPC() {
+        guard !automated, let c = session.input, c.host.os != "macos", session.pcKeyboard else { return }
+        if !AXIsProcessTrusted(), !askedAccessForPC {
+            askedAccessForPC = true
+            _ = SystemKeys.askForAccess()
+        }
+        systemKeys.refresh()
     }
 
     /// What a computer seen on this network says of its network cards is kept for waking it.
@@ -474,6 +491,7 @@ final class AppModel: ObservableObject {
             t.invalidate()
             self.hasPicture = true
             self.applyChrome()
+            self.catchKeysForPC()
         }
     }
 
@@ -519,6 +537,24 @@ final class AppModel: ObservableObject {
         w.titlebarAppearsTransparent = hidden
         w.titleVisibility = hidden ? .hidden : .visible
         if hidden { w.styleMask.insert(.fullSizeContentView) }
+        applyPresentation()
+    }
+
+    /// In full screen with a picture, macOS's menu bar stays away: the pointer at the top edge
+    /// brings out only the pill, which has the window's buttons, instead of both over each other.
+    /// Only while this app is in front (macOS applies an app's options only then).
+    private static let noMenuBar: NSApplication.PresentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+    private static let fullScreenAsUsual: NSApplication.PresentationOptions = [.fullScreen, .autoHideDock, .autoHideMenuBar]
+    private func applyPresentation(leaving: Bool = false) {
+        guard !automated, let w = window else { return }
+        let inFullScreen = w.styleMask.contains(.fullScreen)
+        let want = bare && fullScreen && inFullScreen && !leaving
+        let now = NSApp.presentationOptions
+        if want {
+            if now != Self.noMenuBar { NSApp.presentationOptions = Self.noMenuBar }
+        } else if now.contains(.hideMenuBar) {
+            NSApp.presentationOptions = inFullScreen ? Self.fullScreenAsUsual : []
+        }
     }
 
     private func watchWindow() {
@@ -534,6 +570,11 @@ final class AppModel: ObservableObject {
         observers.append(
             center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: w, queue: .main) { [weak self] _ in
                 self?.fullScreenChanged(false)
+            })
+        // The menu bar as usual again before the window leaves full screen.
+        observers.append(
+            center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: w, queue: .main) { [weak self] _ in
+                self?.applyPresentation(leaving: true)
             })
     }
 

@@ -493,13 +493,15 @@ final class RefreshMeter {
         /// alone when it is AltGr on the computer: there it is @ on a German layout.
         override func performKeyEquivalent(with e: NSEvent) -> Bool {
             guard let input = session.input, window?.firstResponder === self, e.type == .keyDown else { return false }
-            if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q", !altGrHeld(e, hostOS: input.host.os) { return false }
+            if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q", !keyIsForComputer(e, hostOS: input.host.os) { return false }
             key(e, down: true)
             return true
         }
 
-        /// Right ⌘ is down as AltGr, and left ⌘ isn't (the device bits of the modifier flags).
-        private func altGrHeld(_ e: NSEvent, hostOS: String) -> Bool {
+        /// ⌘Q is the computer's: with the PC keyboard ⌘ is Alt there; otherwise when right ⌘ is
+        /// down as AltGr and left ⌘ isn't (the device bits of the modifier flags).
+        private func keyIsForComputer(_ e: NSEvent, hostOS: String) -> Bool {
+            if hostOS != "macos", session.pcKeyboard { return true }
             let flags = e.modifierFlags.rawValue
             return InputSettings.rightCommandIsAltGr(hostOS: hostOS) && flags & 0x10 != 0 && flags & 0x8 == 0
         }
