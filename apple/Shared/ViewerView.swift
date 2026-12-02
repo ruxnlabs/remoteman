@@ -475,12 +475,19 @@ final class RefreshMeter {
         override func keyDown(with e: NSEvent) { if !e.isARepeat { key(e, down: true) } }
         override func keyUp(with e: NSEvent) { key(e, down: false) }
 
-        /// ⌘ shortcuts go to the host too, except ⌘Q, which stays with this app.
+        /// ⌘ shortcuts go to the host too, except ⌘Q, which stays with this app. Not with right ⌘
+        /// alone when it is AltGr on the computer: there it is @ on a German layout.
         override func performKeyEquivalent(with e: NSEvent) -> Bool {
-            guard session.input != nil, window?.firstResponder === self, e.type == .keyDown else { return false }
-            if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q" { return false }
+            guard let input = session.input, window?.firstResponder === self, e.type == .keyDown else { return false }
+            if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q", !altGrHeld(e, hostOS: input.host.os) { return false }
             if !e.isARepeat { key(e, down: true) }
             return true
+        }
+
+        /// Right ⌘ is down as AltGr, and left ⌘ isn't (the device bits of the modifier flags).
+        private func altGrHeld(_ e: NSEvent, hostOS: String) -> Bool {
+            let flags = e.modifierFlags.rawValue
+            return InputSettings.rightCommandIsAltGr(hostOS: hostOS) && flags & 0x10 != 0 && flags & 0x8 == 0
         }
 
         override func flagsChanged(with e: NSEvent) {
