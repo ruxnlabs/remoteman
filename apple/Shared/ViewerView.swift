@@ -354,7 +354,19 @@ final class RefreshMeter {
             session.pointerCaptured?(on)
         }
 
-        @objc private func lostKey() { capture(false) }
+        /// The window is no longer the one typed into (⌘Tab to another app): what is held is let go
+        /// on the computer too, or the ⌘ of ⌘Tab stays down there as Ctrl.
+        @objc private func lostKey() {
+            letGoOfModifiers()
+            capture(false)
+        }
+
+        private func letGoOfModifiers() {
+            for code in modifiersDown {
+                if let u = hidUsage(forMacKeyCode: code) { session.hardKey(u, down: false) }
+            }
+            modifiersDown.removeAll()
+        }
 
         /// The computer's cursor where the computer says it is: this Mac's own is hidden.
         private func placeCapturedCursor() {
@@ -515,10 +527,7 @@ final class RefreshMeter {
 
         /// Let go of anything still held when the window loses the keyboard.
         override func resignFirstResponder() -> Bool {
-            for code in modifiersDown {
-                if let u = hidUsage(forMacKeyCode: code) { session.hardKey(u, down: false) }
-            }
-            modifiersDown.removeAll()
+            letGoOfModifiers()
             capture(false)
             return super.resignFirstResponder()
         }
