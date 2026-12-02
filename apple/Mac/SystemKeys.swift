@@ -27,7 +27,9 @@ final class SystemKeys {
 
     /// Start or stop catching, as the setting and the permission stand.
     func refresh() {
-        let want = (Self.wanted || InputSettings.anyWindowsKeyboard) && AXIsProcessTrusted()
+        // Only while this app is in front: in the background the tap would only cost every
+        // keystroke on this Mac a trip through this app's main thread.
+        let want = (Self.wanted || InputSettings.anyWindowsKeyboard) && NSApp.isActive && AXIsProcessTrusted()
         if want, tap == nil {
             let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
             let me = Unmanaged.passUnretained(self).toOpaque()
@@ -65,7 +67,8 @@ final class SystemKeys {
             send(usage, false)
             return true
         }
-        guard active() else { return false }
+        // A menu of this app is open (the pill's Keys or Display): its keys are the menu's.
+        guard active(), RunLoop.main.currentMode != .eventTracking else { return false }
         if everyKey() {
             // ⌃⌘F (full screen) and ⌥⌘I (figures) stay this Mac's: the way out.
             let f = event.flags
@@ -76,7 +79,7 @@ final class SystemKeys {
             send(usage, true)
             return true
         }
-        guard let usage = Self.codes[code], event.flags.contains(.maskCommand) else { return false }
+        guard Self.wanted, let usage = Self.codes[code], event.flags.contains(.maskCommand) else { return false }
         if held.insert(code).inserted { send(usage, true) }
         return true
     }

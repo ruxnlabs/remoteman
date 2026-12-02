@@ -175,6 +175,7 @@ final class AppModel: ObservableObject {
     private var nearbySink: AnyCancellable?
     private var monitor: Any?
     private var observers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
 
     init(store: ComputerStore) {
         self.store = store
@@ -203,7 +204,14 @@ final class AppModel: ObservableObject {
         }
         // Looking by itself only once the person has asked for it (and macOS has been answered).
         if Nearby.wanted, !Launch.automated { Nearby.shared.look() }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .keyDown]) { [weak self] e in
+        // The key catching follows this app being in front (SystemKeys).
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            appObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, !self.automated else { return }
+                self.systemKeys.refresh()
+            })
+        }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .keyDown, .keyUp]) { [weak self] e in
             guard let self else { return e }
             return self.intercept(e)
         }
@@ -571,7 +579,11 @@ final class AppModel: ObservableObject {
             center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: w, queue: .main) { [weak self] _ in
                 self?.fullScreenChanged(false)
             })
-        // The menu bar as usual again before the window leaves full screen.
+        // The menu bar as usual again before the window leaves full screen, or closes in it.
+        observers.append(
+            center.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                self?.applyPresentation(leaving: true)
+            })
         observers.append(
             center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: w, queue: .main) { [weak self] _ in
                 self?.applyPresentation(leaving: true)
@@ -597,6 +609,15 @@ final class AppModel: ObservableObject {
     /// every other ⌘ shortcut to the computer).
     private func intercept(_ e: NSEvent) -> NSEvent? {
         guard !automated, active != nil, hasPicture, let w = window, e.window === w else { return e }
+        // AppKit never hands a view the keyUp of a key pressed with ⌘ held: without this the
+        // computer would keep Q of right ⌘Q (AltGr) or F4 of Alt+F4 down.
+        if e.type == .keyUp {
+            if e.modifierFlags.contains(.command), let r = w.firstResponder as? NSView {
+                r.keyUp(with: e)
+                return nil
+            }
+            return e
+        }
         if e.type == .keyDown {
             let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
             if mods == [.command, .option], e.keyCode == 34 {  // ⌥⌘I

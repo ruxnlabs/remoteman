@@ -362,6 +362,12 @@ final class RefreshMeter {
         }
 
         private func letGoOfModifiers() {
+            // A PC opens its Start menu (Win) or a window's menu (Alt) for one pressed and let go
+            // with nothing between, as ⌘ of ⌘Tab would be: a Ctrl tap in between keeps it quiet.
+            if !modifiersDown.isEmpty, let c = session.input, c.host.os != "macos" {
+                c.key(usage: 0xE0, down: true)
+                c.key(usage: 0xE0, down: false)
+            }
             for code in modifiersDown {
                 if let u = hidUsage(forMacKeyCode: code) { session.hardKey(u, down: false) }
             }
