@@ -134,11 +134,9 @@ fn vaapi_nodes(asked: Option<String>, window: Option<&str>, mut all: Vec<String>
         return vec![one];
     }
     all.sort();
-    if let Some(w) = window {
-        if let Some(i) = all.iter().position(|n| n == w) {
-            let first = all.remove(i);
-            all.insert(0, first);
-        }
+    if let Some(w) = window && let Some(i) = all.iter().position(|n| n == w) {
+        let first = all.remove(i);
+        all.insert(0, first);
     }
     all
 }

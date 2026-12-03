@@ -13,7 +13,6 @@
 //! screens) nothing is set and nothing changes. Discrete or integrated is what each card's
 //! Vulkan driver says, so this holds for NVIDIA, AMD and Intel Arc cards alike.
 
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use wayland_client::protocol::wl_registry;
@@ -179,6 +178,7 @@ fn minor(dev: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn dev_t_halves() {

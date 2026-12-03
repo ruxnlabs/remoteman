@@ -112,10 +112,8 @@ fn choose() -> Backend {
         None => {}
     }
     let Some(node) = primary() else { return Backend::Nvenc { across: false } };
-    if !integrated_chosen() {
-        if let Some(b) = discrete_across(&node) {
-            return b;
-        }
+    if !integrated_chosen() && let Some(b) = discrete_across(&node) {
+        return b;
     }
     if vendor(&node) == Some(0x10de) {
         return Backend::Nvenc { across: false };

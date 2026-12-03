@@ -97,7 +97,9 @@ fn vulkan_types() -> Vec<((i64, i64), vk::PhysicalDeviceType)> {
                 let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
                 let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
                 instance.get_physical_device_properties2(p, &mut props);
-                (drm.has_render == vk::TRUE).then_some(((drm.render_major, drm.render_minor), props.properties.device_type))
+                // Copied out first: `props` holds `drm` borrowed until its last use.
+                let kind = props.properties.device_type;
+                (drm.has_render == vk::TRUE).then_some(((drm.render_major, drm.render_minor), kind))
             })
             .collect()
     }
@@ -125,6 +127,6 @@ mod tests {
         // A desktop drawn on its discrete card, with the processor's graphics beside it.
         assert_eq!(discrete_instead_of(&nvidia, &[amd_apu.clone(), nvidia.clone()]), None);
         // Only one card.
-        assert_eq!(discrete_instead_of(&intel, &[intel.clone()]), None);
+        assert_eq!(discrete_instead_of(&intel, std::slice::from_ref(&intel)), None);
     }
 }
