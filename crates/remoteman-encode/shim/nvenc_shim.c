@@ -38,10 +38,11 @@ typedef struct rm_nvenc_cfg {
     uint32_t hdr_chroma[8];
     uint32_t hdr_max_lum, hdr_min_lum, hdr_max_cll, hdr_max_fall;
     uint32_t slices;      // HEVC: pictures cut into this many slices (0 or 1: one), so a decoder can use threads
-    // The rate buffer holds a second's bits divided by this, when it is below fps (0: one frame).
-    // At 240 Hz one frame's worth is a quarter of what it is at 60, and a picture that changes
-    // all over (a window opening) comes out coarse however high the rate.
-    uint32_t rate_buffer_fps;
+    // The rate buffer is the bitrate divided by this (0: by fps, one frame's worth). The caller
+    // gives fewer than fps above 60 Hz: at 240 Hz one frame's worth is a quarter of what it is at
+    // 60, and a picture that changes all over (a window opening) comes out coarse however high
+    // the rate.
+    uint32_t rate_buffer_div;
 } rm_nvenc_cfg;
 
 typedef struct rm_nvenc {
@@ -245,11 +246,10 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
     e->config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
     e->config.rcParams.averageBitRate = cfg->bitrate;
     e->config.rcParams.maxBitRate = cfg->bitrate;
-    // A rate buffer of one frame keeps frame sizes even, so nothing queues behind a big one; but
-    // above rate_buffer_fps it is that many frames' worth of bits, so a picture that changes all
-    // over may take a few frame times instead of coming out coarse.
-    e->vbv_div = cfg->fps ? cfg->fps : 60;
-    if (cfg->rate_buffer_fps && cfg->rate_buffer_fps < e->vbv_div) e->vbv_div = cfg->rate_buffer_fps;
+    // A rate buffer of one frame keeps frame sizes even, so nothing queues behind a big one; with
+    // a divisor below fps it holds a few frames' worth, so a picture that changes all over may
+    // take a few frame times instead of coming out coarse.
+    e->vbv_div = cfg->rate_buffer_div ? cfg->rate_buffer_div : (cfg->fps ? cfg->fps : 60);
     e->config.rcParams.vbvBufferSize = cfg->bitrate / e->vbv_div;
     e->config.rcParams.vbvInitialDelay = e->config.rcParams.vbvBufferSize;
     e->config.rcParams.enableLookahead = 0;

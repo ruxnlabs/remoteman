@@ -198,6 +198,9 @@ mod windows_main {
         let (mut allow_files, mut allow_clipboard) = (false, false);
         let mut ask = false;
         let mut stop_event = None::<String>;
+        // Above 60 Hz NVENC's rate buffer holds 60 Hz's frame here (the shared default is one
+        // frame at any rate, which the Linux host keeps); `--rate-buffer-fps` changes it.
+        remoteman_encode::RATE_BUFFER_FPS.store(60, Ordering::Relaxed);
         let mut args = std::env::args().skip(1).peekable();
         // The service (`service.rs`): it keeps a host, started with the options after the word,
         // in the console's session. Its own log goes beside the host's state.
@@ -327,8 +330,8 @@ mod windows_main {
                     "no" | "off" => crate::pipeline::REFINE.store(false, Ordering::Relaxed),
                     other => anyhow::bail!("--refine {other}: yes or no"),
                 },
-                // The refining frame's constant quantiser, 1 (finest) to 51; by the picture's
-                // size unless given.
+                // The refining frame's constant quantiser, 1 (finest) to 51 on HEVC's scale (for
+                // AV1 scaled to its 0 to 255); by the picture's size unless given.
                 "--refine-qp" => {
                     let qp: u32 = value()?.parse().context("--refine-qp: a number from 1 to 51")?;
                     anyhow::ensure!((1..=51).contains(&qp), "--refine-qp {qp}: from 1 to 51");

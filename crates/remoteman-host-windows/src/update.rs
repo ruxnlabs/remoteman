@@ -169,7 +169,8 @@ pub fn stale(names: &[String], current: &Version, keep: Option<&str>) -> Vec<Str
 /// What an install of the new version is given, so that its service starts the host as now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Carried {
-    /// The installer's own options: `--encoder NAME`, `--no-pair`.
+    /// The installer's own options: `--encoder NAME`, `--no-pair`, `--refine-qp QP`,
+    /// `--rate-buffer-fps N`.
     pub installer: Vec<String>,
     /// `--updates`, which the installer can't be given: kept with the host's settings instead.
     pub updates: Option<String>,
@@ -179,8 +180,8 @@ pub struct Carried {
 /// folder), turned into what the installer takes. The installer writes the service's command
 /// line anew from its own options (windows/host-installer/setup.ps1): it always writes `--state`
 /// and `--log` (as `state` and `state\host.log`), `--ask` when Remoteman Host isn't installed and
-/// there is no `--no-pair`, and the service adds `--stop-event`; it takes `--encoder` and
-/// `--no-pair`, and nothing else. Any other option, with its values, would be lost by an update,
+/// there is no `--no-pair`, and the service adds `--stop-event`; it takes `--encoder`,
+/// `--no-pair`, `--refine-qp` and `--rate-buffer-fps`, and nothing else. Any other option, with its values, would be lost by an update,
 /// so they are the error.
 pub fn carry(host_args: &[String], state: &str) -> Result<Carried, String> {
     let same = |a: &str, b: &str| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
@@ -204,9 +205,9 @@ pub fn carry(host_args: &[String], state: &str) -> Result<Carried, String> {
                 value();
             }
             "--no-pair" => carried.installer.push("--no-pair".into()),
-            "--encoder" => match value() {
-                Some(v) => carried.installer.extend(["--encoder".to_string(), v]),
-                None => lost.push("--encoder".into()),
+            "--encoder" | "--refine-qp" | "--rate-buffer-fps" => match value() {
+                Some(v) => carried.installer.extend([arg.clone(), v]),
+                None => lost.push(arg.clone()),
             },
             "--updates" => carried.updates = value(),
             other => {
@@ -223,7 +224,7 @@ pub fn carry(host_args: &[String], state: &str) -> Result<Carried, String> {
     } else {
         let them = if lost.len() == 1 { "it" } else { "them" };
         Err(format!(
-            "the service starts the host with {}, which remoteman's installer can't be given (it takes --encoder and --no-pair only), so an update would lose {them}: install the update by hand, then put {them} back on the service's command line",
+            "the service starts the host with {}, which remoteman's installer can't be given (it takes --encoder, --no-pair, --refine-qp and --rate-buffer-fps only), so an update would lose {them}: install the update by hand, then put {them} back on the service's command line",
             lost.join(", ")
         ))
     }
@@ -369,12 +370,14 @@ mod tests {
         let both = carried(r"--state c:\programdata\remoteman\host\ --log C:\ProgramData\remoteman\host\host.log --encoder d3d12 --no-pair --updates install --stop-event E").unwrap();
         assert_eq!(both.installer, strings(&["--encoder", "d3d12", "--no-pair"]));
         assert_eq!(both.updates.as_deref(), Some("install"));
+        let still = carried(r"--state C:\ProgramData\remoteman\host --refine-qp 20 --rate-buffer-fps 0 --stop-event E").unwrap();
+        assert_eq!(still.installer, strings(&["--refine-qp", "20", "--rate-buffer-fps", "0"]));
     }
 
     #[test]
     fn options_the_installer_cant_take_stop_the_update() {
-        let why = carried(r"--state C:\ProgramData\remoteman\host --encoder nvenc --refine-qp 20 --d3d12-av1 --stop-event E").unwrap_err();
-        assert!(why.contains("--refine-qp 20, --d3d12-av1"), "{why}");
+        let why = carried(r"--state C:\ProgramData\remoteman\host --encoder nvenc --refine no --d3d12-av1 --stop-event E").unwrap_err();
+        assert!(why.contains("--refine no, --d3d12-av1"), "{why}");
         assert!(why.contains("lose them"), "{why}");
         let why = carried(r"--state D:\elsewhere --log C:\ProgramData\remoteman\host\host.log").unwrap_err();
         assert!(why.contains(r"--state D:\elsewhere") && why.contains("lose it"), "{why}");

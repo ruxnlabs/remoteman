@@ -3,15 +3,20 @@
 # by hand except to repair:
 #   powershell -ExecutionPolicy Bypass -File setup.ps1 install|uninstall|steam
 #              [-Trust FILE] [-Encoder auto|nvenc|mf|d3d12] [-NoPair]      (install only)
+#              [-RefineQp QP] [-RateBufferFps N]                          (install only)
 # -Trust FILE:  the host's trust list (one line per viewer: the SHA-256 of its certificate in hex,
 #               a space, its name), put in place of the host's own (STATE\host\trusted) before
 #               the service starts.
 # -Encoder E:   the service's host is started with --encoder E.
 # -NoPair:      the service's host is started with --no-pair (no --ask either): it never opens
 #               pairing by itself; only the owner's Pair a device (ctl pair on) lets a new one in.
+# -RefineQp QP: the service's host is started with --refine-qp QP (1 to 51): NVENC's still
+#               picture's quantiser, chosen by the picture's size unless given.
+# -RateBufferFps N: the service's host is started with --rate-buffer-fps N (0 to 240): above N Hz
+#               NVENC's rate buffer holds N Hz's frame (the host's default is 60; 0 is one frame).
 # Each install writes the service's command line from its own options: one without them goes back
-# to the defaults (no --encoder; --ask when Remoteman Host isn't installed), and leaves the trust
-# list as it is.
+# to the defaults (no --encoder, --refine-qp or --rate-buffer-fps; --ask when Remoteman Host isn't
+# installed), and leaves the trust list as it is.
 # install:   the display driver (remoteman's own user-mode display driver, windows/display-driver,
 #            signed here with a certificate made on this machine, trusted only on it, its private
 #            key deleted at once), the inbound firewall rule for the host's port, the service
@@ -33,7 +38,11 @@ param(
   [string]$Trust = '',
   # The names remoteman-host.exe's --encoder takes (crates/remoteman-host-windows/src/main.rs).
   [ValidateSet('auto', 'nvenc', 'mf', 'd3d12')][string]$Encoder,
-  [switch]$NoPair
+  [switch]$NoPair,
+  # Numbers as remoteman-host.exe takes them (crates/remoteman-host-windows/src/main.rs); empty is
+  # not given, as 0 means something for --rate-buffer-fps.
+  [ValidateScript({ $_ -match '^\d{1,2}$' -and [int]$_ -ge 1 -and [int]$_ -le 51 })][string]$RefineQp = '',
+  [ValidateScript({ $_ -match '^\d{1,3}$' -and [int]$_ -le 240 })][string]$RateBufferFps = ''
 )
 $ErrorActionPreference = 'Stop'
 $app = $PSScriptRoot
@@ -282,6 +291,8 @@ function Install {
   # only when the owner opens pairing in the app; otherwise only the trust list's devices get in.
   $hostArgs = "--state `"$state`" --log `"$state\host.log`""
   if ($Encoder) { $hostArgs += " --encoder $Encoder" }
+  if ($RefineQp -ne '') { $hostArgs += " --refine-qp $RefineQp" }
+  if ($RateBufferFps -ne '') { $hostArgs += " --rate-buffer-fps $RateBufferFps" }
   if ($NoPair) { $hostArgs += ' --no-pair' }
   elseif (-not (Test-Path (Join-Path $app 'app\remoteman-host-app.exe'))) { $hostArgs += ' --ask' }
   $binary = "`"$exe`" service $hostArgs"
