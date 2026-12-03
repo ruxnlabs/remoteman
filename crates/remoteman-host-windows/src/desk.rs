@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
@@ -189,30 +190,114 @@ pub fn lock_now() -> bool {
     unsafe { windows::Win32::System::Shutdown::LockWorkStation() }.is_ok()
 }
 
+/// What has the keyboard on Windows' lock or sign-in screen, as far as [`unlock_with`] cares.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    /// Not asked yet.
+    NotYet = 0,
+    /// The box for a password or a PIN.
+    PasswordBox = 1,
+    /// Anything else: the picture with the clock, a message's OK button, or a desktop other
+    /// than `Winlogon`.
+    Other = 2,
+    /// UI Automation can't be asked here.
+    Unknown = 3,
+}
+
+/// Keep `now` at what has the keyboard on the `Winlogon` desktop until `done`, by asking UI
+/// Automation (what a screen reader reads that screen with). The desktop's name doesn't say
+/// it: with nobody signed in, the picture with the clock, the password box and Windows'
+/// messages are all on `Winlogon`. This is a thread of its own that uses COM only once it is
+/// on `Winlogon` and ends there, so whatever COM makes for it can't keep one of the host's
+/// threads from moving later ([`follow`]).
+fn watch_focus(now: &AtomicU8, done: &AtomicBool) {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    let mut automation: Option<Option<IUIAutomation>> = None;
+    let mut initialised = false;
+    while !done.load(Ordering::Relaxed) {
+        let focus = if follow().as_deref() != Some("Winlogon") {
+            Focus::Other
+        } else {
+            // SAFETY: COM is initialised on this thread before it is used, and left again below.
+            let automation = automation.get_or_insert_with(|| unsafe {
+                initialised = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+            });
+            match automation {
+                None => Focus::Unknown,
+                // SAFETY: plain calls on an object that is ours. (No element while the screen changes: `Other`.)
+                Some(automation) => match unsafe { automation.GetFocusedElement() } {
+                    Ok(element) if unsafe { element.CurrentIsPassword() }.is_ok_and(|is| is.as_bool()) => Focus::PasswordBox,
+                    _ => Focus::Other,
+                },
+            }
+        };
+        now.store(focus as u8, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    drop(automation);
+    if initialised {
+        // SAFETY: pairs with the CoInitializeEx above, after the last COM object is gone.
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// Type a password into Windows' lock or sign-in screen, as its owner would at the keyboard:
-/// wake the screen (Ctrl, which types nothing), wait for the password box, clear it, type,
-/// Enter, and wait to see whether Windows unlocked. `Ok(false)`: still locked (a wrong
+/// wake the screen (Ctrl, which types nothing) until the password box has the keyboard, clear
+/// it, type, Enter, and wait to see whether Windows unlocked. `Ok(false)`: still locked (a wrong
 /// password; Windows' "incorrect" message is dismissed again). Only a host the service started
 /// can reach that screen. The password is never logged.
 pub fn unlock_with(password: &str) -> anyhow::Result<bool> {
+    anyhow::ensure!(is_system_cached(), "only the service's host can reach the lock screen");
+    let (now, done) = (AtomicU8::new(Focus::NotYet as u8), AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        // Without the thread the focus stays `NotYet`, which is taken as `Unknown` below.
+        let _ = std::thread::Builder::new().name("unlock focus".into()).spawn_scoped(scope, || watch_focus(&now, &done));
+        let focus = || match now.load(Ordering::Relaxed) {
+            1 => Focus::PasswordBox,
+            2 => Focus::Other,
+            3 => Focus::Unknown,
+            _ => Focus::NotYet,
+        };
+        let unlocked = type_password(password, &focus);
+        done.store(true, Ordering::Relaxed);
+        unlocked
+    })
+}
+
+fn type_password(password: &str, focus: &dyn Fn() -> Focus) -> anyhow::Result<bool> {
     use std::time::{Duration, Instant};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_RETURN,
     };
-    anyhow::ensure!(is_system_cached(), "only the service's host can reach the lock screen");
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } } };
     let send = |inputs: &[INPUT]| {
         follow();
         // SAFETY: whole INPUTs and their size.
         (unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }) as usize == inputs.len()
     };
-    // Wake the lock screen; the password box comes on the Winlogon desktop.
+    // Wake the screen until the password box has the keyboard. A locked session has its picture
+    // with the clock on the user's desktop and the box on Winlogon; with nobody signed in both
+    // are on Winlogon, and keys typed at the picture are lost. Where UI Automation can't be
+    // asked, being on Winlogon has to do.
     let started = Instant::now();
-    while follow().as_deref() != Some("Winlogon") && started.elapsed() < Duration::from_secs(5) {
+    let mut presses = 0;
+    loop {
+        let on_winlogon = follow().as_deref() == Some("Winlogon");
+        let known = started.elapsed() > Duration::from_secs(1);
+        match focus() {
+            Focus::PasswordBox => break,
+            Focus::Unknown if on_winlogon => break,
+            Focus::NotYet if on_winlogon && known => break,
+            _ => {}
+        }
+        anyhow::ensure!(started.elapsed() < Duration::from_secs(5), "Windows' password box didn't come up");
         send(&[key(VK_CONTROL, false), key(VK_CONTROL, true)]);
+        presses += 1;
         std::thread::sleep(Duration::from_millis(400));
     }
-    anyhow::ensure!(follow().as_deref() == Some("Winlogon"), "Windows' password box didn't come up");
+    tracing::info!(presses, after_ms = started.elapsed().as_millis() as u64, seen = focus() == Focus::PasswordBox, "Windows' password box has the keyboard");
     std::thread::sleep(Duration::from_millis(600));
     // Whatever is in the box already goes (Ctrl+A, Backspace), then the password and Enter.
     let a = VIRTUAL_KEY(b'A' as u16);
@@ -235,8 +320,12 @@ pub fn unlock_with(password: &str) -> anyhow::Result<bool> {
             return Ok(true);
         }
     }
-    // Wrong: Windows says so with an OK button; Enter takes it away again.
-    send(&[key(VK_RETURN, false), key(VK_RETURN, true)]);
+    // Wrong: Windows says so with an OK button; Enter takes it away again. Not with the box
+    // back already: Enter there sends it empty, Windows answers that with a message of its own,
+    // and the next try would be typed at that message.
+    if focus() != Focus::PasswordBox {
+        send(&[key(VK_RETURN, false), key(VK_RETURN, true)]);
+    }
     Ok(false)
 }
 
