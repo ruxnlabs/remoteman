@@ -60,7 +60,6 @@ struct GeneralSettings: View {
     @AppStorage(AppModel.showFiguresKey) private var showFigures = false
     @AppStorage(ViewerPrefs.qualityKey) private var quality = "auto"
     @AppStorage(ViewerPrefs.fullRefreshKey) private var fullRefresh = true
-    @AppStorage(ViewerPrefs.smoothKey) private var smooth = false
     @AppStorage(ViewerPrefs.soundDefaultKey) private var sound = false
     @AppStorage(ViewerPrefs.clipboardDefaultKey) private var clipboard = false
     @AppStorage(ViewerPrefs.rememberMediaKey) private var rememberMedia = false
@@ -94,9 +93,6 @@ struct GeneralSettings: View {
                 Row("Use this display's full refresh rate (\(NSScreen.main?.maximumFramesPerSecond ?? 60) Hz)", caption: "Off, the computer is asked for 60 Hz.") {
                     Toggle("Use this display's full refresh rate", isOn: $fullRefresh).labelsHidden().toggleStyle(.switch)
                         .available(Features.refreshRateChoice)
-                }
-                Row("Smooth motion", caption: "Shows each frame a fixed moment after the computer drew it, so games move evenly. Adds a few milliseconds. From the next session.") {
-                    Toggle("Smooth motion", isOn: $smooth).labelsHidden().toggleStyle(.switch)
                 }
                 Row("Show figures when a session starts") {
                     Toggle("Show figures when a session starts", isOn: $showFigures).labelsHidden().toggleStyle(.switch)

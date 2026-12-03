@@ -114,16 +114,12 @@ enum Automation {
             case "--scale": display.scale = Float(value()) ?? display.scale
             case "--refresh": display.refresh = Int(value()) ?? display.refresh
             case "--decoders": decoders = value()
-            case "--present":  // arrival (the Mac's default), tick (the iPad's and iPhone's), or smooth
-                let way = value()
-                VideoRenderer.smoothOverride = way == "smooth"
-                if way != "smooth" { VideoRenderer.onArrival = way != "tick" }
+            case "--present": VideoRenderer.onArrival = value() != "tick"  // arrival (default) or tick
             // For measuring: how many pictures the layer may hold ahead of the screen (2 or 3), and
             // whether presenting waits for the screen's refresh (the Mac only).
             case "--drawables": if let n = Int(value()) { session.renderer?.layer.maximumDrawableCount = min(max(n, 2), 3) }
             case "--vsync":
                 let on = ["yes", "1", "true"].contains(value())
-                VideoRenderer.vsyncOverride = on
                 #if os(macOS)
                     session.renderer?.layer.displaySyncEnabled = on
                 #endif

@@ -83,7 +83,6 @@ enum InputSettings {
 enum ViewerPrefs {
     static let qualityKey = "picture.quality"  // "auto" or "sharp" (4:4:4 first)
     static let fullRefreshKey = "picture.fullRefresh"  // the Mac: ask for the display's own rate, not 60
-    static let smoothKey = "picture.smooth"  // each picture a fixed time after its capture (Renderer)
     static let soundDefaultKey = "sound.default"  // for a computer where it was never chosen
     static let clipboardDefaultKey = "clipboard.default"
     static let rememberMediaKey = "media.remember"  // microphone and camera come back on as they were left
@@ -96,7 +95,6 @@ enum ViewerPrefs {
     private static var d: UserDefaults { .standard }
     static var sharp: Bool { d.string(forKey: qualityKey) == "sharp" }
     static var fullRefresh: Bool { d.object(forKey: fullRefreshKey) as? Bool ?? true }
-    static var smooth: Bool { d.bool(forKey: smoothKey) }
     static var soundDefault: Bool { d.bool(forKey: soundDefaultKey) }
     static var clipboardDefault: Bool { d.bool(forKey: clipboardDefaultKey) }
     static var rememberMedia: Bool { d.bool(forKey: rememberMediaKey) }

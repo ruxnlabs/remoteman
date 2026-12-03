@@ -244,8 +244,6 @@ final class ViewerSession: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.renderer2?.headroom = { ViewerSession.headroomNow }
             self?.renderer2?.setHDR(info.hdr)
-            self?.renderer2?.applyPresentMode()
-            self?.renderer2?.streamRefresh = info.refresh
         }
         let d = VideoDecoder(
             info: info,
@@ -1016,10 +1014,8 @@ final class ViewerSession: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.renderer?.headroom = { ViewerSession.headroomNow }
             self?.renderer?.setHDR(info.hdr)
-            self?.renderer?.applyPresentMode()
             self?.streamHDR = info.hdr
         }
-        renderer?.streamRefresh = info.refresh
         let d = VideoDecoder(
             info: info,
             onFrame: { [weak self] f in
@@ -1163,18 +1159,7 @@ final class ViewerSession: ObservableObject {
         out += "  decode ms: median \(pct(dec, 0.5)) p95 \(pct(dec, 0.95)) p99 \(pct(dec, 0.99)) max \(pct(dec, 1.0))\n"
         out += "  gap between frames shown ms: median \(pct(gaps, 0.5)) p99 \(pct(gaps, 0.99)) max \(pct(gaps, 1.0))\n"
         let onScreen = renderer?.takeOnScreenLog() ?? []
-        let way = VideoRenderer.smooth ? "evenly, \(String(format: "%.1f", renderer?.smoothDelayMs ?? 0)) ms after capture" : VideoRenderer.onArrival ? "as they arrive" : "at the display's tick"
-        out += "  arrival to on screen ms: median \(pct(onScreen, 0.5)) p95 \(pct(onScreen, 0.95)) p99 \(pct(onScreen, 0.99)) (\(onScreen.count) frames; drawn \(way))\n"
-        // The gaps between pictures as the screen showed them, and how far they are from even:
-        // what "smooth" means in a number.
-        // (Times on the media clock, the same mach clock as `from` in seconds.)
-        let on = (renderer?.takeScreenTimes() ?? []).filter { $0 >= Double(from) / 1e9 }.sorted()
-        let screenGaps = zip(on.dropFirst(), on).map { ($0 - $1) * 1000 }
-        if screenGaps.count > 10 {
-            let mean = screenGaps.reduce(0, +) / Double(screenGaps.count)
-            let spread = (screenGaps.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(screenGaps.count)).squareRoot()
-            out += "  gap between frames on screen ms: mean \(String(format: "%.2f", mean)) spread \(String(format: "%.2f", spread)) median \(pct(screenGaps, 0.5)) p95 \(pct(screenGaps, 0.95)) p99 \(pct(screenGaps, 0.99)) max \(pct(screenGaps, 1.0))\n"
-        }
+        out += "  arrival to on screen ms: median \(pct(onScreen, 0.5)) p95 \(pct(onScreen, 0.95)) p99 \(pct(onScreen, 0.99)) (\(onScreen.count) frames; drawn \(VideoRenderer.onArrival ? "as they arrive" : "at the display's tick"))\n"
         if let st = renderer?.takeStageLogs(), !st.commit.isEmpty {
             out += "  of that, arrival to handed to the GPU ms: median \(pct(st.commit, 0.5)) p95 \(pct(st.commit, 0.95)); to the GPU done: median \(pct(st.gpu, 0.5)) p95 \(pct(st.gpu, 0.95))\n"
         }
