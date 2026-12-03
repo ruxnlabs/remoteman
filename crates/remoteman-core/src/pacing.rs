@@ -23,6 +23,9 @@ use std::collections::VecDeque;
 const MARGIN_US: i64 = 1_000;
 /// How fast the delay comes down towards what it could be, per picture.
 const EASE: f64 = 0.02;
+/// This many pictures in a row slower than the delay allows for, and the link (or the clock)
+/// has changed for good: start again from them.
+const LATE_RUN: u32 = 10;
 
 #[derive(Debug)]
 pub struct Pacer {
@@ -36,13 +39,15 @@ pub struct Pacer {
     delay_us: Option<f64>,
     /// When the last picture was due, on this side's clock.
     last_due_us: u64,
+    /// Pictures in a row that took longer than the quickest recent one plus the room.
+    late_run: u32,
 }
 
 impl Pacer {
     /// For a stream of `refresh` pictures a second at most.
     pub fn new(refresh: u32) -> Self {
         let refresh = refresh.clamp(1, 1000);
-        Self { recent: VecDeque::new(), keep: (refresh as usize * 2).max(60), interval_us: 1_000_000 / refresh as i64, delay_us: None, last_due_us: 0 }
+        Self { recent: VecDeque::new(), keep: (refresh as usize * 2).max(60), interval_us: 1_000_000 / refresh as i64, delay_us: None, last_due_us: 0, late_run: 0 }
     }
 
     /// The most the delay may be above the quickest recent picture: two frame times, but at
@@ -58,6 +63,25 @@ impl Pacer {
     pub fn wait_us(&mut self, now_us: u64, age_us: i64) -> u64 {
         if age_us < 0 {
             return 0;
+        }
+        // The ages lean on the host's clock as estimated here, and that estimate moves: by
+        // hundreds of milliseconds a second or so into a session, when the first good Pong
+        // replaces one that waited behind the connection's setup (seen on a Mac: twenty pictures
+        // "425 ms old", then 5), and a little whenever a better Pong comes. A picture much
+        // quicker than every recent one, or a run of them all much slower, is such a move (or
+        // another route): what came before says nothing about now, so start again from here.
+        // Otherwise the delay would sit at the old ages and come down a fiftieth a picture,
+        // holding pictures for seconds.
+        if let Some(quickest) = self.recent.iter().copied().min() {
+            let room = self.room_us();
+            self.late_run = if age_us > quickest + room { self.late_run + 1 } else { 0 };
+            if age_us + room < quickest || self.late_run >= LATE_RUN {
+                self.recent.clear();
+                self.delay_us = None;
+                self.late_run = 0;
+                // What is already promised to the screen stays in order; nothing is held for it.
+                self.last_due_us = self.last_due_us.min(now_us);
+            }
         }
         if self.recent.len() == self.keep {
             self.recent.pop_front();
@@ -194,6 +218,31 @@ mod tests {
             pacer.wait_us(i * 16_667 + 5_000, 5_000);
         }
         assert!(pacer.delay_us() > 10_000);
+    }
+
+    #[test]
+    fn a_clock_that_is_put_right_starts_the_delay_again() {
+        // Twenty pictures that seem 425 ms old (a poor first clock estimate), then the truth.
+        let mut pacer = Pacer::new(120);
+        for i in 0..20u64 {
+            pacer.wait_us(1_000_000 + i * 8_333 + 425_000, 425_000);
+        }
+        assert!(pacer.delay_us() > 400_000);
+        let mut most = 0;
+        for i in 20..140u64 {
+            most = most.max(pacer.wait_us(1_000_000 + i * 8_333 + 5_000, 5_000));
+        }
+        assert_eq!(pacer.delay_us(), 6_000);
+        assert_eq!(most, 1_000, "a picture was held {most} us");
+        // And the other way: the clock moves so that every picture seems 60 ms older.
+        let mut waits = Vec::new();
+        for i in 140..200u64 {
+            waits.push(pacer.wait_us(1_000_000 + i * 8_333 + 65_000, 65_000));
+        }
+        assert_eq!(pacer.delay_us(), 66_000);
+        // Ten shown at once, and even again from the eleventh.
+        assert!(waits[..9].iter().all(|w| *w == 0));
+        assert!(waits[10..].iter().all(|w| *w == 1_000), "{waits:?}");
     }
 
     #[test]
