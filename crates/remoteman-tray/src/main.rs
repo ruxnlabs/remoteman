@@ -48,6 +48,26 @@ fn installed() -> bool {
     std::path::Path::new("/etc/systemd/user/remoteman-agent.service").exists()
 }
 
+/// How to move from SDDM to Plasma Login (as scripts/install-daemon.sh says it too).
+const SWITCH_TO_PLASMA_LOGIN: &str = "To switch to Plasma Login, install it (on Arch, the package plasma-login-manager), then run sudo systemctl disable sddm and sudo systemctl enable plasmalogin, and restart the computer.";
+
+/// What this computer's login manager is, when the whole-computer host can't work with it: it
+/// needs GDM or Plasma Login (scripts/install-daemon.sh), and anything else (SDDM, say) is said.
+fn unsupported_login_manager() -> Option<String> {
+    let name = match std::fs::read_link("/etc/systemd/system/display-manager.service") {
+        Ok(target) => target.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        Err(_) => String::new(),
+    };
+    match name.as_str() {
+        "gdm" | "plasmalogin" => None,
+        "" => Some("this computer has none that systemd starts.".to_owned()),
+        // KDE's own login screen replaces SDDM: how to switch is said too.
+        "sddm" => Some(format!("this computer's is SDDM. {SWITCH_TO_PLASMA_LOGIN}")),
+        "lightdm" => Some("this computer's is LightDM.".to_owned()),
+        _ => Some(format!("this computer's is {name}.")),
+    }
+}
+
 /// Whether the whole-computer host was installed from another build than this AppImage's:
 /// its programs differ from the ones inside this AppImage. (Replacing the AppImage doesn't
 /// change what was copied to the system; nothing but installing again does.)
@@ -468,6 +488,11 @@ fn build(app: &adw::Application) -> Rc<Ui> {
     };
     let install = adw::ButtonRow::builder().title(if outdated { "Update the Whole-Computer Host…" } else { "Install for the Whole Computer…" }).build();
     whole.add(&install);
+    // Not installed, and it couldn't be here: said instead of offered.
+    if let (false, Some(manager)) = (outdated, unsupported_login_manager()) {
+        whole.set_description(Some(&format!("Devices reach this computer while you are signed in and it is unlocked or may be unlocked for them. Sharing before anyone has signed in needs GDM or Plasma Login as the login screen, and {manager}")));
+        install.set_visible(false);
+    }
     whole.set_visible(appimage().is_some() && (!installed() || outdated));
     let sharing_page = adw::PreferencesPage::new();
     sharing_page.add(&sharing_group);
@@ -554,7 +579,8 @@ fn build(app: &adw::Application) -> Rc<Ui> {
                     let last = |text: &str| text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_owned();
                     let (title, body) = match &said {
                         Ok(out) => (if outdated { "The whole-computer host is up to date" } else { "Installed for the whole computer" }, last(out)),
-                        Err(why) => (if outdated { "It was not updated" } else { "It was not installed" }, last(why)),
+                        // All of it: the reason comes first, and what to do instead after it.
+                        Err(why) => (if outdated { "It was not updated" } else { "It was not installed" }, why.trim().to_owned()),
                     };
                     let done = adw::AlertDialog::new(Some(title), Some(&body));
                     done.add_responses(&[("ok", "OK")]);

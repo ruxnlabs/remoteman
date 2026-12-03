@@ -126,7 +126,8 @@ install)
     plasmalogin)
         [ "$how" = key ] && { echo "Plasma Login can't let a device in without the password: install screen"; exit 1; } ;;
     *)
-        echo "the whole-computer host needs GDM or Plasma Login as the login manager, and this computer's is ${dm:-unknown}."
+        echo "The whole-computer host needs GDM or Plasma Login as the login screen, and this computer's is ${dm:-none that systemd starts}."
+        [ "$dm" = sddm ] && echo "To switch to Plasma Login, install it (on Arch, the package plasma-login-manager), then run sudo systemctl disable sddm and sudo systemctl enable plasmalogin, and restart the computer."
         echo "Share it as your own user instead: open Remoteman Host and turn sharing on. A locked session can still be unlocked from a device."
         exit 1 ;;
     esac
