@@ -545,7 +545,13 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
     // How soon after the last frame sent the next may go. A monitor at the stream's rate can't
     // give frames much faster than that, so the cap is loose (0.6 of a frame time, so jitter
     // never costs a frame); one that runs faster on purpose can, so there it is 0.9.
-    let soonest = interval.mul_f32(if s.source_fps >= s.fps.saturating_mul(3) / 2 { 0.9 } else { 0.6 });
+    let fast = s.source_fps >= s.fps.saturating_mul(3) / 2;
+    let soonest = interval.mul_f32(if fast { 0.9 } else { 0.6 });
+    // With a faster monitor the cap alone lets the stream run over its rate (measured: 62 and
+    // 123 a second for 60 and 120, since a frame may go 0.9 of a frame time after a late one,
+    // and the monitor always has one ready). So there the turns are kept on a beat of their own:
+    // each a frame time after the one before was due, not after it went.
+    let mut beat = Instant::now();
     let mut last_sent = Instant::now() - interval;
     let mut held_back = None::<u64>;
     let mut told_rate = false;
@@ -565,6 +571,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             let handles = [control.wake.0, ready.unwrap_or_default()];
             // SAFETY: live events. The timeout is for the housekeeping below.
             let patience = match held_back {
+                Some(_) if fast => beat.saturating_duration_since(Instant::now()).max(interval.saturating_sub(last_sent.elapsed())).as_millis().clamp(1, 100) as u32,
                 Some(_) => interval.saturating_sub(last_sent.elapsed()).as_millis().clamp(1, 100) as u32,
                 None => 100,
             };
@@ -708,7 +715,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         // and sending take a few milliseconds that the next frame doesn't wait for.)
         let turn = Instant::now();
         let stamp = match stamp.or(held_back.take()) {
-            Some(us) if !asked && turn.duration_since(last_sent) < soonest => {
+            Some(us) if !asked && (turn.duration_since(last_sent) < soonest || (fast && turn + interval.mul_f32(0.1) < beat)) => {
                 held_back = Some(us);
                 None
             }
@@ -798,6 +805,8 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             Sent::Delta => link.send_frame(made.data, false, capture_us),
         };
         last_sent = turn;
+        // The next beat a frame time after this one; a beat long missed starts again from now.
+        beat = if turn > beat + interval { turn + interval } else { beat + interval };
         if !delivered {
             break;
         }
