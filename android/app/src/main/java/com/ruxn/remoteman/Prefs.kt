@@ -19,7 +19,7 @@ enum class Resolution(val key: String, val title: String, val width: Int, val he
 }
 
 /** 0 is the screen's own rate. */
-val refreshChoices = listOf(0, 30, 60, 90, 120)
+val refreshChoices = listOf(0, 30, 60, 90, 120, 144)
 
 fun refreshTitle(hz: Int) = if (hz == 0) "This screen's own" else "$hz Hz"
 
@@ -54,4 +54,16 @@ class Prefs(context: Context) {
 fun appVersion(): String {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     return runCatching { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName }.getOrNull() ?: ""
+}
+
+/**
+ * The fastest this screen refreshes at its current size. `Display.refreshRate` is the rate it
+ * runs at this moment, which on a phone that lowers it to save power can be 60 on a 120 Hz
+ * panel: asked for that, the computer sends 60 and the surface is held there.
+ */
+fun topRefreshRate(display: android.view.Display?): Float {
+    val d = display ?: return 60f
+    val now = d.mode
+    val same = d.supportedModes.filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+    return same.maxOfOrNull { it.refreshRate } ?: d.refreshRate
 }

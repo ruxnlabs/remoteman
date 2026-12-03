@@ -57,11 +57,13 @@ fun Picture(model: AppModel) {
                 SurfaceView(ctx).apply {
                     holder.addCallback(object : SurfaceHolder.Callback {
                         override fun surfaceCreated(holder: SurfaceHolder) {
-                            // The picture comes at the screen's rate (that is what the computer is
-                            // asked for): say so, so a screen that lowers its rate by itself to save
-                            // power stays at it while the picture shows. Android 11 and later.
+                            // The picture comes at the rate the computer was asked for (the
+                            // screen's fastest, or the one chosen): say so, so a screen that lowers
+                            // its rate by itself to save power goes up to it and stays there while
+                            // the picture shows. Android 11 and later.
                             if (android.os.Build.VERSION.SDK_INT >= 30) {
-                                val rate = this@apply.display?.refreshRate ?: 0f
+                                val chosen = model.prefs.refresh
+                                val rate = if (chosen > 0) chosen.toFloat() else topRefreshRate(this@apply.display)
                                 if (rate > 0f) runCatching { holder.surface.setFrameRate(rate, android.view.Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) }
                             }
                             model.surfaceReady(holder.surface)
