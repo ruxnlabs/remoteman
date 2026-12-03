@@ -354,7 +354,25 @@ final class RefreshMeter {
             session.pointerCaptured?(on)
         }
 
-        @objc private func lostKey() { capture(false) }
+        /// The window is no longer the one typed into (⌘Tab to another app): what is held is let go
+        /// on the computer too, or the ⌘ of ⌘Tab stays down there as Ctrl.
+        @objc private func lostKey() {
+            letGoOfModifiers()
+            capture(false)
+        }
+
+        private func letGoOfModifiers() {
+            // A PC opens its Start menu (Win) or a window's menu (Alt) for one pressed and let go
+            // with nothing between, as ⌘ of ⌘Tab would be: a Ctrl tap in between keeps it quiet.
+            if !modifiersDown.isEmpty, let c = session.input, c.host.os != "macos" {
+                c.key(usage: 0xE0, down: true)
+                c.key(usage: 0xE0, down: false)
+            }
+            for code in modifiersDown {
+                if let u = hidUsage(forMacKeyCode: code) { session.hardKey(u, down: false) }
+            }
+            modifiersDown.removeAll()
+        }
 
         /// The computer's cursor where the computer says it is: this Mac's own is hidden.
         private func placeCapturedCursor() {
@@ -472,15 +490,26 @@ final class RefreshMeter {
             session.hardKey(usage, down: down)
         }
 
-        override func keyDown(with e: NSEvent) { if !e.isARepeat { key(e, down: true) } }
+        /// A key held down repeats here, and the repeats are sent, as the Windows and Linux viewers
+        /// do: Windows doesn't repeat a key it was sent, so a held ⌫ would delete only once.
+        override func keyDown(with e: NSEvent) { key(e, down: true) }
         override func keyUp(with e: NSEvent) { key(e, down: false) }
 
-        /// ⌘ shortcuts go to the host too, except ⌘Q, which stays with this app.
+        /// ⌘ shortcuts go to the host too, except ⌘Q, which stays with this app. Not with right ⌘
+        /// alone when it is AltGr on the computer: there it is @ on a German layout.
         override func performKeyEquivalent(with e: NSEvent) -> Bool {
-            guard session.input != nil, window?.firstResponder === self, e.type == .keyDown else { return false }
-            if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q" { return false }
-            if !e.isARepeat { key(e, down: true) }
+            guard let input = session.input, window?.firstResponder === self, e.type == .keyDown else { return false }
+            if e.modifierFlags.contains(.command), e.charactersIgnoringModifiers == "q", !keyIsForComputer(e, hostOS: input.host.os) { return false }
+            key(e, down: true)
             return true
+        }
+
+        /// ⌘Q is the computer's: with the PC keyboard ⌘ is Alt there; otherwise when right ⌘ is
+        /// down as AltGr and left ⌘ isn't (the device bits of the modifier flags).
+        private func keyIsForComputer(_ e: NSEvent, hostOS: String) -> Bool {
+            if hostOS != "macos", session.pcKeyboard { return true }
+            let flags = e.modifierFlags.rawValue
+            return InputSettings.rightCommandIsAltGr(hostOS: hostOS) && flags & 0x10 != 0 && flags & 0x8 == 0
         }
 
         override func flagsChanged(with e: NSEvent) {
@@ -506,10 +535,7 @@ final class RefreshMeter {
 
         /// Let go of anything still held when the window loses the keyboard.
         override func resignFirstResponder() -> Bool {
-            for code in modifiersDown {
-                if let u = hidUsage(forMacKeyCode: code) { session.hardKey(u, down: false) }
-            }
-            modifiersDown.removeAll()
+            letGoOfModifiers()
             capture(false)
             return super.resignFirstResponder()
         }
