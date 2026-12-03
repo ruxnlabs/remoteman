@@ -41,7 +41,10 @@ pub struct Settings {
     /// The modes the client decodes and this host encodes, the client's favourite first. The
     /// first one this GPU's encoder opens for is used.
     pub modes: Vec<Mode>,
+    /// The rate the stream is capped at: the device's.
     pub fps: u32,
+    /// The rate the monitor shows frames at: `fps`, or a multiple of it (`session::FAST_DISPLAY`).
+    pub source_fps: u32,
     pub bitrate: u32,
     /// Where on the desktop to draw a dot for a moment, to make Windows show a frame when the
     /// channel has none yet.
@@ -366,7 +369,7 @@ impl Picture {
         if (old.width, old.height, old.format, old.is_hdr) != (new.width, new.height, new.format, new.is_hdr) {
             tracing::info!(from = format!("{}x{}", old.width, old.height), to = format!("{}x{}", new.width, new.height), format = new.format, hdr = new.is_hdr, "the monitor changed; the picture starts afresh");
             // Only this mode: the client has its decoder set up for it.
-            let only = Settings { driver: s.driver.clone(), duplicate: s.duplicate.clone(), monitor: s.monitor, modes: vec![self.mode], fps: s.fps, bitrate, nudge_at: s.nudge_at, expect: None, held: false, status: false, hdr: s.hdr, pointer: None, sdr_white: s.sdr_white, resized: Box::new(|_, _| {}) };
+            let only = Settings { driver: s.driver.clone(), duplicate: s.duplicate.clone(), monitor: s.monitor, modes: vec![self.mode], fps: s.fps, source_fps: s.source_fps, bitrate, nudge_at: s.nudge_at, expect: None, held: false, status: false, hdr: s.hdr, pointer: None, sdr_white: s.sdr_white, resized: Box::new(|_, _| {}) };
             let (converter, encoder, mode, hdr) = build(&self.gpu, &new, &only, bitrate)?;
             // The old encoder goes before the texture it reads from.
             self.encoder = encoder;
@@ -539,6 +542,10 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
     // until its turn, and replaced by a newer one if that comes first. The encoder's rate
     // control counts on the rate it was told.
     let interval = Duration::from_secs_f64(1.0 / s.fps.max(1) as f64);
+    // How soon after the last frame sent the next may go. A monitor at the stream's rate can't
+    // give frames much faster than that, so the cap is loose (0.6 of a frame time, so jitter
+    // never costs a frame); one that runs faster on purpose can, so there it is 0.9.
+    let soonest = interval.mul_f32(if s.source_fps >= s.fps.saturating_mul(3) / 2 { 0.9 } else { 0.6 });
     let mut last_sent = Instant::now() - interval;
     let mut held_back = None::<u64>;
     let mut told_rate = false;
@@ -701,7 +708,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         // and sending take a few milliseconds that the next frame doesn't wait for.)
         let turn = Instant::now();
         let stamp = match stamp.or(held_back.take()) {
-            Some(us) if !asked && turn.duration_since(last_sent) < interval.mul_f32(0.6) => {
+            Some(us) if !asked && turn.duration_since(last_sent) < soonest => {
                 held_back = Some(us);
                 None
             }
