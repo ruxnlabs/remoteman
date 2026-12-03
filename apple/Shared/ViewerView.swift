@@ -469,8 +469,10 @@ final class RefreshMeter {
         }
         override func rightMouseDown(with e: NSEvent) { button(e, 1, down: true) }
         override func rightMouseUp(with e: NSEvent) { button(e, 1, down: false) }
-        override func otherMouseDown(with e: NSEvent) { button(e, 2, down: true) }
-        override func otherMouseUp(with e: NSEvent) { button(e, 2, down: false) }
+        /// The middle button is number 2, the side buttons (back, forward) 3 and 4, as the protocol
+        /// has them; a mouse's buttons past those have nothing to stand for on the computer.
+        override func otherMouseDown(with e: NSEvent) { if (2...4).contains(e.buttonNumber) { button(e, UInt8(e.buttonNumber), down: true) } }
+        override func otherMouseUp(with e: NSEvent) { if (2...4).contains(e.buttonNumber) { button(e, UInt8(e.buttonNumber), down: false) } }
 
         override func scrollWheel(with e: NSEvent) {
             guard let r = renderer, let v = r.videoSize else { return }

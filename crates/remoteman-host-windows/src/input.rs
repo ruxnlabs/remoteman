@@ -277,6 +277,8 @@ impl Injector {
                     (Button::Right, false) => MOUSEEVENTF_RIGHTUP,
                     (Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
                     (Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+                    // The side buttons aren't injected here yet (ruxnlabs/remoteman#44).
+                    (Button::Back | Button::Forward, _) => return,
                 };
                 if *down {
                     self.buttons.insert(*button as u8);

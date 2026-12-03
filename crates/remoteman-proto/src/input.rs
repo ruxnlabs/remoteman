@@ -7,6 +7,9 @@ pub enum Button {
     Left,
     Right,
     Middle,
+    /// The side buttons, under the thumb on many mice (X1 and X2 on Windows).
+    Back,
+    Forward,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +163,8 @@ impl Event {
                     0 => Button::Left,
                     1 => Button::Right,
                     2 => Button::Middle,
+                    3 => Button::Back,
+                    4 => Button::Forward,
                     b => return Err(Error::Unknown("button", b as u32)),
                 },
                 down: buf[2] != 0,
@@ -222,6 +227,8 @@ mod tests {
             Event::PointerTo { x: 0.25, y: 0.75 },
             Event::PointerBy { dx: -3.5, dy: 12.0 },
             Event::Button { button: Button::Right, down: true },
+            Event::Button { button: Button::Back, down: true },
+            Event::Button { button: Button::Forward, down: false },
             Event::Scroll { dx: 0.0, dy: 40.0 },
             Event::Key { usage: 0xE3, down: false },
             Event::Touch { phase: TouchPhase::Move, slot: 2, x: 0.5, y: 0.5 },
@@ -259,6 +266,15 @@ mod tests {
         assert_eq!(Event::length(&[7, 2, 0, 0xff, 0xfe]), Some(5));
         assert_eq!(Event::length(&[7, 2]), None);
         assert_eq!(Event::length(&[99, 0, 0]), None);
+    }
+
+    #[test]
+    fn buttons_keep_their_numbers() {
+        for (n, button) in [Button::Left, Button::Right, Button::Middle, Button::Back, Button::Forward].into_iter().enumerate() {
+            let mut b = Vec::new();
+            Event::Button { button, down: true }.write(&mut b);
+            assert_eq!(b, [3, n as u8, 1]);
+        }
     }
 
     #[test]
