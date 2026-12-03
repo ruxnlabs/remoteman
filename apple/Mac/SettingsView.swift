@@ -144,6 +144,7 @@ struct KeyboardPointerSettings: View {
     @State private var shortcutsNote = ""
     @AppStorage(InputSettings.commandKey) private var command = "super"
     @AppStorage(InputSettings.controlKey) private var control = "ctrl"
+    @AppStorage(InputSettings.rightCommandKey) private var rightAltGr = false
     @AppStorage(InputSettings.localPointerKey) private var localPointer = true
     @AppStorage(InputSettings.capturedKey) private var captured = false
     @AppStorage(InputSettings.naturalScrollKey) private var natural = true
@@ -168,6 +169,12 @@ struct KeyboardPointerSettings: View {
                     .pickerStyle(.segmented).labelsHidden().fixedSize().available(Features.keyboardMapping)
                 }
                 Row("⌥ Option sends", value: "Alt", dim: true)
+                Row(
+                    "Right ⌘ sends AltGr",
+                    caption: "Where a PC keyboard has AltGr: right ⌘Q types @ on a German or Austrian layout instead of quitting remoteman."
+                ) {
+                    Toggle("Right ⌘ sends AltGr", isOn: $rightAltGr).labelsHidden().toggleStyle(.switch).available(Features.keyboardMapping)
+                }
                 Row(
                     "Send system shortcuts to the computer",
                     caption: shortcutsNote.isEmpty ? "In full screen, ⌘Tab, ⌘Space, ⌘Q and ⌘` go to the computer instead of this Mac. macOS asks once for Accessibility." : shortcutsNote

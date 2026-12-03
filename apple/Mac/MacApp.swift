@@ -175,6 +175,7 @@ final class AppModel: ObservableObject {
     private var nearbySink: AnyCancellable?
     private var monitor: Any?
     private var observers: [NSObjectProtocol] = []
+    private var appObservers: [NSObjectProtocol] = []
 
     init(store: ComputerStore) {
         self.store = store
@@ -190,6 +191,10 @@ final class AppModel: ObservableObject {
             return self.active != nil && self.hasPicture && self.fullScreen && w.isKeyWindow && NSApp.isActive
         }
         systemKeys.send = { [weak self] usage, down in self?.session.hardKey(usage, down: down) }
+        systemKeys.everyKey = { [weak self] in
+            guard let self, let c = self.session.input else { return false }
+            return c.host.os != "macos" && self.session.pcKeyboard
+        }
         if !automated { systemKeys.refresh() }
         updater.idle = { [weak self] in self?.active == nil }
         updater.askedInstall = { [weak self] in self?.installUpdate() }
@@ -199,10 +204,30 @@ final class AppModel: ObservableObject {
         }
         // Looking by itself only once the person has asked for it (and macOS has been answered).
         if Nearby.wanted, !Launch.automated { Nearby.shared.look() }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .keyDown]) { [weak self] e in
+        // The key catching follows this app being in front (SystemKeys).
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            appObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                guard let self, !self.automated else { return }
+                self.systemKeys.refresh()
+            })
+        }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .keyDown, .keyUp]) { [weak self] e in
             guard let self else { return e }
             return self.intercept(e)
         }
+    }
+
+    /// A computer with the PC keyboard: every key in full screen goes to it, which takes
+    /// Accessibility. Asked for once a run, at the first such session; the catching starts as soon
+    /// as it is allowed (checked again at each session).
+    private var askedAccessForPC = false
+    private func catchKeysForPC() {
+        guard !automated, let c = session.input, c.host.os != "macos", session.pcKeyboard else { return }
+        if !AXIsProcessTrusted(), !askedAccessForPC {
+            askedAccessForPC = true
+            _ = SystemKeys.askForAccess()
+        }
+        systemKeys.refresh()
     }
 
     /// What a computer seen on this network says of its network cards is kept for waking it.
@@ -474,6 +499,7 @@ final class AppModel: ObservableObject {
             t.invalidate()
             self.hasPicture = true
             self.applyChrome()
+            self.catchKeysForPC()
         }
     }
 
@@ -519,6 +545,24 @@ final class AppModel: ObservableObject {
         w.titlebarAppearsTransparent = hidden
         w.titleVisibility = hidden ? .hidden : .visible
         if hidden { w.styleMask.insert(.fullSizeContentView) }
+        applyPresentation()
+    }
+
+    /// In full screen with a picture, macOS's menu bar stays away: the pointer at the top edge
+    /// brings out only the pill, which has the window's buttons, instead of both over each other.
+    /// Only while this app is in front (macOS applies an app's options only then).
+    private static let noMenuBar: NSApplication.PresentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+    private static let fullScreenAsUsual: NSApplication.PresentationOptions = [.fullScreen, .autoHideDock, .autoHideMenuBar]
+    private func applyPresentation(leaving: Bool = false) {
+        guard !automated, let w = window else { return }
+        let inFullScreen = w.styleMask.contains(.fullScreen)
+        let want = bare && fullScreen && inFullScreen && !leaving
+        let now = NSApp.presentationOptions
+        if want {
+            if now != Self.noMenuBar { NSApp.presentationOptions = Self.noMenuBar }
+        } else if now.contains(.hideMenuBar) {
+            NSApp.presentationOptions = inFullScreen ? Self.fullScreenAsUsual : []
+        }
     }
 
     private func watchWindow() {
@@ -534,6 +578,15 @@ final class AppModel: ObservableObject {
         observers.append(
             center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: w, queue: .main) { [weak self] _ in
                 self?.fullScreenChanged(false)
+            })
+        // The menu bar as usual again before the window leaves full screen, or closes in it.
+        observers.append(
+            center.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                self?.applyPresentation(leaving: true)
+            })
+        observers.append(
+            center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: w, queue: .main) { [weak self] _ in
+                self?.applyPresentation(leaving: true)
             })
     }
 
@@ -556,6 +609,15 @@ final class AppModel: ObservableObject {
     /// every other ⌘ shortcut to the computer).
     private func intercept(_ e: NSEvent) -> NSEvent? {
         guard !automated, active != nil, hasPicture, let w = window, e.window === w else { return e }
+        // AppKit never hands a view the keyUp of a key pressed with ⌘ held: without this the
+        // computer would keep Q of right ⌘Q (AltGr) or F4 of Alt+F4 down.
+        if e.type == .keyUp {
+            if e.modifierFlags.contains(.command), let r = w.firstResponder as? NSView {
+                r.keyUp(with: e)
+                return nil
+            }
+            return e
+        }
         if e.type == .keyDown {
             let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
             if mods == [.command, .option], e.keyCode == 34 {  // ⌥⌘I

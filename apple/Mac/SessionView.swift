@@ -277,7 +277,7 @@ struct SessionControls {
         ControlButton(
             symbol: "keyboard", name: "Send keys and shortcuts", word: "Keys", kind: kind, enabled: Features.sendKeys
         ) { v in
-            SessionMenus.keys(session: session).open(under: v)
+            SessionMenus.keys(model: model, session: session).open(under: v)
         }
         ControlButton(symbol: "display", name: "Display", word: "Display", kind: kind) { v in
             SessionMenus.display(model: model, session: session, computer: computer).open(under: v)
@@ -408,15 +408,23 @@ struct SlideInBar: View {
 }
 
 /// Close, minimise and zoom, drawn as the design draws them, for a window whose title bar is hidden.
+/// In full screen a window can't be minimised: yellow hides remoteman instead (as ⌘H), and full
+/// screen stays for when it comes back; green leaves full screen.
 private struct WindowButtons: View {
     weak var window: NSWindow?
+    var fullScreen = false
     @State private var hover = false
 
     var body: some View {
         HStack(spacing: 8) {
             light(0xFF5F57, "xmark", "Close") { window?.performClose(nil) }
-            light(0xFEBC2E, "minus", "Minimise") { window?.miniaturize(nil) }
-            light(0x28C840, "arrow.up.left.and.arrow.down.right", "Full screen") { window?.toggleFullScreen(nil) }
+            if fullScreen {
+                light(0xFEBC2E, "minus", "Hide remoteman") { NSApp.hide(nil) }
+                light(0x28C840, "arrow.down.right.and.arrow.up.left", "Exit Full Screen") { window?.toggleFullScreen(nil) }
+            } else {
+                light(0xFEBC2E, "minus", "Minimise") { window?.miniaturize(nil) }
+                light(0x28C840, "arrow.up.left.and.arrow.down.right", "Full screen") { window?.toggleFullScreen(nil) }
+            }
         }
         .onHover { hover = $0 }
     }
@@ -443,11 +451,10 @@ struct HoverBar: View {
     var body: some View {
         let c = SessionControls(model: model, session: session, computer: computer, kind: .capsule)
         HStack(spacing: 4) {
-            // In a window the pill carries the window's own buttons: there is no title bar.
-            if !model.fullScreen {
-                WindowButtons(window: model.window).padding(.leading, 8).padding(.trailing, 4)
-                BarDivider()
-            }
+            // The pill carries the window's own buttons: there is no title bar, and in full screen
+            // no menu bar either.
+            WindowButtons(window: model.window, fullScreen: model.fullScreen).padding(.leading, 8).padding(.trailing, 4)
+            BarDivider()
             // The computer's name over the picture's size and rate, as on the iPad and the Linux viewer.
             HStack(spacing: 7) {
                 StatusDot(color: Tokens.green)
@@ -599,7 +606,7 @@ enum SessionMenus {
     /// The Picture menu. The stream is what the computer and this Mac agree on, so the choices
     /// show what is in use and can't be changed yet; Show Figures works.
     /// Shortcuts this Mac keeps for itself, or has no key for, sent to the computer.
-    static func keys(session: ViewerSession) -> NSMenu {
+    static func keys(model: AppModel, session: ViewerSession) -> NSMenu {
         let width: CGFloat = 300
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -619,6 +626,21 @@ enum SessionMenus {
             ]
         for (title, hint, keys) in list {
             menu.addItem(ActionItem(title, hint: hint, enabled: session.input != nil, width: width) { session.chord(keys) })
+        }
+        if !mac {
+            menu.addItem(.separator())
+            menu.header("This computer's keyboard")
+            let pc = session.pcKeyboard
+            menu.addItem(
+                ActionItem("PC keyboard", hint: "1:1", checked: pc, width: width) {
+                    session.pcKeyboard = !pc
+                    // Every key in full screen is caught only with Accessibility: asked for here.
+                    if !pc { _ = SystemKeys.askForAccess() }
+                    model.systemKeys.refresh()
+                })
+            menu.caption(
+                "As on a PC: ⌃ Ctrl, ⌥ Win, ⌘ Alt, right ⌘ AltGr (@ is right ⌘Q). In full screen every key and shortcut goes to the computer; ⌃⌘F leaves full screen.",
+                width: width)
         }
         return menu
     }

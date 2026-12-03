@@ -311,7 +311,13 @@ final class ViewerSession: ObservableObject {
     /// A key of this device's own keyboard, sent as the settings say (InputSettings).
     func hardKey(_ usage: UInt16, down: Bool) {
         guard let c = input else { return }
-        c.key(usage: InputSettings.map(usage, hostOS: c.host.os), down: down)
+        c.key(usage: InputSettings.map(usage, hostOS: c.host.os, pc: pcKeyboard), down: down)
+    }
+
+    /// This computer has the keys as on a PC keyboard (and, in full screen, all of them).
+    var pcKeyboard: Bool {
+        get { !target.isEmpty && UserDefaults.standard.bool(forKey: InputSettings.windowsKeyboardKey(target)) }
+        set { if !target.isEmpty { UserDefaults.standard.set(newValue, forKey: InputSettings.windowsKeyboardKey(target)) } }
     }
 
     /// Keys pressed together and let go: a shortcut this device's own keyboard can't send.

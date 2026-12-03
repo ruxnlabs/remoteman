@@ -5,6 +5,13 @@ import Foundation
 enum InputSettings {
     static let commandKey = "input.commandSends"  // "super" (as it is) or "ctrl"
     static let controlKey = "input.controlSends"  // "ctrl" (as it is) or "super"
+    static let rightCommandKey = "input.rightCommandAltGr"  // right ⌘ is AltGr, where a PC keyboard has it
+    /// Per computer ("keyboard.windows.host:port"): the keys as on a PC keyboard (see `map`).
+    static func windowsKeyboardKey(_ target: String) -> String { "keyboard.windows.\(target)" }
+    /// Some computer has the PC keyboard: the keys need catching in full screen.
+    static var anyWindowsKeyboard: Bool {
+        d.dictionaryRepresentation().contains { $0.key.hasPrefix("keyboard.windows.") && ($0.value as? Bool ?? false) }
+    }
     static let naturalScrollKey = "input.naturalScroll"  // true: as on this device
     static let scrollSpeedKey = "input.scrollSpeed"  // 0…1, 0.5 is as it comes
     static let pinchZoomsKey = "input.pinchZooms"
@@ -21,6 +28,9 @@ enum InputSettings {
 
     static var commandSendsCtrl: Bool { d.string(forKey: commandKey) == "ctrl" }
     static var controlSendsSuper: Bool { d.string(forKey: controlKey) == "super" }
+    static var rightCommandAltGr: Bool { flag(rightCommandKey, default: false) }
+    /// Right ⌘ goes to this computer as AltGr (right Alt): only to a PC, never to a Mac.
+    static func rightCommandIsAltGr(hostOS: String, pc: Bool = false) -> Bool { hostOS != "macos" && (pc || rightCommandAltGr) }
     static var naturalScroll: Bool { flag(naturalScrollKey, default: true) }
     static var pinchZooms: Bool { flag(pinchZoomsKey, default: true) }
     static var localPointer: Bool { flag(localPointerKey, default: true) }
@@ -43,10 +53,23 @@ enum InputSettings {
     }
 
     /// The key that goes to the computer for a key pressed here. A Mac gets the keys unchanged;
-    /// elsewhere Command and Control are sent as chosen (left stays left, right stays right).
-    static func map(_ usage: UInt16, hostOS: String) -> UInt16 {
+    /// elsewhere Command and Control are sent as chosen (left stays left, right stays right),
+    /// and right Command may be AltGr: @, €, { and \ on a German layout, as on a PC keyboard.
+    /// With `pc` (a computer set to the PC keyboard) the bottom row is sent as a PC keyboard has
+    /// it in the same places: ⌃ Ctrl, ⌥ Win, ⌘ Alt, right ⌘ AltGr, right ⌥ right Ctrl.
+    static func map(_ usage: UInt16, hostOS: String, pc: Bool = false) -> UInt16 {
         guard hostOS != "macos" else { return usage }
+        if pc {
+            switch usage {
+            case 0xE3: return 0xE2
+            case 0xE7: return 0xE6
+            case 0xE2: return 0xE3
+            case 0xE6: return 0xE4
+            default: return usage
+            }
+        }
         switch usage {
+        case 0xE7 where rightCommandAltGr: return 0xE6
         case 0xE3 where commandSendsCtrl: return 0xE0
         case 0xE7 where commandSendsCtrl: return 0xE4
         case 0xE0 where controlSendsSuper: return 0xE3
