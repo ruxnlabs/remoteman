@@ -436,8 +436,8 @@ input!(/// The pointer at (x, y), as fractions of the display from its top left.
     rm_client_pointer_to(x: f32, y: f32) => Event::PointerTo { x, y });
 input!(/// The pointer moved by (dx, dy) display pixels.
     rm_client_pointer_by(dx: f32, dy: f32) => Event::PointerBy { dx, dy });
-input!(/// A mouse button: 0 left, 1 right, 2 middle.
-    rm_client_button(button: u8, down: u8) => Event::Button { button: match button { 1 => Button::Right, 2 => Button::Middle, _ => Button::Left }, down: down != 0 });
+input!(/// A mouse button: 0 left, 1 right, 2 middle, 3 back, 4 forward.
+    rm_client_button(button: u8, down: u8) => Event::Button { button: match button { 1 => Button::Right, 2 => Button::Middle, 3 => Button::Back, 4 => Button::Forward, _ => Button::Left }, down: down != 0 });
 input!(/// Scrolling by (dx, dy) display pixels; positive dy moves towards the end of a document.
     rm_client_scroll(dx: f32, dy: f32) => Event::Scroll { dx, dy });
 input!(/// A key by USB HID usage (page 7), modifiers included.

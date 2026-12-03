@@ -221,11 +221,13 @@ impl VirtualDisplay {
             Event::Pen { .. } => {}
             Event::Gamepad { .. } => {}
             Event::Button { button, down } => {
-                // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE.
+                // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
                 let code: i32 = match button {
                     Button::Left => 0x110,
                     Button::Right => 0x111,
                     Button::Middle => 0x112,
+                    Button::Back => 0x113,
+                    Button::Forward => 0x114,
                 };
                 r.call::<_, _, ()>("NotifyPointerButton", &(code, *down)).await?
             }

@@ -291,7 +291,7 @@ A sequence of events on the input stream, each a `u8` type and then its fields:
 |---|---|---|
 | 1 pointer to | `f32 x, f32 y` | Pointer at this spot, as fractions (0 to 1) of the display from its top left. |
 | 2 pointer by | `f32 dx, f32 dy` | Pointer moved by this many display pixels. |
-| 3 button | `u8 button, u8 down` | 0 left, 1 right, 2 middle. `down` is 1 or 0. |
+| 3 button | `u8 button, u8 down` | 0 left, 1 right, 2 middle, 3 back, 4 forward (the side buttons). `down` is 1 or 0. A host steps over a button it doesn't know, so a client sends the side buttons to any host. |
 | 4 scroll | `f32 dx, f32 dy` | In display pixels. Positive `dy` moves towards the end of a document. |
 | 5 key | `u16 usage, u8 down` | A USB HID usage on page 7 (keyboard), by physical position, modifiers included. Any ⌘/Ctrl swapping is done by the client. |
 | 6 touch | `u8 phase, u8 slot, f32 x, f32 y` | Phase 0 down, 1 move, 2 up. `slot` tells fingers apart. Position as for type 1. |

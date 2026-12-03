@@ -362,10 +362,13 @@ impl VirtualDisplay {
             Event::PointerBy { dx, dy } => portal.call::<_, _, ()>("NotifyPointerMotion", &(s, none(), *dx as f64, *dy as f64)).await?,
             Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => {}
             Event::Button { button, down } => {
+                // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
                 let code: i32 = match button {
                     Button::Left => 0x110,
                     Button::Right => 0x111,
                     Button::Middle => 0x112,
+                    Button::Back => 0x113,
+                    Button::Forward => 0x114,
                 };
                 portal.call::<_, _, ()>("NotifyPointerButton", &(s, none(), code, *down as u32)).await?
             }

@@ -144,7 +144,9 @@ final class HostInput {
                 let p = CGPoint(x: last.x + CGFloat(dx) / scale, y: last.y + CGFloat(dy) / scale)
                 move(to: CGPoint(x: min(b.maxX - 1, max(b.minX, p.x)), y: min(b.maxY - 1, max(b.minY, p.y))))
             case .button(let n, let down):
-                button(n == 1 ? .right : n == 2 ? .center : .left, down: down)
+                // 0 left, 1 right, 2 middle, 3 back, 4 forward: macOS numbers its buttons the same
+                // way, and posts the side buttons as other-mouse events with that number.
+                button(n <= 4 ? CGMouseButton(rawValue: UInt32(n)) ?? .left : .left, down: down)
             case .scroll(let dx, let dy):
                 // Positive dy means towards the end of the document, which is a negative wheel delta.
                 let e = CGEvent(
