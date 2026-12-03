@@ -11,6 +11,8 @@
 //! - `revoke FINGERPRINT`: unpair a device (and drop it if it is the one connected).
 //! - `allow clipboard|files on|off`: remembered for the next start, and it takes effect at
 //!   once: the connected device is told, and what is switched off stops.
+//! - `allow graphics discrete|integrated`: which card encodes on a computer with two
+//!   (`gpu.rs`); remembered, and taken from the host's next start.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -38,6 +40,8 @@ pub struct Saved {
     pub clipboard: bool,
     /// What gets a paired device into this computer while it is locked (`session::UNLOCK_*`).
     pub unlock: u8,
+    /// The card to encode on where there are two: `discrete` (the default) or `integrated`.
+    pub graphics: &'static str,
 }
 
 impl Saved {
@@ -49,13 +53,14 @@ impl Saved {
             Some("key") => crate::session::UNLOCK_WITH_KEY,
             _ => crate::session::UNLOCK_OFF,
         };
-        Self { files: on("files"), clipboard: on("clipboard"), unlock }
+        let graphics = if text.lines().any(|l| l.trim() == "graphics=integrated") { "integrated" } else { "discrete" };
+        Self { files: on("files"), clipboard: on("clipboard"), unlock, graphics }
     }
 
     fn save(&self, state: &Path) -> std::io::Result<()> {
         let word = |on: bool| if on { "on" } else { "off" };
         std::fs::create_dir_all(state)?;
-        std::fs::write(state.join("host-settings"), format!("files={}\nclipboard={}\nunlock={}\n", word(self.files), word(self.clipboard), unlock_word(self.unlock)))
+        std::fs::write(state.join("host-settings"), format!("files={}\nclipboard={}\nunlock={}\ngraphics={}\n", word(self.files), word(self.clipboard), unlock_word(self.unlock), self.graphics))
     }
 }
 
@@ -241,6 +246,10 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
             status["clipboard"] = allowed.clipboard.load(Ordering::Relaxed).into();
             status["files"] = allowed.files.load(Ordering::Relaxed).into();
             status["unlock"] = unlock_word(allowed.unlock.load(Ordering::Relaxed)).into();
+            // Which card encodes: as saved (for the next start), and as chosen at this one.
+            status["graphics"] = Saved::load(state).graphics.into();
+            status["two_cards"] = crate::gpu::two_cards().into();
+            status["encoding_on"] = crate::gpu::encoding_on().into();
             status["client"] = serde_json::to_value(&*allowed.now.lock().unwrap()).unwrap_or_default();
             status["sent"] = sent;
             format!("{status}\n")
@@ -292,16 +301,24 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
                 _ => crate::session::UNLOCK_OFF,
             };
             allowed.unlock.store(unlock, Ordering::Relaxed);
-            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock };
+            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock, graphics: Saved::load(state).graphics };
             match saved.save(state) {
                 Ok(()) => "ok\n".into(),
                 Err(e) => format!("done, but it won't be remembered: {e}\n"),
             }
         }
+        // Which card encodes, from the host's next start.
+        (Some("allow"), Some("graphics"), Some(word @ ("discrete" | "integrated"))) => {
+            let saved = Saved { graphics: if word == "integrated" { "integrated" } else { "discrete" }, ..Saved::load(state) };
+            match saved.save(state) {
+                Ok(()) => "ok\n".into(),
+                Err(e) => format!("it couldn't be remembered: {e}\n"),
+            }
+        }
         (Some("allow"), Some(what @ ("clipboard" | "files")), Some(word @ ("on" | "off"))) => {
             let on = word == "on";
             if what == "clipboard" { &allowed.clipboard } else { &allowed.files }.store(on, Ordering::Relaxed);
-            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock: allowed.unlock.load(Ordering::Relaxed) };
+            let saved = Saved { files: allowed.files.load(Ordering::Relaxed), clipboard: allowed.clipboard.load(Ordering::Relaxed), unlock: allowed.unlock.load(Ordering::Relaxed), graphics: Saved::load(state).graphics };
             let kept = saved.save(state);
             // The next client hears it in the hello; the connected one is told now. A
             // clipboard being shared stops as if the client had switched it off; a file

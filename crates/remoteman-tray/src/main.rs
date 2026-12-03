@@ -126,6 +126,10 @@ fn set_notifies(on: bool) -> std::io::Result<()> {
 
 /// What gets a paired device in while this computer is locked: as the host says it, and as
 /// the window does.
+/// The graphics card choices, as the host takes them and as they are shown.
+const GRAPHICS: [(&str, &str); 2] = [("discrete", "Discrete"), ("integrated", "Integrated")];
+const GRAPHICS_SAID: &str = "The card that encodes the picture. Discrete is faster; integrated saves battery. A change applies when sharing next starts.";
+
 const UNLOCKS: [(&str, &str); 3] = [("off", "Can't get in"), ("password", "Gets in with my password"), ("key", "Gets in without a password")];
 
 /// What the icon's menu asks of the program.
@@ -247,6 +251,7 @@ struct Ui {
     clipboard: adw::SwitchRow,
     files: adw::SwitchRow,
     unlock: adw::ComboRow,
+    graphics: adw::ComboRow,
     address: adw::ActionRow,
     key: adw::ActionRow,
     /// The widgets are being set from the host's state, not by the person.
@@ -359,7 +364,11 @@ impl Ui {
         }
         let none = |text: &str| adw::ActionRow::builder().title(text).sensitive(false).build();
         match &state {
-            State::Sharing { fingerprint, port, pairing, clipboard, files, unlock, devices, .. } => {
+            State::Sharing { fingerprint, port, pairing, clipboard, files, unlock, devices, graphics, .. } => {
+                self.graphics.set_visible(graphics.two);
+                self.graphics.set_sensitive(true);
+                self.graphics.set_selected(GRAPHICS.iter().position(|g| g.0 == graphics.chosen).unwrap_or(0) as u32);
+                self.graphics.set_subtitle(&if graphics.now.is_empty() { GRAPHICS_SAID.to_owned() } else { format!("{GRAPHICS_SAID} Now: {}.", graphics.now) });
                 self.unlock.set_sensitive(true);
                 self.unlock.set_selected(UNLOCKS.iter().position(|u| u.0 == unlock).unwrap_or(0) as u32);
                 self.pairing.set_revealed(*pairing);
@@ -388,6 +397,7 @@ impl Ui {
                 self.clipboard.set_sensitive(false);
                 self.files.set_sensitive(false);
                 self.unlock.set_sensitive(false);
+                self.graphics.set_sensitive(false);
                 self.address.set_subtitle("Shown while sharing is on");
                 self.key.set_subtitle("Shown while sharing is on");
                 let row = none("Shown while sharing is on");
@@ -494,10 +504,14 @@ fn build(app: &adw::Application) -> Rc<Ui> {
         install.set_visible(false);
     }
     whole.set_visible(appimage().is_some() && (!installed() || outdated));
+    let graphics = adw::ComboRow::builder().title("Graphics card").subtitle(GRAPHICS_SAID).model(&gtk::StringList::new(&GRAPHICS.map(|g| g.1))).visible(false).build();
     let sharing_page = adw::PreferencesPage::new();
     sharing_page.add(&sharing_group);
     sharing_page.add(&later);
     sharing_page.add(&whole);
+    let picture = adw::PreferencesGroup::builder().title("Picture").build();
+    picture.add(&graphics);
+    sharing_page.add(&picture);
 
     // Devices.
     let pair = adw::ButtonRow::builder().title("Pair a Device…").build();
@@ -607,6 +621,7 @@ fn build(app: &adw::Application) -> Rc<Ui> {
         clipboard,
         files,
         unlock,
+        graphics,
         address,
         key,
         setting: Cell::new(false),
@@ -657,6 +672,14 @@ fn build(app: &adw::Application) -> Rc<Ui> {
         move |row| {
             if !ui.setting.get() {
                 ui.tell(&format!("allow unlock {}", UNLOCKS[(row.selected() as usize).min(UNLOCKS.len() - 1)].0));
+            }
+        }
+    });
+    ui.graphics.connect_selected_notify({
+        let ui = ui.clone();
+        move |row| {
+            if !ui.setting.get() {
+                ui.tell(&format!("allow graphics {}", GRAPHICS[(row.selected() as usize).min(GRAPHICS.len() - 1)].0));
             }
         }
     });
@@ -759,7 +782,7 @@ mod tests {
     fn the_icon_has_a_shape_for_each_state() {
         let (tx, _rx) = mpsc::channel();
         let mut icon = Icon { state: State::Paused, name: "desk".into(), tx };
-        let sharing = |client| State::Sharing { fingerprint: String::new(), port: 7791, pairing: false, clipboard: false, files: false, unlock: String::new(), client, devices: Vec::new(), sent: host::Sent::default(), pending: None };
+        let sharing = |client| State::Sharing { fingerprint: String::new(), port: 7791, pairing: false, clipboard: false, files: false, unlock: String::new(), client, devices: Vec::new(), sent: host::Sent::default(), pending: None, graphics: host::Graphics::default() };
         let device = host::Client { name: "pad".into(), since: 0, width: 1, height: 1, refresh: 60, placement: String::new(), picture: String::new(), sound: false };
         let mut names = Vec::new();
         for state in [State::Paused, State::Failed("why".into()), sharing(None), sharing(Some(device))] {

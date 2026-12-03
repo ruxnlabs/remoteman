@@ -139,11 +139,22 @@ pub struct Pending {
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     /// The host runs.
-    Sharing { fingerprint: String, port: u16, pairing: bool, clipboard: bool, files: bool, unlock: String, client: Option<Client>, devices: Vec<Device>, sent: Sent, pending: Option<Pending> },
+    Sharing { fingerprint: String, port: u16, pairing: bool, clipboard: bool, files: bool, unlock: String, client: Option<Client>, devices: Vec<Device>, sent: Sent, pending: Option<Pending>, graphics: Graphics },
     /// The host doesn't run because it was stopped (or never started).
     Paused,
     /// The host doesn't run because it failed; why, as far as systemd says.
     Failed(String),
+}
+
+/// Which graphics card encodes, on a computer with two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Graphics {
+    /// The computer has two cards to choose between.
+    pub two: bool,
+    /// `discrete` or `integrated`, as saved: taken when the host next starts.
+    pub chosen: String,
+    /// What encodes now, in words; empty before the first session.
+    pub now: String,
 }
 
 pub fn state() -> State {
@@ -184,6 +195,7 @@ pub fn state() -> State {
             client,
             devices,
             pending: status["pending"].as_object().map(|_| Pending { name: text(&status["pending"], "name"), code: text(&status["pending"], "code") }),
+            graphics: Graphics { two: status["two_cards"].as_bool().unwrap_or(false), chosen: text(&status, "graphics"), now: text(&status, "encoding_on") },
             sent: Sent { answered: number(&status["sent"], "answered"), ok: status["sent"]["ok"].as_bool().unwrap_or(false), said: text(&status["sent"], "said") },
         };
     }

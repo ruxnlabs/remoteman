@@ -97,6 +97,7 @@ fn main() -> Result<()> {
     allowed.files.store(allow_files || saved.files, std::sync::atomic::Ordering::Relaxed);
     allowed.clipboard.store(allow_clipboard || saved.clipboard, std::sync::atomic::Ordering::Relaxed);
     allowed.unlock.store(saved.unlock, std::sync::atomic::Ordering::Relaxed);
+    gpu::set_choice(saved.graphics == "integrated");
     let features = control::features(&allowed);
     if daemon {
         // The system service's socket if it is there, else one run by hand as this user.

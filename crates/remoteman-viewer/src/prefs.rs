@@ -180,6 +180,17 @@ pub fn preferences(app: &Rc<App>) {
         move |row| set(&app, &|s| s.match_refresh = row.is_active())
     });
     picture.add(&gate(match_refresh, FEATURES.refresh_choice));
+    // Only where there are two cards to choose between.
+    if crate::gpu::has_two() {
+        let cards = [crate::gpu::Choice::Discrete, crate::gpu::Choice::Integrated];
+        let now = app.store.borrow().settings.graphics;
+        let card = combo("Graphics card", "Discrete is faster; integrated saves battery. A change applies the next time remoteman starts", &["Discrete", "Integrated"], cards.iter().position(|c| *c == now).unwrap_or(0) as u32);
+        card.connect_selected_notify({
+            let app = app.clone();
+            move |row| set(&app, &|s| s.graphics = cards[(row.selected() as usize).min(1)])
+        });
+        picture.add(&card);
+    }
     let show_figures = switch("Show figures", "Frames per second, picture age, bitrate, codec, lost frames and round trip", figures);
     show_figures.connect_active_notify({
         let app = app.clone();
