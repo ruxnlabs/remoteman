@@ -121,13 +121,13 @@ runs=$(grep -a -oE '^[a-z0-9]+ frame [0-9]+' "$RM_LOGS/carried.bin" | awk '{ if 
 want "the device was carried from alice's old agent to her new one" "$runs" "alice2 alice3"
 want "and never offered to bob's" "$(given bob2)" 0
 # With no agent of its user's to take it up, it is dropped rather than left with a dead picture.
-( SECONDS_=40 device alice >"$RM_LOGS/out-orphan" ) &
+( SECONDS_=60 device alice >"$RM_LOGS/out-orphan" ) &
 cpid=$!
 sleep 2; kill $alice; before=$(date +%s)
 wait $cpid
 took=$(( $(date +%s) - before ))
 like "a device left with no session is told the host ended it" "$(grep -E "ended the session" "$RM_LOGS/device-alice.log")" "ended the session"
-[ "$took" -ge 15 ] && [ "$took" -le 30 ] || { echo "not as expected: the device was dropped after $took s (the daemon waits 20 s for another agent)"; fail=1; }
+[ "$took" -ge 35 ] && [ "$took" -le 50 ] || { echo "not as expected: the device was dropped after $took s (the daemon waits 40 s for another agent)"; fail=1; }
 want "bob's agent was never given it" "$(given bob2)" 0
 
 kill $bob $dpid 2>/dev/null; wait 2>/dev/null

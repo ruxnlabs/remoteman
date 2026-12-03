@@ -29,8 +29,10 @@ dbus-run-session -- sh -c '
   gdbus call --session --dest org.gnome.Mutter.DisplayConfig --object-path /org/gnome/Mutter/DisplayConfig --method org.gnome.Mutter.DisplayConfig.GetCurrentState >"$RM_LOGS/state.txt" 2>&1
   content Meta-1 first
   content Meta-2 second
-  wait $cpid
+  # The second display goes about 13 s in, the device 17 s in (and its first display with it).
+  sleep 7.5
   monitors >"$RM_LOGS/monitors-after.txt"
+  wait $cpid
   kill $(jobs -p) 2>/dev/null; kill $apid 2>/dev/null; sleep 0.5; kill $mpid 2>/dev/null
   wait 2>/dev/null
 ' >/dev/null 2>&1
