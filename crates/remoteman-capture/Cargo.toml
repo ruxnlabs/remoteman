@@ -8,4 +8,5 @@ publish.workspace = true
 # Linux: a compositor's screen stream from PipeWire, as untouched DMA-BUFs.
 [dependencies]
 anyhow = "1"
+libc = "0.2"
 pipewire = "0.10"
