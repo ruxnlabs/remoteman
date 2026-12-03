@@ -264,3 +264,28 @@ The host's side of the same runs: convert and encode 3.0 to 3.8 ms median, 4.3 a
 - **Windows** (the 2026-11-20 measurements above): one refresh held when the stream's rate equals the display's with variable refresh off.
 
 **Also seen:** the Windows host can't start a picture once the PC's displays have gone to sleep (the Awake request is taken only after the picture starts, and doesn't wake a display that is off): "the driver's frame channel didn't appear in 6 s". And Windows composes the driver's monitor at the PC's own screen's rate at times (144 for a 240 Hz monitor).
+
+## 2026-12-02: the Mac host took nobody for ten minutes; a reinstalled host had lost its permissions (host fixed on `apple/host-accessibility`, built, not run; the core and the viewers not touched)
+
+**Seen** on the Mac mini (host 0.1.12, the Developer ID build, installed that morning over a development build) from the Windows viewer on BLACKBOX:
+- 17:35:42 the PC's hello reached the host. Nothing more until 17:45:21, "locked, and couldn't unlock for the device: no password field was found". The PC showed "Connecting" with no end; its attempts at 17:41:20 and 17:43:50 got no answer to the handshake.
+- 17:45:23 that session was "connected" and "left" in the same millisecond (reason "closed", duration 0).
+- The host was quit and reopened at 17:55; the PC was in 40 ms after it listened.
+
+**Why, the ten minutes** (system log, `securityd` `kcacl`): the Mac was locked, so `connected` went to unlock it, and reading the kept password put up the keychain's own question ("remoteman host wants to use your confidential information"). The password had been kept by the development build (the item's requirement names the Apple Development certificate); the installed app is signed with the Developer ID. `SecItemCopyMatching` waited on the handler thread from 17:35:42.257 until the owner answered at the Mac at 17:45:11. It was not Accessibility: that had been granted at 10:13:21, six seconds after the start line that says "not granted".
+
+**Why, the permissions** (system log, `tccd`): at the 10:07 start after the reinstall, "Failed to match existing code requirement for subject com.xnixy.remoteman.host" for both Screen Recording and Accessibility. The entries the development build had been given stay in System Settings, switched on, and are not the new app's: it reads as not granted, asking again does nothing, and switching off and on doesn't help. The entries were removed at 10:12 and the permissions granted afresh.
+
+**Fixed in the Mac host** (`apple/Host`):
+- `Unattended.keychainPassword` never puts up the keychain's question: interaction is turned off for the length of the read (`SecKeychainSetUserInteractionAllowed`; `kSecUseAuthenticationUIFail` is not honoured by the login keychain). Tried on macOS 27 with an item no program is trusted for: the read is back in 4 ms with errSecAuthFailed, the item can be deleted and kept again without a question, and is then read.
+- A password this copy may not read is said in Settings ("kept by another copy… Enter this Mac's login password again", with the field shown) and in the log when a device connects.
+- `Unattended.submit` says at once when Accessibility isn't allowed, before anything is tried.
+- "Open System Settings…" for Screen Recording and for Accessibility first has macOS forget what it holds for this app under that permission (`tccutil reset SERVICE com.xnixy.remoteman.host`), once each time the app runs and only while the permission reads as not granted, then asks afresh. Not run here: the installed host was in use, and a development build started on the same Mac would be judged against the installed one's entries.
+- The log says when either permission changes while the host runs.
+
+**Known cost:** Screen Recording reads as not granted until the app is reopened. An owner who switches it on in System Settings by hand and then presses the host's button in the same run has that switch thrown away once, and switches it on again.
+
+**Left** (read by the Windows session, not changed):
+- Core, `accept_loop` (`crates/remoteman-core/src/host.rs`, "The newest client takes over"): `old.await` has no limit; `serve` waits for the handler's answer to `Call::Connected` without watching `conn.closed()`; a queued `Incoming` whose client has gone costs up to the 10 s idle timeout inline. Whether the old process would have taken a connect after 17:45:23 is not known: none was tried before it was restarted.
+- Viewers: no time limit and no words while waiting for the hello or the first picture.
+- Kept from before the restart: `~/Library/Logs/remoteman-host-sample-2026-12-02-1752.txt` on the mini (every thread idle at 17:52).
