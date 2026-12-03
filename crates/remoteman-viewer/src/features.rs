@@ -36,7 +36,7 @@ pub struct Features {
     /// HDR pictures.
     pub hdr: bool,
     /// A choice of whether the stream follows this display's refresh rate (it always does, up
-    /// to 120 Hz).
+    /// to 240 Hz).
     pub refresh_choice: bool,
     /// A captured pointer that sends raw movement.
     pub pointer_capture: bool,

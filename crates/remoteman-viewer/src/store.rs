@@ -212,7 +212,7 @@ pub struct Settings {
     /// What a newly paired computer's sessions start with.
     pub media: Media,
     pub input: Input,
-    /// Ask for this display's own refresh rate (up to 120); otherwise 60.
+    /// Ask for this display's own refresh rate (up to 240); otherwise 60.
     pub match_refresh: bool,
     /// Where files from a computer go; empty: the Downloads folder.
     pub folder: String,

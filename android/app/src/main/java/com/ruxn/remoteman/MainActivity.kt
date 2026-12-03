@@ -98,7 +98,7 @@ class MainActivity : ComponentActivity() {
     private fun displayRequest(): DisplayRequest {
         val prefs = model.prefs
         val b = windowManager.currentWindowMetrics.bounds
-        val screenHz = display?.refreshRate?.toInt() ?: 60
+        val screenHz = Math.round(topRefreshRate(display))
         val (w, h) = when {
             prefs.resolution != Resolution.Screen -> prefs.resolution.width to prefs.resolution.height
             Decoders.isEmulator -> 1280 to 720

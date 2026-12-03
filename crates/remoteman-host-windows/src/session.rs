@@ -4,7 +4,7 @@
 //! display is the driver's one monitor brought to the device's size, not a monitor of its own.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use remoteman_core::host::{Accept, ClientInfo, HostHandler, Link};
@@ -61,6 +61,23 @@ struct Live {
     /// HDR switched on for the client's monitor, put back as it was when this goes (held for
     /// that alone).
     _hdr: Option<crate::hdr::Switched>,
+}
+
+/// Give the device's own monitor a faster mode than the device asked for (`fast_refresh`), and
+/// cap the stream at the device's rate. Windows composes the monitor at its mode's rate, and a
+/// game that draws slower than that has its frames put on that grid: 100 a second on a 144 Hz
+/// monitor come 7, 7 and 14 ms apart before anything is encoded. On a 240 Hz grid they come
+/// within 4.2 ms of when they were drawn, which a viewer that varies its refresh (or paces by
+/// the capture time) then shows as drawn. The driver hands over a frame only when something
+/// changed, so a still desktop costs nothing more. Off until measured on a PC (`--fast-display`).
+pub static FAST_DISPLAY: AtomicBool = AtomicBool::new(false);
+
+/// The fastest multiple of the rate asked for that is at most 240 Hz: 60 becomes 240, 90 180,
+/// 120 240, and 144 stays 144. A multiple, so that each frame the stream sends at the device's
+/// rate is one the monitor showed on the stream's own beat.
+pub fn fast_refresh(asked: u32) -> u32 {
+    let asked = asked.clamp(1, 240);
+    asked * (240 / asked)
 }
 
 pub struct Host {
@@ -183,7 +200,12 @@ impl Host {
             Placement::Only => Place::Only,
             _ => Place::Beside,
         };
-        let own = if mirror || self.fit == Fit::Keep { None } else { self.screen.give(want, place).inspect_err(|e| tracing::warn!("couldn't give the device a monitor of its own: {e:#}")).ok().flatten() };
+        let fast = FAST_DISPLAY.load(Ordering::Relaxed) && !mirror;
+        let given = if fast { display::Mode { refresh: fast_refresh(want.refresh), ..want } } else { want };
+        if given != want {
+            tracing::info!(asked = want.refresh, monitor = given.refresh, "the device's monitor runs faster than the stream (--fast-display)");
+        }
+        let own = if mirror || self.fit == Fit::Keep { None } else { self.screen.give(given, place).inspect_err(|e| tracing::warn!("couldn't give the device a monitor of its own: {e:#}")).ok().flatten() };
         // The PC's screen that is mirrored: its Windows name, mode and place. (A device's monitor
         // from an earlier picture is given back first; on a first connect there is none.)
         let mirrored = if real {
@@ -232,7 +254,9 @@ impl Host {
         let area = Arc::new(Mutex::new(at));
         // A client that doesn't draw the pointer gets it drawn into the picture.
         let drawn = Arc::new(crate::cursor::Drawn::default());
-        let refresh = if mirror { got.refresh.min(want.refresh) } else { got.refresh }.clamp(1, 240);
+        // The stream no faster than the device asked: for a mirror, and for a monitor that runs
+        // faster on purpose (`FAST_DISPLAY`); its own rate goes to the pipeline as `source_fps`.
+        let refresh = if mirror || (fast && own.is_some()) { got.refresh.min(want.refresh) } else { got.refresh }.clamp(1, 240);
         let (device, shared) = (output.clone(), area.clone());
         let settings = pipeline::Settings {
             driver: self.screen.driver(),
@@ -240,6 +264,7 @@ impl Host {
             monitor: self.screen.monitor(),
             modes: modes.clone(),
             fps: refresh,
+            source_fps: got.refresh,
             bitrate: self.rate(ceiling),
             nudge_at: (at.left, at.top),
             expect: Some((at.width, at.height)),
@@ -356,6 +381,7 @@ impl Host {
             duplicate: None,
             modes: vec![l.mode],
             fps: refresh,
+            source_fps: refresh,
             bitrate: self.bitrate.min(40_000_000),
             nudge_at: (at.left, at.top),
             expect: Some((at.width, at.height)),
@@ -692,6 +718,18 @@ impl Host {
         } else if last && was_up && self.allowed.lock_on_leave.load(Ordering::Relaxed) && !crate::desk::locked() {
             let locked = crate::desk::lock_now();
             tracing::info!(locked, "the device has gone: this computer is locked (the owner's setting)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fast_display_tests {
+    use super::fast_refresh;
+
+    #[test]
+    fn the_fastest_multiple_up_to_240() {
+        for (asked, monitor) in [(30, 240), (60, 240), (75, 225), (90, 180), (100, 200), (120, 240), (144, 144), (165, 165), (240, 240), (500, 240), (0, 240)] {
+            assert_eq!(fast_refresh(asked), monitor, "asked {asked}");
         }
     }
 }

@@ -284,9 +284,11 @@ impl App {
             scale = m.scale() as f32;
             w = (g.width() as f64 * m.scale()).round() as u32;
             h = (g.height() as f64 * m.scale()).round() as u32;
-            // Decoding and uploading is sized for 120 a second for now. Without the match, 60:
-            // what every display and every stream can do.
-            refresh = if self.store.borrow().settings.match_refresh { ((m.refresh_rate() as f64 / 1000.0).round() as u32).clamp(30, 120) } else { 60 };
+            // Up to 240, what the hosts send at most (it was 120, what decoding and uploading
+            // had been sized for). A picture the window can't take in time is replaced by the
+            // newer one, never queued, so a decoder that can't keep up shows fewer, not later.
+            // Without the match, 60: what every display and every stream can do.
+            refresh = if self.store.borrow().settings.match_refresh { ((m.refresh_rate() as f64 / 1000.0).round() as u32).clamp(30, 240) } else { 60 };
         }
         if let Some((sw, sh)) = self.args.size {
             (w, h) = (sw, sh);

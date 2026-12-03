@@ -225,9 +225,44 @@ pub fn variable_refresh(on: bool, fullscreen: bool, range: Option<(u32, u32)>, t
     }
 }
 
+/// How long to wait before a flip that may tear, so that one that comes well inside the
+/// monitor's fastest refresh after the one before waits out that refresh. A monitor that varies
+/// its refresh shows a flip whole only if it comes at least that long after the last: sooner,
+/// the flip lands in the middle of a refresh and tears. Pictures come that close together when
+/// the network delivers two at once. `since`: how long ago the last flip was; `fastest`: the
+/// top of the monitor's range, in Hz.
+///
+/// Only a flip sooner than four fifths of the refresh is held, and then for the refresh itself
+/// and no longer. Held for a twentieth more than the refresh, whatever the gap (as this first
+/// was), a stream as fast as the monitor fell behind: measured on an XG32UCWMG at 240 Hz with
+/// 240 pictures a second, every flip was held, 218 a second were shown and each was 7 ms later,
+/// where without any holding all 240 were shown 4.17 ms apart.
+pub fn flip_wait(since: std::time::Duration, fastest: u32) -> std::time::Duration {
+    if fastest == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let refresh = std::time::Duration::from_nanos(1_000_000_000 / fastest as u64);
+    if since >= refresh.mul_f32(0.8) { std::time::Duration::ZERO } else { refresh - since }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flips_keep_the_monitors_fastest_refresh_apart() {
+        use std::time::Duration;
+        let refresh = Duration::from_nanos(1_000_000_000 / 240);
+        // A stream as fast as the monitor is never held: 4.17 ms apart, and a little unevenly.
+        assert_eq!(flip_wait(refresh, 240), Duration::ZERO);
+        assert_eq!(flip_wait(Duration::from_micros(4_000), 240), Duration::ZERO);
+        assert_eq!(flip_wait(Duration::from_micros(3_400), 240), Duration::ZERO);
+        assert_eq!(flip_wait(Duration::from_millis(10), 240), Duration::ZERO);
+        // Two that come together: the second waits out the refresh.
+        assert_eq!(flip_wait(Duration::from_micros(1_000), 240), refresh - Duration::from_micros(1_000));
+        assert_eq!(flip_wait(Duration::ZERO, 144), Duration::from_nanos(1_000_000_000 / 144));
+        assert_eq!(flip_wait(Duration::ZERO, 0), Duration::ZERO);
+    }
 
     /// A base block with a range-limits descriptor (and the checksum left wrong, which isn't
     /// looked at).

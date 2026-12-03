@@ -6,6 +6,7 @@
 //! [`host`], and both as a C interface in [`ffi`].
 
 pub mod blob;
+pub mod clock;
 pub mod ffi;
 pub mod host;
 mod join;
@@ -393,7 +394,7 @@ impl Client {
         let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let failed = closed_tx.clone();
         tokio::spawn(async move {
-            let mut best = u64::MAX;
+            let mut clock = clock::HostClock::new();
             while let Ok(Some(m)) = read_message(&mut recv).await {
                 match m {
                     Message::Stream { epoch, mode, width, height, refresh, colour, index, sdr_white, peak } => {
@@ -409,13 +410,11 @@ impl Client {
                         let _ = epoch_tx.send(FromHost::Cursor(shape));
                     }
                     Message::Pong { client_us, host_us, .. } => {
-                        // The answer with the shortest round trip gives the best clock estimate.
-                        let back = now_us();
-                        let rtt = back.saturating_sub(client_us);
-                        if rtt < best {
-                            best = rtt;
+                        // The shortest recent round trip gives the best clock estimate, and
+                        // follows the two clocks' drift (`clock`, issue #37).
+                        if let Some((offset, rtt)) = clock.pong(client_us, now_us(), host_us) {
                             c.rtt.store(rtt as u32, Ordering::Relaxed);
-                            let _ = offset_tx.send(Some(host_us as i64 - ((client_us + back) / 2) as i64));
+                            let _ = offset_tx.send(Some(offset));
                         }
                     }
                     Message::SecondFactorWrong { left } => Ask::fire(&asks, Some(left)),
