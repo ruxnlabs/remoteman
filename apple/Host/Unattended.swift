@@ -341,6 +341,11 @@ enum Unattended {
         return text.split(separator: "\n").compactMap { pid_t($0) }.sorted(by: >)
     }
 
+    /// Whether a screen saver is showing (over the lock screen, when the Mac is locked).
+    private static var screenSaverRunning: Bool {
+        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.apple.ScreenSaver.Engine" }
+    }
+
     static func submit() -> String? {
         // Said at once, before anything is tried: without Accessibility the lock screen can
         // be neither read nor typed into, and every step below would only run out its time.
@@ -353,11 +358,42 @@ enum Unattended {
         else { return "the login window's process wasn't found" }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 2)
-        // A screen that has gone dark, or a lock screen showing only the clock, has no field
-        // yet: wake it as a key press would, and look again for a few seconds.
         var seen: [String: Int] = [:]
         var found: AXUIElement?
-        for attempt in 0..<8 {
+        // A Mac locked by hand (Lock Screen, ⌃⌘Q) or by its display dimming, with no screen
+        // saver over the lock: nothing is pressed first. Activity alone brings the form up,
+        // and Escape, which the steps further down lean on, does the opposite there: it
+        // cancels the unlock and puts the screen to sleep, so the password went to a form
+        // that had just been put away (loginwindow, on every try: "handleUnlockResult:
+        // lockResult: 3 … sleeping screen"). Only a screen saver's lock came through the
+        // Escapes, so that one is left to the steps it is known to work with.
+        if !screenSaverRunning {
+            HostInput.wake()
+            for _ in 0..<12 {
+                seen = [:]
+                found = find(app, role: "AXTextField", subrole: "AXSecureTextField", depth: 0, seen: &seen)
+                if found != nil { break }
+                usleep(125_000)
+            }
+            if found == nil, let strokes = keystrokes(for: password) {
+                // The form is up but shows no field to the accessibility interface: the
+                // password as keys to the login window's own process, as further down, but
+                // into the form as it stands.
+                let was = whoIsOnScreen()
+                HostInput.wake()
+                usleep(300_000)
+                for k in strokes { stroke(app, k.code, shift: k.shift) }
+                usleep(150_000)
+                stroke(app, 36, shift: false)
+                if waitForChange(from: was, seconds: 3) {
+                    hostLog("host: the lock screen took the password as keys to its own process, with nothing pressed first")
+                    return nil
+                }
+            }
+        }
+        // A screen that has gone dark, or a lock screen showing only the clock, has no field
+        // yet: wake it as a key press would, and look again for a few seconds.
+        for attempt in 0..<8 where found == nil {
             seen = [:]
             found = find(app, role: "AXTextField", subrole: "AXSecureTextField", depth: 0, seen: &seen)
             if found != nil { break }
