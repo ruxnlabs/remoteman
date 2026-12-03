@@ -4,6 +4,7 @@
 import CoreVideo
 import Metal
 import QuartzCore
+import RemotemanCore
 
 private let shaderSource = """
 #include <metal_stdlib>
@@ -167,6 +168,8 @@ final class VideoRenderer {
     private(set) static var smooth = false
     /// For a run: `--present smooth` (true), or another way of presenting (false), whatever the setting.
     static var smoothOverride: Bool?
+    /// For a run: `--vsync yes|no`, whatever the way of presenting (the Mac only).
+    static var vsyncOverride: Bool?
     /// The stream's rate, for the pacer. Any thread.
     var streamRefresh: Int {
         get { lock.lock(); defer { lock.unlock() }; return refreshForPacer }
@@ -198,7 +201,7 @@ final class VideoRenderer {
         #if os(macOS)
             // Smooth: the layer waits for the refresh, and shows each picture at its time.
             // Otherwise handed to the window server at once (see `onArrival`).
-            layer.displaySyncEnabled = Self.smooth
+            layer.displaySyncEnabled = Self.vsyncOverride ?? Self.smooth
         #endif
         lock.lock()
         pacerStale = true

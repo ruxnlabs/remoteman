@@ -123,6 +123,7 @@ enum Automation {
             case "--drawables": if let n = Int(value()) { session.renderer?.layer.maximumDrawableCount = min(max(n, 2), 3) }
             case "--vsync":
                 let on = ["yes", "1", "true"].contains(value())
+                VideoRenderer.vsyncOverride = on
                 #if os(macOS)
                     session.renderer?.layer.displaySyncEnabled = on
                 #endif

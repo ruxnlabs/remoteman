@@ -1167,7 +1167,8 @@ final class ViewerSession: ObservableObject {
         out += "  arrival to on screen ms: median \(pct(onScreen, 0.5)) p95 \(pct(onScreen, 0.95)) p99 \(pct(onScreen, 0.99)) (\(onScreen.count) frames; drawn \(way))\n"
         // The gaps between pictures as the screen showed them, and how far they are from even:
         // what "smooth" means in a number.
-        let on = (renderer?.takeScreenTimes() ?? []).sorted()
+        // (Times on the media clock, the same mach clock as `from` in seconds.)
+        let on = (renderer?.takeScreenTimes() ?? []).filter { $0 >= Double(from) / 1e9 }.sorted()
         let screenGaps = zip(on.dropFirst(), on).map { ($0 - $1) * 1000 }
         if screenGaps.count > 10 {
             let mean = screenGaps.reduce(0, +) / Double(screenGaps.count)
