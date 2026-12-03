@@ -10,7 +10,8 @@
 //! `REMOTEMAN_GPU=integrated`). The compositor is then asked for linear buffers, the one
 //! layout both cards read, and the discrete card reads them across: tried once with a small
 //! picture before choosing that way, and if it can't, the compositor's card encodes after all.
-//! `REMOTEMAN_ENCODER=nvenc`, `vaapi` or `vaapi:/dev/dri/renderDN` overrides all of it.
+//! `REMOTEMAN_ENCODER=nvenc`, `vaapi` or `vaapi:/dev/dri/renderDN` overrides all of it;
+//! `REMOTEMAN_DESKTOP_GPU=/dev/dri/renderDN` names the compositor's card, for tests.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -199,6 +200,10 @@ fn preferred(node: &Path) -> bool {
 
 /// The GPU Mutter renders on, by Mutter's own rule.
 fn primary() -> Option<PathBuf> {
+    // For tests: a desktop started on another card than the rule picks (a headless one).
+    if let Some(node) = std::env::var_os("REMOTEMAN_DESKTOP_GPU") {
+        return Some(PathBuf::from(node));
+    }
     let nodes = vaapi::render_nodes();
     let boot_vga = |n: &PathBuf| std::fs::read_to_string(device(n).join("boot_vga")).is_ok_and(|s| s.trim() == "1");
     nodes.iter().find(|n| preferred(n)).or_else(|| nodes.iter().find(|n| boot_vga(n))).or(nodes.first()).cloned()
