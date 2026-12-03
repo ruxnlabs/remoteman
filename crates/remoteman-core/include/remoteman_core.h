@@ -430,6 +430,18 @@ uint8_t rm_host_second_device(const rm_host *host);
 // Stop listening, drop the client, and free the host.
 void rm_host_stop(rm_host *host);
 
+// Showing pictures evenly (crates/remoteman-core/src/pacing.rs): each picture a fixed time after
+// its capture, so the gaps on screen are the gaps at capture and not the network's. One pacer
+// per stream, for `refresh` pictures a second at most; used from one thread at a time.
+typedef struct rm_pacer rm_pacer;
+rm_pacer *rm_pacer_new(uint32_t refresh);
+// A picture is ready to draw at now_us (the app's own steady clock) and was captured age_us ago
+// (negative: not known). Returns how long to wait before showing it, in microseconds; 0: at once.
+uint64_t rm_pacer_wait_us(rm_pacer *pacer, uint64_t now_us, int64_t age_us);
+// From capture to the screen as it stands, in microseconds.
+uint64_t rm_pacer_delay_us(const rm_pacer *pacer);
+void rm_pacer_free(rm_pacer *pacer);
+
 #ifdef __cplusplus
 }
 #endif

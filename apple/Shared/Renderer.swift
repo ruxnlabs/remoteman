@@ -155,6 +155,85 @@ final class VideoRenderer {
         static var onArrival = false
     #endif
     private let presentQueue = DispatchQueue(label: "remoteman.present", qos: .userInteractive)
+
+    /// "Smooth": each picture is shown a fixed time after the computer captured it (the core's
+    /// `pacing`), so the gaps between pictures on the screen are the gaps at capture and not the
+    /// network's. Pictures wait their turn in a short queue and are handed to the layer with the
+    /// time to show them, and the layer waits for the screen's refresh, so a screen with a fixed
+    /// refresh gets whole refreshes and one that varies its refresh follows the pictures. It
+    /// costs about as long as the slowest of the recent pictures took to get here over the
+    /// quickest. Off, pictures are shown as soon as may be (`onArrival`).
+    /// Follows the setting at the start of each session (`applyPresentMode`).
+    private(set) static var smooth = false
+    /// For a run: `--present smooth` (true), or another way of presenting (false), whatever the setting.
+    static var smoothOverride: Bool?
+    /// The stream's rate, for the pacer. Any thread.
+    var streamRefresh: Int {
+        get { lock.lock(); defer { lock.unlock() }; return refreshForPacer }
+        set { lock.lock(); if newValue != refreshForPacer { refreshForPacer = newValue; pacerStale = true }; lock.unlock() }
+    }
+    private var refreshForPacer = 60
+    private var pacerStale = true
+    /// Used on `presentQueue` only.
+    private var pacer: OpaquePointer?
+    private var smoothQueue: [Frame] = []
+    private var smoothRunning = false
+    /// When the layer is to show the picture being drawn (`CACurrentMediaTime`), under `lock`.
+    private var showAt: CFTimeInterval?
+    /// When each picture was on the screen (seconds), for the gaps between them in a summary.
+    private var screenTimes: [Double] = []
+    func takeScreenTimes() -> [Double] {
+        lock.lock()
+        defer { screenTimes = []; lock.unlock() }
+        return screenTimes
+    }
+    /// From capture to the screen as the pacer has it, in ms (0: not pacing).
+    private(set) var smoothDelayMs: Double = 0
+
+    deinit { if let pacer { rm_pacer_free(pacer) } }
+
+    /// Main thread, before a session's pictures come: present the way the setting says.
+    func applyPresentMode() {
+        Self.smooth = Self.smoothOverride ?? ViewerPrefs.smooth
+        #if os(macOS)
+            // Smooth: the layer waits for the refresh, and shows each picture at its time.
+            // Otherwise handed to the window server at once (see `onArrival`).
+            layer.displaySyncEnabled = Self.smooth
+        #endif
+        lock.lock()
+        pacerStale = true
+        smoothQueue = []
+        lock.unlock()
+    }
+
+    /// One picture after another from the queue, each handed over with its time. `presentQueue`.
+    private func drainSmooth() {
+        while true {
+            lock.lock()
+            guard !smoothQueue.isEmpty else {
+                smoothRunning = false
+                return lock.unlock()
+            }
+            let f = smoothQueue.removeFirst()
+            let stale = pacerStale
+            pacerStale = false
+            let refresh = refreshForPacer
+            lock.unlock()
+            if stale || pacer == nil {
+                if let pacer { rm_pacer_free(pacer) }
+                pacer = rm_pacer_new(UInt32(max(1, refresh)))
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let age = f.ageUs < 0 ? -1 : f.ageUs + Int64((now &- f.receivedNs) / 1000)
+            let wait = rm_pacer_wait_us(pacer, now / 1000, age)
+            lock.lock()
+            pending = f
+            showAt = wait > 0 ? CACurrentMediaTime() + Double(wait) / 1e6 : nil
+            smoothDelayMs = Double(rm_pacer_delay_us(pacer)) / 1000
+            lock.unlock()
+            draw(sized: false)
+        }
+    }
     /// The size the layer is drawn at, set on the main thread only (CAMetalLayer's own is read off it).
     private var layerSize = CGSize.zero
 
@@ -179,7 +258,7 @@ final class VideoRenderer {
     /// Main thread: keep the layer's size and, when frames are drawn as they come, draw what needs
     /// drawing again (a zoom, a new size, the end of a picture). Call at each display refresh.
     func tick() {
-        guard Self.onArrival else { return draw() }
+        guard Self.onArrival || Self.smooth else { return draw() }
         lock.lock()
         let frame = pending ?? current
         let redraw = needsRedraw
@@ -241,6 +320,21 @@ final class VideoRenderer {
 
     /// Hand over a decoded frame. Any thread. The newest frame wins.
     func submit(_ f: Frame) {
+        if Self.smooth {
+            // In turn, not newest-wins: each has its own time. Three at most wait (the layer has
+            // no more pictures to give); beyond that the oldest goes.
+            lock.lock()
+            smoothQueue.append(f)
+            if smoothQueue.count > 3 {
+                smoothQueue.removeFirst()
+                superseded += 1
+            }
+            let start = !smoothRunning
+            smoothRunning = true
+            lock.unlock()
+            if start { presentQueue.async { [weak self] in self?.drainSmooth() } }
+            return
+        }
         lock.lock()
         if pending != nil { superseded += 1 }
         pending = f
@@ -270,6 +364,8 @@ final class VideoRenderer {
         pending = nil
         current = nil
         needsRedraw = true
+        smoothQueue = []
+        pacerStale = true
         lock.unlock()
         // The next session starts with the whole picture in view.
         zoom = 1
@@ -382,6 +478,9 @@ final class VideoRenderer {
         let frame = current
         let redraw = needsRedraw
         needsRedraw = false
+        // A picture with a time to be shown at (Smooth); a redraw of the same picture has none.
+        let at = fresh != nil ? showAt : nil
+        showAt = nil
         lock.unlock()
         guard fresh != nil || redraw else { return }
         // With no picture the layer is black whatever its size: a few pixels then, so that the
@@ -404,12 +503,13 @@ final class VideoRenderer {
                 self.lock.lock()
                 if self.onScreenLog.count < 200_000 { self.onScreenLog.append(ms) }
                 if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(ms) }
+                if self.screenTimes.count < 200_000 { self.screenTimes.append(d.presentedTime) }
                 self.lock.unlock()
             }
         }
         #endif
         let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
-        cb.present(drawable)
+        if let at { cb.present(drawable, atTime: at) } else { cb.present(drawable) }
         // With no picture left to show, the decoded pictures the texture cache still holds go
         // back once this (black) frame is done.
         let cache = frame == nil ? self.cache : nil
@@ -436,7 +536,9 @@ final class VideoRenderer {
             let now = DispatchTime.now().uptimeNanoseconds
             lock.lock()
             presented += 1
-            lastAgeAtPresentUs = fresh.ageUs < 0 ? -1 : fresh.ageUs + Int64((now - fresh.receivedNs) / 1000)
+            // (Held for its time, a picture is that much older when it is shown.)
+            let held = at.map { Int64(max(0, $0 - CACurrentMediaTime()) * 1e6) } ?? 0
+            lastAgeAtPresentUs = fresh.ageUs < 0 ? -1 : fresh.ageUs + Int64((now - fresh.receivedNs) / 1000) + held
             if shownLog.count < 200_000 { shownLog.append((now, lastAgeAtPresentUs)) }
             lock.unlock()
         }

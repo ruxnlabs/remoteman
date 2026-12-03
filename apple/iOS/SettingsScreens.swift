@@ -212,6 +212,7 @@ struct SettingsScreen: View {
     @AppStorage(InputSettings.pointerSpeedKey) private var pointerSpeed = "medium"
     @AppStorage(ViewerPrefs.qualityKey) private var quality = "auto"
     @AppStorage(ViewerPrefs.saveDataKey) private var saveData = true
+    @AppStorage(ViewerPrefs.smoothKey) private var smooth = false
     @AppStorage(ViewerPrefs.soundDefaultKey) private var soundDefault = false
     @AppStorage(ViewerPrefs.rememberMediaKey) private var rememberMedia = false
     @AppStorage(ViewerPrefs.requireAuthKey) private var requireAuth = false
@@ -278,6 +279,9 @@ struct SettingsScreen: View {
                             choices: [("save", "Save data (5 Mb/s)"), ("same", "As on Wi-Fi")]
                         )
                         .available(Features.mobileData)
+                        Row(title: "Smooth motion", subtitle: "Each frame a fixed moment after the computer drew it, so games move evenly. Adds a few milliseconds") {
+                            Toggle("", isOn: $smooth).labelsHidden()
+                        }
                         Row(title: "Play the computer's sound", subtitle: "For a computer where you haven't chosen yet") {
                             Toggle("", isOn: $soundDefault).labelsHidden()
                         }

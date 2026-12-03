@@ -7,6 +7,7 @@
 
 pub mod blob;
 pub mod clock;
+pub mod pacing;
 pub mod ffi;
 pub mod host;
 mod join;

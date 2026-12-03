@@ -1334,3 +1334,40 @@ pub unsafe extern "C" fn rm_host_set_second_device(host: *const Host, mode: u8) 
 pub unsafe extern "C" fn rm_host_second_device(host: *const Host) -> u8 {
     unsafe { &*host }.second_device() as u8
 }
+
+// MARK: showing pictures evenly (`pacing`)
+
+/// A pacer for a stream of `refresh` pictures a second at most. Free it with `rm_pacer_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rm_pacer_new(refresh: u32) -> *mut crate::pacing::Pacer {
+    Box::into_raw(Box::new(crate::pacing::Pacer::new(refresh)))
+}
+
+/// A picture is ready to draw at `now_us` (the app's own steady clock) and was captured `age_us`
+/// ago (negative: not known). Returns how long to wait before showing it, in microseconds; 0 is
+/// at once. Not to be called from two threads at a time.
+///
+/// # Safety
+/// `pacer` must come from `rm_pacer_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_pacer_wait_us(pacer: *mut crate::pacing::Pacer, now_us: u64, age_us: i64) -> u64 {
+    unsafe { &mut *pacer }.wait_us(now_us, age_us)
+}
+
+/// From capture to the screen as the pacer has it now, in microseconds.
+///
+/// # Safety
+/// `pacer` must come from `rm_pacer_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_pacer_delay_us(pacer: *const crate::pacing::Pacer) -> u64 {
+    unsafe { &*pacer }.delay_us()
+}
+
+/// # Safety
+/// `pacer` must come from `rm_pacer_new`, or be null; it isn't used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_pacer_free(pacer: *mut crate::pacing::Pacer) {
+    if !pacer.is_null() {
+        drop(unsafe { Box::from_raw(pacer) });
+    }
+}
