@@ -10,7 +10,7 @@ linux=$src/packaging/linux
 version=${RM_VERSION:-0}
 
 # The libraries that go inside: FFmpeg's, and the three it or the programs need that not
-# every computer has. Everything else `ldd` names must be on the computer already.
+# every computer has. These are always used. GTK and the rest go in usr/lib/gtk (gtk below).
 libs() {
     dest=$1; shift
     mkdir -p "$dest"
@@ -23,11 +23,43 @@ libs() {
     for lib in "$dest"/*.so*; do patchelf --set-rpath '$ORIGIN' "$lib"; done
 }
 
+# GTK 4, libadwaita and every library they and the program need, into usr/lib/gtk, for the
+# computers that lack some of them (usr/lib/gtk/fallback.sh, sourced by AppRun, picks out the
+# ones this computer lacks each time it starts). Left out, as always the computer's own: the C
+# library and the compiler's, the graphics drivers' (GL, EGL, GBM, DRM, Vulkan's loader), udev
+# and systemd's, PipeWire, PAM and VA-API, which must match the system they talk to, and what
+# is in usr/lib already. No RUNPATH is set on these: a library found beside them must not pull
+# in a packed one where the computer has its own.
+gtk() {
+    dest=$1; shift
+    mkdir -p "$dest"
+    for program in "$@"; do
+        ldd "$program" | awk '$3 ~ /^\// { print $3 }' | grep -vE '^/opt/ffmpeg/|/lib(dav1d|openh264|opus)\.so' | while read -r lib; do
+            case $(basename "$lib") in
+            ld-linux* | libc.so* | libm.so* | libdl.so* | libpthread.so* | librt.so* | libresolv.so* | libutil.so* | libstdc++.so* | libgcc_s.so* | \
+                libGL.so* | libGLX.so* | libGLdispatch.so* | libEGL.so* | libOpenGL.so* | libgbm.so* | libdrm.so* | \
+                libudev.so* | libsystemd.so* | libpipewire-* | libpam.so* | libva.so* | libva-*) continue ;;
+            esac
+            cp -L "$lib" "$dest/$(basename "$lib")"
+        done
+    done
+    cp "$src/packaging/appimage/gtk-fallback.sh" "$dest/fallback.sh"
+}
+
+# GTK's settings schemas, compiled, for when GTK itself comes from usr/lib/gtk.
+schemas() {
+    dest=$1/usr/share/remoteman/gtk-schemas
+    mkdir -p "$dest"
+    cp /usr/share/glib-2.0/schemas/org.gtk.gtk4.*.gschema.xml "$dest/"
+    glib-compile-schemas "$dest"
+    rm "$dest"/*.xml
+}
+
 # The licences of what is inside, in usr/share/licenses/remoteman: remoteman's, FFmpeg's (its
 # text, and which build it is and where its source is, kept by the Dockerfile), and for each
 # other library its Ubuntu package's copyright file.
 licences() {
-    dest=$1/usr/share/licenses/remoteman; libdir=$2
+    dest=$1/usr/share/licenses/remoteman; shift
     mkdir -p "$dest"
     cp "$src/LICENSE" "$dest/remoteman-LICENSE.txt"
     cp /opt/ffmpeg/share/licenses/ffmpeg/COPYING.LGPLv2.1 "$dest/FFmpeg-LICENSE.txt"
@@ -51,7 +83,7 @@ This build:
 EOF
         sed 's/^/  /' /opt/ffmpeg/share/licenses/ffmpeg/build.txt
     } > "$dest/FFmpeg-SOURCE.txt"
-    for lib in "$libdir"/*.so*; do
+    for lib in $(for libdir in "$@"; do ls "$libdir"/*.so*; done); do
         case $(basename "$lib") in libav* | libsw*) continue ;; esac
         package=$(dpkg -S "$(readlink -f "/usr/lib/x86_64-linux-gnu/$(basename "$lib")")" | cut -d: -f1)
         cp "/usr/share/doc/$package/copyright" "$dest/$package-copyright.txt"
@@ -76,8 +108,10 @@ v=$out/Remoteman.AppDir
 rm -rf "$v"
 install -Dm755 "$bin/remoteman" "$v/usr/bin/remoteman"
 libs "$v/usr/lib" "$bin/remoteman"
+gtk "$v/usr/lib/gtk" "$bin/remoteman"
+schemas "$v"
 patchelf --set-rpath '$ORIGIN/../lib' "$v/usr/bin/remoteman"
-licences "$v" "$v/usr/lib"
+licences "$v" "$v/usr/lib" "$v/usr/lib/gtk"
 install -Dm644 "$linux/dev.remoteman.Viewer.desktop" "$v/usr/share/applications/dev.remoteman.Viewer.desktop"
 install -Dm644 "$linux/dev.remoteman.Viewer.svg" "$v/usr/share/icons/hicolor/scalable/apps/dev.remoteman.Viewer.svg"
 install -Dm644 "$linux/dev.remoteman.Viewer-symbolic.svg" "$v/usr/share/icons/hicolor/symbolic/apps/dev.remoteman.Viewer-symbolic.svg"
@@ -98,8 +132,10 @@ install -Dm755 "$bin/remoteman-tray" "$h/usr/bin/remoteman-tray"
 install -Dm755 "$bin/remoteman-agent" "$h/usr/lib/remoteman/remoteman-agent"
 install -Dm755 "$bin/remotemand" "$h/usr/lib/remoteman/remotemand"
 libs "$h/usr/lib/remoteman/lib" "$bin/remoteman-agent" "$bin/remoteman-tray"
+gtk "$h/usr/lib/gtk" "$bin/remoteman-tray"
+schemas "$h"
 patchelf --set-rpath '$ORIGIN/lib' "$h/usr/lib/remoteman/remoteman-agent"
-licences "$h" "$h/usr/lib/remoteman/lib"
+licences "$h" "$h/usr/lib/remoteman/lib" "$h/usr/lib/gtk"
 install -Dm755 "$src/scripts/install-daemon.sh" "$h/usr/lib/remoteman/install-daemon.sh"
 mkdir -p "$h/usr/share/remoteman"
 cp -r "$src/packaging/systemd" "$h/usr/share/remoteman/systemd"
