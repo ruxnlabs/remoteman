@@ -613,12 +613,14 @@ private struct UnattendedGroup: View {
             Row(
                 "Unlock for paired devices",
                 caption: controller.unattendedNote.isEmpty
-                    ? (controller.unattendedOn
-                        ? "On. A paired device that connects while this Mac is locked is let straight in to your desktop."
-                        : "Enter this Mac's login password once.")
+                    ? (controller.unattendedStale
+                        ? "Not working: the password was kept by another copy of remoteman host, and this one may not read it. Enter this Mac's login password again."
+                        : controller.unattendedOn
+                            ? "On. A paired device that connects while this Mac is locked is let straight in to your desktop."
+                            : "Enter this Mac's login password once.")
                     : controller.unattendedNote
             ) {
-                if controller.unattendedOn {
+                if controller.unattendedOn, !controller.unattendedStale {
                     Button("Turn Off…") { controller.setUnattended(password: nil) }
                 } else {
                     SecureField("Mac password", text: $password).textFieldStyle(.roundedBorder).frame(width: 170)

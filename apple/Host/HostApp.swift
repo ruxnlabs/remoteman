@@ -185,6 +185,9 @@ final class HostController: ObservableObject {
 
     /// Logging in and unlocking for paired devices (Unattended.swift).
     @Published private(set) var unattendedOn = Unattended.enabled
+    /// A password is kept, but by another copy of the app: this one may not read it (see
+    /// `Unattended.keptForAnotherCopy`), so it is asked for again.
+    @Published private(set) var unattendedStale = Unattended.keptForAnotherCopy
     @Published private(set) var unattendedNote = ""
 
     /// `password` nil turns it off and removes the password from this Mac.
@@ -194,6 +197,7 @@ final class HostController: ObservableObject {
         unattendedNote = Unattended.set(
             password, stateDir: unattended ? options.stateDir : support, listen: "0.0.0.0:\(port.isEmpty ? "7791" : port)", name: options.name)
         unattendedOn = Unattended.enabled
+        unattendedStale = Unattended.keptForAnotherCopy
         loginWindowOn = Unattended.coversLoginWindow
         loginInstalled = LoginWindow.installed
         // After a log in someone has to be listening: the host opens with the session.
@@ -485,8 +489,15 @@ final class HostController: ObservableObject {
         shareThePort()
         if options.loginWindow { return }
         let sr = CGPreflightScreenCaptureAccess(), ax = AXIsProcessTrusted()
-        if sr != screenRecording { screenRecording = sr }
-        if ax != accessibility { accessibility = ax }
+        // Said when it changes: the line written at the start is soon out of date.
+        if sr != screenRecording {
+            screenRecording = sr
+            hostLog("host: Screen Recording permission: now \(sr ? "granted" : "not granted")")
+        }
+        if ax != accessibility {
+            accessibility = ax
+            hostLog("host: Accessibility permission: now \(ax ? "granted" : "not granted")")
+        }
         guard host.isRunning else {
             if !devices.isEmpty { devices = [] }
             return
@@ -524,19 +535,46 @@ final class HostController: ObservableObject {
         if pairing, let end = pairingEnds, now >= end { endPairing() }
     }
 
-    // MARK: Permissions (asked for and read, never changed from here)
+    // MARK: Permissions (asked for and read; never granted from here)
+
+    /// What macOS holds for this app under one permission is thrown away, once each time the
+    /// app runs, before it is asked for again. When the app has been replaced by a copy signed
+    /// by someone else (a development build, then the released one), the old permission stays
+    /// in System Settings, switched on, but is no longer this app's: it reads as not granted
+    /// here, asking again does nothing, and switching it off and on doesn't help. Thrown away,
+    /// the app is listed afresh, switched off, and the owner's switch works. Only this app's
+    /// own entry is touched, and only while the permission reads as not granted.
+    private var forgotten: Set<String> = []
+    private func forget(_ service: String) {
+        guard !forgotten.contains(service), let id = Bundle.main.bundleIdentifier else { return }
+        forgotten.insert(service)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        p.arguments = ["reset", service, id]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return hostLog("host: couldn't ask macOS to forget \(service) for \(id)") }
+        p.waitUntilExit()
+        hostLog("host: asked macOS to forget what it held for \(id) under \(service) (\(p.terminationStatus == 0 ? "done" : "status \(p.terminationStatus)")); asking afresh")
+    }
 
     /// macOS lists an app under Screen Recording once it has asked; then open the pane.
     func openScreenRecordingSettings() {
-        if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        if !CGPreflightScreenCaptureAccess() {
+            forget("ScreenCapture")
+            CGRequestScreenCaptureAccess()
+        }
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
     }
 
-    /// The first time, the system's own prompt (which lists the app and offers System
-    /// Settings); after that, the pane.
+    /// The system's own prompt (which lists the app and offers System Settings) the first
+    /// time, and whenever an old entry has just been thrown away; otherwise the pane.
     func openAccessibilitySettings() {
+        if AXIsProcessTrusted() { return }
         let asked = "askedAccessibility"
-        if !UserDefaults.standard.bool(forKey: asked) {
+        let fresh = !forgotten.contains("Accessibility")
+        forget("Accessibility")
+        if fresh || !UserDefaults.standard.bool(forKey: asked) {
             UserDefaults.standard.set(true, forKey: asked)
             _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         } else {

@@ -39,12 +39,35 @@ enum Unattended {
     /// Whether something from the login-window attempt is still on this Mac.
     static var leftovers: Bool { FileManager.default.fileExists(atPath: rootFile) || LoginWindow.installed }
 
+    /// The kept password, or nil when there is none or this copy of the app may not read it.
+    ///
+    /// The read never puts up the keychain's own question. macOS asks "remoteman host wants to
+    /// use your confidential information" when the password was kept by a copy of the app
+    /// signed by someone else (a development build, then the released one), and the read waits
+    /// for the answer however long it takes. With the Mac locked nobody is there to give it:
+    /// a device connecting waited ten minutes, and the host took nobody else meanwhile.
+    /// `kSecUseAuthenticationUIFail` is not honoured by the login keychain; turning the
+    /// keychain's interaction off for the length of the call is (tried on macOS 27: the read
+    /// comes back at once with errSecAuthFailed).
     private static func keychainPassword() -> String? {
         let q: [CFString: Any] = [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecReturnData: true]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        keychainLock.lock()
+        var was: DarwinBoolean = true
+        SecKeychainGetUserInteractionAllowed(&was)
+        SecKeychainSetUserInteractionAllowed(false)
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        SecKeychainSetUserInteractionAllowed(was.boolValue)
+        keychainLock.unlock()
+        guard status == errSecSuccess, let d = out as? Data else { return nil }
         return String(data: d, encoding: .utf8)
     }
+    private static let keychainLock = NSLock()
+
+    /// A password is kept, but not for this copy of the app to read: it was kept by a copy
+    /// signed by someone else. Keeping it again (which replaces it) puts that right.
+    static var keptForAnotherCopy: Bool { getuid() != 0 && enabled && keychainPassword() == nil }
+    static let anotherCopyWords = "the password was kept by another copy of remoteman host, and this one may not read it. Enter it again in Settings"
 
     /// The password for where this process runs: root at the login window reads the file.
     private static func password() -> String? {
@@ -319,7 +342,12 @@ enum Unattended {
     }
 
     static func submit() -> String? {
-        guard let password = password() else { return "no password is kept for this" }
+        // Said at once, before anything is tried: without Accessibility the lock screen can
+        // be neither read nor typed into, and every step below would only run out its time.
+        if getuid() != 0, !AXIsProcessTrusted() {
+            return "remoteman host isn't allowed Accessibility, so it can't type into the lock screen (System Settings > Privacy & Security > Accessibility)"
+        }
+        guard let password = password() else { return keptForAnotherCopy ? anotherCopyWords : "no password is kept for this" }
         guard let pid = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.loginwindow" })?.processIdentifier
             ?? pidOfLoginWindow()
         else { return "the login window's process wasn't found" }
