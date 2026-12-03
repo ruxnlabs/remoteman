@@ -806,6 +806,9 @@ pub fn wire(app: &Rc<App>) {
     let button = |g: &gtk::GestureClick| match g.current_button() {
         2 => Button::Middle,
         3 => Button::Right,
+        // The side buttons, back and forward.
+        8 => Button::Back,
+        9 => Button::Forward,
         _ => Button::Left,
     };
     click.connect_pressed({
