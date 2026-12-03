@@ -179,7 +179,8 @@ final class VideoRenderer {
     private var pacerStale = true
     /// Used on `presentQueue` only.
     private var pacer: OpaquePointer?
-    private var smoothQueue: [Frame] = []
+    /// Each with when it was handed to `submit`, decoded and ready (uptime ns).
+    private var smoothQueue: [(frame: Frame, readyNs: UInt64)] = []
     private var smoothRunning = false
     /// When the layer is to show the picture being drawn (`CACurrentMediaTime`), under `lock`.
     private var showAt: CFTimeInterval?
@@ -217,7 +218,7 @@ final class VideoRenderer {
                 smoothRunning = false
                 return lock.unlock()
             }
-            let f = smoothQueue.removeFirst()
+            let (f, readyNs) = smoothQueue.removeFirst()
             let stale = pacerStale
             pacerStale = false
             let refresh = refreshForPacer
@@ -226,9 +227,12 @@ final class VideoRenderer {
                 if let pacer { rm_pacer_free(pacer) }
                 pacer = rm_pacer_new(UInt32(max(1, refresh)))
             }
-            let now = DispatchTime.now().uptimeNanoseconds
-            let age = f.ageUs < 0 ? -1 : f.ageUs + Int64((now &- f.receivedNs) / 1000)
-            let wait = rm_pacer_wait_us(pacer, now / 1000, age)
+            // The age when it was ready, and the wait from then: time it spent here waiting for
+            // a drawable (held by the pictures before it) must not raise the pacer's delay.
+            let age = f.ageUs < 0 ? -1 : f.ageUs + Int64((readyNs &- f.receivedNs) / 1000)
+            let fromReady = rm_pacer_wait_us(pacer, readyNs / 1000, age)
+            let since = (DispatchTime.now().uptimeNanoseconds &- readyNs) / 1000
+            let wait = fromReady > since ? fromReady - since : 0
             lock.lock()
             pending = f
             showAt = wait > 0 ? CACurrentMediaTime() + Double(wait) / 1e6 : nil
@@ -327,7 +331,7 @@ final class VideoRenderer {
             // In turn, not newest-wins: each has its own time. Three at most wait (the layer has
             // no more pictures to give); beyond that the oldest goes.
             lock.lock()
-            smoothQueue.append(f)
+            smoothQueue.append((f, DispatchTime.now().uptimeNanoseconds))
             if smoothQueue.count > 3 {
                 smoothQueue.removeFirst()
                 superseded += 1
