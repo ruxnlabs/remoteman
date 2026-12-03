@@ -23,6 +23,7 @@ var installCamera = false
 var probeDisplay = false
 var testPanel = false
 var testPanelDelay = 2.0
+var testUnlock = false
 var installMicrophone = false
 var showSettings = false
 var installLogin: Bool?
@@ -37,6 +38,12 @@ while !args.isEmpty {
         let v = value()
         testPanel = ["yes", "1", "true"].contains(v) || Double(v) != nil
         testPanelDelay = Double(v).map { max($0, 2) } ?? 2
+        continue
+    }
+    if a == "--test-unlock" {
+        // Unlock the Mac as for a paired device that connects, without one: the routine can
+        // be tried on a locked screen from a shell (`open -n remoteman-host.app --args --test-unlock yes`).
+        testUnlock = yes()
         continue
     }
     if a == "--settings" {
@@ -155,6 +162,14 @@ app.delegate = delegate
 if showSettings { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { delegate.showSettings() } }
 if testPanel { DispatchQueue.main.asyncAfter(deadline: .now() + testPanelDelay) { delegate.testPanel() } }
 if probeDisplay { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { DisplayProbe.run() } }
+if testUnlock {
+    DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
+        guard Unattended.screenLocked else { return hostLog("host: test unlock: the screen isn't locked; nothing tried") }
+        let began = Date()
+        let why = Unattended.submit()
+        hostLog("host: test unlock: \(why.map { "couldn't: \($0)" } ?? "unlocked") (\(String(format: "%.1f", Date().timeIntervalSince(began))) s)")
+    }
+}
 if installMicrophone {
     DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
         hostLog("microphone: asking for the password to install remoteman Microphone")
