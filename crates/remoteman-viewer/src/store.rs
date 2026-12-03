@@ -216,6 +216,8 @@ pub struct Settings {
     pub match_refresh: bool,
     /// Where files from a computer go; empty: the Downloads folder.
     pub folder: String,
+    /// The graphics card to run on where there are two (from the next start).
+    pub graphics: crate::gpu::Choice,
 }
 
 pub struct Store {
@@ -253,6 +255,7 @@ impl Store {
             quality: Quality::from_key(&get("quality").unwrap_or_default()),
             match_refresh: yes("match-refresh", true),
             folder: get("folder").unwrap_or_default(),
+            graphics: crate::gpu::Choice::from_key(&get("graphics-card").unwrap_or_default()),
             media: Media { sound: yes("sound", false), microphone: yes("microphone", false), camera: yes("camera", false), clipboard: yes("clipboard", false) },
             input: Input {
                 super_key: Stand::from_key(&get("super-key").unwrap_or_default()),
@@ -431,7 +434,7 @@ impl Store {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
         let out = format!(
-            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\nfolder={}\n",
+            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
             yes(s.figures),
@@ -447,6 +450,7 @@ impl Store {
             yes(s.input.capture),
             yes(s.input.touch),
             yes(s.match_refresh),
+            s.graphics.key(),
             s.folder.replace(['\n', '\r'], " ")
         );
         let _ = std::fs::create_dir_all(&self.dir);

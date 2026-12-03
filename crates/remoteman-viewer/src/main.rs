@@ -27,6 +27,7 @@ mod nearby;
 mod computers;
 mod decode;
 mod features;
+mod gpu;
 mod pair;
 mod prefs;
 mod session;
@@ -144,6 +145,8 @@ fn main() -> glib::ExitCode {
             return glib::ExitCode::FAILURE;
         }
     };
+    // On a computer with two graphics cards, the discrete one unless Preferences say otherwise.
+    gpu::start_on(store::Store::load(&args.state).settings.graphics);
     let app = adw::Application::builder().application_id("dev.remoteman.Viewer").flags(gio::ApplicationFlags::NON_UNIQUE).build();
     // The desktop takes the window's icon from the launcher entry of the same name; this is for
     // the places that ask the window itself (the About dialog, X11).
