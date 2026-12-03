@@ -1402,6 +1402,9 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
     // time one was held (see below, where it is held).
     let mut held = None::<Instant>;
     let (mut waited_in_a_row, mut last_hold) = (0u32, None::<Instant>);
+    // With variable refresh: when the last flip was, and how many were held back so as not to
+    // tear (for the log).
+    let (mut last_flip, mut flips_held) = (None::<Instant>, 0u64);
     while !scene.quit.load(Ordering::Relaxed) && !scene.stop_draw.load(Ordering::Relaxed) {
         // A refresh: how long a held picture waits for a newer one.
         let period = Duration::from_micros(1_000_000 / scene.refresh_hz.load(Ordering::Relaxed).max(1) as u64);
@@ -1574,7 +1577,20 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
                 p.copy(&drawer.swap)?;
                 timed(&mut phases[3], began);
             }
+            // A flip that may tear comes no sooner after the last than the monitor's fastest
+            // refresh, or it would tear (`monitor::flip_wait`).
+            if tear {
+                let fastest = scene.vrr_range.lock().unwrap().map_or(0, |r| r.1);
+                let wait = last_flip.map_or(Duration::ZERO, |at: Instant| crate::monitor::flip_wait(at.elapsed(), fastest));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                    flips_held += 1;
+                }
+            }
             let began = Instant::now();
+            if tear {
+                last_flip = Some(began);
+            }
             let presented = unsafe { if tear { drawer.swap.Present(0, DXGI_PRESENT_ALLOW_TEARING) } else { drawer.swap.Present(1, DXGI_PRESENT(0)) } };
             timed(&mut phases[4], began);
             if new && scene.measure.load(Ordering::Relaxed) {
@@ -1588,7 +1604,7 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
                 if let Some(line) = drawer.cadence.report(&drawer.swap, drawer.size, scene.refresh_hz.load(Ordering::Relaxed), tear) {
                     let ms = |us: u64| us as f64 / 1000.0;
                     say!(
-                        "presenting: {line}; this thread's time: {:.0} ms waiting for room, {:.0} painting the interface, {:.0} drawing, {:.0} copying to full screen's swap chain, {:.0} presenting",
+                        "presenting: {line}; this thread's time: {:.0} ms waiting for room, {:.0} painting the interface, {:.0} drawing, {:.0} copying to full screen's swap chain, {:.0} presenting; {flips_held} flips held back so as not to tear",
                         ms(phases[0]),
                         ms(phases[1]),
                         ms(phases[2]),
@@ -1596,6 +1612,7 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
                         ms(phases[4])
                     );
                     phases = [0; 5];
+                    flips_held = 0;
                 }
             }
             if (presented == DXGI_STATUS_OCCLUDED) != occluded {

@@ -225,9 +225,36 @@ pub fn variable_refresh(on: bool, fullscreen: bool, range: Option<(u32, u32)>, t
     }
 }
 
+/// How long to wait before a flip that may tear, so that it comes no sooner after the one before
+/// than the monitor's fastest refresh. A monitor that varies its refresh shows a flip whole only
+/// if it comes at least that long after the last: sooner, the flip lands in the middle of a
+/// refresh and tears. Pictures come that close together when the network delivers two at once,
+/// or when the stream is as fast as the monitor (a 240-a-second stream on a 240 Hz monitor
+/// arrives 3 to 5 ms apart). `since`: how long ago the last flip was; `fastest`: the top of the
+/// monitor's range, in Hz.
+pub fn flip_wait(since: std::time::Duration, fastest: u32) -> std::time::Duration {
+    if fastest == 0 {
+        return std::time::Duration::ZERO;
+    }
+    // A twentieth more than the refresh itself: the flip is timed here, not at the display.
+    let least = std::time::Duration::from_nanos(1_050_000_000 / fastest as u64);
+    least.saturating_sub(since)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flips_keep_the_monitors_fastest_refresh_apart() {
+        use std::time::Duration;
+        // 240 Hz: 4.17 ms a refresh, 4.375 with the margin.
+        assert_eq!(flip_wait(Duration::from_millis(10), 240), Duration::ZERO);
+        assert_eq!(flip_wait(Duration::from_micros(4_375), 240), Duration::ZERO);
+        assert_eq!(flip_wait(Duration::from_micros(3_000), 240), Duration::from_micros(1_375));
+        assert_eq!(flip_wait(Duration::ZERO, 144), Duration::from_nanos(1_050_000_000 / 144));
+        assert_eq!(flip_wait(Duration::ZERO, 0), Duration::ZERO);
+    }
 
     /// A base block with a range-limits descriptor (and the checksum left wrong, which isn't
     /// looked at).
