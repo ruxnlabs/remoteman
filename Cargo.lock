@@ -2082,6 +2082,7 @@ dependencies = [
  "remoteman-audio",
  "remoteman-camera",
  "remoteman-core",
+ "remoteman-gpu",
  "serde_json",
  "wayland-client",
  "wayland-protocols",
