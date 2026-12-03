@@ -30,7 +30,8 @@ pub fn maximise(h: isize) {
 }
 
 /// Windows' own title bar on the window, or none (a session in a window: the pill is its title
-/// bar, with the window's buttons). The frame for resizing stays.
+/// bar, with the window's buttons). The frame for resizing stays, at the sides and the bottom:
+/// see [`frame`] for the top.
 pub fn caption(h: isize, show: bool) {
     // SAFETY: calls on our own window.
     unsafe {
@@ -38,10 +39,71 @@ pub fn caption(h: isize, show: bool) {
         let caption = WS_CAPTION.0 as isize;
         let new = if show { style | caption } else { style & !caption };
         if new != style {
+            // Before the style: the frame is measured again as it changes.
+            captionless(h, !show);
             SetWindowLongPtrW(hwnd(h), GWL_STYLE, new);
             let _ = SetWindowPos(hwnd(h), None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
     }
+}
+
+thread_local! {
+    /// The windows whose frame is watched ([`frame`]): the window, the procedure it had before,
+    /// whether it is without its title bar now.
+    static FRAMES: std::cell::RefCell<Vec<(isize, isize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Say whether the window is without its title bar, watching its frame from the first time on.
+fn captionless(h: isize, on: bool) {
+    FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        if let Some(known) = frames.iter_mut().find(|f| f.0 == h) {
+            known.2 = on;
+            return;
+        }
+        // SAFETY: our own window, on its own thread; `frame` hands every message on to the
+        // procedure that was there, and stays for the window's life.
+        let before = unsafe { SetWindowLongPtrW(hwnd(h), GWLP_WNDPROC, frame as *const () as isize) };
+        frames.push((h, before, on));
+    });
+}
+
+/// The window's procedure while its frame is watched. A window with a frame for resizing and no
+/// title bar is given a strip as high as that frame above its client area, which nobody paints:
+/// a white line over the picture. So while there is no title bar there is none of Windows' own
+/// frame at the top either, and the client area starts where the window does; the frame at the
+/// sides and the bottom stays, for resizing (as the engine's own window does, `window.rs`).
+unsafe extern "system" fn frame(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
+    let h = window.0 as isize;
+    let Some((before, bare)) = FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let at = frames.iter().position(|f| f.0 == h)?;
+        let found = (frames[at].1, frames[at].2);
+        if msg == WM_NCDESTROY {
+            frames.remove(at);
+        }
+        Some(found)
+    }) else {
+        // SAFETY: passing the message on as it came.
+        return unsafe { DefWindowProcW(window, msg, w, l) };
+    };
+    // SAFETY: `before` is the procedure the window had when this one was put in its place.
+    let pass = || unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(before), window, msg, w, l) };
+    if bare && msg == WM_NCCALCSIZE && w.0 != 0 {
+        // SAFETY: with a true `w`, `l` is the address of Windows' own NCCALCSIZE_PARAMS.
+        unsafe {
+            let params = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
+            let (left, top) = (params.rgrc[0].left, params.rgrc[0].top);
+            let result = pass();
+            // Maximised, Windows hangs the frame over the monitor's edge on every side: as far
+            // at the top as it has just said for the left. (Not the system's metrics for the
+            // frame: at 125 % they add up to a pixel more than the window hangs over, and that
+            // pixel is a white line again.)
+            params.rgrc[0].top = if IsZoomed(window).as_bool() { top + (params.rgrc[0].left - left).max(0) } else { top };
+            return result;
+        }
+    }
+    pass()
 }
 
 pub fn maximised(h: isize) -> bool {
