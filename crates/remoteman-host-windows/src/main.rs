@@ -4,7 +4,7 @@
 //!     remoteman-host [--listen ADDR:PORT] [--state DIR] [--pair | --ask | --no-pair] [--name NAME]
 //!                    [--log FILE] [--bitrate MBIT] [--mode keep|listed|any] [--allow files,clipboard]
 //!                    [--encoder auto|nvenc|mf|d3d12] [--d3d12-av1] [--refine yes|no]
-//!                    [--refine-qp QP] [--rate-buffer-fps N] [--seconds N]
+//!                    [--refine-qp QP] [--rate-buffer-fps N] [--fast-display yes|no] [--seconds N]
 //!                    [--updates off|check|install]
 //!     remoteman-host --probe | --probe-picture | --probe-av1 [--log FILE]
 //!     remoteman-host --probe-av1-encode DIR [--probe-size WxH]
@@ -375,6 +375,13 @@ mod windows_main {
                     let mode = crate::update::Mode::parse(&said).with_context(|| format!("--updates {said}: off, check, install"))?;
                     let _ = crate::updater::SAID.set(mode);
                 }
+                // The device's own monitor at a multiple of the rate the device asked for, up to
+                // 240 Hz, with the stream still capped at the device's rate (`session::fast_refresh`).
+                "--fast-display" => match value()?.as_str() {
+                    "yes" => crate::session::FAST_DISPLAY.store(true, Ordering::Relaxed),
+                    "no" => crate::session::FAST_DISPLAY.store(false, Ordering::Relaxed),
+                    other => anyhow::bail!("--fast-display {other}: yes or no"),
+                },
                 // AV1 through Direct3D 12 (`d3d12av1.rs`), off until seen working on a card.
                 "--d3d12-av1" => crate::d3d12av1::ENABLED.store(true, Ordering::Relaxed),
                 "--mode" => {
