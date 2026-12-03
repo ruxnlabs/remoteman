@@ -290,7 +290,7 @@ The host's side of the same runs: convert and encode 3.0 to 3.8 ms median, 4.3 a
 - Viewers: no time limit and no words while waiting for the hello or the first picture.
 - Kept from before the restart: `~/Library/Logs/remoteman-host-sample-2026-12-02-1752.txt` on the mini (every thread idle at 17:52).
 
-## 2026-12-02 evening: a Mac with no power assertions left couldn't be unlocked, and the Mac host leaks them (fixed on `apple/unlock-direct-lock`; compiled, not yet run as the host)
+## 2026-12-02 evening: a Mac with no power assertions left couldn't be unlocked, and the Mac host leaks them (fixed on `apple/unlock-direct-lock`, run as the mini's host)
 
 **Seen** on the Mac mini (macOS 27.2.1) with the 0.1.13 host, locked from a shell at 18:18:04 (`SACLockScreenImmediate`, the same lock as Lock Screen in the Apple menu or ⌃⌘Q): twelve connects from the Windows viewer between 18:18 and 18:38, each "locked, and couldn't unlock for the device: no password field was found" after 10 s. Apple's Screen Sharing at 18:38 took the password in its own login window and left the lock screen up ("lock screen is active - do not send", "IOPMAssertionDeclareUserActivity error -536870211").
 
@@ -307,7 +307,9 @@ The host's side of the same runs: convert and encode 3.0 to 3.8 ms median, 4.3 a
 
 **Changed:** `HostInput.wake` keeps one id and declares it again; a refusal is written to the log once when it starts ("this Mac refused to count input as activity (0x…)") and once when it ends. `--test-unlock yes` (new, `apple/Host/main.swift`) runs the unlock as for a paired device that connects, without one, and logs the result and the time.
 
-**Not tried:** the changed host hasn't run as the host (it compiles; a development build has none of the installed host's permissions, so the try needs a Developer ID build put in its place). And a direct lock with the screen asleep, assertions free, and nothing but the host to wake it: at 18:48 `caffeinate -u` had woken the screen 7 s before the connect.
+**Tried** (a Developer ID build of 6c40c3f put in place of the mini's host at 18:53, the Windows viewer on from 18:58:02 with input): "remoteman input" held 1 at each of six counts 15 s apart, and 1 at 18:59:39; the 0.1.13 host held 13 after 40 s and 56 after 3 min. Screen Recording and Accessibility stayed granted.
+
+**Not tried:** `--test-unlock yes` on a locked screen. And a direct lock with the screen asleep, assertions free, and nothing but the host to wake it: at 18:48 `caffeinate -u` had woken the screen 7 s before the connect.
 
 **Not explained:** the failed unlock of 2026-11-28 22:15 (`kLWLockFromDisplayDim (5)`, fifteen minutes after that Mac started up).
 
