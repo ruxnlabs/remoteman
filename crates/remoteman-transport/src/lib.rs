@@ -34,7 +34,38 @@ fn transport() -> Result<quinn::TransportConfig> {
 pub fn listen(addr: SocketAddr, identity: &Identity, trust: Arc<Trust>) -> Result<Endpoint> {
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls::server(identity, trust)?));
     config.transport_config(Arc::new(transport()?));
-    Endpoint::server(config, addr).with_context(|| format!("listen on {addr}"))
+    let socket = udp_socket(addr).with_context(|| format!("listen on {addr}"))?;
+    Endpoint::new(quinn::EndpointConfig::default(), Some(config), socket, Arc::new(quinn::TokioRuntime)).with_context(|| format!("listen on {addr}"))
+}
+
+/// What a UDP socket asks the system for, each way. A frame is sent as one burst of datagrams,
+/// and the receiving side's buffer must hold the whole of one while the reading thread catches
+/// up: Linux's usual 208 KiB held less than one 2560x1440 frame at 60 a second (about 290 KiB
+/// at 150 Mbit/s), so pieces of every few frames were dropped there before QUIC saw them, and
+/// each such frame was lost (measured on loopback: the kernel's `RcvbufErrors` went up 45 in
+/// 20 s, 12 frames lost). The system gives at most its own ceiling (`net.core.rmem_max` and
+/// `wmem_max` on Linux, `kern.ipc.maxsockbuf` on Apple's).
+const SOCKET_BUFFER: usize = 8 << 20;
+
+/// A UDP socket bound to `addr`, with the largest buffers the system allows up to
+/// [`SOCKET_BUFFER`].
+fn udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    // Smaller than asked is fine: whatever the system grants is still more than its default.
+    for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4, SOCKET_BUFFER / 8] {
+        if socket.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in [SOCKET_BUFFER, SOCKET_BUFFER / 2, SOCKET_BUFFER / 4, SOCKET_BUFFER / 8] {
+        if socket.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    tracing::debug!(receive = socket.recv_buffer_size().ok(), send = socket.send_buffer_size().ok(), "UDP buffers");
+    socket.bind(&addr.into())?;
+    Ok(socket.into())
 }
 
 /// Who the host is expected to be.
@@ -87,7 +118,8 @@ pub async fn connect_any(addrs: &[SocketAddr], identity: &Identity, expect: Expe
     config.transport_config(Arc::new(transport()?));
     let attempt = |addr: SocketAddr, config: quinn::ClientConfig| async move {
         let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
-        let mut endpoint = Endpoint::client(bind)?;
+        let socket = udp_socket(bind)?;
+        let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
         endpoint.set_default_client_config(config);
         let conn = endpoint.connect(addr, "remoteman")?.await.context("connect")?;
         let fp = peer_fingerprint(&conn).context("the host sent no certificate")?;
