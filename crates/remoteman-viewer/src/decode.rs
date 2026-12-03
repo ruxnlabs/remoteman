@@ -100,17 +100,45 @@ fn init() {
 
 /// GPU decoders to try, best first. `REMOTEMAN_HWDEC=cuda|vaapi|vulkan|none` picks one.
 fn hw_candidates() -> Vec<ffi::AVHWDeviceType> {
+    match std::env::var("REMOTEMAN_HWDEC").ok() {
+        Some(one) if ["none", "cuda", "vaapi", "vulkan"].contains(&one.as_str()) => order(Some(&one), None),
+        _ => order(None, crate::gpu::drawing_card().map(|c| c.vendor)),
+    }
+}
+
+/// The decoders to try for a `REMOTEMAN_HWDEC` value, or else for the vendor of the card the
+/// window is drawn on (`None`: not known).
+fn order(asked: Option<&str>, window: Option<Option<u32>>) -> Vec<ffi::AVHWDeviceType> {
     use ffi::AVHWDeviceType::*;
-    match std::env::var("REMOTEMAN_HWDEC").as_deref() {
-        Ok("none") => vec![],
-        Ok("cuda") => vec![AV_HWDEVICE_TYPE_CUDA],
-        Ok("vaapi") => vec![AV_HWDEVICE_TYPE_VAAPI],
-        Ok("vulkan") => vec![AV_HWDEVICE_TYPE_VULKAN],
+    match asked {
+        Some("none") => vec![],
+        Some("cuda") => vec![AV_HWDEVICE_TYPE_CUDA],
+        Some("vaapi") => vec![AV_HWDEVICE_TYPE_VAAPI],
+        Some("vulkan") => vec![AV_HWDEVICE_TYPE_VULKAN],
+        // The window is drawn on another card than NVIDIA's (a laptop with two, where the
+        // integrated card was chosen): decode there too. NVDEC would wake the NVIDIA card,
+        // and its pictures can't be drawn on the other card's OpenGL, so each would be copied
+        // through the CPU. NVIDIA comes last, for when this card decodes nothing.
+        _ if matches!(window, Some(Some(v)) if v != crate::gpu::NVIDIA) => vec![AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_VULKAN, AV_HWDEVICE_TYPE_CUDA],
         // NVDEC where there is an NVIDIA GPU: its Vulkan decoder's pictures can't leave as real
         // DMA-BUFs (seen on driver 620: no modifier, no plane layout), and copying those down is
         // slower than copying NVDEC's. Elsewhere VA-API, whose surfaces go to GTK without a copy.
         _ => vec![AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_VULKAN],
     }
+}
+
+/// The render nodes to ask for VA-API, in turn: `REMOTEMAN_VAAPI_DEVICE` alone if set, else the
+/// window's card first, then the others in order.
+fn vaapi_nodes(asked: Option<String>, window: Option<&str>, mut all: Vec<String>) -> Vec<String> {
+    if let Some(one) = asked {
+        return vec![one];
+    }
+    all.sort();
+    if let Some(w) = window && let Some(i) = all.iter().position(|n| n == w) {
+        let first = all.remove(i);
+        all.insert(0, first);
+    }
+    all
 }
 
 fn codec_has_hw(codec: &ff::Codec, kind: ffi::AVHWDeviceType) -> bool {
@@ -146,15 +174,14 @@ fn open_hw(codec: &ff::Codec) -> Option<(HwDevice, String)> {
         if !codec_has_hw(codec, kind) {
             continue;
         }
-        // VA-API is asked of each graphics card in turn (`REMOTEMAN_VAAPI_DEVICE` names one):
-        // FFmpeg's own choice is the first card, which on a computer with two is as likely
-        // the one that can't (an NVIDIA card has no VA-API of its own) as the one that can.
+        // VA-API is asked of each graphics card in turn (`REMOTEMAN_VAAPI_DEVICE` names one),
+        // the window's first: FFmpeg's own choice is the first card, which on a computer with
+        // two is as likely the one that can't (an NVIDIA card has no VA-API of its own) as the
+        // one that can.
         let nodes: Vec<Option<std::ffi::CString>> = if kind == ffi::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI {
-            let mut found: Vec<String> = match std::env::var("REMOTEMAN_VAAPI_DEVICE") {
-                Ok(one) => vec![one],
-                Err(_) => std::fs::read_dir("/dev/dri").map(|d| d.flatten().map(|e| e.path().to_string_lossy().into_owned()).filter(|p| p.contains("renderD")).collect()).unwrap_or_default(),
-            };
-            found.sort();
+            let all = std::fs::read_dir("/dev/dri").map(|d| d.flatten().map(|e| e.path().to_string_lossy().into_owned()).filter(|p| p.contains("renderD")).collect()).unwrap_or_default();
+            let window = crate::gpu::drawing_card().map(|c| c.node.to_string_lossy().into_owned());
+            let found = vaapi_nodes(std::env::var("REMOTEMAN_VAAPI_DEVICE").ok(), window.as_deref(), all);
             found.into_iter().filter_map(|p| std::ffi::CString::new(p).ok()).map(Some).chain([None]).collect()
         } else {
             vec![None]
@@ -383,5 +410,40 @@ impl Decoder {
             data.extend_from_slice(&frame.data(p)[..stride * rows]);
         }
         Ok(Some(Picture { width: frame.width(), height: frame.height(), pixels: Pixels::Memory { layout, data, planes } }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffi::AVHWDeviceType::*;
+
+    #[test]
+    fn nvidia_window_or_unknown_keeps_nvdec_first() {
+        let today = vec![AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_VULKAN];
+        assert_eq!(order(None, Some(Some(0x10de))), today);
+        assert_eq!(order(None, None), today);
+        assert_eq!(order(None, Some(None)), today);
+    }
+
+    #[test]
+    fn other_window_card_puts_nvdec_last() {
+        for vendor in [0x1002, 0x8086] {
+            assert_eq!(order(None, Some(Some(vendor))), vec![AV_HWDEVICE_TYPE_VAAPI, AV_HWDEVICE_TYPE_VULKAN, AV_HWDEVICE_TYPE_CUDA]);
+        }
+    }
+
+    #[test]
+    fn asked_wins() {
+        assert_eq!(order(Some("cuda"), Some(Some(0x1002))), vec![AV_HWDEVICE_TYPE_CUDA]);
+        assert_eq!(order(Some("none"), Some(Some(0x10de))), vec![]);
+    }
+
+    #[test]
+    fn window_node_first() {
+        let all = || vec!["/dev/dri/renderD129".to_string(), "/dev/dri/renderD128".to_string()];
+        assert_eq!(vaapi_nodes(None, Some("/dev/dri/renderD129"), all()), ["/dev/dri/renderD129", "/dev/dri/renderD128"]);
+        assert_eq!(vaapi_nodes(None, None, all()), ["/dev/dri/renderD128", "/dev/dri/renderD129"]);
+        assert_eq!(vaapi_nodes(Some("/dev/dri/renderD130".into()), Some("/dev/dri/renderD129"), all()), ["/dev/dri/renderD130"]);
     }
 }

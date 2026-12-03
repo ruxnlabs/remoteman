@@ -23,6 +23,7 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
 gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+remoteman-gpu = { path = "../remoteman-gpu" }
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format"] }
 
 [build-dependencies]
