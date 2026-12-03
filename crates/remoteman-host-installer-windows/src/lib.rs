@@ -4,6 +4,7 @@
 //!     remoteman-host-setup [--uninstall] [--silent] [--dry-run] [--fail-at STEP]
 //!                          [--theme light|dark] [--log FILE]
 //!                          [--trust FILE] [--encoder NAME] [--no-pair]
+//!                          [--refine-qp QP] [--rate-buffer-fps N]
 //!     remoteman-viewer-setup [--uninstall] [--silent] [--dry-run] [--fail-at STEP]
 //!                          [--theme light|dark] [--log FILE]
 //!
@@ -26,10 +27,12 @@
 //! `--trust FILE` installs FILE as the host's trust list (one line per viewer: the SHA-256 of
 //! its certificate in hex, a space, its name) before the service starts; `--encoder NAME` starts
 //! the service's host with `--encoder NAME` (auto, nvenc, mf, d3d12); `--no-pair` starts it with
-//! `--no-pair`, so that nobody new is let in unless the owner opens pairing (no `--ask`). Each
-//! install sets the service's options from its own command line. All three are checked before
-//! anything is done: a trust list that can't be read or has no fingerprint, or an encoder that
-//! isn't one of those, ends the run with 1 at once. Installing over an install replaces the
+//! `--no-pair`, so that nobody new is let in unless the owner opens pairing (no `--ask`);
+//! `--refine-qp QP` (1 to 51) and `--rate-buffer-fps N` (0 to 240) start it with those, NVENC's
+//! still picture's quantiser and rate buffer (src/main.rs of the host says what each does). Each
+//! install sets the service's options from its own command line. All are checked before
+//! anything is done: a trust list that can't be read or has no fingerprint, an encoder that
+//! isn't one of those, or a number out of its range, ends the run with 1 at once. Installing over an install replaces the
 //! files and keeps the host's state, its identity above all, so its fingerprint stays the same.
 //!
 //! One run is three processes of this one exe, so that the pages draw on a PC that never
@@ -163,6 +166,10 @@ pub struct Args {
     pub encoder: Option<String>,
     /// The service's host started with `--no-pair`.
     pub no_pair: bool,
+    /// The service's host's `--refine-qp` (1 to 51).
+    pub refine_qp: Option<String>,
+    /// The service's host's `--rate-buffer-fps` (0 to 240).
+    pub rate_buffer_fps: Option<String>,
     /// What was wrong with the command line (a value missing), acted on by `check`.
     pub errors: Vec<String>,
 }
@@ -171,6 +178,20 @@ pub struct Args {
 /// main.rs; setup.ps1 has them too): checked here, before anything is stopped or replaced.
 #[cfg(windows)]
 pub const ENCODERS: &[&str] = &["auto", "nvenc", "mf", "d3d12"];
+
+/// The service's options, as the errors name them.
+#[cfg(windows)]
+const SERVICE_OPTIONS: &str = "--trust, --encoder, --no-pair, --refine-qp and --rate-buffer-fps";
+
+/// A number option of the host's within its range (as remoteman-host.exe checks it), or what
+/// is wrong with it.
+#[cfg(windows)]
+fn in_range(option: &str, value: &str, range: std::ops::RangeInclusive<u32>) -> Result<(), String> {
+    match value.parse::<u32>() {
+        Ok(n) if range.contains(&n) => Ok(()),
+        _ => Err(format!("{option} {value}: a number from {} to {}", range.start(), range.end())),
+    }
+}
 
 #[cfg(windows)]
 impl Args {
@@ -203,6 +224,8 @@ impl Args {
                 "--trust" => a.trust = value(&mut a).map(Into::into),
                 "--encoder" => a.encoder = value(&mut a),
                 "--no-pair" => a.no_pair = true,
+                "--refine-qp" => a.refine_qp = value(&mut a),
+                "--rate-buffer-fps" => a.rate_buffer_fps = value(&mut a),
                 _ => {}
             }
         }
@@ -218,7 +241,7 @@ impl Args {
 
     /// The install's own options, checked before anything is done: the command line complete,
     /// the trust list readable with at least one fingerprint and nothing else in it, the
-    /// encoder one the host takes. What is wrong, in a line.
+    /// encoder one the host takes, the numbers in the host's ranges. What is wrong, in a line.
     pub fn check(&self) -> Result<(), String> {
         self.check_as(product())
     }
@@ -228,12 +251,18 @@ impl Args {
         if let Some(e) = self.errors.first() {
             return Err(format!("{me}: {e}"));
         }
-        let service = self.trust.is_some() || self.encoder.is_some() || self.no_pair;
+        let service = self.trust.is_some() || self.encoder.is_some() || self.no_pair || self.refine_qp.is_some() || self.rate_buffer_fps.is_some();
         if service && product != Product::Host {
-            return Err(format!("{me}: --trust, --encoder and --no-pair are the host's"));
+            return Err(format!("{me}: {SERVICE_OPTIONS} are the host's"));
         }
         if self.uninstall && service {
-            return Err(format!("{me}: --trust, --encoder and --no-pair are for installing"));
+            return Err(format!("{me}: {SERVICE_OPTIONS} are for installing"));
+        }
+        if let Some(qp) = &self.refine_qp {
+            in_range("--refine-qp", qp, 1..=51).map_err(|e| format!("{me}: {e}"))?;
+        }
+        if let Some(n) = &self.rate_buffer_fps {
+            in_range("--rate-buffer-fps", n, 0..=240).map_err(|e| format!("{me}: {e}"))?;
         }
         if let Some(encoder) = &self.encoder
             && !ENCODERS.contains(&encoder.as_str())
@@ -275,6 +304,12 @@ impl Args {
         }
         if self.no_pair {
             out.push("--no-pair".into());
+        }
+        if let Some(qp) = &self.refine_qp {
+            out.extend(["--refine-qp".into(), qp.clone()]);
+        }
+        if let Some(n) = &self.rate_buffer_fps {
+            out.extend(["--rate-buffer-fps".into(), n.clone()]);
         }
         out.extend(["--log".into(), log::path().to_string_lossy().into_owned()]);
         out
@@ -365,6 +400,35 @@ mod tests {
         // And read back the same by the next process.
         let again = Args::parse(passed.into_iter());
         assert_eq!((again.trust, again.encoder, again.no_pair, again.silent), (Some(trust), Some("d3d12".into()), true, true));
+    }
+
+    #[test]
+    fn the_still_pictures_options_are_read_and_passed_on() {
+        let a = parse("--silent --refine-qp 20 --rate-buffer-fps 0");
+        assert!(a.errors.is_empty() && a.check_as(Product::Host).is_ok());
+        let passed = a.forwarded();
+        let at = |w: &str| passed.iter().position(|p| p == w).map(|i| passed[i + 1].as_str());
+        assert_eq!((at("--refine-qp"), at("--rate-buffer-fps")), (Some("20"), Some("0")));
+        let again = Args::parse(passed.into_iter());
+        assert_eq!((again.refine_qp.as_deref(), again.rate_buffer_fps.as_deref()), (Some("20"), Some("0")));
+        // Not given: not passed on, so the host keeps its own defaults.
+        let plain = parse("--silent").forwarded();
+        assert!(!plain.iter().any(|p| p == "--refine-qp" || p == "--rate-buffer-fps"), "{plain:?}");
+    }
+
+    #[test]
+    fn the_still_pictures_options_are_checked() {
+        for ok in ["--refine-qp 1", "--refine-qp 51", "--rate-buffer-fps 0", "--rate-buffer-fps 60", "--rate-buffer-fps 240"] {
+            assert!(parse(ok).check_as(Product::Host).is_ok(), "{ok}");
+        }
+        assert!(parse("--refine-qp 0").check_as(Product::Host).unwrap_err().contains("from 1 to 51"));
+        assert!(parse("--refine-qp 52").check_as(Product::Host).is_err());
+        assert!(parse("--refine-qp fine").check_as(Product::Host).is_err());
+        assert!(parse("--rate-buffer-fps 241").check_as(Product::Host).unwrap_err().contains("from 0 to 240"));
+        assert!(parse("--rate-buffer-fps -1").check_as(Product::Host).is_err());
+        assert!(parse("--refine-qp").check_as(Product::Host).unwrap_err().contains("--refine-qp needs a value"));
+        assert!(parse("--uninstall --refine-qp 20").check_as(Product::Host).unwrap_err().contains("for installing"));
+        assert!(parse("--silent --rate-buffer-fps 60").check_as(Product::Viewer).unwrap_err().contains("the host's"));
     }
 
     #[test]

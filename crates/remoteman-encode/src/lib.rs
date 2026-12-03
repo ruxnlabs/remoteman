@@ -16,8 +16,29 @@ use anyhow::{Result, bail};
 pub mod vaapi;
 
 /// NVENC's rate buffer holds a second's bits divided by this when the picture's rate is higher
-/// (0: one frame's worth, whatever the rate). Read when an encoder is opened.
-pub static RATE_BUFFER_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(60);
+/// (0: one frame's worth, whatever the rate). Read when an encoder is opened. 0 here, so the Linux
+/// host keeps one frame's worth; the Windows host sets 60 at its start (`--rate-buffer-fps`).
+pub static RATE_BUFFER_FPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// What NVENC's rate buffer is the bitrate divided by: one frame's worth at `fps` (60 when it is
+/// unknown), or `rate_buffer_fps` frames' worth a second when that is lower than `fps`.
+pub fn rate_buffer_divisor(fps: u32, rate_buffer_fps: u32) -> u32 {
+    let per_frame = if fps == 0 { 60 } else { fps };
+    if rate_buffer_fps > 0 && rate_buffer_fps < per_frame { rate_buffer_fps } else { per_frame }
+}
+
+/// The constant quantiser NVENC is given for a refining frame. `qp` is on the H.264 and HEVC
+/// scale (1 to 51); AV1's runs 0 to 255, so for AV1 it is scaled to that range, and the same
+/// `qp` asks for about the same fineness whichever codec the session has.
+pub fn nvenc_const_qp(codec: Codec, qp: u32) -> u32 {
+    if qp == 0 {
+        return 0;
+    }
+    match codec {
+        Codec::Av1 => (qp.min(51) * 255).div_ceil(51),
+        _ => qp.min(51),
+    }
+}
 
 #[repr(C)]
 struct Cfg {
@@ -38,7 +59,7 @@ struct Cfg {
     hdr_max_cll: u32,
     hdr_max_fall: u32,
     slices: u32,
-    rate_buffer_fps: u32,
+    rate_buffer_div: u32,
 }
 
 /// What an HDR stream (BT.2020 PQ) says about the picture's light, as the mastering display
@@ -174,6 +195,8 @@ pub struct Encoder {
     #[cfg_attr(windows, allow(dead_code))]
     cuda: *mut c_void,
     enc: *mut c_void,
+    /// The stream's codec: a refining frame's quantiser is on its scale.
+    codec: Codec,
     /// What the encoder said about itself when it opened.
     pub note: String,
 }
@@ -203,7 +226,7 @@ impl Config {
             hdr_max_cll: 0,
             hdr_max_fall: 0,
             slices: self.slices,
-            rate_buffer_fps: RATE_BUFFER_FPS.load(std::sync::atomic::Ordering::Relaxed),
+            rate_buffer_div: rate_buffer_divisor(self.fps, RATE_BUFFER_FPS.load(std::sync::atomic::Ordering::Relaxed)),
         }
     }
 }
@@ -224,7 +247,7 @@ impl Encoder {
                 rm_cuda_close(cuda);
                 bail!("{}", text(&err));
             }
-            Ok(Self { cuda, enc, note: text(&err) })
+            Ok(Self { cuda, enc, codec: cfg.codec, note: text(&err) })
         }
     }
 
@@ -265,7 +288,7 @@ impl Encoder {
             if enc.is_null() {
                 bail!("{}", text(&err));
             }
-            Ok(Self { cuda: std::ptr::null_mut(), enc, note: text(&err) })
+            Ok(Self { cuda: std::ptr::null_mut(), enc, codec: cfg.codec, note: text(&err) })
         }
     }
 
@@ -356,8 +379,10 @@ impl Encoder {
         Ok(())
     }
 
-    /// [`FrameEncoder::encode_refined`].
+    /// [`FrameEncoder::encode_refined`]. `qp` is on the HEVC scale; for AV1 it is scaled to
+    /// AV1's ([`nvenc_const_qp`]).
     pub fn encode_refined(&mut self, idx: usize, timestamp: u64, how: How, factor: u32, qp: u32) -> Result<Made<'_>> {
+        let qp = nvenc_const_qp(self.codec, qp);
         // SAFETY: a live encoder.
         if unsafe { rm_nvenc_boost_begin(self.enc, factor, qp) } != 0 {
             bail!("{}", self.last_error());
@@ -428,5 +453,48 @@ impl Drop for Encoder {
             #[cfg(not(windows))]
             rm_cuda_close(self.cuda);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_buffer_is_one_frame_unless_a_lower_rate_is_given() {
+        assert_eq!(rate_buffer_divisor(240, 0), 240);
+        assert_eq!(rate_buffer_divisor(60, 0), 60);
+        assert_eq!(rate_buffer_divisor(0, 0), 60);
+        assert_eq!(rate_buffer_divisor(240, 60), 60);
+        assert_eq!(rate_buffer_divisor(144, 60), 60);
+        // At or below the given rate it stays one frame's worth.
+        assert_eq!(rate_buffer_divisor(60, 60), 60);
+        assert_eq!(rate_buffer_divisor(30, 60), 30);
+        assert_eq!(rate_buffer_divisor(0, 120), 60);
+    }
+
+    #[test]
+    fn rate_buffer_in_bits() {
+        // 300 Mbit/s at 240 Hz: 5 Mbit with 60, a quarter of that as one frame.
+        assert_eq!(300_000_000 / rate_buffer_divisor(240, 60), 5_000_000);
+        assert_eq!(300_000_000 / rate_buffer_divisor(240, 0), 1_250_000);
+    }
+
+    #[test]
+    fn shared_default_keeps_one_frame() {
+        assert_eq!(RATE_BUFFER_FPS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn refining_quantiser_by_codec() {
+        assert_eq!(nvenc_const_qp(Codec::Hevc, 24), 24);
+        assert_eq!(nvenc_const_qp(Codec::Hevc, 60), 51);
+        assert_eq!(nvenc_const_qp(Codec::Hevc, 0), 0);
+        assert_eq!(nvenc_const_qp(Codec::Av1, 0), 0);
+        assert_eq!(nvenc_const_qp(Codec::Av1, 1), 5);
+        assert_eq!(nvenc_const_qp(Codec::Av1, 24), 120);
+        assert_eq!(nvenc_const_qp(Codec::Av1, 28), 140);
+        assert_eq!(nvenc_const_qp(Codec::Av1, 32), 160);
+        assert_eq!(nvenc_const_qp(Codec::Av1, 51), 255);
     }
 }

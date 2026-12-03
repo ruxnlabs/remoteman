@@ -426,6 +426,7 @@ leaving its own folder; it is the elevated part itself (`launch::handover`). Wit
 shows nothing at all, no page and no message box, whatever goes wrong.
 
     remoteman-host-setup-VERSION.exe --silent --log FILE [--trust FILE] [--encoder NAME] [--no-pair]
+                                     [--refine-qp QP] [--rate-buffer-fps N]
 
 - `--trust FILE`: the host's trust list, put in place of the host's own
   (`C:\ProgramData\remoteman\host\host\trusted`) before the service starts. One line per viewer:
@@ -440,9 +441,15 @@ shows nothing at all, no page and no message box, whatever goes wrong.
   on a window nobody sees): the host never opens pairing by itself, so only the trust list's
   devices get in until the owner presses Pair a device in Remoteman Host (`ctl pair on`), which
   opens it for one device as anywhere else (`ctl status` says `"no_pair": true`).
+- `--refine-qp QP` and `--rate-buffer-fps N`: the service starts the host with them. With NVENC,
+  `--refine-qp` (1 to 51) is the quantiser of the frame that sharpens a still picture, chosen by
+  the picture's size unless given; above `--rate-buffer-fps` Hz (0 to 240; the host's default is
+  60, 0 is one frame at any rate) the rate buffer holds that rate's frame. A number out of range
+  ends the run with 1 before anything is done.
 
 Each install writes the service's command line from its own options; one without them goes back
-to the defaults (no `--encoder`, `--ask` when Remoteman Host isn't installed) and leaves the trust
+to the defaults (no `--encoder`, `--refine-qp` or `--rate-buffer-fps`, `--ask` when Remoteman Host
+isn't installed) and leaves the trust
 list as it is. The exit code is 0 (installed) or 1 (not); the setup exe is a windowed program, so
 a script waits for it and reads the code with
 `(Start-Process -FilePath ... -ArgumentList ... -Wait -PassThru).ExitCode`.
@@ -508,7 +515,7 @@ elevated**: no UAC prompt, the starter runs the steps itself.
   installer's, and stays.
 - `--silent`, `--dry-run`, `--fail-at`, `--theme` and `--log` as the host's (the log:
   `%TEMP%\remoteman-viewer-setup.log`, and `setup.log` in the install folder); `--trust`,
-  `--encoder` and `--no-pair` are the host's and are refused.
+  `--encoder`, `--no-pair`, `--refine-qp` and `--rate-buffer-fps` are the host's and are refused.
 
 **Build:** with the release (below), which packs the release's viewer folder into
 `target\release\remoteman-viewer-setup.exe`:
