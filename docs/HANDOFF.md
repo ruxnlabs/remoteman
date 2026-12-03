@@ -289,3 +289,28 @@ The host's side of the same runs: convert and encode 3.0 to 3.8 ms median, 4.3 a
 - Core, `accept_loop` (`crates/remoteman-core/src/host.rs`, "The newest client takes over"): `old.await` has no limit; `serve` waits for the handler's answer to `Call::Connected` without watching `conn.closed()`; a queued `Incoming` whose client has gone costs up to the 10 s idle timeout inline. Whether the old process would have taken a connect after 17:45:23 is not known: none was tried before it was restarted.
 - Viewers: no time limit and no words while waiting for the hello or the first picture.
 - Kept from before the restart: `~/Library/Logs/remoteman-host-sample-2026-12-02-1752.txt` on the mini (every thread idle at 17:52).
+
+## 2026-12-02 evening: a Mac with no power assertions left couldn't be unlocked, and the Mac host leaks them (fixed on `apple/unlock-direct-lock`, run as the mini's host)
+
+**Seen** on the Mac mini (macOS 27.2.1) with the 0.1.13 host, locked from a shell at 18:18:04 (`SACLockScreenImmediate`, the same lock as Lock Screen in the Apple menu or ⌃⌘Q): twelve connects from the Windows viewer between 18:18 and 18:38, each "locked, and couldn't unlock for the device: no password field was found" after 10 s. Apple's Screen Sharing at 18:38 took the password in its own login window and left the lock screen up ("lock screen is active - do not send", "IOPMAssertionDeclareUserActivity error -536870211").
+
+**Why:** the Mac had no power assertions left, so nothing could count as user activity and the screen couldn't be woken.
+- From 10:06:15 every new assertion was refused with 0xe00002bd (`kIOReturnNoMemory`), for every program: `caffeinate -i` and `caffeinate -u` ("Failed to create … assertion"), coreaudiod, apsd, replayd, screensharingd, nsurlsessiond, and first of all remoteman-host itself. 2,930 refusals in the system log by 18:45.
+- `pmset -g assertions` at 18:43: 9,662 held, 9,656 of them "Espalier screen input" (`UserIsActive`) by another program of the owner's, 9,633 made within about a minute at 10:05 to 10:06 while its screen was in use from the PC. The list is kept at `~/Library/Logs/espalier-mac-bridge-assertions-2026-12-02-1843.txt` on the mini.
+- `loginwindow` each time: "startUnlock: newValue: kLWUnlockFromUserActive (9)", "userIsActiveCheck returning: 0", "_wakeForIncomingMessage is yes, don't start the Unlock, just exit".
+- That program restarted at 18:47 (6 assertions held after). `caffeinate -u` at 18:48:04 then worked ("userIsActiveCheck returning: 1"), and the Windows viewer connecting at 18:48:11 was let in by the same installed 0.1.13 host: "the lock screen took a click and key presses", "locked: unlocked for BLACKBOX" at 18:48:13, the lock still the direct lock of 18:18.
+- The host's unlocks on this Mac before: 28 of 28 from 11-18 to 11-28 19:45. Today after 10:06: 17:45 failed, 18:12 worked (a screen saver's lock, the screen already on), 18:18 on failed.
+
+**What it was not:** an earlier note here said the routine's Escape cancels the unlock of a Mac locked by hand, and a change to `Unattended.submit` that pressed nothing first was written for it. That is withdrawn and the change taken out: the unchanged routine unlocked the same direct lock once assertions could be made again.
+
+**The host leaks them too** (`HostInput.wake`): `IOPMAssertionDeclareUserActivity` was called with a new id (0) each time, which makes a new assertion each time, up to one a second while input comes. With the display's sleep timer off (`displaysleep 0` on the mini) they are never given back: 13 "remoteman input" held 40 s into a session. A throwaway program on the mini: five calls with one kept id leave 1 assertion, five with a fresh id each leave 5 more. At that rate the host alone uses up the system's room in under three hours of steady input, and then no Mac program can wake the screen until the host quits.
+
+**Changed:** `HostInput.wake` keeps one id and declares it again; a refusal is written to the log once when it starts ("this Mac refused to count input as activity (0x…)") and once when it ends. `--test-unlock yes` (new, `apple/Host/main.swift`) runs the unlock as for a paired device that connects, without one, and logs the result and the time.
+
+**Tried** (a Developer ID build of 6c40c3f put in place of the mini's host at 18:53, the Windows viewer on from 18:58:02 with input): "remoteman input" held 1 at each of six counts 15 s apart, and 1 at 18:59:39; the 0.1.13 host held 13 after 40 s and 56 after 3 min. Screen Recording and Accessibility stayed granted.
+
+**Not tried:** `--test-unlock yes` on a locked screen. And a direct lock with the screen asleep, assertions free, and nothing but the host to wake it: at 18:48 `caffeinate -u` had woken the screen 7 s before the connect.
+
+**Not explained:** the failed unlock of 2026-11-28 22:15 (`kLWLockFromDisplayDim (5)`, fifteen minutes after that Mac started up).
+
+**Also seen, not changed:** while locked, making the virtual display the main one waits 10 s (SkyLight, 30,000 times in half a second: "Waiting for previous reconfig to complete"), the second half of the viewer's 21 s. The host never tells the device that the Mac is locked and couldn't be unlocked. The Mac host's log said nothing when its own assertions were refused from 10:06 (it does now, for `wake`; `IOPMAssertionCreateWithName` for a session's "remoteman host session" is still unchecked).

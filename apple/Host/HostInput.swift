@@ -37,17 +37,30 @@ final class HostInput {
 
     /// Count as user activity: wakes a dimmed or sleeping display. At most once a second: each is a
     /// call to the power manager, and a fast mouse sends thousands of events a second.
+    ///
+    /// One assertion is kept and declared again each time. A new one each time is never given
+    /// back while the display's sleep timer is off, and the system has room for only so many
+    /// for every program together (macOS 27.2.1 refused more with 9,662 held): once they are
+    /// gone nothing on the Mac can wake its screen, and a locked Mac can't be unlocked from afar.
     private static let wakeLock = NSLock()
     private static var wokenAt = 0.0
+    private static var wakeID: IOPMAssertionID = 0
+    private static var wakeRefused = false
     static func wake() {
         let now = ProcessInfo.processInfo.systemUptime
         wakeLock.lock()
-        let due = now - wokenAt >= 1
-        if due { wokenAt = now }
-        wakeLock.unlock()
-        guard due else { return }
-        var id: IOPMAssertionID = 0
-        IOPMAssertionDeclareUserActivity("remoteman input" as CFString, kIOPMUserActiveLocal, &id)
+        defer { wakeLock.unlock() }
+        guard now - wokenAt >= 1 else { return }
+        wokenAt = now
+        let result = IOPMAssertionDeclareUserActivity("remoteman input" as CFString, kIOPMUserActiveLocal, &wakeID)
+        let refused = result != kIOReturnSuccess
+        if refused != wakeRefused {
+            wakeRefused = refused
+            hostLog(
+                refused
+                    ? "host: this Mac refused to count input as activity (\(String(format: "0x%08x", UInt32(bitPattern: result)))), so a sleeping or locked screen may not wake. If no power assertions are left, `pmset -g assertions` shows which program holds them."
+                    : "host: this Mac counts input as activity again")
+        }
     }
 
     /// A pointer move waiting in the queue. Moves that come while it waits only change where it goes,
