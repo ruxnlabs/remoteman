@@ -281,7 +281,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("remoteman-args-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         // A certificate and its key as remoteman keeps them: a host makes its own in `host`.
-        Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.clone(), name: "made".into(), os: "test".into(), features: Vec::new(), pair: false, test_drop_one_in: None }, Nobody).unwrap().stop();
+        Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.clone(), name: "made".into(), os: "test".into(), features: Vec::new(), pair: false, test_drop_one_in: None, wan_relay: None }, Nobody).unwrap().stop();
         let (cert, key, d) = (dir.join("host").join("cert.der"), dir.join("host").join("key.der"), dir.display());
         let (c, k) = (cert.display(), key.display());
         let fp = "AB".repeat(32);

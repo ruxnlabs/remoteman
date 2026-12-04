@@ -41,6 +41,10 @@ pub enum RequestOp {
         decoders: Option<String>,
         #[serde(default)]
         totp: Option<String>,
+        #[serde(default)]
+        relay: Option<String>,
+        #[serde(default)]
+        relay_token: Option<String>,
     },
     Screenshot {
         #[serde(default)]
@@ -327,6 +331,27 @@ mod tests {
             } => {
                 assert_eq!(addr, "127.0.0.1:7791");
                 assert_eq!((width, height, scale, refresh), (1280, 800, 1.0, 60));
+            }
+            _ => panic!("unexpected op"),
+        }
+
+        let relay_req: Request = serde_json::from_str(
+            r#"{"id":8,"op":"connect","addr":"127.0.0.1:1","fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","relay":"127.0.0.1:3478","relay_token":"sec"}"#,
+        )
+        .unwrap();
+        match relay_req.op {
+            RequestOp::Connect {
+                fingerprint,
+                relay,
+                relay_token,
+                ..
+            } => {
+                assert_eq!(
+                    fingerprint.as_deref(),
+                    Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                );
+                assert_eq!(relay.as_deref(), Some("127.0.0.1:3478"));
+                assert_eq!(relay_token.as_deref(), Some("sec"));
             }
             _ => panic!("unexpected op"),
         }

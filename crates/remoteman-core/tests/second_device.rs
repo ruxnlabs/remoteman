@@ -86,7 +86,7 @@ fn start(name: &str, mode: SecondDevice) -> Rig {
     let (keyframes, lost, connected, left) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
     let features = ["video", "input", "pen", "gamepad", "clipboard", "files", "sound", "mic", "camera", "configure", "cursor"].iter().map(|f| f.to_string()).collect();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, links: links_tx, keyframes: keyframes.clone(), lost: lost.clone(), connected: connected.clone(), left: left.clone() },
     )
     .unwrap();
@@ -112,6 +112,7 @@ fn try_connect(rig: &Rig, who: &str, decoders: Vec<Mode>) -> anyhow::Result<Devi
             cursor: false,
             unlock: None,
             attach_only: false,
+            wan_relay: None,
         },
         Seen { streams: streams_tx, frames: frames_tx, closed: closed_tx },
     )?;
@@ -160,7 +161,7 @@ fn the_setting_is_kept_with_the_host() {
     let (input_tx, _) = mpsc::channel();
     let (links_tx, _) = mpsc::channel();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, links: links_tx, keyframes: Default::default(), lost: Default::default(), connected: Default::default(), left: Default::default() },
     )
     .unwrap();

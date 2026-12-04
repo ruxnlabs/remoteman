@@ -61,6 +61,7 @@ fn options(host: &Host, state: &PathBuf, name: &str, pair: bool) -> Options {
         cursor: false,
         unlock: None,
         attach_only: false,
+        wan_relay: None,
     }
 }
 
@@ -85,7 +86,7 @@ fn devices_are_listed_dropped_revoked_and_forgotten() {
 
     let (calls_tx, calls) = mpsc::channel();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: host_state, name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: true, test_drop_one_in: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: host_state, name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: true, test_drop_one_in: None, wan_relay: None },
         Desk(calls_tx),
     )
     .unwrap();

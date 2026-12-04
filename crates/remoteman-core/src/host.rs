@@ -15,7 +15,7 @@ use remoteman_proto::control::{Message, encode_bytes};
 use remoteman_proto::input::Event;
 use remoteman_proto::media::{self, Packet};
 use remoteman_proto::video::{CursorAt, Reassembler, fragment};
-use remoteman_transport::{Connection, Identity, RecvStream, Trust, listen, peer_fingerprint, read_message, write_message};
+use remoteman_transport::{Connection, Identity, RecvStream, Trust, WanRelay, listen_with_relay, peer_fingerprint, read_message, write_message};
 
 use crate::blob::{self, BlobEvent, BlobSender, Chunk};
 pub use crate::permissions::{ConnectionEvent, Permissions};
@@ -42,6 +42,8 @@ pub struct HostOptions {
     /// For tests: throw away one video datagram in this many before sending, as a lossy
     /// network would.
     pub test_drop_one_in: Option<u32>,
+    /// Optional blind WAN relay (`remoteman-relay`) to register with alongside direct listening.
+    pub wan_relay: Option<WanRelay>,
 }
 
 /// A client that has said hello.
@@ -506,7 +508,7 @@ impl Host {
         trust.set_pairing(options.pair);
         let endpoint = {
             let _in_runtime = runtime.enter();
-            listen(options.listen, &identity, trust.clone())?
+            listen_with_relay(options.listen, &identity, trust.clone(), options.wan_relay.clone())?
         };
         let address = endpoint.local_addr()?;
 

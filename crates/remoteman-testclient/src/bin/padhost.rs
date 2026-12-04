@@ -146,7 +146,7 @@ fn main() -> Result<()> {
     }
     let features = ["video", "input", "sound", "gamepad"].map(String::from).to_vec();
     let desk = Desk { link: Default::default(), tone: Default::default(), settings: Arc::new(Settings { drop_every, pause }), pads: 0 };
-    let host = Host::start(HostOptions { listen: listen.parse()?, state, name: "padhost".into(), os: "test".into(), features, pair: true, test_drop_one_in: None }, desk)?;
+    let host = Host::start(HostOptions { listen: listen.parse()?, state, name: "padhost".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None }, desk)?;
     println!("padhost listening on {}", host.address);
     loop {
         std::thread::sleep(Duration::from_secs(3600));
