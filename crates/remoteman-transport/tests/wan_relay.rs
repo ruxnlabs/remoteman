@@ -4,14 +4,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remoteman_proto::control::Message;
-use remoteman_transport::relay_wire::{DATA_HEADER_LEN, MSG_DATA, RMR_MAGIC, RmrPacket, parse_rmr};
-use remoteman_transport::{
-    Expect, Identity, Trust, WanRelay, connect, connect_via_relay, listen_with_relay,
-    parse_fingerprint, read_message, write_message,
+use remoteman_transport::relay_wire::{
+    DATA_HEADER_LEN, MAX_RMR_PACKET, MSG_DATA, RMR_MAGIC, RmrPacket, encode_peer_addrs, parse_rmr,
 };
+use remoteman_transport::{
+    Expect, Identity, PeerPath, Trust, WanRelay, connect, connect_via_relay,
+    connect_via_relay_socket, listen_with_relay, listen_with_relay_socket, parse_fingerprint,
+    read_message, write_message,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
-use tokio::net::UdpSocket;
-use tokio::sync::watch;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsAcceptor;
 
 fn encode_challenge(nonce: &[u8; 32], observed: SocketAddr) -> Vec<u8> {
     let mut out = Vec::new();
@@ -102,6 +108,19 @@ async fn spawn_in_process_relay(
                                 let _ = sock.send_to(&encode_auth_ok(60), from).await;
                             }
                         }
+                        Ok(RmrPacket::PeerAddrs { peer_fp, .. }) => {
+                            let Some(&src_fp) = addrs.get(&from) else { continue };
+                            let target = peers.get(&peer_fp).copied();
+                            let list: Vec<SocketAddr> = target.into_iter().collect();
+                            let _ = sock.send_to(&encode_peer_addrs(&peer_fp, &list), from).await;
+                            if let Some(dst_addr) = target
+                                && src_fp != peer_fp
+                            {
+                                let _ = sock
+                                    .send_to(&encode_peer_addrs(&src_fp, &[from]), dst_addr)
+                                    .await;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -123,10 +142,7 @@ async fn quic_stream_datagrams_and_simultaneous_direct_through_in_process_relay(
     trust.add(&client_id.fingerprint, "wan-client").unwrap();
     trust.add(&lan_client_id.fingerprint, "lan-client").unwrap();
 
-    let relay_cfg = WanRelay {
-        addr: relay_addr,
-        token: Some("test".into()),
-    };
+    let relay_cfg = WanRelay::udp(relay_addr, Some("test".into()));
     let host_ep = listen_with_relay(
         "127.0.0.1:0".parse().unwrap(),
         &host_id,
@@ -246,10 +262,7 @@ async fn mitm_swapped_cert_rejected_by_tls13_over_relay() {
 
     let trust = Arc::new(Trust::in_memory());
     trust.set_pairing(true);
-    let relay_cfg = WanRelay {
-        addr: relay_addr,
-        token: None,
-    };
+    let relay_cfg = WanRelay::udp(relay_addr, None);
     let rogue_ep = listen_with_relay(
         "127.0.0.1:0".parse().unwrap(),
         &rogue_host_id,
@@ -279,4 +292,261 @@ async fn mitm_swapped_cert_rejected_by_tls13_over_relay() {
         "unexpected error: {msg}"
     );
     let _ = stop.send(true);
+}
+
+#[tokio::test]
+async fn m2_hole_punch_upgrades_to_direct_and_survives_relay_shutdown() {
+    let (relay_addr, stop) = spawn_in_process_relay(None).await;
+    let host_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let trust = Arc::new(Trust::in_memory());
+    trust.add(&client_id.fingerprint, "wan-client").unwrap();
+
+    let relay_cfg = WanRelay::udp(relay_addr, Some("test".into()));
+    let (host_ep, host_magic) = listen_with_relay_socket(
+        "127.0.0.1:0".parse().unwrap(),
+        &host_id,
+        trust,
+        Some(relay_cfg.clone()),
+    )
+    .unwrap();
+    let host_magic = host_magic.unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let incoming = host_ep.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        while let Ok(Some(Message::Ping { id, client_us })) = read_message(&mut recv).await {
+            write_message(
+                &mut send,
+                &Message::Pong {
+                    id,
+                    client_us,
+                    host_us: 1,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        host_ep
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let host_fp_bytes = parse_fingerprint(&host_id.fingerprint).unwrap();
+    let client_fp_bytes = parse_fingerprint(&client_id.fingerprint).unwrap();
+    let (wan_ep, wan_conn, _, client_magic) = connect_via_relay_socket(
+        relay_cfg,
+        host_fp_bytes,
+        &client_id,
+        Expect::Fingerprint(host_id.fingerprint.clone()),
+    )
+    .await
+    .unwrap();
+
+    // Wait up to 2s for \0RMD hole-punch promotion on both client and host.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if matches!(
+            client_magic.peer_path(&host_fp_bytes),
+            PeerPath::DirectUdp(_)
+        ) && matches!(
+            host_magic.peer_path(&client_fp_bytes),
+            PeerPath::DirectUdp(_)
+        ) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected DirectUdp promotion: client={:?} host={:?}",
+            client_magic.peer_path(&host_fp_bytes),
+            host_magic.peer_path(&client_fp_bytes)
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Shut down the relay completely — QUIC stream & datagrams must keep flowing directly!
+    let _ = stop.send(true);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (mut send, mut recv) = wan_conn.open_bi().await.unwrap();
+    for id in 1..=5 {
+        write_message(
+            &mut send,
+            &Message::Ping {
+                id,
+                client_us: u64::from(id) * 10,
+            },
+        )
+        .await
+        .unwrap();
+        let pong = read_message(&mut recv).await.unwrap().unwrap();
+        assert!(matches!(pong, Message::Pong { id: got, .. } if got == id));
+    }
+
+    wan_conn.close(0u32.into(), b"done");
+    wan_ep.wait_idle().await;
+    let host_ep = server_task.await.unwrap();
+    host_ep.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn m3_udp_blocked_falls_back_to_tls_tcp_relay() {
+    let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let tls_cert_der = made.cert.der().to_vec();
+    let tls_fp = hex::encode(Sha256::digest(&tls_cert_der));
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_srv = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(tls_cert_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.key_pair.serialize_der())),
+        )
+        .unwrap();
+    tls_srv.alpn_protocols = vec![b"rm-relay-v0".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_srv));
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tcp_listener.local_addr().unwrap();
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+
+    // Minimal in-process TLS framed relay server
+    tokio::spawn(async move {
+        type OutTx = mpsc::Sender<Vec<u8>>;
+        let routes: Arc<std::sync::Mutex<HashMap<[u8; 32], OutTx>>> = Arc::default();
+        let mut seq = 1u64;
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => break,
+                res = tcp_listener.accept() => {
+                    let Ok((stream, remote)) = res else { continue };
+                    let acceptor = acceptor.clone();
+                    let routes = routes.clone();
+                    seq += 1;
+                    let my_seq = seq;
+                    tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(stream).await else { return };
+                        let (mut reader, mut writer) = tokio::io::split(tls);
+                        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+                        tokio::spawn(async move {
+                            while let Some(pkt) = rx.recv().await {
+                                let len = (pkt.len() as u16).to_le_bytes();
+                                if writer.write_all(&len).await.is_err() || writer.write_all(&pkt).await.is_err() || writer.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        let mut our_fp: Option<[u8; 32]> = None;
+                        let mut pending_nonce = [0u8; 32];
+                        pending_nonce[..8].copy_from_slice(&my_seq.to_le_bytes());
+                        loop {
+                            let mut lb = [0u8; 2];
+                            if reader.read_exact(&mut lb).await.is_err() { break; }
+                            let len = u16::from_le_bytes(lb) as usize;
+                            if len > MAX_RMR_PACKET { break; }
+                            let mut buf = vec![0u8; len];
+                            if reader.read_exact(&mut buf).await.is_err() { break; }
+                            if buf.len() >= DATA_HEADER_LEN && buf[..4] == RMR_MAGIC && buf[4] == MSG_DATA {
+                                let Some(src_fp) = our_fp else { continue };
+                                let mut dst_fp = [0u8; 32];
+                                dst_fp.copy_from_slice(&buf[5..DATA_HEADER_LEN]);
+                                let dst_tx = routes.lock().unwrap().get(&dst_fp).cloned();
+                                if let Some(dst_tx) = dst_tx {
+                                    buf[5..DATA_HEADER_LEN].copy_from_slice(&src_fp);
+                                    let _ = dst_tx.try_send(buf);
+                                }
+                                continue;
+                            }
+                            match parse_rmr(&buf) {
+                                Ok(RmrPacket::Hello { cert_der, .. }) => {
+                                    let fp: [u8; 32] = Sha256::digest(cert_der).into();
+                                    our_fp = Some(fp);
+                                    let _ = tx.send(encode_challenge(&pending_nonce, remote)).await;
+                                }
+                                Ok(RmrPacket::Auth { nonce, .. }) if nonce == pending_nonce => {
+                                    if let Some(fp) = our_fp {
+                                        routes.lock().unwrap().insert(fp, tx.clone());
+                                        let _ = tx.send(encode_auth_ok(60).to_vec()).await;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let host_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let trust = Arc::new(Trust::in_memory());
+    trust.add(&client_id.fingerprint, "tls-client").unwrap();
+
+    // Point UDP relay at unreachable port 127.0.0.1:1 so UDP times out and falls back to TLS!
+    let relay_cfg = WanRelay {
+        addr: "127.0.0.1:1".parse().unwrap(),
+        token: None,
+        tls_addr: Some(tls_addr),
+        tls_server_name: Some("localhost".into()),
+        tls_cert_fp: Some(tls_fp),
+        tls_only: false,
+    };
+
+    let (host_ep, host_magic) = listen_with_relay_socket(
+        "127.0.0.1:0".parse().unwrap(),
+        &host_id,
+        trust,
+        Some(relay_cfg.clone()),
+    )
+    .unwrap();
+    let host_magic = host_magic.unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let conn = host_ep.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        assert!(matches!(
+            read_message(&mut recv).await.unwrap().unwrap(),
+            Message::Keyframe
+        ));
+        write_message(
+            &mut send,
+            &Message::Status {
+                bitrate: Some(12_345),
+            },
+        )
+        .await
+        .unwrap();
+        let _ = conn.closed().await;
+        host_ep
+    });
+
+    let host_fp_bytes = parse_fingerprint(&host_id.fingerprint).unwrap();
+    let (wan_ep, wan_conn, got_fp, client_magic) = connect_via_relay_socket(
+        relay_cfg,
+        host_fp_bytes,
+        &client_id,
+        Expect::Fingerprint(host_id.fingerprint.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got_fp, host_id.fingerprint);
+    assert!(client_magic.is_using_tls());
+    assert!(host_magic.is_using_tls());
+    assert_eq!(client_magic.peer_path(&host_fp_bytes), PeerPath::RelayedTls);
+
+    let (mut send, mut recv) = wan_conn.open_bi().await.unwrap();
+    write_message(&mut send, &Message::Keyframe).await.unwrap();
+    assert!(matches!(
+        read_message(&mut recv).await.unwrap().unwrap(),
+        Message::Status {
+            bitrate: Some(12_345)
+        }
+    ));
+
+    wan_conn.close(0u32.into(), b"done");
+    wan_ep.wait_idle().await;
+    let host_ep = server_task.await.unwrap();
+    host_ep.close(0u32.into(), b"done");
+    let _ = stop_tx.send(true);
 }

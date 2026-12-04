@@ -4,6 +4,10 @@
 
 mod identity;
 mod magic;
+mod peer_table;
+mod punch;
+mod relay_loop;
+mod relay_tls;
 pub mod relay_wire;
 mod tls;
 
@@ -13,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 pub use identity::{Identity, Trust, fingerprint, pair_code, parse_fingerprint};
-pub use magic::{MagicSocket, WanRelay};
+pub use magic::{MagicSocket, PeerPath, WanRelay};
 pub use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use remoteman_proto::control::{Message, body_len};
 
@@ -54,6 +58,11 @@ pub fn listen(addr: SocketAddr, identity: &Identity, trust: Arc<Trust>) -> Resul
 /// A host endpoint listening on `addr`, optionally also registering with a WAN [`WanRelay`] over
 /// [`MagicSocket`] so direct LAN peers and relayed WAN peers share one endpoint.
 pub fn listen_with_relay(addr: SocketAddr, identity: &Identity, trust: Arc<Trust>, relay: Option<WanRelay>) -> Result<Endpoint> {
+    Ok(listen_with_relay_socket(addr, identity, trust, relay)?.0)
+}
+
+/// Like [`listen_with_relay`], also returning the underlying [`MagicSocket`] when `relay` is `Some`.
+pub fn listen_with_relay_socket(addr: SocketAddr, identity: &Identity, trust: Arc<Trust>, relay: Option<WanRelay>) -> Result<(Endpoint, Option<Arc<MagicSocket>>)> {
     let relayed = relay.is_some();
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls::server(identity, trust)?));
     config.transport_config(Arc::new(transport(relayed)?));
@@ -61,9 +70,11 @@ pub fn listen_with_relay(addr: SocketAddr, identity: &Identity, trust: Arc<Trust
     let runtime = Arc::new(quinn::TokioRuntime);
     if let Some(relay) = relay {
         let magic = MagicSocket::new(socket, Some(relay), identity, false).with_context(|| format!("listen on {addr} with relay"))?;
-        return Endpoint::new_with_abstract_socket(endpoint_config(true)?, Some(config), magic, runtime).with_context(|| format!("listen on {addr}"));
+        let ep = Endpoint::new_with_abstract_socket(endpoint_config(true)?, Some(config), magic.clone(), runtime).with_context(|| format!("listen on {addr}"))?;
+        return Ok((ep, Some(magic)));
     }
-    Endpoint::new(quinn::EndpointConfig::default(), Some(config), socket, runtime).with_context(|| format!("listen on {addr}"))
+    let ep = Endpoint::new(quinn::EndpointConfig::default(), Some(config), socket, runtime).with_context(|| format!("listen on {addr}"))?;
+    Ok((ep, None))
 }
 
 /// What a UDP socket asks the system for, each way. A frame is sent as one burst of datagrams,
@@ -138,6 +149,12 @@ pub fn connect_order(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketA
 
 /// Connect to a host through a blind RMR0 [`WanRelay`] using its 32-byte certificate fingerprint.
 pub async fn connect_via_relay(relay: WanRelay, host_fp: [u8; 32], identity: &Identity, expect: Expect) -> Result<(Endpoint, Connection, String)> {
+    let (ep, conn, fp, _) = connect_via_relay_socket(relay, host_fp, identity, expect).await?;
+    Ok((ep, conn, fp))
+}
+
+/// Like [`connect_via_relay`], also returning the underlying [`MagicSocket`] for path inspection.
+pub async fn connect_via_relay_socket(relay: WanRelay, host_fp: [u8; 32], identity: &Identity, expect: Expect) -> Result<(Endpoint, Connection, String, Arc<MagicSocket>)> {
     let mut config = quinn::ClientConfig::new(Arc::new(tls::client(identity, expect)?));
     config.transport_config(Arc::new(transport(true)?));
     let bind: SocketAddr = if relay.addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
@@ -145,11 +162,11 @@ pub async fn connect_via_relay(relay: WanRelay, host_fp: [u8; 32], identity: &Id
     let magic = MagicSocket::new(socket, Some(relay), identity, true)?;
     let mut endpoint = Endpoint::new_with_abstract_socket(endpoint_config(true)?, None, magic.clone(), Arc::new(quinn::TokioRuntime))?;
     endpoint.set_default_client_config(config);
-    magic.wait_authenticated(Duration::from_secs(5)).await?;
+    magic.wait_authenticated(Duration::from_secs(8)).await?;
     let synthetic = magic.register_peer(host_fp);
     let conn = endpoint.connect(synthetic, "remoteman")?.await.context("connect via relay")?;
     let fp = peer_fingerprint(&conn).context("the host sent no certificate")?;
-    Ok((endpoint, conn, fp))
+    Ok((endpoint, conn, fp, magic))
 }
 
 /// Connect to a host that may be at any of these addresses (all of one name's, in

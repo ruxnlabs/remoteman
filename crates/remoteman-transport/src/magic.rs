@@ -1,9 +1,11 @@
-//! `MagicSocket`: a `quinn::AsyncUdpSocket` multiplexing direct UDP and RMR0 WAN relay traffic.
+//! `MagicSocket`: a `quinn::AsyncUdpSocket` multiplexing direct UDP, RMR0 WAN relay, `\0RMD`
+//! hole-punching, and TLS/TCP fallback traffic.
 
 use std::future::Future;
 use std::io::{self, IoSliceMut};
-use std::net::{IpAddr, SocketAddr, SocketAddrV6};
+use std::net::{SocketAddr, SocketAddrV6};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -15,34 +17,73 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 
 use crate::Identity;
+use crate::identity::parse_fingerprint;
+use crate::peer_table::{PeerTable, is_synthetic_relay_addr, normalize_addr};
+use crate::punch::{PunchEvent, run_punch_loop};
+use crate::relay_loop::run_relay_loop;
+use crate::relay_tls::{DropOldestQueue, TlsInboundQueue};
 use crate::relay_wire::{
-    DATA_HEADER_LEN, DemuxKind, MAX_RMR_PACKET, PeerTable, RmrPacket, auth_transcript,
-    classify_datagram, encode_auth, encode_data_into, encode_hello, encode_keepalive,
-    is_synthetic_relay_addr, parse_rmr,
+    DATA_HEADER_LEN, DemuxKind, MAX_RMR_PACKET, MSG_DATA, RMR_MAGIC, RmrPacket, classify_datagram,
+    encode_data_into, parse_rmd, parse_rmr,
 };
-
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
-const RECONNECT_BACKOFF: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WanRelay {
     pub addr: SocketAddr,
     pub token: Option<String>,
+    pub tls_addr: Option<SocketAddr>,
+    pub tls_server_name: Option<String>,
+    pub tls_cert_fp: Option<String>,
+    pub tls_only: bool,
+}
+
+impl WanRelay {
+    pub fn udp(addr: SocketAddr, token: Option<String>) -> Self {
+        Self {
+            addr,
+            token,
+            tls_addr: None,
+            tls_server_name: None,
+            tls_cert_fp: None,
+            tls_only: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayState {
     Connecting,
-    Authenticated { observed: SocketAddr, ttl_secs: u32 },
+    Authenticated {
+        observed: SocketAddr,
+        ttl_secs: u32,
+        via_tls: bool,
+    },
     Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerPath {
+    Unknown,
+    DirectUdp(SocketAddr),
+    RelayedUdp,
+    RelayedTls,
 }
 
 #[derive(Debug)]
 struct RelayHandle {
     addr: SocketAddr,
     ctrl_tx: mpsc::Sender<Vec<u8>>,
+    punch_tx: mpsc::Sender<PunchEvent>,
     state_rx: watch::Receiver<RelayState>,
+    shutdown_tx: watch::Sender<bool>,
+    tls_out: DropOldestQueue,
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.tls_out.close();
+    }
 }
 
 #[derive(Debug)]
@@ -52,6 +93,9 @@ pub struct MagicSocket {
     report_ipv6_local_addr: bool,
     peers: Arc<Mutex<PeerTable>>,
     relay: Option<RelayHandle>,
+    tls_out: DropOldestQueue,
+    tls_in: TlsInboundQueue,
+    active_tls: Arc<AtomicBool>,
 }
 
 impl MagicSocket {
@@ -67,22 +111,52 @@ impl MagicSocket {
         let io = Arc::new(UdpSocket::from_std(std_sock).context("wrap UDP socket in tokio")?);
         let is_v4_socket = io.local_addr()?.is_ipv4();
         let peers = Arc::new(Mutex::new(PeerTable::default()));
+        let tls_out = DropOldestQueue::default();
+        let tls_in = TlsInboundQueue::default();
+        let active_tls = Arc::new(AtomicBool::new(false));
 
         let relay_handle = if let Some(relay_cfg) = relay {
+            let our_fp = parse_fingerprint(&identity.fingerprint)?;
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (punch_tx, punch_rx) = mpsc::channel::<PunchEvent>(128);
             let (state_tx, state_rx) = watch::channel(RelayState::Connecting);
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let (udp_active_tx, udp_active_rx) = watch::channel(false);
+
             let cert_der = identity.cert.to_vec();
             let key_der = identity.key().secret_der().to_vec();
-            let sock = io.clone();
             let target = relay_cfg.addr;
-            let token = relay_cfg.token.unwrap_or_default().into_bytes();
-            tokio::spawn(run_relay_loop(
-                sock, target, cert_der, token, key_der, ctrl_rx, state_tx,
+
+            tokio::spawn(run_punch_loop(
+                io.clone(),
+                our_fp,
+                target,
+                peers.clone(),
+                punch_rx,
+                udp_active_rx,
             ));
+
+            tokio::spawn(run_relay_loop(
+                io.clone(),
+                relay_cfg,
+                cert_der,
+                key_der,
+                ctrl_rx,
+                state_tx,
+                udp_active_tx,
+                tls_out.clone(),
+                tls_in.clone(),
+                active_tls.clone(),
+                shutdown_rx,
+            ));
+
             Some(RelayHandle {
                 addr: target,
                 ctrl_tx,
+                punch_tx,
                 state_rx,
+                shutdown_tx,
+                tls_out: tls_out.clone(),
             })
         } else {
             None
@@ -94,15 +168,38 @@ impl MagicSocket {
             report_ipv6_local_addr,
             peers,
             relay: relay_handle,
+            tls_out,
+            tls_in,
+            active_tls,
         }))
     }
 
     pub fn register_peer(&self, fp: [u8; 32]) -> SocketAddr {
-        self.peers.lock().unwrap().register(fp)
+        let (synthetic, _) = self.peers.lock().unwrap().register(fp);
+        if let Some(relay) = &self.relay {
+            let _ = relay
+                .punch_tx
+                .try_send(PunchEvent::StartPunch { peer_fp: fp });
+        }
+        synthetic
     }
 
-    pub fn set_direct_addr(&self, fp: &[u8; 32], direct: Option<SocketAddr>) {
-        self.peers.lock().unwrap().set_direct_addr(fp, direct);
+    pub fn peer_path(&self, fp: &[u8; 32]) -> PeerPath {
+        let guard = self.peers.lock().unwrap();
+        let Some(rec) = guard.lookup_by_fp(fp) else {
+            return PeerPath::Unknown;
+        };
+        if let Some(direct) = rec.direct_addr {
+            PeerPath::DirectUdp(direct)
+        } else if self.active_tls.load(Ordering::Relaxed) {
+            PeerPath::RelayedTls
+        } else {
+            PeerPath::RelayedUdp
+        }
+    }
+
+    pub fn is_using_tls(&self) -> bool {
+        self.active_tls.load(Ordering::Relaxed)
     }
 
     pub async fn wait_authenticated(&self, timeout: Duration) -> Result<SocketAddr> {
@@ -118,134 +215,11 @@ impl MagicSocket {
                 RelayState::Connecting => {}
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                bail!("timed out authenticating with relay {}", relay.addr);
-            }
-            if tokio::time::timeout(remaining, rx.changed()).await.is_err() {
+            if remaining.is_zero() || tokio::time::timeout(remaining, rx.changed()).await.is_err() {
                 bail!("timed out authenticating with relay {}", relay.addr);
             }
         }
     }
-}
-
-async fn run_relay_loop(
-    sock: Arc<UdpSocket>,
-    relay_addr: SocketAddr,
-    cert_der: Vec<u8>,
-    token: Vec<u8>,
-    key_der: Vec<u8>,
-    mut ctrl_rx: mpsc::Receiver<Vec<u8>>,
-    state_tx: watch::Sender<RelayState>,
-) {
-    let hello = match encode_hello(&cert_der, &token) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = state_tx.send(RelayState::Error(format!("encode HELLO: {e}")));
-            return;
-        }
-    };
-
-    'outer: loop {
-        // Phase 1: HELLO -> CHALLENGE -> AUTH -> AUTH_OK
-        let (observed, ttl_secs) = loop {
-            if let Err(e) = sock.send_to(&hello, relay_addr).await {
-                tracing::debug!(%relay_addr, error = %e, "relay HELLO send failed");
-                tokio::time::sleep(RECONNECT_BACKOFF).await;
-                continue;
-            }
-            let challenge_pkt = match wait_ctrl(&mut ctrl_rx, HANDSHAKE_TIMEOUT).await {
-                Some(Some(raw)) => raw,
-                Some(None) => return, // MagicSocket dropped
-                None => {
-                    tracing::debug!(%relay_addr, "relay CHALLENGE timed out, retrying");
-                    continue;
-                }
-            };
-            let (nonce, observed) = match parse_rmr(&challenge_pkt) {
-                Ok(RmrPacket::Challenge { nonce, observed }) => (nonce, observed),
-                Ok(RmrPacket::AuthErr { code, message }) => {
-                    let _ = state_tx.send(RelayState::Error(format!("code {code}: {message}")));
-                    tokio::time::sleep(RECONNECT_BACKOFF).await;
-                    continue;
-                }
-                _ => continue,
-            };
-            let sig =
-                match crate::identity::sign_pkcs8(&key_der, &auth_transcript(&nonce, relay_addr)) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        let _ = state_tx.send(RelayState::Error(format!("sign AUTH: {e}")));
-                        return;
-                    }
-                };
-            let auth = match encode_auth(&nonce, &sig) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = state_tx.send(RelayState::Error(format!("encode AUTH: {e}")));
-                    return;
-                }
-            };
-            if let Err(e) = sock.send_to(&auth, relay_addr).await {
-                tracing::debug!(%relay_addr, error = %e, "relay AUTH send failed");
-                tokio::time::sleep(RECONNECT_BACKOFF).await;
-                continue;
-            }
-            let auth_resp = match wait_ctrl(&mut ctrl_rx, HANDSHAKE_TIMEOUT).await {
-                Some(Some(raw)) => raw,
-                Some(None) => return,
-                None => continue,
-            };
-            match parse_rmr(&auth_resp) {
-                Ok(RmrPacket::AuthOk { ttl_secs }) => break (observed, ttl_secs),
-                Ok(RmrPacket::AuthErr { code, message }) => {
-                    let _ = state_tx.send(RelayState::Error(format!("code {code}: {message}")));
-                    tokio::time::sleep(RECONNECT_BACKOFF).await;
-                    continue;
-                }
-                _ => continue,
-            }
-        };
-
-        let _ = state_tx.send(RelayState::Authenticated { observed, ttl_secs });
-        let refresh_every = Duration::from_secs(((ttl_secs as u64).max(16) * 3) / 4);
-        let mut last_reauth = Instant::now();
-        let mut ka_tick = tokio::time::interval(KEEPALIVE_INTERVAL);
-        ka_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        ka_tick.tick().await;
-
-        // Phase 2: Keepalive + periodic re-auth before TTL expiry.
-        loop {
-            tokio::select! {
-                _ = ka_tick.tick() => {
-                    let _ = sock.send_to(&encode_keepalive(), relay_addr).await;
-                    if last_reauth.elapsed() >= refresh_every {
-                        last_reauth = Instant::now();
-                        continue 'outer;
-                    }
-                }
-                pkt = ctrl_rx.recv() => {
-                    match pkt {
-                        None => return,
-                        Some(raw) => {
-                            if let Ok(RmrPacket::AuthErr { code, message }) = parse_rmr(&raw) {
-                                let _ = state_tx.send(RelayState::Error(format!("code {code}: {message}")));
-                                continue 'outer;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Waits up to `timeout` for a control packet.
-/// Returns `Some(Some(pkt))` on packet, `Some(None)` if closed, or `None` on timeout.
-async fn wait_ctrl(
-    ctrl_rx: &mut mpsc::Receiver<Vec<u8>>,
-    timeout: Duration,
-) -> Option<Option<Vec<u8>>> {
-    tokio::time::timeout(timeout, ctrl_rx.recv()).await.ok()
 }
 
 type WritableFut = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
@@ -304,6 +278,10 @@ impl AsyncUdpSocket for MagicSocket {
             let Ok(len) = encode_data_into(&fp, transmit.contents, &mut pkt) else {
                 return Ok(());
             };
+            if self.active_tls.load(Ordering::Relaxed) {
+                self.tls_out.push(pkt[..len].to_vec());
+                return Ok(());
+            }
             return self.io.try_send_to(&pkt[..len], relay.addr).map(|_| ());
         }
         let dest = maybe_unmap_v4(transmit.destination, self.is_v4_socket);
@@ -321,6 +299,15 @@ impl AsyncUdpSocket for MagicSocket {
             return Poll::Ready(Ok(0));
         }
         let mut count = 0usize;
+        while count < max_batch {
+            let Some(raw) = self.tls_in.try_pop() else {
+                break;
+            };
+            if let Some(recv) = self.unwrap_rmr_data(&raw, &mut bufs[count]) {
+                meta[count] = recv;
+                count += 1;
+            }
+        }
         let mut scratch = [0u8; 2048];
         while count < max_batch {
             match self.io.try_recv_from(&mut scratch) {
@@ -333,6 +320,13 @@ impl AsyncUdpSocket for MagicSocket {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if count > 0 {
                         return Poll::Ready(Ok(count));
+                    }
+                    self.tls_in.register_waker(cx.waker());
+                    if let Some(raw) = self.tls_in.try_pop()
+                        && let Some(recv) = self.unwrap_rmr_data(&raw, &mut bufs[count])
+                    {
+                        meta[count] = recv;
+                        return Poll::Ready(Ok(1));
                     }
                     ready!(self.io.poll_recv_ready(cx))?;
                 }
@@ -376,6 +370,32 @@ impl AsyncUdpSocket for MagicSocket {
 }
 
 impl MagicSocket {
+    fn unwrap_rmr_data(&self, pkt: &[u8], dst: &mut IoSliceMut<'_>) -> Option<RecvMeta> {
+        if pkt.len() < DATA_HEADER_LEN || pkt[..4] != RMR_MAGIC || pkt[4] != MSG_DATA {
+            return None;
+        }
+        let mut src_fp = [0u8; 32];
+        src_fp.copy_from_slice(&pkt[5..DATA_HEADER_LEN]);
+        let payload = &pkt[DATA_HEADER_LEN..];
+        if payload.len() > dst.len() {
+            return None;
+        }
+        let (synthetic, is_new) = self.peers.lock().unwrap().register(src_fp);
+        if is_new && let Some(relay) = &self.relay {
+            let _ = relay
+                .punch_tx
+                .try_send(PunchEvent::StartPunch { peer_fp: src_fp });
+        }
+        dst[..payload.len()].copy_from_slice(payload);
+        Some(RecvMeta {
+            addr: synthetic,
+            len: payload.len(),
+            stride: payload.len(),
+            ecn: None,
+            dst_ip: None,
+        })
+    }
+
     fn demux_datagram(
         &self,
         pkt: &[u8],
@@ -388,41 +408,48 @@ impl MagicSocket {
                 if !addrs_match(relay.addr, from) {
                     return None;
                 }
-                let mut src_fp = [0u8; 32];
-                src_fp.copy_from_slice(&pkt[5..DATA_HEADER_LEN]);
-                let payload = &pkt[DATA_HEADER_LEN..];
-                if payload.len() > dst.len() {
-                    return None;
-                }
-                let synthetic = self.peers.lock().unwrap().register(src_fp);
-                dst[..payload.len()].copy_from_slice(payload);
-                Some(RecvMeta {
-                    addr: synthetic,
-                    len: payload.len(),
-                    stride: payload.len(),
-                    ecn: None,
-                    dst_ip: None,
-                })
+                self.unwrap_rmr_data(pkt, dst)
             }
             DemuxKind::RmrControl => {
                 if let Some(relay) = &self.relay
                     && addrs_match(relay.addr, from)
                 {
-                    let _ = relay.ctrl_tx.try_send(pkt.to_vec());
+                    if let Ok(RmrPacket::PeerAddrs { peer_fp, addrs }) = parse_rmr(pkt) {
+                        let _ = relay
+                            .punch_tx
+                            .try_send(PunchEvent::PeerAddrs { peer_fp, addrs });
+                    } else {
+                        let _ = relay.ctrl_tx.try_send(pkt.to_vec());
+                    }
                 }
                 None
             }
             DemuxKind::RmdProbe => {
-                tracing::trace!(%from, len = pkt.len(), "ignoring reserved RMD packet");
+                if let Some(relay) = &self.relay
+                    && let Ok(parsed) = parse_rmd(pkt)
+                {
+                    let _ = relay
+                        .punch_tx
+                        .try_send(PunchEvent::RmdReceived { from, pkt: parsed });
+                }
                 None
             }
             DemuxKind::Quic => {
                 if pkt.len() > dst.len() {
                     return None;
                 }
+                let addr = {
+                    let mut guard = self.peers.lock().unwrap();
+                    if let Some((synthetic, fp)) = guard.lookup_inbound_direct(from) {
+                        guard.touch_direct(&fp, Instant::now());
+                        synthetic
+                    } else {
+                        from
+                    }
+                };
                 dst[..pkt.len()].copy_from_slice(pkt);
                 Some(RecvMeta {
-                    addr: from,
+                    addr,
                     len: pkt.len(),
                     stride: pkt.len(),
                     ecn: None,
@@ -435,16 +462,6 @@ impl MagicSocket {
 
 fn addrs_match(a: SocketAddr, b: SocketAddr) -> bool {
     normalize_addr(a) == normalize_addr(b)
-}
-
-fn normalize_addr(addr: SocketAddr) -> SocketAddr {
-    match addr {
-        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
-            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
-            None => SocketAddr::V6(v6),
-        },
-        other => other,
-    }
 }
 
 fn maybe_unmap_v4(addr: SocketAddr, is_v4_socket: bool) -> SocketAddr {
