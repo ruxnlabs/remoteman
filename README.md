@@ -15,7 +15,7 @@ encrypted end to end. No accounts. Nothing in between.
 [![TestFlight](https://img.shields.io/badge/iPhone%20%26%20iPad-TestFlight%20beta-0d96f6?style=flat-square&logo=apple&logoColor=white)](https://testflight.apple.com/join/5wRbTvXB)
 [![Licence](https://img.shields.io/github/license/ruxnlabs/remoteman?style=flat-square&color=555)](LICENSE)
 
-**[Website](https://remoteman.ruxn.com)** · **[Download](https://remoteman.ruxn.com/#download)** · **[Privacy](https://remoteman.ruxn.com/privacy/)** · **[Protocol](docs/PROTOCOL.md)** · **[Discord](https://discord.gg/rN3VARayZV)**
+**[Website](https://remoteman.ruxn.com)** · **[Download](https://remoteman.ruxn.com/#download)** · **[Privacy](https://remoteman.ruxn.com/privacy/)** · **[Protocol](docs/PROTOCOL.md)** · **[Enterprise](https://ruxn.com/enterprise/)** · **[Discord](https://discord.gg/rN3VARayZV)**
 
 <br>
 
@@ -73,6 +73,10 @@ remoteman has no accounts and no servers of ours. Your device pairs with your co
 ## Under the hood
 
 One Rust core shared by every platform, in apps native to each, and one wire protocol between them. For developers: [the protocol](docs/PROTOCOL.md), [the design notes](docs/PLAN.md) and [how the Windows packages are made](docs/WINDOWS-PACKAGING.md).
+
+## Commercial support
+
+Teams using remoteman for remote workstations, headless GPU hosts or embedded streaming can arrange paid pilots, SLA support, custom engineering and commercial licensing through [RUXN LLC Enterprise](https://ruxn.com/enterprise/). Reach us at [x@ruxn.com](mailto:x@ruxn.com).
 
 ## Licence
 
