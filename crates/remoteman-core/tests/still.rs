@@ -74,7 +74,7 @@ fn pair(name: &str, drop_one_in: Option<u32>) -> Pair {
     let _ = std::fs::remove_dir_all(&dir);
     let (links, link) = mpsc::channel();
     let (asked_tx, asked) = mpsc::channel();
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: true, test_drop_one_in: drop_one_in }, Desk { links, asked: asked_tx }).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: true, test_drop_one_in: drop_one_in, wan_relay: None }, Desk { links, asked: asked_tx }).unwrap();
     let (tx, seen) = mpsc::channel();
     let client = Client::connect(
         Options {
@@ -89,6 +89,7 @@ fn pair(name: &str, drop_one_in: Option<u32>) -> Pair {
             cursor: false,
             unlock: None,
             attach_only: false,
+            wan_relay: None,
         },
         Screen(tx),
     )

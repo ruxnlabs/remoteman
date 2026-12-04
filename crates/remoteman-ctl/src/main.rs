@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use crate::protocol::{Request, RequestOp, Response};
-use crate::session::Session;
+use crate::session::{ConnectArgs, Session};
 
 fn default_state_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("REMOTEMAN_STATE_DIR").filter(|v| !v.is_empty()) {
@@ -52,6 +52,9 @@ fn main() -> Result<()> {
     let mut state = default_state_dir();
     let mut pair_addr: Option<String> = None;
     let mut totp: Option<String> = None;
+    let mut fingerprint: Option<String> = None;
+    let mut relay: Option<String> = None;
+    let mut relay_token: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -65,28 +68,41 @@ fn main() -> Result<()> {
             "--totp" => {
                 totp = Some(args.next().context("--totp requires CODE")?);
             }
+            "--fingerprint" => {
+                fingerprint = Some(args.next().context("--fingerprint requires HEX")?);
+            }
+            "--relay" => {
+                relay = Some(args.next().context("--relay requires HOST:PORT")?);
+            }
+            "--relay-token" => {
+                relay_token = Some(args.next().context("--relay-token requires TOKEN")?);
+            }
             "--help" | "-h" => {
-                eprintln!("usage: remoteman-ctl [--state DIR] [--pair HOST:PORT [--totp CODE]]");
+                eprintln!(
+                    "usage: remoteman-ctl [--state DIR] [--relay HOST:PORT] [--relay-token TOKEN] [--pair HOST:PORT [--fingerprint HEX] [--totp CODE]]"
+                );
                 return Ok(());
             }
             other => bail!("unknown option '{other}'"),
         }
     }
 
-    let mut session = Session::new(state);
+    let mut session = Session::with_relay(state, relay, relay_token);
     if let Some(addr) = pair_addr {
-        let info = session.connect(
-            addr.clone(),
-            None,
-            true,
-            1280,
-            800,
-            1.0,
-            60,
-            None,
-            None,
+        let info = session.connect(ConnectArgs {
+            addr: addr.clone(),
+            fingerprint,
+            pair: true,
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+            refresh: 60,
+            placement: None,
+            decoders: None,
             totp,
-        )?;
+            relay: None,
+            relay_token: None,
+        })?;
         session.disconnect();
         println!(
             "{}",
@@ -130,7 +146,9 @@ fn handle_request(session: &mut Session, req: Request) -> Response {
             placement,
             decoders,
             totp,
-        } => session.connect(
+            relay,
+            relay_token,
+        } => session.connect(ConnectArgs {
             addr,
             fingerprint,
             pair,
@@ -141,7 +159,9 @@ fn handle_request(session: &mut Session, req: Request) -> Response {
             placement,
             decoders,
             totp,
-        ),
+            relay,
+            relay_token,
+        }),
         RequestOp::Screenshot {
             format,
             quality,

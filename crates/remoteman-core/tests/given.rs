@@ -36,7 +36,7 @@ impl Handler for Screen {
 fn the_keys_given_win_over_the_state_folders() {
     let dir = std::env::temp_dir().join(format!("remoteman-given-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: true, test_drop_one_in: None }, Desk).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: true, test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
     let address = host.address.to_string();
     // The identity another program holds for this device, as the files it would pass.
     remoteman_transport::Identity::load_or_create(&dir.join("held")).unwrap();
@@ -59,6 +59,7 @@ fn the_keys_given_win_over_the_state_folders() {
         cursor: false,
         unlock: None,
         attach_only: false,
+        wan_relay: None,
     };
     let given = |expect: &str| Given { identity: Some((cert.clone(), key.clone())), expect: Some(expect.to_owned()) };
 

@@ -38,7 +38,7 @@ impl Handler for Screen {
 fn a_new_device_waits_for_the_owners_word() {
     let dir = std::env::temp_dir().join(format!("remoteman-pairing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None }, Desk).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
     let address = host.address.to_string();
     let options = |state: &str, name: &str| Options {
         host: address.clone(),
@@ -52,6 +52,7 @@ fn a_new_device_waits_for_the_owners_word() {
         cursor: false,
         unlock: None,
         attach_only: false,
+        wan_relay: None,
     };
     // The owner's answer comes from another thread while the device waits in `connect`.
     let answer = |host: &Host, shown: &mpsc::Receiver<String>, accept: bool| {
@@ -136,7 +137,7 @@ impl Handler for Watched {
 fn a_device_waiting_to_be_confirmed_ends_no_session() {
     let dir = std::env::temp_dir().join(format!("remoteman-pairing-held-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None }, Desk).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
     let address = host.address.to_string();
     let options = |state: &str, name: &str| Options {
         host: address.clone(),
@@ -150,6 +151,7 @@ fn a_device_waiting_to_be_confirmed_ends_no_session() {
         cursor: false,
         unlock: None,
         attach_only: false,
+        wan_relay: None,
     };
     // The device in use: paired without a question, and connected.
     host.set_confirm(false);

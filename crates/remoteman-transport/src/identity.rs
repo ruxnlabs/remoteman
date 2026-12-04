@@ -24,6 +24,16 @@ pub fn fingerprint(cert: &[u8]) -> String {
     hex::encode(Sha256::digest(cert))
 }
 
+/// Parse a 64-character hex SHA-256 certificate fingerprint into 32 raw bytes.
+pub fn parse_fingerprint(hex_fp: &str) -> Result<[u8; 32]> {
+    let trimmed = hex_fp.trim();
+    anyhow::ensure!(trimmed.len() == 64, "fingerprint must be 64 hex characters");
+    let bytes = hex::decode(trimmed).context("decode fingerprint hex")?;
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(&bytes);
+    Ok(fp)
+}
+
 pub struct Identity {
     pub cert: CertificateDer<'static>,
     key: Vec<u8>,
@@ -72,6 +82,21 @@ impl Identity {
     pub(crate) fn key(&self) -> PrivateKeyDer<'static> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()))
     }
+}
+
+pub(crate) fn sign_pkcs8(key_der: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    let provider = rustls::crypto::ring::default_provider();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
+    let signing = provider.key_provider.load_private_key(key).map_err(|e| anyhow::anyhow!("load signing key: {e}"))?;
+    let signer = signing
+        .choose_scheme(&[
+            rustls::SignatureScheme::ED25519,
+            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+            rustls::SignatureScheme::RSA_PSS_SHA256,
+        ])
+        .context("no supported signature scheme for identity key")?;
+    signer.sign(message).map_err(|e| anyhow::anyhow!("sign message: {e}"))
 }
 
 #[cfg(test)]

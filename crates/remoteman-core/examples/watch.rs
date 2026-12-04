@@ -115,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         cursor: false,
         unlock: None,
         attach_only: false,
+        wan_relay: None,
     };
     let client = Client::connect(options, Watcher { seen: seen.clone(), record })?;
     println!("host: {} ({}), features {:?}", client.host_name, client.host_os, client.host_features);

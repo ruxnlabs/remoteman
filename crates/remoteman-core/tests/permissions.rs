@@ -64,7 +64,7 @@ fn start(name: &str) -> Rig {
     let (links, _) = mpsc::channel();
     let features = ["video", "input", "pen", "clipboard", "files", "sound", "mic", "camera"].iter().map(|f| f.to_string()).collect();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, messages: messages_tx, notices: notices_tx, links },
     )
     .unwrap();
@@ -86,6 +86,7 @@ fn connect(rig: &Rig) -> (Client, mpsc::Receiver<Message>) {
             cursor: false,
             unlock: None,
             attach_only: false,
+            wan_relay: None,
         },
         Screen(tx),
     )
