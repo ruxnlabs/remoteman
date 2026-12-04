@@ -137,6 +137,8 @@ schemas "$h"
 patchelf --set-rpath '$ORIGIN/lib' "$h/usr/lib/remoteman/remoteman-agent"
 licences "$h" "$h/usr/lib/remoteman/lib" "$h/usr/lib/gtk"
 install -Dm755 "$src/scripts/install-daemon.sh" "$h/usr/lib/remoteman/install-daemon.sh"
+# The version, which the whole-computer install keeps beside the programs.
+echo "$version" > "$h/usr/lib/remoteman/version"
 mkdir -p "$h/usr/share/remoteman"
 cp -r "$src/packaging/systemd" "$h/usr/share/remoteman/systemd"
 install -Dm644 "$linux/dev.remoteman.Host.desktop" "$h/usr/share/applications/dev.remoteman.Host.desktop"

@@ -47,6 +47,9 @@ place() {
     how=$1
     install -d -m 755 "$DEST$LIB" "$DEST$WANTS" "$(dirname "$UNIT")"
     install -m 755 "$PAYLOAD/remotemand" "$PAYLOAD/remoteman-agent" "$DEST$LIB/"
+    # Which version this is, where the AppImage says it: Remoteman Host offers to update only a
+    # host older than itself. A build of the source says none.
+    if [ -f "$PAYLOAD/version" ]; then install -m 644 "$PAYLOAD/version" "$DEST$LIB/version"; else rm -f "$DEST$LIB/version"; fi
     if [ -d "$PAYLOAD/lib" ]; then
         rm -rf "$DEST$LIB/lib"
         cp -r "$PAYLOAD/lib" "$DEST$LIB/lib"
