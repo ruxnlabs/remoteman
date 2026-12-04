@@ -160,7 +160,7 @@ fn d3d12_tried(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings) -> Resul
         })
     };
     let mut trial = open()?;
-    trial.encode_how(0, 0, How { idr: true, mark: None, refer: 0 }).context("its trial picture")?;
+    trial.encode_how(0, 0, How { idr: true, ..How::default() }).context("its trial picture")?;
     drop(trial);
     open()
 }

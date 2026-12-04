@@ -146,6 +146,12 @@ pub struct How {
     pub mark: Option<u32>,
     /// Build it from these long-term frames only (bit i: frame i), not from recent ones.
     pub refer: u32,
+    /// The stream's first frame: the client has no picture of it yet and no frame waits behind
+    /// it, so its keyframe may take a few frames' worth of bits and come out sharp. A keyframe
+    /// later in the stream (asked for after a loss, or by a decoder starting over) keeps to a
+    /// frame's worth, since the frames after it would queue behind a big one. An encoder that
+    /// has no such room leaves it be.
+    pub first: bool,
 }
 
 /// One encoded frame.
