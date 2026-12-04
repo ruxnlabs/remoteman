@@ -13,6 +13,7 @@ mod join;
 pub mod permissions;
 pub mod rate;
 pub mod second_factor;
+pub mod update;
 pub mod receive;
 // The relay talks over a Unix socket.
 #[cfg(unix)]

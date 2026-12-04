@@ -2029,7 +2029,6 @@ dependencies = [
  "remoteman-encode",
  "remoteman-vcam-windows",
  "serde_json",
- "sha2 0.10.9",
  "tracing",
  "tracing-subscriber",
  "windows",
@@ -2082,6 +2081,7 @@ dependencies = [
  "gtk4",
  "ksni",
  "libadwaita",
+ "libc",
  "serde_json",
 ]
 
