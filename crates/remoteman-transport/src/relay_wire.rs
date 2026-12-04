@@ -1,7 +1,6 @@
-//! RMR0 wire protocol helpers, peer table, and reserved `\0RMD` demux constants.
+//! RMR0 and RMD0 wire protocol parser and serializer for `MagicSocket`.
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use anyhow::{Result, bail, ensure};
 
@@ -20,86 +19,9 @@ pub const MSG_DATA: u8 = 0x10;
 pub const MSG_PEER_ADDRS: u8 = 0x11;
 pub const MSG_KEEPALIVE: u8 = 0x12;
 
-const SYNTHETIC_PREFIX_0: u16 = 0xfd00;
-const SYNTHETIC_PREFIX_1: u16 = 0x726d;
-const SYNTHETIC_PORT: u16 = 7791;
-
-#[derive(Debug, Clone)]
-pub struct PeerRecord {
-    pub fp: [u8; 32],
-    pub synthetic: SocketAddr,
-    /// Direct peer socket address when known, bypassing the relay.
-    pub direct_addr: Option<SocketAddr>,
-}
-
-#[derive(Debug, Default)]
-pub struct PeerTable {
-    next_slot: u32,
-    by_fp: HashMap<[u8; 32], PeerRecord>,
-    by_addr: HashMap<SocketAddr, [u8; 32]>,
-}
-
-impl PeerTable {
-    pub fn register(&mut self, fp: [u8; 32]) -> SocketAddr {
-        if let Some(existing) = self.by_fp.get(&fp) {
-            return existing.synthetic;
-        }
-        self.next_slot = self.next_slot.wrapping_add(1).max(1);
-        let slot = self.next_slot;
-        let ip = Ipv6Addr::new(
-            SYNTHETIC_PREFIX_0,
-            SYNTHETIC_PREFIX_1,
-            0,
-            0,
-            0,
-            0,
-            (slot >> 16) as u16,
-            (slot & 0xffff) as u16,
-        );
-        let synthetic = SocketAddr::V6(SocketAddrV6::new(ip, SYNTHETIC_PORT, 0, 0));
-        self.by_addr.insert(synthetic, fp);
-        self.by_fp.insert(
-            fp,
-            PeerRecord {
-                fp,
-                synthetic,
-                direct_addr: None,
-            },
-        );
-        synthetic
-    }
-
-    pub fn lookup_by_addr(&self, addr: &SocketAddr) -> Option<&PeerRecord> {
-        let fp = self.by_addr.get(addr)?;
-        self.by_fp.get(fp)
-    }
-
-    #[cfg(test)]
-    pub fn lookup_by_fp(&self, fp: &[u8; 32]) -> Option<&PeerRecord> {
-        self.by_fp.get(fp)
-    }
-
-    pub fn set_direct_addr(&mut self, fp: &[u8; 32], direct: Option<SocketAddr>) {
-        if let Some(rec) = self.by_fp.get_mut(fp) {
-            rec.direct_addr = direct;
-        }
-    }
-}
-
-pub fn is_synthetic_relay_addr(addr: SocketAddr) -> bool {
-    let SocketAddr::V6(v6) = addr else {
-        return false;
-    };
-    let s = v6.ip().segments();
-    v6.port() == SYNTHETIC_PORT
-        && s[0] == SYNTHETIC_PREFIX_0
-        && s[1] == SYNTHETIC_PREFIX_1
-        && s[2] == 0
-        && s[3] == 0
-        && s[4] == 0
-        && s[5] == 0
-        && (s[6] != 0 || s[7] != 0)
-}
+pub const RMD_PUNCH_PING: u8 = 0x01;
+pub const RMD_PUNCH_PONG: u8 = 0x02;
+pub const RMD_PACKET_LEN: usize = 85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemuxKind {
@@ -153,6 +75,79 @@ pub enum RmrPacket<'a> {
         addrs: Vec<SocketAddr>,
     },
     Keepalive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RmdPacket {
+    Ping {
+        src_fp: [u8; 32],
+        dst_fp: [u8; 32],
+        tx_id: [u8; 16],
+    },
+    Pong {
+        src_fp: [u8; 32],
+        dst_fp: [u8; 32],
+        tx_id: [u8; 16],
+    },
+}
+
+pub fn encode_rmd_ping(
+    src_fp: &[u8; 32],
+    dst_fp: &[u8; 32],
+    tx_id: &[u8; 16],
+) -> [u8; RMD_PACKET_LEN] {
+    encode_rmd(RMD_PUNCH_PING, src_fp, dst_fp, tx_id)
+}
+
+pub fn encode_rmd_pong(
+    src_fp: &[u8; 32],
+    dst_fp: &[u8; 32],
+    tx_id: &[u8; 16],
+) -> [u8; RMD_PACKET_LEN] {
+    encode_rmd(RMD_PUNCH_PONG, src_fp, dst_fp, tx_id)
+}
+
+fn encode_rmd(
+    kind: u8,
+    src_fp: &[u8; 32],
+    dst_fp: &[u8; 32],
+    tx_id: &[u8; 16],
+) -> [u8; RMD_PACKET_LEN] {
+    let mut out = [0u8; RMD_PACKET_LEN];
+    out[..4].copy_from_slice(&RMD_MAGIC);
+    out[4] = kind;
+    out[5..37].copy_from_slice(src_fp);
+    out[37..69].copy_from_slice(dst_fp);
+    out[69..85].copy_from_slice(tx_id);
+    out
+}
+
+pub fn parse_rmd(buf: &[u8]) -> Result<RmdPacket> {
+    ensure!(
+        buf.len() == RMD_PACKET_LEN,
+        "invalid RMD0 packet length {}",
+        buf.len()
+    );
+    ensure!(buf[..4] == RMD_MAGIC, "bad RMD0 magic");
+    let mut src_fp = [0u8; 32];
+    let mut dst_fp = [0u8; 32];
+    let mut tx_id = [0u8; 16];
+    src_fp.copy_from_slice(&buf[5..37]);
+    dst_fp.copy_from_slice(&buf[37..69]);
+    tx_id.copy_from_slice(&buf[69..85]);
+    match buf[4] {
+        RMD_PUNCH_PING => Ok(RmdPacket::Ping {
+            src_fp,
+            dst_fp,
+            tx_id,
+        }),
+        RMD_PUNCH_PONG => Ok(RmdPacket::Pong {
+            src_fp,
+            dst_fp,
+            tx_id,
+        }),
+        other => bail!("unknown RMD0 type {other:#04x}"),
+    }
 }
 
 pub fn auth_transcript(nonce: &[u8; 32], relay_addr: SocketAddr) -> Vec<u8> {
@@ -263,6 +258,36 @@ pub fn encode_auth(nonce: &[u8; 32], sig: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+pub fn encode_peer_addrs(peer_fp: &[u8; 32], addrs: &[SocketAddr]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + 33 + addrs.len() * 19);
+    out.extend_from_slice(&RMR_MAGIC);
+    out.push(MSG_PEER_ADDRS);
+    out.extend_from_slice(peer_fp);
+    let idx = out.len();
+    out.push(0);
+    let mut written = 0u8;
+    for &addr in addrs.iter().take(u8::MAX as usize) {
+        let need = if addr.is_ipv4() { 7 } else { 19 };
+        if out.len() + need > MAX_RMR_PACKET {
+            break;
+        }
+        match addr.ip() {
+            IpAddr::V4(v4) => {
+                out.push(4);
+                out.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                out.push(6);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+        out.extend_from_slice(&addr.port().to_le_bytes());
+        written += 1;
+    }
+    out[idx] = written;
+    out
+}
+
 pub fn encode_data_into(
     peer_fp: &[u8; 32],
     payload: &[u8],
@@ -332,36 +357,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthetic_addr_mapping_and_detection() {
-        let mut table = PeerTable::default();
-        let fp1 = [0x11u8; 32];
-        let fp2 = [0x22u8; 32];
-        let a1 = table.register(fp1);
-        let a2 = table.register(fp2);
-        assert_ne!(a1, a2);
-        assert_eq!(table.register(fp1), a1);
-        assert!(is_synthetic_relay_addr(a1));
-        assert!(is_synthetic_relay_addr(a2));
-        assert!(!is_synthetic_relay_addr("127.0.0.1:7791".parse().unwrap()));
-        assert!(!is_synthetic_relay_addr("[::1]:7791".parse().unwrap()));
-        assert_eq!(table.lookup_by_addr(&a1).unwrap().fp, fp1);
-        assert_eq!(table.lookup_by_fp(&fp2).unwrap().synthetic, a2);
-    }
-
-    #[test]
-    fn demux_classifies_rmr_rmd_and_quic() {
+    fn demux_and_rmd_roundtrip() {
         let mut data_pkt = vec![0u8; DATA_HEADER_LEN + 4];
         data_pkt[..4].copy_from_slice(&RMR_MAGIC);
         data_pkt[4] = MSG_DATA;
         assert_eq!(classify_datagram(&data_pkt), DemuxKind::RmrData);
+        assert_eq!(
+            classify_datagram(&encode_keepalive()),
+            DemuxKind::RmrControl
+        );
 
-        let ka = encode_keepalive();
-        assert_eq!(classify_datagram(&ka), DemuxKind::RmrControl);
-
-        let mut rmd = vec![0u8; 16];
-        rmd[..4].copy_from_slice(&RMD_MAGIC);
-        assert_eq!(classify_datagram(&rmd), DemuxKind::RmdProbe);
-
+        let src = [0x11u8; 32];
+        let dst = [0x22u8; 32];
+        let tx = [0x33u8; 16];
+        let ping = encode_rmd_ping(&src, &dst, &tx);
+        assert_eq!(classify_datagram(&ping), DemuxKind::RmdProbe);
+        assert_eq!(
+            parse_rmd(&ping).unwrap(),
+            RmdPacket::Ping {
+                src_fp: src,
+                dst_fp: dst,
+                tx_id: tx
+            }
+        );
+        let pong = encode_rmd_pong(&dst, &src, &tx);
+        assert_eq!(
+            parse_rmd(&pong).unwrap(),
+            RmdPacket::Pong {
+                src_fp: dst,
+                dst_fp: src,
+                tx_id: tx
+            }
+        );
         assert_eq!(
             classify_datagram(&[0xc0, 0x00, 0x00, 0x01]),
             DemuxKind::Quic

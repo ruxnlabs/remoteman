@@ -101,6 +101,8 @@ fn main() -> Result<()> {
     let mut state = std::env::temp_dir().join("remoteman-relay-test-host");
     let mut relay: Option<String> = None;
     let mut relay_token: Option<String> = None;
+    let mut relay_tls: Option<String> = None;
+    let mut relay_tls_fp: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -110,25 +112,69 @@ fn main() -> Result<()> {
             "--state" => state = PathBuf::from(val()?),
             "--relay" => relay = Some(val()?),
             "--relay-token" => relay_token = Some(val()?),
+            "--relay-tls" => relay_tls = Some(val()?),
+            "--relay-tls-fp" => relay_tls_fp = Some(val()?),
             other => bail!("unknown argument {other}"),
         }
     }
 
-    let wan_relay = match relay {
-        Some(raw) => {
-            let addrs: Vec<_> = raw.to_socket_addrs()?.collect();
-            let addr = addrs
-                .iter()
-                .find(|a| a.is_ipv4())
-                .copied()
-                .or_else(|| addrs.into_iter().next())
-                .context("relay resolved to no address")?;
+    let resolve = |raw: &str| -> Result<std::net::SocketAddr> {
+        let addrs: Vec<_> = raw.to_socket_addrs()?.collect();
+        addrs
+            .iter()
+            .find(|a| a.is_ipv4())
+            .copied()
+            .or_else(|| addrs.into_iter().next())
+            .context("relay resolved to no address")
+    };
+
+    let wan_relay = match (relay, relay_tls) {
+        (Some(raw), tls_opt) => {
+            if let Some(host_port) = raw.strip_prefix("tls://") {
+                let tls_addr = resolve(host_port)?;
+                Some(WanRelay {
+                    addr: tls_addr,
+                    token: relay_token,
+                    tls_addr: Some(tls_addr),
+                    tls_server_name: host_port.split(':').next().map(str::to_owned),
+                    tls_cert_fp: relay_tls_fp,
+                    tls_only: true,
+                })
+            } else {
+                let addr = resolve(&raw)?;
+                let (tls_addr, tls_server_name) = match tls_opt {
+                    Some(t) => {
+                        let clean = t.strip_prefix("tls://").unwrap_or(&t);
+                        (
+                            Some(resolve(clean)?),
+                            clean.split(':').next().map(str::to_owned),
+                        )
+                    }
+                    None => (None, None),
+                };
+                Some(WanRelay {
+                    addr,
+                    token: relay_token,
+                    tls_addr,
+                    tls_server_name,
+                    tls_cert_fp: relay_tls_fp,
+                    tls_only: false,
+                })
+            }
+        }
+        (None, Some(t)) => {
+            let clean = t.strip_prefix("tls://").unwrap_or(&t);
+            let tls_addr = resolve(clean)?;
             Some(WanRelay {
-                addr,
+                addr: tls_addr,
                 token: relay_token,
+                tls_addr: Some(tls_addr),
+                tls_server_name: clean.split(':').next().map(str::to_owned),
+                tls_cert_fp: relay_tls_fp,
+                tls_only: true,
             })
         }
-        None => None,
+        (None, None) => None,
     };
 
     let frames = Arc::new([

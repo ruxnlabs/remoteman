@@ -128,12 +128,16 @@ pub struct ConnectArgs {
     pub totp: Option<String>,
     pub relay: Option<String>,
     pub relay_token: Option<String>,
+    pub relay_tls: Option<String>,
+    pub relay_tls_fp: Option<String>,
 }
 
 pub struct Session {
     state_dir: PathBuf,
     default_relay: Option<String>,
     default_relay_token: Option<String>,
+    default_relay_tls: Option<String>,
+    default_relay_tls_fp: Option<String>,
     active: Option<ActiveConnection>,
 }
 
@@ -148,18 +152,22 @@ struct ActiveConnection {
 impl Session {
     #[allow(dead_code)]
     pub fn new(state_dir: PathBuf) -> Self {
-        Self::with_relay(state_dir, None, None)
+        Self::with_relay(state_dir, None, None, None, None)
     }
 
     pub fn with_relay(
         state_dir: PathBuf,
         default_relay: Option<String>,
         default_relay_token: Option<String>,
+        default_relay_tls: Option<String>,
+        default_relay_tls_fp: Option<String>,
     ) -> Self {
         Self {
             state_dir,
             default_relay,
             default_relay_token,
+            default_relay_tls,
+            default_relay_tls_fp,
             active: None,
         }
     }
@@ -182,10 +190,11 @@ impl Session {
         let relay_token = args
             .relay_token
             .or_else(|| self.default_relay_token.clone());
-        let wan_relay = match relay_spec {
-            Some(raw) => Some(resolve_relay(&raw, relay_token)?),
-            None => None,
-        };
+        let relay_tls = args.relay_tls.or_else(|| self.default_relay_tls.clone());
+        let relay_tls_fp = args
+            .relay_tls_fp
+            .or_else(|| self.default_relay_tls_fp.clone());
+        let wan_relay = resolve_relay_spec(relay_spec, relay_token, relay_tls, relay_tls_fp)?;
         let sync = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
         let options = Options {
             host: args.addr,
@@ -471,18 +480,70 @@ impl Session {
     }
 }
 
-fn resolve_relay(raw: &str, token: Option<String>) -> Result<WanRelay> {
+fn resolve_addr(raw: &str, label: &str) -> Result<std::net::SocketAddr> {
     let addrs: Vec<_> = raw
         .to_socket_addrs()
-        .with_context(|| format!("resolve relay '{raw}'"))?
+        .with_context(|| format!("resolve {label} '{raw}'"))?
         .collect();
-    let addr = addrs
+    addrs
         .iter()
         .find(|a| a.is_ipv4())
         .copied()
         .or_else(|| addrs.into_iter().next())
-        .with_context(|| format!("relay '{raw}' resolved to no addresses"))?;
-    Ok(WanRelay { addr, token })
+        .with_context(|| format!("{label} '{raw}' resolved to no addresses"))
+}
+
+fn resolve_relay_spec(
+    relay_spec: Option<String>,
+    token: Option<String>,
+    relay_tls: Option<String>,
+    relay_tls_fp: Option<String>,
+) -> Result<Option<WanRelay>> {
+    if let Some(raw) = relay_spec.as_deref()
+        && let Some(host_port) = raw.strip_prefix("tls://")
+    {
+        let tls_addr = resolve_addr(host_port, "relay")?;
+        return Ok(Some(WanRelay {
+            addr: tls_addr,
+            token,
+            tls_addr: Some(tls_addr),
+            tls_server_name: host_port.split(':').next().map(str::to_owned),
+            tls_cert_fp: relay_tls_fp,
+            tls_only: true,
+        }));
+    }
+    let Some(udp_raw) = relay_spec else {
+        if let Some(tls_raw) = relay_tls {
+            let tls_addr = resolve_addr(&tls_raw, "relay_tls")?;
+            return Ok(Some(WanRelay {
+                addr: tls_addr,
+                token,
+                tls_addr: Some(tls_addr),
+                tls_server_name: tls_raw.split(':').next().map(str::to_owned),
+                tls_cert_fp: relay_tls_fp,
+                tls_only: true,
+            }));
+        }
+        return Ok(None);
+    };
+    let addr = resolve_addr(&udp_raw, "relay")?;
+    let (tls_addr, tls_server_name) = match relay_tls {
+        Some(tls_raw) => {
+            let clean = tls_raw.strip_prefix("tls://").unwrap_or(&tls_raw);
+            let a = resolve_addr(clean, "relay_tls")?;
+            let name = clean.split(':').next().map(str::to_owned);
+            (Some(a), name)
+        }
+        None => (None, None),
+    };
+    Ok(Some(WanRelay {
+        addr,
+        token,
+        tls_addr,
+        tls_server_name,
+        tls_cert_fp: relay_tls_fp,
+        tls_only: false,
+    }))
 }
 
 fn resize_stream_ready(
