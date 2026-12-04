@@ -20,7 +20,7 @@ use crate::protocol::{
 
 const CONNECT_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 const NEW_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
-const RESIZE_STREAM_TIMEOUT: Duration = Duration::from_secs(3);
+const RESIZE_STREAM_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct SharedState {
     connected: bool,
@@ -358,7 +358,14 @@ impl Session {
         let (lock, cv) = &*conn.sync;
         let deadline = Instant::now() + RESIZE_STREAM_TIMEOUT;
         let mut guard = lock.lock().unwrap();
-        while guard.stream_seq == prev_seq && guard.connected {
+        while !resize_stream_ready(
+            guard.stream_seq,
+            prev_seq,
+            guard.stream.as_ref(),
+            width,
+            height,
+        ) && guard.connected
+        {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
@@ -434,5 +441,47 @@ impl Session {
             conn.client.close();
         }
         json!({ "connected": false })
+    }
+}
+
+fn resize_stream_ready(
+    stream_seq: u64,
+    prev_seq: u64,
+    stream: Option<&StreamInfo>,
+    req_w: u32,
+    req_h: u32,
+) -> bool {
+    stream_seq > prev_seq && stream.is_some_and(|s| s.width == req_w && s.height == req_h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resize_stream_ready;
+    use remoteman_core::{Chroma, Codec, Mode, StreamInfo};
+
+    fn info(w: u32, h: u32) -> StreamInfo {
+        StreamInfo {
+            epoch: 1,
+            mode: Mode {
+                codec: Codec::Av1,
+                chroma: Chroma::C420,
+                depth: 10,
+            },
+            width: w,
+            height: h,
+            refresh: 60,
+            colour: "bt709".into(),
+            sdr_white: 203,
+            peak: 1000,
+        }
+    }
+
+    #[test]
+    fn resize_waits_for_requested_dimensions() {
+        let old = info(1280, 800);
+        assert!(!resize_stream_ready(0, 0, Some(&old), 1024, 640));
+        assert!(!resize_stream_ready(1, 0, Some(&old), 1024, 640));
+        let next = info(1024, 640);
+        assert!(resize_stream_ready(2, 0, Some(&next), 1024, 640));
     }
 }
