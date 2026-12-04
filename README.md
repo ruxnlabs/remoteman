@@ -1,21 +1,18 @@
 <div align="center">
 
-<img src="site/public/icon.svg" width="112" alt="remoteman">
+<img src="site/public/icon.svg" width="96" alt="remoteman">
 
 # remoteman
 
-### Your computers, on every screen you own.
+**Your computers, on every screen you own.**
 
-remoteman streams your computer's desktop to your other devices at full quality, with its sound,<br>
-your microphone and camera, your pen and your game controller. Straight from device to computer,<br>
-encrypted end to end. No accounts. Nothing in between.
+Hardware-encoded remote desktop streaming at full quality with sound, microphone, camera, pen, and game controllers, straight from device to computer over TLS 1.3 and QUIC with no accounts.
 
-[![Website](https://img.shields.io/badge/website-remoteman.ruxn.com-3b82f6?style=flat-square)](https://remoteman.ruxn.com)
+[Website](https://remoteman.ruxn.com) · [Download](https://remoteman.ruxn.com/#download) · [Privacy](https://remoteman.ruxn.com/privacy/) · [Protocol](docs/PROTOCOL.md) · [Enterprise](https://ruxn.com/enterprise/) · [Discord](https://discord.gg/rN3VARayZV)
+
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/rN3VARayZV)
 [![TestFlight](https://img.shields.io/badge/iPhone%20%26%20iPad-TestFlight%20beta-0d96f6?style=flat-square&logo=apple&logoColor=white)](https://testflight.apple.com/join/5wRbTvXB)
 [![Licence](https://img.shields.io/github/license/ruxnlabs/remoteman?style=flat-square&color=555)](LICENSE)
-
-**[Website](https://remoteman.ruxn.com)** · **[Download](https://remoteman.ruxn.com/#download)** · **[Privacy](https://remoteman.ruxn.com/privacy/)** · **[Protocol](docs/PROTOCOL.md)** · **[Enterprise](https://ruxn.com/enterprise/)** · **[Discord](https://discord.gg/rN3VARayZV)**
 
 <br>
 
@@ -27,52 +24,72 @@ encrypted end to end. No accounts. Nothing in between.
 
 <br>
 
-| **AV1 · HEVC · H.264** | **10-bit HDR** | **Up to 240 Hz** | **TLS 1.3 over QUIC** |
-|:---:|:---:|:---:|:---:|
-| Encoded on the computer's graphics card | When both screens can show it | Follows the screen you watch on | Encrypted end to end, direct |
-
-## Everything a computer does, wherever you are
-
-Not a picture of a screen: the whole computer, with what you hear, say, draw and play.
-
-| | | |
-|---|---|---|
-| **A picture worth sitting in front of**<br>Encoded on the computer's own graphics card, sharp when nothing moves and smooth when it does. | **A display of its own**<br>Your device becomes another display of the computer, its main one, or its only one. | **Sound, both ways**<br>Hear the computer, and talk through your device's microphone as its own. |
-| **Your camera as its webcam**<br>Calls on the computer see you through your phone, tablet or laptop camera. | **Pen, touch and controllers**<br>Draw with pressure, scroll with your fingers, play with the controller in your hands. | **Clipboard and files**<br>Copy on one, paste on the other, and send files across when you switch it on. |
-
 | | |
 |:---:|:---:|
 | <img src="site/public/shots/ipad-session.jpg" alt="remoteman on an iPad showing a Mac's desktop, with the session bar: Studio Mac, attached, 120 Hz, HDR"> | <img src="site/public/shots/mac-viewer.jpg" alt="The remoteman viewer in its own window on a Mac, showing another Mac's desktop"> |
-| **iPad** · a Mac's desktop at 120 Hz in HDR | **Mac** · another computer in a window of its own |
+| **iPad** · a Mac's desktop at 120 Hz in HDR | **Mac viewer** · another computer in a native window |
+| <img src="site/public/shots/mac-host.jpg" alt="The remoteman host's menu-bar panel on a Mac: sharing Studio Mac, a MacBook Pro connected as an extra display at 2880 by 1800 and 60 Hz in HEVC 10-bit"> | <img src="site/public/shots/iphone-session.jpg" alt="remoteman on an iPhone in landscape, showing a Mac's desktop with Preview and a note open"> |
+| **Mac host** · menu-bar sharing panel, 10-bit HEVC extra display | **iPhone** · full desktop in landscape |
 
-<img src="site/public/shots/iphone-session.jpg" alt="remoteman on an iPhone in landscape, showing a Mac's desktop with Preview and a note open" width="100%">
+> [!NOTE]
+> **Current releases.** Linux is on `0.1.15`, macOS on `0.1.14`, and Windows on `0.1.13` (not code-signed yet). The iPhone, iPad, Android, and Android TV viewers are in beta.
 
-<div align="center"><sub><b>iPhone</b> · a whole desktop in your pocket. Turn it sideways and it fills the screen.</sub></div>
+## Install
 
-## How it works
+Grab installers and packages for every platform at **[remoteman.ruxn.com/#download](https://remoteman.ruxn.com/#download)**.
 
-1. **Install the host** on the computer you want to reach.
-2. **Install the viewer** on your phone, tablet or other computer, and pair it with the host once.
-3. **Connect.** From then on every device you own is a way in, straight to the computer.
+### Linux (`x86_64`)
 
-## Get it
+- Host and Viewer AppImages (`0.1.15`) for GNOME or KDE Plasma 6.8. GTK 4 and libadwaita come inside the AppImage for systems without GTK 4.20 / libadwaita 1.6.
+- Sharing before anyone has signed in needs GDM or Plasma Login (`plasma-login-manager` instead of SDDM on KDE).
 
-Free, on everything you use. Downloads are on **[remoteman.ruxn.com](https://remoteman.ruxn.com/#download)**.
+### macOS (`Apple silicon`)
 
-| | Host | Viewer |
-|---|:---:|:---:|
-| **Windows 11**, x64 | ✓ | ✓ |
-| **Mac**, Apple silicon | ✓ | ✓ |
-| **Linux**, GNOME or KDE Plasma on x86_64 | ✓ | ✓ |
-| **iPhone and iPad** | | ✓ [TestFlight beta](https://testflight.apple.com/join/5wRbTvXB) |
+- Host and Viewer `.dmg` disk images (`0.1.14`).
 
-## Private by design
+### Windows 11 (`x64`)
 
-remoteman has no accounts and no servers of ours. Your device pairs with your computer once, and from then on they talk to each other directly, encrypted with TLS 1.3 over QUIC, each side proven by its own key. Nothing about you is collected. [The privacy policy](https://remoteman.ruxn.com/privacy/).
+- Host installer (`0.1.13`, includes the virtual display driver), Viewer installer, or portable Viewer `.zip`.
+- Not code-signed yet: if SmartScreen prompts, choose **More info**, then **Run anyway**.
 
-## Under the hood
+### iPhone &amp; iPad
 
-One Rust core shared by every platform, in apps native to each, and one wire protocol between them. For developers: [the protocol](docs/PROTOCOL.md), [the design notes](docs/PLAN.md) and [how the Windows packages are made](docs/WINDOWS-PACKAGING.md).
+- Viewer beta through [Apple TestFlight](https://testflight.apple.com/join/5wRbTvXB).
+
+### Android &amp; Android TV
+
+- Viewer beta on Google Play for phones, tablets, and TVs on Android 10 or newer (supports TV remotes and game controllers).
+
+## What remoteman does
+
+- **Hardware-encoded video up to 240 Hz and 10-bit HDR.** AV1, HEVC (4:2:0 and 4:4:4), and H.264 encoded on the host GPU (NVIDIA, AMD, Intel Arc, and Apple silicon).
+- **Virtual displays and flexible placement.** Extend as an extra display, take over as main or only display, mirror the host's screen, or open a second remote display.
+- **Full peripherals and sharing.** Bidirectional sound and microphone, device camera as host webcam, pressure-sensitive pen, touch, game controllers, clipboard, and file transfer.
+- **Private by design, no accounts.** Direct peer-to-peer TLS 1.3 over QUIC pinned by certificate fingerprint, optional TOTP second factor, multi-device watch or control modes, and Wake-on-LAN ([docs/PROTOCOL.md](docs/PROTOCOL.md), [privacy policy](https://remoteman.ruxn.com/privacy/)).
+- **Headless control and automation.** Ships `remoteman-ctl` for headless JSON-lines control and frame capture, and pairs with [Guesthouse](https://guesthouse.ruxn.com) for GPU virtual machines and [ruxn-mcp](https://github.com/ruxnlabs/ruxn-mcp) for MCP agent workflows.
+
+## Building from source
+
+One Rust core (`crates/remoteman-core`) shared across native apps for each platform:
+
+- **Linux** (`crates/remoteman-daemon`, `crates/remoteman-agent`, `crates/remoteman-viewer`, `crates/remoteman-ctl`):
+  ```sh
+  cargo test
+  cargo build --release -p remoteman-daemon -p remoteman-agent -p remoteman-viewer -p remoteman-ctl
+  ```
+- **Windows 11** (see [docs/WINDOWS-PACKAGING.md](docs/WINDOWS-PACKAGING.md)):
+  ```powershell
+  cargo test
+  cargo build --release --locked -p remoteman-host-windows -p remoteman-vcam-windows
+  ```
+- **Apple (macOS &amp; iOS):** see [apple/README.md](apple/README.md) (`./build-core.sh` and XcodeGen).
+- **Android &amp; Android TV:** see [android/README.md](android/README.md).
+
+More design details in [docs/PROTOCOL.md](docs/PROTOCOL.md) and [docs/PLAN.md](docs/PLAN.md), and contributor guidelines in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Support &amp; bug reports
+
+Questions and chat happen on [Discord](https://discord.gg/rN3VARayZV), and bugs go in [GitHub Issues](https://github.com/ruxnlabs/remoteman/issues).
 
 ## Commercial support
 
@@ -90,9 +107,4 @@ Some parts keep their own licences:
 - [vendor/](vendor): the vendored crates keep their own licences (windows-rs and windows-reactor: MIT or Apache-2.0; nv-codec-headers: MIT, in each header), in their folders.
 - Releases up to and including 0.1.2 were published under the MIT licence, and they stay under it.
 
-<div align="center">
-<br>
-<a href="https://remoteman.ruxn.com"><img src="site/public/icon.svg" width="28" alt="remoteman"></a>
-<br>
-<sub>Made by <b>RUXN LLC</b> · <a href="https://remoteman.ruxn.com">remoteman.ruxn.com</a></sub>
-</div>
+<sub>Microsoft and Windows are trademarks of the Microsoft group of companies. Apple, Mac, macOS, iPhone, iPad, App Store, and TestFlight are trademarks of Apple Inc. Google, Android, Android TV, and Google Play are trademarks of Google LLC. Intel and Arc are trademarks of Intel Corporation. Linux is the registered trademark of Linus Torvalds. remoteman is a RUXN LLC project and is not made, endorsed, or supported by any of those organizations.</sub>
