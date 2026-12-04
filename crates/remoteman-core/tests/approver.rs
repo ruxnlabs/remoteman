@@ -31,7 +31,7 @@ impl Handler for Screen {
 fn a_device_is_refused_soon_when_nobody_is_there_to_accept_it() {
     let dir = std::env::temp_dir().join(format!("remoteman-approver-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None }, Desk).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
     host.set_confirm(true);
     host.set_pairing(true);
     host.set_approver_wait(Some(Duration::from_millis(1200)));
@@ -47,6 +47,7 @@ fn a_device_is_refused_soon_when_nobody_is_there_to_accept_it() {
         cursor: false,
         unlock: None,
         attach_only: false,
+        wan_relay: None,
     };
     let began = Instant::now();
     let refused = Client::connect(options, Screen).err().expect("nobody answered, yet the device got in");

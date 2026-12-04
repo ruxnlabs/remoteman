@@ -288,7 +288,7 @@ pub unsafe extern "C" fn rm_client_connect(
         });
     }
     HEADROOM.store(if headroom > 1.0 { headroom.to_bits() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only };
+    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None };
     match Client::connect(options, callbacks) {
         Ok(c) => Box::into_raw(Box::new(c)),
         Err(e) => {
@@ -944,7 +944,7 @@ pub unsafe extern "C" fn rm_host_start(
         }
     };
     let features = features.split(',').map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect();
-    match Host::start(HostOptions { listen, state: PathBuf::from(state), name, os, features, pair: pair != 0, test_drop_one_in: None }, callbacks) {
+    match Host::start(HostOptions { listen, state: PathBuf::from(state), name, os, features, pair: pair != 0, test_drop_one_in: None, wan_relay: None }, callbacks) {
         Ok(h) => Box::into_raw(Box::new(h)),
         Err(e) => {
             report(err, err_len, &format!("{e:#}"));

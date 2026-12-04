@@ -255,6 +255,7 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_connect<'l>(
             cursor: false,
             unlock: None,
             attach_only: false,
+            wan_relay: None,
         };
         let sound = Arc::new(SoundSlot::default());
         let session = Session { listener: listener.clone(), decoder, want_keyframe: want_keyframe.clone(), sound: sound.clone() };

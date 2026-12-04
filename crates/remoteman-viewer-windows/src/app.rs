@@ -822,6 +822,7 @@ impl App {
             unlock: self.unlock.take(),
             // "Getting in": only a session already running, never a login screen.
             attach_only: self.store.find(&target.address).is_some_and(|c| c.attach_only),
+            wan_relay: None,
         };
         *shared.folder.lock().unwrap() = self.store.receive_folder();
         // `remoteman connect`: its keys for the computer it names, every time it is tried.

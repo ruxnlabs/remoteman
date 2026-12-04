@@ -1,6 +1,7 @@
 //! Persistent QUIC session wrapper around `remoteman_core::Client`.
 
 use std::collections::VecDeque;
+use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -8,7 +9,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use remoteman_core::media::{BLOB_CLIPBOARD, ClipboardHeader};
-use remoteman_core::{Client, Codec, Display, Frame, Given, Handler, Message, Options, StreamInfo};
+use remoteman_core::{
+    Client, Codec, Display, Frame, Given, Handler, Message, Options, StreamInfo, WanRelay,
+};
 use serde_json::{Value, json};
 
 use crate::decode::{DecodedSnapshot, LatestFrameSlot, VideoDecoder, encode_frame};
@@ -112,8 +115,25 @@ impl Handler for CtlHandler {
     }
 }
 
+pub struct ConnectArgs {
+    pub addr: String,
+    pub fingerprint: Option<String>,
+    pub pair: bool,
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub refresh: u32,
+    pub placement: Option<String>,
+    pub decoders: Option<String>,
+    pub totp: Option<String>,
+    pub relay: Option<String>,
+    pub relay_token: Option<String>,
+}
+
 pub struct Session {
     state_dir: PathBuf,
+    default_relay: Option<String>,
+    default_relay_token: Option<String>,
     active: Option<ActiveConnection>,
 }
 
@@ -126,46 +146,52 @@ struct ActiveConnection {
 }
 
 impl Session {
+    #[allow(dead_code)]
     pub fn new(state_dir: PathBuf) -> Self {
+        Self::with_relay(state_dir, None, None)
+    }
+
+    pub fn with_relay(
+        state_dir: PathBuf,
+        default_relay: Option<String>,
+        default_relay_token: Option<String>,
+    ) -> Self {
         Self {
             state_dir,
+            default_relay,
+            default_relay_token,
             active: None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn connect(
-        &mut self,
-        addr: String,
-        fingerprint: Option<String>,
-        pair: bool,
-        width: u32,
-        height: u32,
-        scale: f32,
-        refresh: u32,
-        placement: Option<String>,
-        decoders: Option<String>,
-        totp: Option<String>,
-    ) -> Result<Value> {
+    pub fn connect(&mut self, args: ConnectArgs) -> Result<Value> {
         self.disconnect();
-        validate_display(width, height, scale, refresh)?;
-        let placement = parse_placement(placement.as_deref())?;
-        let decoders = parse_decoders(decoders.as_deref())?;
+        validate_display(args.width, args.height, args.scale, args.refresh)?;
+        let placement = parse_placement(args.placement.as_deref())?;
+        let decoders = parse_decoders(args.decoders.as_deref())?;
         let display = Display {
-            width,
-            height,
-            scale,
-            refresh,
+            width: args.width,
+            height: args.height,
+            scale: args.scale,
+            refresh: args.refresh,
             placement,
             hdr: false,
             headroom: 0.0,
         };
+        let relay_spec = args.relay.or_else(|| self.default_relay.clone());
+        let relay_token = args
+            .relay_token
+            .or_else(|| self.default_relay_token.clone());
+        let wan_relay = match relay_spec {
+            Some(raw) => Some(resolve_relay(&raw, relay_token)?),
+            None => None,
+        };
         let sync = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
         let options = Options {
-            host: addr,
+            host: args.addr,
             state: self.state_dir.clone(),
             name: "remoteman-ctl".into(),
-            pair,
+            pair: args.pair,
             display,
             decoders,
             test_drop_one_in: None,
@@ -173,14 +199,15 @@ impl Session {
             cursor: false,
             unlock: None,
             attach_only: false,
+            wan_relay,
         };
         let given = Given {
             identity: None,
-            expect: fingerprint,
+            expect: args.fingerprint,
         };
         let client = Client::connect_given(options, given, CtlHandler { sync: sync.clone() })?;
         if client.host_second_factor {
-            let Some(code) = totp else {
+            let Some(code) = args.totp else {
                 client.close();
                 bail!("host requires a second-factor TOTP code");
             };
@@ -206,8 +233,8 @@ impl Session {
             "fingerprint": client.host_fingerprint,
             "host_name": client.host_name,
             "host_os": client.host_os,
-            "width": stream_info.as_ref().map_or(width, |s| s.width),
-            "height": stream_info.as_ref().map_or(height, |s| s.height),
+            "width": stream_info.as_ref().map_or(args.width, |s| s.width),
+            "height": stream_info.as_ref().map_or(args.height, |s| s.height),
             "codec": stream_info.as_ref().map(|s| match s.mode.codec {
                 Codec::Av1 => "av1",
                 Codec::Hevc => "hevc",
@@ -442,6 +469,20 @@ impl Session {
         }
         json!({ "connected": false })
     }
+}
+
+fn resolve_relay(raw: &str, token: Option<String>) -> Result<WanRelay> {
+    let addrs: Vec<_> = raw
+        .to_socket_addrs()
+        .with_context(|| format!("resolve relay '{raw}'"))?
+        .collect();
+    let addr = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .copied()
+        .or_else(|| addrs.into_iter().next())
+        .with_context(|| format!("relay '{raw}' resolved to no addresses"))?;
+    Ok(WanRelay { addr, token })
 }
 
 fn resize_stream_ready(

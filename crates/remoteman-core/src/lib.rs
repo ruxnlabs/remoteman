@@ -35,6 +35,7 @@ pub use remoteman_proto::control::Message;
 pub use remoteman_proto::media::{self, Packet};
 pub use remoteman_proto::video::Frame;
 use remoteman_transport::{Connection, Endpoint, Expect, Identity, read_message, write_message};
+pub use remoteman_transport::{WanRelay, parse_fingerprint};
 
 pub struct Options {
     /// `host:port`.
@@ -61,6 +62,8 @@ pub struct Options {
     pub unlock: Option<String>,
     /// Only into a session that is already running on the host: never its login screen.
     pub attach_only: bool,
+    /// Optional blind WAN relay (`remoteman-relay`) to route through instead of direct UDP.
+    pub wan_relay: Option<WanRelay>,
 }
 
 /// What one connection is given instead of what [`Options::state`] keeps
@@ -308,10 +311,15 @@ impl Client {
 
     async fn start(o: Options, given: Given, mut handler: Box<dyn Handler>) -> Result<Self> {
         handler.stage(Stage::Lookup);
-        // Every address the name has, not only the first: a `.local` name lists IPv6 link-local
-        // and VPN addresses before the LAN one, and the hosts listen on IPv4.
-        let addrs = remoteman_transport::connect_order(o.host.to_socket_addrs().with_context(|| format!("look up {}", o.host))?);
-        anyhow::ensure!(!addrs.is_empty(), "no such host");
+        let addrs = if o.wan_relay.is_none() {
+            // Every address the name has, not only the first: a `.local` name lists IPv6 link-local
+            // and VPN addresses before the LAN one, and the hosts listen on IPv4.
+            let list = remoteman_transport::connect_order(o.host.to_socket_addrs().with_context(|| format!("look up {}", o.host))?);
+            anyhow::ensure!(!list.is_empty(), "no such host");
+            list
+        } else {
+            Vec::new()
+        };
         let identity = match given.identity {
             Some((cert, key)) => Identity::from_der(cert, key).context("the identity given")?,
             None => Identity::load_or_create(&o.state.join("client"))?,
@@ -328,7 +336,18 @@ impl Client {
         let o_drop = o.test_drop_one_in.filter(|n| *n > 1);
         let o_delay = o.test_delay_lost_ms.filter(|ms| *ms > 0);
         handler.stage(Stage::Handshake);
-        let (endpoint, conn, fingerprint) = remoteman_transport::connect_any(&addrs, &identity, expect).await.map_err(|e| match &expected {
+        let connect_res = match o.wan_relay {
+            Some(wan_relay) => {
+                let fp_hex = match &expect {
+                    Expect::Fingerprint(fp) => fp.clone(),
+                    Expect::Anyone => bail!("connecting via WAN relay requires the host's fingerprint"),
+                };
+                let host_fp = parse_fingerprint(&fp_hex)?;
+                remoteman_transport::connect_via_relay(wan_relay, host_fp, &identity, expect).await
+            }
+            None => remoteman_transport::connect_any(&addrs, &identity, expect).await,
+        };
+        let (endpoint, conn, fingerprint) = connect_res.map_err(|e| match &expected {
             Some(fp) if format!("{e:#}").contains("isn't the host that was paired") => anyhow::anyhow!("{} isn't the host that was expected: its certificate's fingerprint isn't {fp}", o.host),
             _ => e,
         })?;

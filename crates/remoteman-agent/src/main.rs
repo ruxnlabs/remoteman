@@ -132,7 +132,7 @@ fn main() -> Result<()> {
     }
     let name = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "linux".into());
     let said_name = advertise_as.unwrap_or_else(|| name.clone());
-    let options = HostOptions { listen, state, name, os: "linux".into(), features, pair, test_drop_one_in: drop_one_in };
+    let options = HostOptions { listen, state, name, os: "linux".into(), features, pair, test_drop_one_in: drop_one_in, wan_relay: None };
     let state_dir = options.state.clone();
     let host = std::sync::Arc::new(Host::start(options, session::Agent::new(bitrate * 1_000_000, refs, allowed.clone(), take_output)?)?);
     tracing::info!("listening on {}; this host's fingerprint is {}", host.address, host.fingerprint);

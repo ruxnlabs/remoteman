@@ -1189,7 +1189,7 @@ mod tests {
         std::fs::write(state.join("host/trusted"), format!("{} one\n{} two\n{} three\n", fp('a'), fp('b'), fp('c'))).unwrap();
         std::fs::write(state.join("device-users"), format!("{} {ALICE}\n{} {BOB}\n", fp('a'), fp('b'))).unwrap();
         let shared = Shared::new(Some(("carol".into(), 2003)), None, Some(&state), vec![ALICE, BOB]);
-        let options = HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: state.clone(), name: "test".into(), os: "linux".into(), features: vec![], pair: false, test_drop_one_in: None };
+        let options = HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: state.clone(), name: "test".into(), os: "linux".into(), features: vec![], pair: false, test_drop_one_in: None, wan_relay: None };
         let host = Arc::new(Host::start(options, Broker(shared.clone())).unwrap());
         shared.listening(&host);
         let _alice = attach(&shared, ALICE);
