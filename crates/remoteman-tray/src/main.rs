@@ -68,24 +68,33 @@ fn unsupported_login_manager() -> Option<String> {
     }
 }
 
-/// Whether the whole-computer host was installed from another build than this AppImage's:
-/// its programs differ from the ones inside this AppImage. (Replacing the AppImage doesn't
-/// change what was copied to the system; nothing but installing again does.)
-fn installed_differs() -> bool {
-    let Some(dir) = std::env::var_os("APPDIR").map(std::path::PathBuf::from) else { return false };
-    if !installed() {
-        return false;
-    }
-    ["remotemand", "remoteman-agent"].iter().any(|program| {
-        let (ours, theirs) = (dir.join("usr/lib/remoteman").join(program), std::path::Path::new(INSTALLED).join(program));
-        match (std::fs::metadata(&ours), std::fs::metadata(&theirs)) {
-            (Ok(a), Ok(b)) if a.len() != b.len() => true,
-            (Ok(_), Ok(_)) => std::fs::read(&ours).ok() != std::fs::read(&theirs).ok(),
-            // Ours can't be read: nothing to compare with. Theirs missing: it needs installing.
-            (Err(_), _) => false,
-            (Ok(_), Err(_)) => true,
+/// Which version the whole-computer host is: the `version` file the install leaves beside its
+/// programs (scripts/install-daemon.sh, from the AppImage). `None`: an install from before
+/// there was one, so older than this app, or one made from a build of the source.
+fn installed_version() -> Option<String> {
+    std::fs::read_to_string(std::path::Path::new(INSTALLED).join("version")).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// Whether version `a` comes before version `b`: numbers between dots, compared as numbers
+/// (0.1.9 before 0.1.10), a missing one as 0. A version that isn't such numbers comes first.
+fn version_before(a: &str, b: &str) -> bool {
+    let parse = |v: &str| v.split('.').map(|p| p.parse::<u64>().ok()).collect::<Option<Vec<u64>>>();
+    match (parse(a), parse(b)) {
+        (Some(a), Some(b)) => {
+            let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+            (0..a.len().max(b.len())).map(|i| at(&a, i).cmp(&at(&b, i))).find(|o| o.is_ne()) == Some(std::cmp::Ordering::Less)
         }
-    })
+        (None, Some(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether the whole-computer host is older than this app, so that installing it again from
+/// this AppImage brings it up to date. Never when it is the same version or a newer one: this
+/// AppImage would put an older host in its place. (Replacing the AppImage doesn't change what
+/// was copied to the system; nothing but installing again does.)
+fn installed_older() -> bool {
+    installed() && installed_version().is_none_or(|v| version_before(&v, env!("CARGO_PKG_VERSION")))
 }
 
 fn set_autostart(on: bool) -> std::io::Result<()> {
@@ -489,11 +498,18 @@ fn build(app: &adw::Application) -> Rc<Ui> {
     later.add(&notify);
     // Run from an AppImage on a computer whose host is not the daemon yet: the way to make it
     // that. (The window is known only further down, so the button is wired there.)
-    // Or, where it is that already but from another build than this AppImage: the way to
-    // bring it up to this one.
-    let outdated = appimage().is_some() && installed_differs();
+    // Or, where it is that already but older than this AppImage: the way to bring it up to
+    // this one.
+    let outdated = appimage().is_some() && installed_older();
     let whole = match outdated {
-        true => adw::PreferencesGroup::builder().title("The whole-computer host is out of date").description("It was installed from another version of this app, and keeps running that version until it is installed again from this one. Your paired devices and settings stay as they are.").build(),
+        true => adw::PreferencesGroup::builder()
+            .title("The whole-computer host is out of date")
+            .description(format!(
+                "It was installed from an older version of this app{}, and keeps running that version until it is installed again from this one ({}). Your paired devices and settings stay as they are.",
+                installed_version().map(|v| format!(" ({v})")).unwrap_or_default(),
+                env!("CARGO_PKG_VERSION")
+            ))
+            .build(),
         false => adw::PreferencesGroup::builder().title("Before anyone has signed in").description("As it is, devices reach this computer only while you are signed in and it is unlocked or may be unlocked for them. Installed for the whole computer, sharing starts when the computer does: a device is shown the login screen when nobody is signed in.").build(),
     };
     let install = adw::ButtonRow::builder().title(if outdated { "Update the Whole-Computer Host…" } else { "Install for the Whole Computer…" }).build();
@@ -734,9 +750,9 @@ fn main() -> glib::ExitCode {
         }
         built.refresh();
         // Said once at start, since the icon may be all that is shown.
-        if appimage().is_some() && installed_differs() {
+        if appimage().is_some() && installed_older() {
             let note = gtk::gio::Notification::new("Update the whole-computer host");
-            note.set_body(Some("It is still the version installed before this one. Open Remoteman Host to update it."));
+            note.set_body(Some("It is older than this app. Open Remoteman Host to update it."));
             app.send_notification(Some("outdated"), &note);
         }
         glib::timeout_add_local(std::time::Duration::from_millis(150), {
@@ -795,6 +811,22 @@ mod tests {
             let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/linux").join(format!("{name}.svg"));
             assert!(file.exists(), "{} is missing", file.display());
         }
+    }
+
+    #[test]
+    fn only_an_older_host_is_offered_as_an_update() {
+        assert!(version_before("0.1.6", "0.1.15"));
+        assert!(version_before("0.1.15", "0.2"));
+        assert!(version_before("0.9.99", "1.0.0"));
+        // The same version, or a newer one: installing from this AppImage would go back.
+        assert!(!version_before("0.1.15", "0.1.15"));
+        assert!(!version_before("0.2", "0.2.0"));
+        assert!(!version_before("0.1.15", "0.1.6"));
+        assert!(!version_before("0.2.0", "0.1.99"));
+        // What isn't a version is older than one, and nothing is older than it.
+        assert!(version_before("", "0.1.15"));
+        assert!(version_before("0.1.x", "0.1.15"));
+        assert!(!version_before("0.1.15", "garbage"));
     }
 
     #[test]
