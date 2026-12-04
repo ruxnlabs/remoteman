@@ -45,6 +45,10 @@ pub enum RequestOp {
         relay: Option<String>,
         #[serde(default)]
         relay_token: Option<String>,
+        #[serde(default)]
+        relay_tls: Option<String>,
+        #[serde(default)]
+        relay_tls_fp: Option<String>,
     },
     Screenshot {
         #[serde(default)]

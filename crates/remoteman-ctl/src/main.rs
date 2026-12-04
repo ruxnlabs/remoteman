@@ -55,6 +55,8 @@ fn main() -> Result<()> {
     let mut fingerprint: Option<String> = None;
     let mut relay: Option<String> = None;
     let mut relay_token: Option<String> = None;
+    let mut relay_tls: Option<String> = None;
+    let mut relay_tls_fp: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -77,9 +79,15 @@ fn main() -> Result<()> {
             "--relay-token" => {
                 relay_token = Some(args.next().context("--relay-token requires TOKEN")?);
             }
+            "--relay-tls" => {
+                relay_tls = Some(args.next().context("--relay-tls requires HOST:PORT")?);
+            }
+            "--relay-tls-fp" => {
+                relay_tls_fp = Some(args.next().context("--relay-tls-fp requires HEX")?);
+            }
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: remoteman-ctl [--state DIR] [--relay HOST:PORT] [--relay-token TOKEN] [--pair HOST:PORT [--fingerprint HEX] [--totp CODE]]"
+                    "usage: remoteman-ctl [--state DIR] [--relay HOST:PORT] [--relay-tls HOST:PORT [--relay-tls-fp HEX]] [--relay-token TOKEN] [--pair HOST:PORT [--fingerprint HEX] [--totp CODE]]"
                 );
                 return Ok(());
             }
@@ -87,7 +95,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let mut session = Session::with_relay(state, relay, relay_token);
+    let mut session = Session::with_relay(state, relay, relay_token, relay_tls, relay_tls_fp);
     if let Some(addr) = pair_addr {
         let info = session.connect(ConnectArgs {
             addr: addr.clone(),
@@ -102,6 +110,8 @@ fn main() -> Result<()> {
             totp,
             relay: None,
             relay_token: None,
+            relay_tls: None,
+            relay_tls_fp: None,
         })?;
         session.disconnect();
         println!(
@@ -148,6 +158,8 @@ fn handle_request(session: &mut Session, req: Request) -> Response {
             totp,
             relay,
             relay_token,
+            relay_tls,
+            relay_tls_fp,
         } => session.connect(ConnectArgs {
             addr,
             fingerprint,
@@ -161,6 +173,8 @@ fn handle_request(session: &mut Session, req: Request) -> Response {
             totp,
             relay,
             relay_token,
+            relay_tls,
+            relay_tls_fp,
         }),
         RequestOp::Screenshot {
             format,
