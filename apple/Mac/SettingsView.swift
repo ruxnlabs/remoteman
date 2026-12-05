@@ -81,16 +81,15 @@ struct GeneralSettings: View {
             }
             CardGroup("Picture") {
                 Row(
-                    "Default quality",
-                    caption: "Automatic picks the best stream the computer and this Mac both handle. Sharp Text asks for full colour detail (4:4:4) first, which uses more data. Applies from the next connection."
+                    "Picture",
+                    caption: "Balanced picks the best stream the computer and this Mac both handle. Sharp Text asks for full colour detail (4:4:4) first, which uses more data. Best Picture adds the display's full rate and up to 300 Mbit/s, for a fast local network. Games asks for 4:2:0, at most 120 Hz and a bitrate that follows the picture's size, for the least delay. A computer can have its own under Computers. Applies from the next connection."
                 ) {
-                    Picker("Default quality", selection: $quality) {
-                        Text("Automatic").tag("auto")
-                        Text("Sharp Text (4:4:4)").tag("sharp")
+                    Picker("Picture", selection: $quality) {
+                        ForEach(PictureProfile.allCases) { Text($0.label).tag($0.rawValue) }
                     }
                     .labelsHidden().fixedSize().available(Features.pictureQuality)
                 }
-                Row("Use this display's full refresh rate (\(NSScreen.main?.maximumFramesPerSecond ?? 60) Hz)", caption: "Off, the computer is asked for 60 Hz.") {
+                Row("Use this display's full refresh rate (\(NSScreen.main?.maximumFramesPerSecond ?? 60) Hz)", caption: "Off, the computer is asked for 60 Hz, whatever the picture.") {
                     Toggle("Use this display's full refresh rate", isOn: $fullRefresh).labelsHidden().toggleStyle(.switch)
                         .available(Features.refreshRateChoice)
                 }
@@ -300,7 +299,17 @@ struct ComputerSettings: View {
                         }
                         .labelsHidden().fixedSize().id(sideChanged)
                     }
-                    Row("Bitrate, at most", caption: "Automatic lets the computer choose (up to 150 Mbit/s, less when the network loses frames). More can look better on a fast network when the whole screen moves; it does not make a still desktop sharper.") {
+                    Row("Picture", caption: "Which stream this computer sends, how fast, and how much it may use (see General). You can change it during a session.") {
+                        Picker("Picture", selection: Binding(
+                            get: { ViewerPrefs.ownProfile(for: ViewerSession.key(for: c.address))?.rawValue ?? "" },
+                            set: { ViewerPrefs.saveProfile(PictureProfile(rawValue: $0), for: ViewerSession.key(for: c.address)); sideChanged += 1 })
+                        ) {
+                            Text("As in General (\(ViewerPrefs.profile.label))").tag("")
+                            ForEach(PictureProfile.allCases) { Text($0.label).tag($0.rawValue) }
+                        }
+                        .labelsHidden().fixedSize().id(sideChanged)
+                    }
+                    Row("Bitrate, at most", caption: "Automatic lets the picture choose: the computer's own (up to 150 Mbit/s, less when the network loses frames), or what Best Picture and Games ask for. More can look better on a fast network when the whole screen moves; it does not make a still desktop sharper.") {
                         Picker("Bitrate, at most", selection: Binding(
                             get: { ViewerSession.BitrateCap.saved(for: ViewerSession.key(for: c.address)) },
                             set: { ViewerSession.BitrateCap.save($0, for: ViewerSession.key(for: c.address)); sideChanged += 1 })

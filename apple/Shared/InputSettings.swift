@@ -81,7 +81,7 @@ enum InputSettings {
 
 /// What a session starts with, and what guards starting one.
 enum ViewerPrefs {
-    static let qualityKey = "picture.quality"  // "auto" or "sharp" (4:4:4 first)
+    static let qualityKey = "picture.quality"  // a PictureProfile's raw value ("auto", "sharp", "best", "games")
     static let fullRefreshKey = "picture.fullRefresh"  // the Mac: ask for the display's own rate, not 60
     static let soundDefaultKey = "sound.default"  // for a computer where it was never chosen
     static let clipboardDefaultKey = "clipboard.default"
@@ -93,7 +93,16 @@ enum ViewerPrefs {
     static let mobileLimit = 5_000_000
 
     private static var d: UserDefaults { .standard }
-    static var sharp: Bool { d.string(forKey: qualityKey) == "sharp" }
+    /// The picture profile for a computer that has none of its own.
+    static var profile: PictureProfile { PictureProfile(rawValue: d.string(forKey: qualityKey) ?? "") ?? .balanced }
+    /// The profile chosen for one computer (as sessions know its address), if any.
+    static func ownProfile(for host: String) -> PictureProfile? { d.string(forKey: "picture.profile." + host).flatMap(PictureProfile.init) }
+    /// The profile a session with this computer uses.
+    static func profile(for host: String) -> PictureProfile { ownProfile(for: host) ?? profile }
+    /// nil: as for the other computers.
+    static func saveProfile(_ p: PictureProfile?, for host: String) {
+        if let p { d.set(p.rawValue, forKey: "picture.profile." + host) } else { d.removeObject(forKey: "picture.profile." + host) }
+    }
     static var fullRefresh: Bool { d.object(forKey: fullRefreshKey) as? Bool ?? true }
     static var soundDefault: Bool { d.bool(forKey: soundDefaultKey) }
     static var clipboardDefault: Bool { d.bool(forKey: clipboardDefaultKey) }
