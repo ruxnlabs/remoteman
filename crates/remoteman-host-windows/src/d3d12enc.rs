@@ -637,8 +637,56 @@ pub(crate) fn first_frame_flags(support: i32) -> D3D12_VIDEO_ENCODER_SEQUENCE_CO
 }
 
 pub(crate) fn cbr_params(bitrate: u32, fps: u32, vbv: bool) -> D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR {
+    cbr_with_buffer(bitrate, if vbv { rate_buffer_bits(bitrate, fps, 0, 1) } else { 0 })
+}
+
+/// CBR with a rate buffer of `buffer` bits, full at the start (0: no rate buffer given).
+pub(crate) fn cbr_with_buffer(bitrate: u32, buffer: u64) -> D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR {
+    D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR { InitialQP: 0, MinQP: 0, MaxQP: 0, MaxFrameBitSize: 0, TargetBitRate: bitrate as u64, VBVCapacity: buffer, InitialVBVFullness: buffer }
+}
+
+/// The rate buffer for the stream's first keyframe, in bits: one frame's worth at `bitrate` and
+/// `fps`, or, where that is less than a quarter of a bit for each of the picture's `pixels`, that
+/// much, up to `most` frames' worth. AMD's encoder (Radeon 780M) starves a keyframe in a buffer
+/// of one frame: at 3440x1440 and 20 Mbit/s, on a desktop, the keyframe and the four frames after
+/// it came out at 30.9 to 35.3 dB PSNR, against 37.2 to 39.5 dB with this buffer (3.7 frames'
+/// worth). At 150 Mbit/s and 60 Hz one frame is 2.5 Mbit, more than the quarter bit a pixel asks
+/// for, and the buffer stays one frame.
+pub(crate) fn rate_buffer_bits(bitrate: u32, fps: u32, pixels: u64, most: u32) -> u64 {
     let frame = (bitrate as u64 / fps.max(1) as u64).max(1000);
-    D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR { InitialQP: 0, MinQP: 0, MaxQP: 0, MaxFrameBitSize: 0, TargetBitRate: bitrate as u64, VBVCapacity: if vbv { frame } else { 0 }, InitialVBVFullness: if vbv { frame } else { 0 } }
+    (pixels / 4).clamp(frame, frame * most.max(1) as u64)
+}
+
+/// Which rate buffer each frame has: one frame's worth as a rule, and the larger one
+/// ([`rate_buffer_bits`]) for the stream's first keyframe and the frames that live off it. Nothing
+/// waits behind that keyframe (the client has no picture yet), so it may take the time; a
+/// keyframe later in the stream (a loss, a decoder starting over) keeps to one frame's worth, as
+/// the frames after it would queue behind a big one. The keyframe can empty the larger buffer,
+/// and the rate fills it again by one frame's worth a frame, so the frames after it keep the
+/// larger buffer as many frames as it holds; then it goes back to one frame's worth. On the 780M
+/// a keyframe asked for later came out the same size as with one frame's worth throughout, and
+/// the switch back put no more frames over a frame's worth than before.
+#[derive(Debug, Default)]
+pub(crate) struct KeyRoom {
+    /// Frames still to have the larger buffer, this one included.
+    left: u32,
+    /// The last frame's buffer, in bits.
+    last: u64,
+}
+
+impl KeyRoom {
+    /// The buffer for the next frame, in bits, and whether it isn't the last frame's. `key`: the
+    /// frame is a keyframe; `first`: it is the stream's first frame and the driver can change its
+    /// rate control (to go back again). `one` is one frame's worth, `roomy` the larger buffer.
+    pub(crate) fn next(&mut self, key: bool, first: bool, one: u64, roomy: u64) -> (u64, bool) {
+        if key {
+            self.left = if first && roomy > one { 1 + roomy.div_ceil(one.max(1)) as u32 } else { 0 };
+        }
+        let buffer = if self.left > 0 { roomy } else { one };
+        self.left = self.left.saturating_sub(1);
+        let changed = buffer != std::mem::replace(&mut self.last, buffer);
+        (buffer, changed)
+    }
 }
 
 pub(crate) fn rate_control(cbr: &D3D12_VIDEO_ENCODER_RATE_CONTROL_CBR, fps: u32, vbv: bool) -> D3D12_VIDEO_ENCODER_RATE_CONTROL {
@@ -721,6 +769,11 @@ pub struct Encoder {
     /// A new rate not yet given to the encoder.
     rate_change: bool,
     vbv: bool,
+    /// The most frames' worth the rate buffer may hold for the stream's first keyframe
+    /// ([`rate_buffer_bits`]), and the picture's pixels it is reckoned from.
+    vbv_frames: u32,
+    pixels: u64,
+    key_room: KeyRoom,
     reconfigurable: bool,
     first: bool,
     pics: Vec<Pic>,
@@ -770,6 +823,10 @@ impl Encoder {
             }
             let caps = chosen.caps.clone();
             let vbv = caps.support_flags & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RATE_CONTROL_VBV_SIZE_CONFIG_AVAILABLE.0 != 0 && env_flag("REMOTEMAN_D3D12_VBV", true);
+            // For the stream's first keyframe ([`KeyRoom`]): up to four frames' worth on AMD's
+            // cards, one elsewhere (no other maker's measured); REMOTEMAN_D3D12_VBV_FRAMES=N says
+            // how many (1 is one frame's worth at any rate).
+            let vbv_frames = std::env::var("REMOTEMAN_D3D12_VBV_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(if gpu.vendor == 0x1002 { 4 } else { 1 }).clamp(1, 60);
             // REMOTEMAN_D3D12_RECONFIG=0 has a driver that can change the rate live act as Intel's
             // can't (the pipeline then opens the encoder again at each new rate).
             let reconfigurable = caps.support_flags & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RATE_CONTROL_RECONFIGURATION_AVAILABLE.0 != 0 && env_flag("REMOTEMAN_D3D12_RECONFIG", true);
@@ -913,7 +970,7 @@ impl Encoder {
                 temporal_mvp: env_flag("REMOTEMAN_D3D12_TMVP", false),
                 transform_skip: env_flag("REMOTEMAN_D3D12_TSKIP", false),
             };
-            let note = format!("Direct3D 12 HEVC Main10 level idx {} on {}: {} refs/P, DPB {}, flags {:#x}, vbv {vbv}, reconfig {reconfigurable}, coded {cw}x{ch} in {ctb}x{ctb} blocks", caps.level, gpu.adapter, caps.max_l0_refs, caps.max_dpb, caps.support_flags);
+            let note = format!("Direct3D 12 HEVC Main10 level idx {} on {}: {} refs/P, DPB {}, flags {:#x}, vbv {vbv} (up to {vbv_frames} frames for the first keyframe), reconfig {reconfigurable}, coded {cw}x{ch} in {ctb}x{ctb} blocks", caps.level, gpu.adapter, caps.max_l0_refs, caps.max_dpb, caps.support_flags);
             if std::env::var_os("REMOTEMAN_D3D12_DEBUG").is_some() {
                 eprintln!("{note}
 {caps:?}
@@ -950,6 +1007,9 @@ impl Encoder {
                 bitrate: s.bitrate,
                 rate_change: false,
                 vbv,
+                vbv_frames,
+                pixels: w as u64 * h as u64,
+                key_room: KeyRoom::default(),
                 reconfigurable,
                 first: true,
                 pics: Vec::new(),
@@ -1006,7 +1066,7 @@ impl Encoder {
         )
     }
 
-    fn encode_frame(&mut self, n: u64, idr: bool) -> Result<bool> {
+    fn encode_frame(&mut self, n: u64, idr: bool, first: bool) -> Result<bool> {
         let started = std::time::Instant::now();
         let p = &self.params;
         // Which picture to build it from: the newest the client has.
@@ -1082,11 +1142,14 @@ impl Encoder {
         // P-picture every picture: no B-frames, as FFmpeg's encoder says it (a period of 0 means
         // none).
         let mut gop = D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_HEVC { GOPLength: 0, PPicturePeriod: 1, log2_max_pic_order_cnt_lsb_minus4: POC_BITS - 4 };
-        let cbr = cbr_params(self.bitrate, self.fps, self.vbv);
+        // The larger buffer only where the driver can change its rate control, to go back again.
+        let (one, roomy) = if self.vbv { (rate_buffer_bits(self.bitrate, self.fps, 0, 1), rate_buffer_bits(self.bitrate, self.fps, self.pixels, self.vbv_frames)) } else { (0, 0) };
+        let (buffer, buffer_changed) = self.key_room.next(key, first && self.reconfigurable, one, roomy);
+        let cbr = cbr_with_buffer(self.bitrate, buffer);
         let mut flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_NONE;
         if self.first {
             flags = first_frame_flags(self.caps.support_flags);
-        } else if self.rate_change {
+        } else if self.rate_change || buffer_changed {
             flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_RATE_CONTROL_CHANGE;
         }
         let mut profile = D3D12_VIDEO_ENCODER_PROFILE_HEVC_MAIN10;
@@ -1294,7 +1357,7 @@ impl FrameEncoder for Encoder {
 
     fn encode_how(&mut self, idx: usize, timestamp: u64, how: How) -> Result<Made<'_>> {
         ensure!(idx == 0, "this encoder has the one input");
-        let key = self.encode_frame(timestamp, how.idr)?;
+        let key = self.encode_frame(timestamp, how.idr, how.first)?;
         Ok(Made { data: &self.out, key, marked: None, referred: 0, qp: self.last_qp })
     }
 
@@ -1330,6 +1393,48 @@ mod tests {
         assert_eq!(px.len(), 6 * 4 + 6 * 2);
         assert!(px[..24].iter().all(|&y| y >> 6 == 64 && y & 63 == 0));
         assert!(px[24..].iter().all(|&c| c >> 6 == 512 && c & 63 == 0));
+    }
+
+    #[test]
+    fn the_rate_buffer_grows_only_where_one_frame_is_short_of_a_quarter_bit_a_pixel() {
+        let big = 3440 * 1440;
+        // 20 Mbit/s at 60 Hz: 333 kbit a frame, 1.24 Mbit asked, under four frames' 1.33.
+        assert_eq!(rate_buffer_bits(20_000_000, 60, big, 4), big / 4);
+        // Capped at the most frames given, and one frame's worth with 1.
+        assert_eq!(rate_buffer_bits(10_000_000, 60, big, 4), 4 * (10_000_000 / 60));
+        assert_eq!(rate_buffer_bits(20_000_000, 60, big, 1), 20_000_000 / 60);
+        // 150 Mbit/s at 60 Hz: one frame is 2.5 Mbit, enough.
+        assert_eq!(rate_buffer_bits(150_000_000, 60, big, 4), 150_000_000 / 60);
+        // A small picture at 20 Mbit/s: one frame is enough too.
+        assert_eq!(rate_buffer_bits(20_000_000, 60, 1280 * 800, 4), 20_000_000 / 60);
+        // No pixels (the support check, AV1): one frame, as before.
+        assert_eq!(rate_buffer_bits(20_000_000, 60, 0, 4), 20_000_000 / 60);
+        assert_eq!(cbr_params(20_000_000, 60, true).VBVCapacity, 20_000_000 / 60);
+        assert_eq!(cbr_params(20_000_000, 60, false).VBVCapacity, 0);
+    }
+
+    #[test]
+    fn only_the_streams_first_keyframe_and_the_frames_living_off_it_have_the_larger_buffer() {
+        let (one, roomy) = (20_000_000 / 60, 3440 * 1440 / 4);
+        let mut r = KeyRoom::default();
+        // 1.24 Mbit is 3.7 frames' worth: the keyframe and the four frames after it.
+        let got: Vec<_> = (0..7).map(|i| r.next(i == 0, i == 0, one, roomy)).collect();
+        assert_eq!(got, [(roomy, true), (roomy, false), (roomy, false), (roomy, false), (roomy, false), (one, true), (one, false)]);
+        // A keyframe later in the stream keeps to one frame's worth.
+        assert_eq!(r.next(true, false, one, roomy), (one, false));
+        // As does one asked for while the larger buffer is still in force: back at once.
+        let mut r = KeyRoom::default();
+        r.next(true, true, one, roomy);
+        assert_eq!(r.next(true, false, one, roomy), (one, true));
+        assert_eq!(r.next(false, false, one, roomy), (one, false));
+        // Where one frame's worth is enough anyway (150 Mbit/s), or the driver can't go back,
+        // nothing changes.
+        let mut r = KeyRoom::default();
+        assert_eq!(r.next(true, true, 2_500_000, 2_500_000), (2_500_000, true));
+        assert_eq!(r.next(false, false, 2_500_000, 2_500_000), (2_500_000, false));
+        let mut r = KeyRoom::default();
+        assert_eq!(r.next(true, false, one, roomy), (one, true));
+        assert_eq!(r.next(false, false, one, roomy), (one, false));
     }
 
     #[test]

@@ -77,7 +77,9 @@ impl Recovery {
     /// when it said so. `invalidate` tells the encoder to stop referring to one frame.
     pub fn plan(&mut self, idr: bool, lost: Option<(u32, u32)>, invalidate: &mut dyn FnMut(u64) -> Result<()>) -> Plan {
         let n = self.n;
-        let mut how = How { idr, ..How::default() };
+        // The stream's first frame (as after `renewed` before any frame went): nothing of it is on
+        // the client's screen yet, so its keyframe may take its time.
+        let mut how = How { idr, first: n == 0, ..How::default() };
         let mut recovery = false;
         if let (Some((first, last)), false) = (lost, how.idr) {
             // The client missed frames from `first` on, and nothing sent since is any use to
@@ -252,11 +254,35 @@ mod tests {
         assert_eq!(r.number(), 100);
         assert_eq!((r.slots, r.kept, r.short), (0, [None; 2], 1 << 20));
         let plan = r.plan(true, None, &mut |_| Ok(()));
+        // The client has the stream's picture on screen: the new encoder's keyframe keeps to a
+        // frame's worth.
+        assert!(!plan.how.first);
         assert_eq!(r.made(&plan, true, None, 0), Sent::Key);
         assert_eq!(r.number(), 101);
         // A loss reported from before the new encoder's keyframe could have arrived is early.
         let plan = r.plan(false, Some((95, 99)), &mut |_| Ok(()));
         assert!(!plan.how.idr && !plan.recovery);
         assert_eq!((r.tally.reports, r.tally.early), (1, 1));
+    }
+
+    #[test]
+    fn only_the_streams_first_keyframe_has_room() {
+        let mut r = Recovery::new(4, 2, 60);
+        let plan = r.plan(true, None, &mut |_| Ok(()));
+        assert!(plan.how.idr && plan.how.first);
+        r.made(&plan, true, plan.how.mark, 0);
+        run(&mut r, 50);
+        // A keyframe asked for (a decoder starting over), and one a loss comes to: frames follow.
+        let plan = r.plan(true, None, &mut |_| Ok(()));
+        assert!(plan.how.idr && !plan.how.first);
+        r.made(&plan, true, None, 0);
+        let mut r = Recovery::new(4, 0, 60);
+        run(&mut r, 50);
+        let plan = r.plan(false, Some((10, 49)), &mut |_| Ok(()));
+        assert!(plan.how.idr && !plan.how.first);
+        // Another encoder before anything was sent: still the stream's first frame.
+        let mut r = Recovery::new(4, 2, 60);
+        r.renewed(1 << 20, 0, 60);
+        assert!(r.plan(true, None, &mut |_| Ok(())).how.first);
     }
 }

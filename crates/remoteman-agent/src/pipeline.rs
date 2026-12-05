@@ -159,7 +159,9 @@ impl Pipeline {
                         _ => continue,
                     },
                 };
-                let mut how = How { idr: key.swap(false, Ordering::Relaxed), ..How::default() };
+                // Each new stream (a new size, a new monitor) is a new pipeline, so its first
+                // frame is the one the client has no picture of yet ([`How::first`]).
+                let mut how = How { idr: key.swap(false, Ordering::Relaxed), first: n == 0, ..How::default() };
                 let mut recovery = false;
                 let reported = lost_r.lock().unwrap().take();
                 if let (Some((first, last)), false) = (reported, how.idr) {

@@ -72,6 +72,7 @@ typedef struct rm_nvenc {
     NV_ENC_AV1_OBU_PAYLOAD obus[2];
     int hdr_sei;          // whether to hand it over
     int sent_first;       // the first picture, a keyframe whatever is asked, has gone
+    uint8_t key_scale;    // lowDelayKeyFrameScale for keyframes after the stream's first
     char err[256];
 } rm_nvenc;
 
@@ -254,6 +255,9 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
     e->config.rcParams.vbvInitialDelay = e->config.rcParams.vbvBufferSize;
     e->config.rcParams.enableLookahead = 0;
     e->config.rcParams.zeroReorderDelay = 1;
+    // What a keyframe keeps to in the stream: ultra-low-latency's own, one frame's worth (1). The
+    // stream's first keyframe is given more for itself alone (RM_FIRST_KEY_SCALE).
+    e->key_scale = e->config.rcParams.lowDelayKeyFrameScale;
 
     uint32_t prim = cfg->hdr_pq ? NV_ENC_VUI_COLOR_PRIMARIES_BT2020 : NV_ENC_VUI_COLOR_PRIMARIES_BT709;
     uint32_t trc = cfg->hdr_pq ? NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084 : NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
@@ -418,19 +422,40 @@ uint32_t rm_nvenc_last_qp(rm_nvenc *e) { return e->last_qp; }
 uint32_t rm_nvenc_short_term(rm_nvenc *e) { return e->short_term; }
 uint32_t rm_nvenc_long_term(rm_nvenc *e) { return e->long_term; }
 
-// Encode input `idx`. `mark` >= 0 keeps this frame as long-term frame number `mark`; `use`, if
-// not 0, is the set of long-term frames (bit i: frame i) this frame must be built from instead
-// of recent ones. On return *data/*size is this frame's bitstream (valid until the next call),
-// *key says whether it is a keyframe, and *long_term what the encoder did: bit 31 set if it kept
-// the frame as a long-term one, bits 16 to 23 which, and in the low 16 bits the long-term frames
-// it built this one from.
-int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int mark, uint32_t use, const uint8_t **data, uint32_t *size, int *key, uint32_t *long_term) {
+// The stream's first keyframe may be up to this many times the bits the rate buffer gives a frame.
+// Nothing waits behind it then (the client has no picture yet), and at one frame's worth it came
+// out starved: on an RTX 3080 Ti at 3440x1440 and 20 Mbit/s the keyframe was 38 KiB and the next
+// four frames 27 to 32 dB PSNR; with 4 they were 34 to 39 dB for a keyframe of 141 KiB (58 ms on
+// the wire), and no later frame went over a frame's worth (a rate buffer of four frames instead
+// got 33 to 36 dB and let later frames run to 1.6 frames' worth). At 150 Mbit/s the keyframe went
+// from 287 to 388 KiB, 16 to 21 ms. A keyframe later in the stream keeps to key_scale: the frames
+// after it would wait for a big one to go.
+#define RM_FIRST_KEY_SCALE 4
+
+static int reconfigure_now(rm_nvenc *e);
+
+// Encode input `idx`. `first`: it is the stream's first frame (see RM_FIRST_KEY_SCALE). `mark`
+// >= 0 keeps this frame as long-term frame number `mark`; `use`, if not 0, is the set of
+// long-term frames (bit i: frame i) this frame must be built from instead of recent ones. On
+// return *data/*size is this frame's bitstream (valid until the next call), *key says whether it
+// is a keyframe, and *long_term what the encoder did: bit 31 set if it kept the frame as a
+// long-term one, bits 16 to 23 which, and in the low 16 bits the long-term frames it built this
+// one from.
+int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int first, int mark, uint32_t use, const uint8_t **data, uint32_t *size, int *key, uint32_t *long_term) {
     NV_ENC_MAP_INPUT_RESOURCE map = { NV_ENC_MAP_INPUT_RESOURCE_VER };
     NV_ENC_PIC_PARAMS pic = { NV_ENC_PIC_PARAMS_VER };
     NV_ENC_LOCK_BITSTREAM lock = { NV_ENC_LOCK_BITSTREAM_VER };
     NVENCSTATUS s;
     int rc = -1;
+    // Room for this keyframe alone: raised before it and put back after it, with no keyframe and
+    // no reset of the rate control (as a new bitrate is given). Not while a refining frame has the
+    // rate control parameters. An encoder that won't take it makes the keyframe without.
+    int room = first && (force_idr || !e->sent_first) && !e->boost_from && e->key_scale != RM_FIRST_KEY_SCALE;
     if (idx < 0 || idx >= e->n_inputs) { snprintf(e->err, sizeof e->err, "encode: no input %d", idx); return -1; }
+    if (room) {
+        e->config.rcParams.lowDelayKeyFrameScale = RM_FIRST_KEY_SCALE;
+        if (reconfigure_now(e)) { e->config.rcParams.lowDelayKeyFrameScale = e->key_scale; room = 0; }
+    }
     ctx_push(e);
     map.registeredResource = e->inputs[idx];
     if ((s = e->f.nvEncMapInputResource(e->enc, &map))) { nv_fail(e, s, "map input"); goto out; }
@@ -482,6 +507,10 @@ int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int
     rc = 0;
 out:
     ctx_pop(e);
+    if (room) {
+        e->config.rcParams.lowDelayKeyFrameScale = e->key_scale;
+        if (reconfigure_now(e)) rc = -1;
+    }
     return rc;
 }
 
