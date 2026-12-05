@@ -1,0 +1,141 @@
+From 71b77697f6454319831cbddd1472ac7465feb89c Mon Sep 17 00:00:00 2001
+From: remoteman kwin-vrr <kwin-vrr@localhost>
+Date: Fri, 4 Dec 2026 14:37:19 +0100
+Subject: [PATCH 2/2] screencast: record right away while the source uses
+ adaptive sync
+
+A screen cast lays every recording onto a fixed grid at the stream's
+maximum frame rate (VsyncSource::arm). When the streamed output presents
+with adaptive sync, that grid quantises the frame times again: a game at
+90 fps on a 240 Hz output arrives as 12.5/8.3 ms instead of 11.1 ms.
+
+While the output's render loop is in an adaptive sync mode, record as
+soon as the source has a new frame, only not more often than the
+stream's maximum frame rate. Otherwise nothing changes.
+
+RenderLoop gains a presentationMode() getter, ScreenCastSource an
+isAdaptiveSync() hook (false unless an output source's render loop is in
+AdaptiveSync or AdaptiveAsync).
+---
+ src/core/renderloop.cpp                           |  5 +++++
+ src/core/renderloop.h                             |  1 +
+ src/plugins/screencast/outputscreencastsource.cpp | 12 ++++++++++++
+ src/plugins/screencast/outputscreencastsource.h   |  1 +
+ src/plugins/screencast/screencastsource.h         |  8 ++++++++
+ src/plugins/screencast/screencaststream.cpp       |  9 ++++++++-
+ 6 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
+index af4c532..c057bf0 100644
+--- a/src/core/renderloop.cpp
++++ b/src/core/renderloop.cpp
+@@ -362,6 +362,11 @@ void RenderLoop::setPresentationMode(PresentationMode mode)
+     d->presentationMode = mode;
+ }
+ 
++PresentationMode RenderLoop::presentationMode() const
++{
++    return d->presentationMode;
++}
++
+ void RenderLoop::setMaxPendingFrameCount(uint32_t maxCount)
+ {
+     d->maxPendingFrameCount = maxCount;
+diff --git a/src/core/renderloop.h b/src/core/renderloop.h
+index c70c9f1..5a2faa7 100644
+--- a/src/core/renderloop.h
++++ b/src/core/renderloop.h
+@@ -92,6 +92,7 @@ public:
+     std::chrono::nanoseconds nextPresentationTimestamp() const;
+ 
+     void setPresentationMode(PresentationMode mode);
++    PresentationMode presentationMode() const;
+ 
+     void setMaxPendingFrameCount(uint32_t maxCount);
+ 
+diff --git a/src/plugins/screencast/outputscreencastsource.cpp b/src/plugins/screencast/outputscreencastsource.cpp
+index d57a890..0027773 100644
+--- a/src/plugins/screencast/outputscreencastsource.cpp
++++ b/src/plugins/screencast/outputscreencastsource.cpp
+@@ -10,8 +10,10 @@
+ #include "screencastutils.h"
+ 
+ #include "compositor.h"
++#include "core/backendoutput.h"
+ #include "core/output.h"
+ #include "core/renderdevice.h"
++#include "core/renderloop.h"
+ #include "cursor.h"
+ #include "opengl/eglbackend.h"
+ #include "opengl/egldisplay.h"
+@@ -184,6 +186,16 @@ void OutputScreenCastSource::resize(const QSize &size)
+     m_output->resize(size);
+ }
+ 
++bool OutputScreenCastSource::isAdaptiveSync() const
++{
++    const BackendOutput *backendOutput = m_output->backendOutput();
++    if (!backendOutput) {
++        return false;
++    }
++    const PresentationMode mode = backendOutput->renderLoop()->presentationMode();
++    return mode == PresentationMode::AdaptiveSync || mode == PresentationMode::AdaptiveAsync;
++}
++
+ } // namespace KWin
+ 
+ #include "moc_outputscreencastsource.cpp"
+diff --git a/src/plugins/screencast/outputscreencastsource.h b/src/plugins/screencast/outputscreencastsource.h
+index f73a270..61c3dc5 100644
+--- a/src/plugins/screencast/outputscreencastsource.h
++++ b/src/plugins/screencast/outputscreencastsource.h
+@@ -45,6 +45,7 @@ public:
+     RectF mapFromGlobal(const RectF &rect) const override;
+     bool followsStreamSize() override;
+     void resize(const QSize &size) override;
++    bool isAdaptiveSync() const override;
+ 
+ private:
+     QPointer<LogicalOutput> m_output;
+diff --git a/src/plugins/screencast/screencastsource.h b/src/plugins/screencast/screencastsource.h
+index db9ab0d..e19a33f 100644
+--- a/src/plugins/screencast/screencastsource.h
++++ b/src/plugins/screencast/screencastsource.h
+@@ -48,6 +48,14 @@ public:
+     virtual RectF mapFromGlobal(const RectF &rect) const = 0;
+     virtual bool followsStreamSize();
+     virtual void resize(const QSize &size);
++    /**
++     * Whether the source currently shows its frames with adaptive sync, that is when they
++     * come rather than on a fixed refresh cycle.
++     */
++    virtual bool isAdaptiveSync() const
++    {
++        return false;
++    }
+ 
+     RenderDevice *renderDevice() const;
+     const std::shared_ptr<EglContext> &eglContext() const;
+diff --git a/src/plugins/screencast/screencaststream.cpp b/src/plugins/screencast/screencaststream.cpp
+index 4667d17..dc6cf38 100644
+--- a/src/plugins/screencast/screencaststream.cpp
++++ b/src/plugins/screencast/screencaststream.cpp
+@@ -527,7 +527,14 @@ void ScreenCastStream::scheduleRecord(Contents contents)
+ 
+     m_pendingContents |= contents;
+ 
+-    m_vsync->arm(std::chrono::steady_clock::now().time_since_epoch());
++    const std::chrono::nanoseconds now = std::chrono::steady_clock::now().time_since_epoch();
++    if (m_source->isAdaptiveSync()) {
++        // The source shows frames as they come: record right away instead of on the next
++        // tick of a fixed grid, only not more often than the stream's maximum frame rate.
++        m_vsync->armVariable(now);
++    } else {
++        m_vsync->arm(now);
++    }
+ }
+ 
+ pw_buffer *ScreenCastStream::dequeueBuffer()
+-- 
+2.56.1
+
