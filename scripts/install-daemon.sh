@@ -23,8 +23,11 @@
 #
 # The host's AppImage runs this too (packaging/appimage/AppRun-host), with RM_PAYLOAD naming
 # the folder that holds the two programs and the libraries that travel with them (in lib/),
-# and RM_UNITS the folder of the unit files. RM_DESTDIR, for checking the layout: put the
-# files under that folder and touch nothing else (no root, no services).
+# RM_UNITS the folder of the unit files, and RM_APPIMAGE the AppImage itself, which is copied
+# beside the programs (remoteman-host.AppImage): Remoteman Host runs from that copy when it is
+# newer than itself, so that the daemon's updates (crates/remoteman-daemon/src/updater.rs,
+# which run this from the new AppImage) bring the app up to date too. RM_DESTDIR, for checking
+# the layout: put the files under that folder and touch nothing else (no root, no services).
 set -eu
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 PAYLOAD=${RM_PAYLOAD:-$root/target/release}
@@ -47,6 +50,16 @@ place() {
     how=$1
     install -d -m 755 "$DEST$LIB" "$DEST$WANTS" "$(dirname "$UNIT")"
     install -m 755 "$PAYLOAD/remotemand" "$PAYLOAD/remoteman-agent" "$DEST$LIB/"
+    # Which version this is, where the AppImage says it: Remoteman Host offers to update only a
+    # host older than itself. A build of the source says none.
+    if [ -f "$PAYLOAD/version" ]; then install -m 644 "$PAYLOAD/version" "$DEST$LIB/version"; else rm -f "$DEST$LIB/version"; fi
+    # The AppImage, for Remoteman Host (put in place whole: a copy that runs keeps the old one).
+    if [ -n "${RM_APPIMAGE:-}" ] && [ -f "$RM_APPIMAGE" ]; then
+        install -m 755 "$RM_APPIMAGE" "$DEST$LIB/.remoteman-host.AppImage.new"
+        mv -f "$DEST$LIB/.remoteman-host.AppImage.new" "$DEST$LIB/remoteman-host.AppImage"
+    else
+        rm -f "$DEST$LIB/remoteman-host.AppImage"
+    fi
     if [ -d "$PAYLOAD/lib" ]; then
         rm -rf "$DEST$LIB/lib"
         cp -r "$PAYLOAD/lib" "$DEST$LIB/lib"
@@ -150,6 +163,14 @@ install)
     systemctl restart remotemand.service
     as_user systemctl --user daemon-reload
     as_user systemctl --user restart remoteman-agent.service || true
+    # Every other session's agent, the login screen's among them, runs the programs just put
+    # in place too: installing over a running daemon is how it is updated.
+    for run in /run/user/*; do
+        uid=${run##*/}
+        [ "$uid" != "$UID_" ] || continue
+        who=$(id -un "$uid" 2>/dev/null) || continue
+        runuser -u "$who" -- env XDG_RUNTIME_DIR="$run" DBUS_SESSION_BUS_ADDRESS="unix:path=$run/bus" systemctl --user try-restart remoteman-agent.service 2>/dev/null || true
+    done
     # KDE asks on the computer's screen before a program may control the desktop, and nobody
     # may be there: sharing the whole computer is the owner's answer, for their own desktop.
     # (The login screen's agent answers for the login screen itself.)

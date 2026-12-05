@@ -8,8 +8,10 @@
 #        [key]                               a device gets the login screen when nobody is
 #                                            logged in, and a locked session can be unlocked.
 #                                            The daemon, the agent and their libraries are
-#                                            copied to /usr/local/lib/remoteman; the AppImage
-#                                            is not needed by them afterwards.
+#                                            copied to /usr/local/lib/remoteman, and this
+#                                            AppImage beside them, which Remoteman Host runs
+#                                            from when it is newer than itself (the daemon's
+#                                            updates install that way too).
 #   sudo Remoteman_Host.AppImage status | remove
 #   Remoteman_Host.AppImage agent ...        the programs inside, as they are
 #   Remoteman_Host.AppImage daemon ...
@@ -17,7 +19,7 @@ here=$(dirname "$(readlink -f "$0")")
 lib="$here/usr/lib/remoteman"
 case "${1:-}" in
 install | status | remove)
-    RM_PAYLOAD="$lib" RM_UNITS="$here/usr/share/remoteman/systemd" exec sh "$lib/install-daemon.sh" "$@"
+    RM_PAYLOAD="$lib" RM_UNITS="$here/usr/share/remoteman/systemd" RM_APPIMAGE="${RM_APPIMAGE:-${APPIMAGE:-}}" exec sh "$lib/install-daemon.sh" "$@"
     ;;
 agent)
     shift

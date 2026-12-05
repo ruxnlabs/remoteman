@@ -157,8 +157,61 @@ pub struct Graphics {
     pub now: String,
 }
 
+/// How the whole-computer host's updates stand, as its daemon says it
+/// (crates/remoteman-daemon/src/updater.rs).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Update {
+    /// The daemon's own version.
+    pub version: String,
+    /// `off`, `check` or `install` (installs by itself).
+    pub mode: String,
+    /// The daemon's command line decides it (`--updates`), not the owner's switch.
+    pub said: bool,
+    /// `not-yet`, `checking`, `up-to-date`, `available`, `downloading`, `installing`, `updated`
+    /// or `failed`.
+    pub state: String,
+    /// The state as the daemon says it: "update available: …", "failed: why".
+    pub words: String,
+    /// The newer version found.
+    pub newer: Option<String>,
+    /// The daemon can install it; if not, why not.
+    pub can_install: bool,
+    pub why_not: String,
+}
+
+impl Update {
+    /// Busy looking, downloading or installing: nothing more to ask meanwhile.
+    pub fn busy(&self) -> bool {
+        matches!(self.state.as_str(), "checking" | "downloading" | "installing")
+    }
+
+    fn from(v: &serde_json::Value) -> Option<Update> {
+        let text = |key: &str| v[key].as_str().unwrap_or_default().to_owned();
+        v.is_object().then(|| Update {
+            version: text("version"),
+            mode: text("mode"),
+            said: v["said"].as_bool().unwrap_or(false),
+            state: text("state"),
+            words: text("words"),
+            newer: v["newer"].as_str().map(str::to_owned),
+            can_install: v["can_install"].as_bool().unwrap_or(false),
+            why_not: text("why_not"),
+        })
+    }
+}
+
+/// The updates as the last answer said them: none from a standalone host, a daemon from before
+/// them, or no answer.
+static UPDATE: std::sync::Mutex<Option<Update>> = std::sync::Mutex::new(None);
+
+pub fn update() -> Option<Update> {
+    UPDATE.lock().unwrap().clone()
+}
+
 pub fn state() -> State {
-    if let Some(status) = ask("status").and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok()) {
+    let status = ask("status").and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    *UPDATE.lock().unwrap() = status.as_ref().and_then(|s| Update::from(&s["update"]));
+    if let Some(status) = status {
         DAEMON.store(status["daemon"].as_bool().unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
         // The daemon runs on with sharing switched off: to its owner that is "not sharing".
         if status["paused"].as_bool().unwrap_or(false) {

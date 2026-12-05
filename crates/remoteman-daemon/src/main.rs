@@ -1,10 +1,11 @@
 //! `remotemand`: the system service of a Linux host.
 //!
 //!     remotemand [--listen ADDR:PORT] [--state DIR] [--socket PATH] [--pair] [--name NAME]
-//!                [--user NAME] [--login screen|key|off] [--users NAME,NAME]
+//!                [--user NAME] [--login screen|key|off] [--users NAME,NAME] [--updates off|check|install]
 //!     remotemand ctl [--socket PATH] status | switch N | prefer N
 //!     remotemand ctl [--socket PATH] devices | revoke FINGERPRINT | drop
 //!     remotemand ctl [--socket PATH] pair on|ask|off|accept|decline | sharing on|off | owner
+//!     remotemand ctl [--socket PATH] update [check | install [anyway]] | set updates off|check|install
 //!     remotemand test-agent [--socket PATH] [--label NAME]      (for tests: see standin.rs)
 //!
 //! It owns the UDP port, the trust list and every client's connection. The picture comes from
@@ -25,11 +26,19 @@
 //! Who may have devices of their own: the `--user` user, and anybody with an agent attached
 //! whom the user database gives a shell to log in with. `--users` (names or numbers) adds
 //! accounts it doesn't (tests; a person with an odd shell).
+//!
+//! `--updates` (`updater.rs`): whether the daemon looks for a newer release of remoteman's on
+//! its download page by itself (`check`, the default for the whole-computer install's service),
+//! installs it too once no device is connected (`install`), or never does (`off`, the default
+//! for one run by hand). Said here, it decides over the owner's choice (`ctl set updates
+//! off|check|install`, Remoteman Host's switch). `ctl update check` looks now, `ctl update
+//! install` installs what it found; only the whole-computer install's daemon installs.
 
 mod broker;
 mod gdm;
 mod plasma;
 mod standin;
+mod updater;
 mod users;
 
 use std::io::Read;
@@ -89,6 +98,12 @@ fn main() -> Result<()> {
             "--pair" => pair = true,
             "--user" => user = Some(value()?),
             "--login" => login = value()?,
+            // Whether this daemon looks for updates by itself (`updater.rs`).
+            "--updates" => {
+                let said = value()?;
+                let mode = remoteman_core::update::Mode::parse(&said).with_context(|| format!("--updates {said}: off, check, install"))?;
+                let _ = updater::SAID.set(mode);
+            }
             "--users" => {
                 for who in value()?.split(',').filter(|w| !w.is_empty()) {
                     people.push(who.parse().ok().or_else(|| uid_of(who)).with_context(|| format!("--users: there is no user {who}"))?);
@@ -157,9 +172,10 @@ fn main() -> Result<()> {
     // tells clients per session, it lists what an agent allowed everything would have.)
     let features = ["video", "input", "cursor", "placement", "mirror", "displays", "way_in", "configure", "sound", "mic", "camera", "files", "clipboard"].map(String::from).to_vec();
     let said_name = name.clone();
-    let options = HostOptions { listen, state, name, os: "linux".into(), features, pair, test_drop_one_in: drop_one_in, wan_relay: None };
+    let options = HostOptions { listen, state: state.clone(), name, os: "linux".into(), features, pair, test_drop_one_in: drop_one_in, wan_relay: None };
     let host = std::sync::Arc::new(Host::start(options, broker::Broker(shared.clone()))?);
     shared.listening(&host);
+    updater::start(state, std::sync::Arc::downgrade(&host));
     tracing::info!("listening on {}; this host's fingerprint is {}; agents attach at {}", host.address, host.fingerprint, socket.display());
     if pair {
         tracing::info!("pairing: the next unknown device to connect will be trusted");

@@ -10,9 +10,10 @@
 //! https://remoteman.ruxn.com/ links (`update::newest_on_page`, as there is no manifest), from
 //! https://files.ruxn.com/, with the `.sha256` published beside it. Both are fetched with
 //! Windows' own curl.exe (System32's, with fixed arguments and no shell), over HTTPS only, on
-//! redirects too. The installer isn't code-signed (docs/WINDOWS-PACKAGING.md), so nothing else
-//! vouches for it: trust rests on TLS to RUXN's two domains and on the file matching the SHA-256
-//! published beside it, checked when it has been downloaded and again just before it runs. It
+//! redirects too. The installer isn't code-signed (docs/WINDOWS-PACKAGING.md): trust rests on TLS
+//! to RUXN's two domains and on the file matching the SHA-256 published beside it, checked when
+//! it has been downloaded and again just before it runs, and, once remoteman's releases are
+//! signed (`update::RELEASE_KEY`), on the signature published beside that SHA-256. It
 //! is kept in the host's state folder (`STATE\updates`, which only Administrators and SYSTEM
 //! can write), and older ones are deleted.
 //!
@@ -32,7 +33,6 @@
 //! Guesthouse does in its guests at every boot. A host the service didn't start doesn't look by
 //! itself unless `--updates` says so.
 
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -41,9 +41,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use remoteman_core::host::Host;
-use sha2::{Digest, Sha256};
 
-use crate::update::{self, Carried, Mode, Release, State, Version};
+use crate::update::{self, Carried, Mode, Release, State, Version, hash};
 
 /// The first look, after the host has started (and the network is likely up).
 const FIRST: Duration = Duration::from_secs(60);
@@ -193,8 +192,8 @@ fn set_state(s: &Shared, state: State) {
     let mut now = s.now.lock().unwrap();
     if now.state != state {
         match &state {
-            State::Failed(_) => tracing::warn!("updates: {}", state.words(&current())),
-            _ => tracing::info!("updates: {}", state.words(&current())),
+            State::Failed(_) => tracing::warn!("updates: {}", state.words(&current(), update::MACHINE)),
+            _ => tracing::info!("updates: {}", state.words(&current(), update::MACHINE)),
         }
         now.state = state;
     }
@@ -360,6 +359,11 @@ fn download(s: &Shared, release: &Release) -> Result<(PathBuf, String), String> 
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     set_state(s, State::Downloading(release.version.clone()));
     let sums = fetch_text(&release.sha256_url(), 4096, 30)?;
+    // Once releases are signed, the .sha256 is taken only with remoteman's signature over it.
+    if !update::RELEASE_KEY.is_empty() {
+        let signature = fetch_text(&release.signature_url(), 4096, 30)?;
+        update::signed(&sums, &signature, update::RELEASE_KEY, &release.file)?;
+    }
     let want = update::sha256_of(&sums, &release.file)?;
     let file = dir.join(&release.file);
     if file.exists() && hash(&file).ok().as_deref() == Some(want.as_str()) {
@@ -391,21 +395,6 @@ fn clean(dir: &Path, keep: Option<&str>) {
             Err(e) => tracing::warn!("updates: {name} couldn't be deleted: {e}"),
         }
     }
-}
-
-/// A file's SHA-256 in lower-case hex.
-fn hash(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut sha = Sha256::new();
-    let mut piece = vec![0u8; 1 << 20];
-    loop {
-        match file.read(&mut piece) {
-            Ok(0) => break,
-            Ok(n) => sha.update(&piece[..n]),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        }
-    }
-    Ok(sha.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Fetch `url` (HTTPS only, on redirects too) with Windows' curl.exe: into `out`, or returned.
@@ -458,7 +447,7 @@ fn take_last(dir: &Path) -> Option<State> {
 pub fn answer(host: &Host, what: Option<&str>, more: Option<&str>) -> String {
     let Some(s) = SHARED.get() else { return "this host doesn't look for updates\n".into() };
     match (what, more) {
-        (None | Some("status"), _) => format!("{}\n", s.now.lock().unwrap().state.words(&current())),
+        (None | Some("status"), _) => format!("{}\n", s.now.lock().unwrap().state.words(&current(), update::MACHINE)),
         (Some("check"), None) => {
             ask(s, Asked::Check);
             "ok\n".into()
@@ -516,7 +505,7 @@ pub fn status() -> serde_json::Value {
         "mode": mode(s.service, now.saved).as_str(),
         "said": SAID.get().is_some(),
         "state": now.state.key(),
-        "words": now.state.words(&current()),
+        "words": now.state.words(&current(), update::MACHINE),
         "newer": now.newer.as_ref().map(|r| r.version.to_string()),
         "checked": now.checked,
         "can_install": s.install.is_ok(),

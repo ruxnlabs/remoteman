@@ -13,6 +13,8 @@
 //!   once: the connected device is told, and what is switched off stops.
 //! - `allow graphics discrete|integrated`: which card encodes on a computer with two
 //!   (`gpu.rs`); remembered, and taken from the host's next start.
+//! - `update [check | install [anyway]]`, `set updates off|check|install`: the whole-computer
+//!   host's updates, asked of its daemon (`status` has how they stand, under `update`).
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
@@ -345,6 +347,13 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
                 Err(e) => format!("done, but it won't be remembered: {e}\n"),
             }
         }
-        _ => "status | sharing on|off | pair on|off|accept|decline | drop | revoke FINGERPRINT | allow clipboard|files on|off | allow unlock off|password|key | send PATH\n".into(),
+        // The whole-computer host's updates are the daemon's (crates/remoteman-daemon/src/
+        // updater.rs); it says what the asker may do. The standalone host has none: a newer
+        // AppImage replaces it.
+        (Some("update"), _, _) | (Some("set"), Some("updates"), _) => match back {
+            Back::Own(_) => "this host doesn't update itself: a newer AppImage from https://remoteman.ruxn.com/ replaces it\n".into(),
+            Back::Daemon(socket) => ask_daemon(socket, line).unwrap_or_else(|| "the daemon isn't answering\n".into()),
+        },
+        _ => "status | sharing on|off | pair on|off|accept|decline | drop | revoke FINGERPRINT | allow clipboard|files on|off | allow unlock off|password|key | send PATH | update [check | install [anyway]] | set updates off|check|install\n".into(),
     }
 }
