@@ -101,7 +101,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn rm_nvenc_error(e: *mut c_void) -> *const c_char;
     #[allow(clippy::too_many_arguments)]
-    fn rm_nvenc_encode(e: *mut c_void, idx: c_int, ts: u64, force_idr: c_int, mark: c_int, refer: u32, data: *mut *const u8, size: *mut u32, key: *mut c_int, long_term: *mut u32) -> c_int;
+    fn rm_nvenc_encode(e: *mut c_void, idx: c_int, ts: u64, force_idr: c_int, first: c_int, mark: c_int, refer: u32, data: *mut *const u8, size: *mut u32, key: *mut c_int, long_term: *mut u32) -> c_int;
     fn rm_nvenc_short_term(e: *mut c_void) -> u32;
     fn rm_nvenc_last_qp(e: *mut c_void) -> u32;
     fn rm_nvenc_long_term(e: *mut c_void) -> u32;
@@ -146,6 +146,12 @@ pub struct How {
     pub mark: Option<u32>,
     /// Build it from these long-term frames only (bit i: frame i), not from recent ones.
     pub refer: u32,
+    /// The stream's first frame: the client has no picture of it yet and no frame waits behind
+    /// it, so its keyframe may take a few frames' worth of bits and come out sharp. A keyframe
+    /// later in the stream (asked for after a loss, or by a decoder starting over) keeps to a
+    /// frame's worth, since the frames after it would queue behind a big one. An encoder that
+    /// has no such room leaves it be.
+    pub first: bool,
 }
 
 /// One encoded frame.
@@ -358,7 +364,7 @@ impl Encoder {
         // SAFETY: the returned bytes are the encoder's own buffer, valid until the next call,
         // which the borrow of `self` enforces.
         unsafe {
-            if rm_nvenc_encode(self.enc, idx as c_int, timestamp, how.idr as c_int, mark, how.refer, &mut data, &mut size, &mut key, &mut long_term) != 0 {
+            if rm_nvenc_encode(self.enc, idx as c_int, timestamp, how.idr as c_int, how.first as c_int, mark, how.refer, &mut data, &mut size, &mut key, &mut long_term) != 0 {
                 bail!("{}", self.last_error());
             }
             Ok(Made {
