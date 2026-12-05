@@ -1,0 +1,140 @@
+From 7229f289fd9e27ab819dcdab457296b03b055738 Mon Sep 17 00:00:00 2001
+From: remoteman kwin-vrr <kwin-vrr@localhost>
+Date: Fri, 4 Dec 2026 14:36:51 +0100
+Subject: [PATCH 1/2] drm: offer adaptive sync on virtual outputs
+
+A virtual output has no refresh cycle of its own. When the compositor
+presents a frame on it in adaptive sync mode, the frame is now shown
+right away instead of on the next tick of a fixed grid, but never sooner
+than one refresh interval of the current mode after the previous frame,
+and the frame is reported as presented with adaptive sync.
+
+The output starts with the VRR policy "never", and applyChanges() now
+takes the policy from the configuration, so nothing changes until a
+client (KScreen) turns adaptive sync on.
+
+VsyncSource gains armVariable(), which schedules the synthetic vblank as
+soon as possible with a minimum interval instead of aligning it.
+---
+ src/backends/drm/drm_backend.cpp        |  2 +-
+ src/backends/drm/drm_virtual_output.cpp | 19 +++++++++++++++++--
+ src/utils/vsyncsource.cpp               | 14 ++++++++++++++
+ src/utils/vsyncsource.h                 |  6 ++++++
+ 4 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/src/backends/drm/drm_backend.cpp b/src/backends/drm/drm_backend.cpp
+index 896c260..cc27282 100644
+--- a/src/backends/drm/drm_backend.cpp
++++ b/src/backends/drm/drm_backend.cpp
+@@ -333,7 +333,7 @@ QString DrmBackend::supportInformation() const
+ 
+ BackendOutput *DrmBackend::createVirtualOutput(const QString &name, const QString &description, const QSize &size, double scale)
+ {
+-    const auto ret = new DrmVirtualOutput(this, name, description, size, scale, BackendOutput::Capability::CustomModes);
++    const auto ret = new DrmVirtualOutput(this, name, description, size, scale, BackendOutput::Capability::CustomModes | BackendOutput::Capability::Vrr);
+     m_virtualOutputs.push_back(ret);
+     addOutput(ret);
+     Q_EMIT outputsQueried();
+diff --git a/src/backends/drm/drm_virtual_output.cpp b/src/backends/drm/drm_virtual_output.cpp
+index 9dd78b1..957356e 100644
+--- a/src/backends/drm/drm_virtual_output.cpp
++++ b/src/backends/drm/drm_virtual_output.cpp
+@@ -20,6 +20,11 @@
+ namespace KWin
+ {
+ 
++static bool isAdaptiveSync(PresentationMode mode)
++{
++    return mode == PresentationMode::AdaptiveSync || mode == PresentationMode::AdaptiveAsync;
++}
++
+ DrmVirtualOutput::DrmVirtualOutput(DrmBackend *backend, const QString &name, const QString &description, const QSize &size, qreal scale, Capabilities capabilities)
+     : m_backend(backend)
+     , m_vsyncMonitor(std::make_unique<VsyncSource>())
+@@ -40,6 +45,7 @@ DrmVirtualOutput::DrmVirtualOutput(DrmBackend *backend, const QString &name, con
+         .scale = scale,
+         .modes = {mode},
+         .currentMode = mode,
++        .vrrPolicy = VrrPolicy::Never,
+     });
+ 
+     recreateLayer();
+@@ -58,7 +64,15 @@ std::expected<void, OutputError> DrmVirtualOutput::present(const QList<OutputLay
+ {
+     m_frame = frame;
+     if (m_frame) {
+-        m_vsyncMonitor->arm(m_frame->targetPageflipTime().time_since_epoch());
++        const bool adaptiveSync = isAdaptiveSync(m_frame->presentationMode());
++        m_renderLoop->setPresentationMode(adaptiveSync ? PresentationMode::AdaptiveSync : PresentationMode::VSync);
++        if (adaptiveSync) {
++            // There is no refresh cycle to wait for: show the frame now, but not sooner
++            // than one refresh interval of the mode after the previous one.
++            m_vsyncMonitor->armVariable(std::chrono::steady_clock::now().time_since_epoch());
++        } else {
++            m_vsyncMonitor->arm(m_frame->targetPageflipTime().time_since_epoch());
++        }
+     }
+     return {};
+ }
+@@ -66,7 +80,7 @@ std::expected<void, OutputError> DrmVirtualOutput::present(const QList<OutputLay
+ void DrmVirtualOutput::vblank(std::chrono::nanoseconds timestamp)
+ {
+     if (m_frame) {
+-        m_frame->presented(timestamp, PresentationMode::VSync);
++        m_frame->presented(timestamp, isAdaptiveSync(m_frame->presentationMode()) ? PresentationMode::AdaptiveSync : PresentationMode::VSync);
+         m_frame.reset();
+     }
+ }
+@@ -104,6 +118,7 @@ void DrmVirtualOutput::applyChanges(const OutputConfiguration &config)
+     next.replicationSource = props->replicationSource.value_or(m_state.replicationSource);
+     next.priority = props->priority.value_or(m_state.priority);
+     next.deviceOffset = props->deviceOffset.value_or(m_state.deviceOffset);
++    next.vrrPolicy = props->vrrPolicy.value_or(m_state.vrrPolicy);
+     if (props->customModes.has_value()) {
+         next.customModes = *props->customModes | std::views::transform([](const OutputModeline &modeline) {
+             return modeline.withFlags(OutputModeline::Flag::Generated | OutputModeline::Flag::Custom);
+diff --git a/src/utils/vsyncsource.cpp b/src/utils/vsyncsource.cpp
+index b3f436f..4b8ab51 100644
+--- a/src/utils/vsyncsource.cpp
++++ b/src/utils/vsyncsource.cpp
+@@ -51,6 +51,20 @@ void VsyncSource::arm(std::chrono::nanoseconds earliestPresentTime)
+     m_softwareClock.start(m_vblankTimestamp);
+ }
+ 
++void VsyncSource::armVariable(std::chrono::nanoseconds earliestPresentTime)
++{
++    if (m_softwareClock.isActive()) {
++        return;
++    }
++
++    const std::chrono::nanoseconds currentTime(std::chrono::steady_clock::now().time_since_epoch());
++    const std::chrono::nanoseconds vblankInterval(1'000'000'000'000ull / m_refreshRate);
++
++    m_vblankTimestamp = std::max({currentTime, earliestPresentTime, m_vblankTimestamp + vblankInterval});
++
++    m_softwareClock.start(m_vblankTimestamp);
++}
++
+ void VsyncSource::disarm()
+ {
+     m_softwareClock.stop();
+diff --git a/src/utils/vsyncsource.h b/src/utils/vsyncsource.h
+index c95beda..7c6ac8d 100644
+--- a/src/utils/vsyncsource.h
++++ b/src/utils/vsyncsource.h
+@@ -28,6 +28,12 @@ public:
+ 
+ public Q_SLOTS:
+     void arm(std::chrono::nanoseconds earliestPresentTime);
++    /**
++     * Like arm(), but for variable refresh rate: the vblank happens as soon as possible after
++     * @a earliestPresentTime, only never sooner than one refresh interval after the previous one.
++     * It is not moved onto a fixed grid.
++     */
++    void armVariable(std::chrono::nanoseconds earliestPresentTime);
+     void disarm();
+ 
+ Q_SIGNALS:
+-- 
+2.56.1
+

@@ -19,6 +19,10 @@
 //! - The vertical wheel is turned around on its way to KWin: a positive `dy` scrolls up.
 //! - The session, and the monitor with it, goes when our bus connection does, even if this
 //!   program dies.
+//! - KWin 6.8.3 offers no adaptive sync (VRR) on a virtual monitor; with the patches in
+//!   `packaging/linux/kwin-vrr/` it does, and KScreen then lists the monitor's `vrrPolicy`.
+//!   We turn it to "automatic" where it is offered: a full-screen game's frames then reach
+//!   the stream when the game makes them, not on the next tick of the monitor's refresh rate.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -290,6 +294,7 @@ impl VirtualDisplay {
         *self.want_scale.lock().unwrap() = scale;
         let ours = wait_for(&self.output).await?;
         let mut args = vec![format!("output.{}.scale.{scale}", ours.id)];
+        args.extend(adaptive_sync(&ours));
         let wanted = (width as i32, height as i32);
         // A mode is set for another size or a rate above the 60 Hz the monitor starts at.
         let set_mode = refresh > 60 || ours.pixels != wanted;
@@ -453,6 +458,8 @@ struct Output {
     refresh: f64,
     /// Every mode it has: KScreen's id, size in pixels, refresh rate.
     modes: Vec<(String, (i32, i32), f64)>,
+    /// Its adaptive sync policy (0 never, 1 always, 2 automatic), if it can have adaptive sync.
+    vrr_policy: Option<u64>,
 }
 
 impl Output {
@@ -484,6 +491,11 @@ async fn kscreen(args: &[String]) -> Result<Vec<u8>> {
 
 async fn outputs() -> Result<Vec<Output>> {
     let json: serde_json::Value = serde_json::from_slice(&kscreen(&["-j".into()]).await?).context("kscreen-doctor's list")?;
+    Ok(parse_outputs(&json))
+}
+
+/// The monitors in `kscreen-doctor -j`'s list.
+fn parse_outputs(json: &serde_json::Value) -> Vec<Output> {
     let mut list = Vec::new();
     for o in json["outputs"].as_array().into_iter().flatten() {
         let mode = o["modes"].as_array().into_iter().flatten().find(|m| m["id"] == o["currentModeId"]);
@@ -512,9 +524,17 @@ async fn outputs() -> Result<Vec<Output>> {
                 .flatten()
                 .filter_map(|m| Some((m["id"].as_str()?.to_owned(), (m["size"]["width"].as_i64()? as i32, m["size"]["height"].as_i64()? as i32), m["refreshRate"].as_f64()?)))
                 .collect(),
+            vrr_policy: o["vrrPolicy"].as_u64(),
         });
     }
-    Ok(list)
+    list
+}
+
+/// What turns adaptive sync on for `output`, where KWin offers it on its virtual monitors (not
+/// in 6.8.3 as KDE ships it): KScreen lists a `vrrPolicy` only then, so nothing is asked of a
+/// KWin without it. 2 is "automatic".
+fn adaptive_sync(output: &Output) -> Option<String> {
+    output.vrr_policy.filter(|&p| p != 2).map(|_| format!("output.{}.vrrpolicy.automatic", output.id))
 }
 
 /// The computer's main monitor among `list`: the first in KScreen's order (priority 1 is the
@@ -613,4 +633,28 @@ async fn place_once(name: &str, before: &[Output], placement: Placement, side: S
     }
     args.push(format!("output.{}.priority.{}", ours.id, if ours_first { 1 } else { others.len() + 1 }));
     kscreen(&args).await.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_sync_only_where_kscreen_offers_it() {
+        // Trimmed from `kscreen-doctor -j` (6.8.3): KScreen lists `vrrPolicy` only for a
+        // monitor that can have adaptive sync.
+        let json = serde_json::json!({ "outputs": [
+            { "id": 1, "name": "HDMI-A-1", "scale": 1, "currentModeId": "1", "modes": [] },
+            { "id": 2, "name": "Virtual-virtual-xdp-kde-dev.remoteman.Host", "scale": 1, "currentModeId": "3", "vrrPolicy": 0,
+              "modes": [{ "id": "3", "refreshRate": 239.91, "size": { "width": 3440, "height": 1440 } }] },
+            { "id": 3, "name": "DP-1", "scale": 1, "currentModeId": "1", "vrrPolicy": 2, "modes": [] },
+        ]});
+        let list = parse_outputs(&json);
+        assert_eq!(list.iter().map(|o| o.vrr_policy).collect::<Vec<_>>(), [None, Some(0), Some(2)]);
+        assert_eq!(list[1].pixels, (3440, 1440));
+        assert_eq!(adaptive_sync(&list[0]), None);
+        assert_eq!(adaptive_sync(&list[1]).as_deref(), Some("output.2.vrrpolicy.automatic"));
+        // Already automatic: nothing to change.
+        assert_eq!(adaptive_sync(&list[2]), None);
+    }
 }
