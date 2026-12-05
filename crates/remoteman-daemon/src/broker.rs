@@ -68,6 +68,8 @@ struct State {
     /// The client's last word on each feature (sound on, microphone on, ...), for telling an
     /// agent that takes the client over.
     said: Vec<Message>,
+    /// The bitrate ceiling the client last asked for, if it asked: the next agent is told it.
+    ceiling: Option<u32>,
     /// Counts clients, so that work started for one stops when it has gone.
     generation: u64,
     /// Clients dropped for want of a session when nothing is listening (tests of the broker).
@@ -511,9 +513,21 @@ impl HostHandler for Broker {
         {
             let mut st = self.0.state.lock().unwrap();
             // What the client wants holds across a move to another agent: remember it, and
-            // have the next agent make the display as last asked for.
-            if let (Message::Configure { display: Some(display), .. }, Some(client)) = (message, st.client.as_mut()) {
-                client.display = *display;
+            // have the next agent make the display, with the decoders, as last asked for, and
+            // keep to the ceiling last asked for. (Only the last `Configure` stays in `said`,
+            // and it needn't carry all three.)
+            if let Message::Configure { display, bitrate, decoders } = message {
+                if let Some(client) = st.client.as_mut() {
+                    if let Some(display) = display {
+                        client.display = *display;
+                    }
+                    if let Some(decoders) = decoders {
+                        client.decoders = decoders.clone();
+                    }
+                }
+                if let Some(bitrate) = bitrate {
+                    st.ceiling = Some(*bitrate);
+                }
             }
             if !matches!(message, Message::FileResult { .. } | Message::DisplayKeyframe { .. }) {
                 st.said.retain(|m| std::mem::discriminant(m) != std::mem::discriminant(message));
@@ -543,7 +557,7 @@ impl HostHandler for Broker {
             // An agent the client was being moved to still owes its answer.
             let waiting = st.abandon();
             let current = st.current.take().and_then(|id| st.agents.get(&id)).map(|a| a.writer.clone());
-            (st.link, st.client, st.client_user) = (None, None, None);
+            (st.link, st.client, st.client_user, st.ceiling) = (None, None, None, None);
             st.said.clear();
             st.generation += 1;
             [current, waiting].into_iter().flatten().collect()
@@ -643,16 +657,20 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     None => {
                         let old = st.current.replace(id).and_then(|o| st.agents.get(&o)).map(|a| a.writer.clone());
                         let link = st.link.clone();
-                        let said = st.said.clone();
+                        let (said, ceiling) = (st.said.clone(), st.ceiling);
                         drop(st);
                         if let Some(link) = link {
                             link.restart(accept);
                         }
-                        // What the client had switched on carries over.
+                        // What the client had switched on carries over, and its ceiling. (Its
+                        // display and decoders came with the client.)
                         for message in said {
                             if !matches!(message, Message::Configure { .. }) {
                                 tell(&writer, ToAgent::Message(message));
                             }
+                        }
+                        if let Some(bitrate) = ceiling {
+                            tell(&writer, ToAgent::Message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None }));
                         }
                         if let Some(old) = old {
                             tell(&old, ToAgent::Left);
@@ -1178,6 +1196,34 @@ mod tests {
         // With nobody to take it up, it is dropped after a while.
         drop(again);
         until(|| shared.state.lock().unwrap().orphans_dropped == 1);
+    }
+
+    #[test]
+    fn a_client_moved_to_another_agent_keeps_its_ceiling_and_decoders() {
+        let shared = Shared::new(None, None, None, vec![]);
+        shared.users.set(&fp('a'), Some(ALICE));
+        let first = attach(&shared, ALICE);
+        served(&shared, 'a', &first);
+        let hevc = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
+        // A ceiling, then other decoders by themselves: both hold.
+        let mut broker = Broker(shared.clone());
+        broker.message(&Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None });
+        broker.message(&Message::Configure { display: None, bitrate: None, decoders: Some(vec![hevc]) });
+        for _ in 0..2 {
+            assert!(matches!(ToAgent::read(&mut &first), Ok(Some(ToAgent::Message(Message::Configure { .. })))));
+        }
+        let second = attach(&shared, ALICE);
+        begin_switch(&shared, 2).unwrap();
+        match ToAgent::read(&mut &second) {
+            Ok(Some(ToAgent::Client { info, .. })) => assert_eq!(info.decoders, vec![hevc]),
+            other => panic!("the next agent was told {other:?}"),
+        }
+        ToDaemon::Accepted(accept(1280)).write(&mut &second).unwrap();
+        match ToAgent::read(&mut &second) {
+            Ok(Some(ToAgent::Message(Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None }))) => {}
+            other => panic!("the next agent was told {other:?}"),
+        }
+        told_left(&first);
     }
 
     #[test]
