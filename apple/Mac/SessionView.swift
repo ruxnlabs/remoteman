@@ -674,35 +674,40 @@ enum SessionMenus {
         menu.autoenablesItems = false
         menu.minimumWidth = width
         let facts = StreamFacts(session.statsText)
-        menu.header("Picture quality")
-        func quality(_ v: String) {
-            guard (ViewerPrefs.sharp ? "sharp" : "auto") != v else { return }
-            UserDefaults.standard.set(v, forKey: ViewerPrefs.qualityKey)
+        // The picture profile, chosen for this computer: which stream it sends, how fast, and
+        // how much it may use. The single settings are under Details.
+        let host = model.activeComputer.map { ViewerSession.key(for: $0.address) } ?? ""
+        let profile = ViewerPrefs.profile(for: host)
+        menu.header("Picture")
+        func choose(_ p: PictureProfile) {
+            guard !host.isEmpty, ViewerPrefs.ownProfile(for: host) != p else { return }
+            ViewerPrefs.saveProfile(p, for: host)
             // The computer chooses the stream as a session starts: join again.
-            model.reconnect(rejoin: true)
+            if p != profile { model.reconnect(rejoin: true) }
         }
-        menu.addItem(
-            ActionItem(
-                "Automatic", hint: !ViewerPrefs.sharp && facts.codec != "–" ? "\(facts.codec) now" : "", checked: !ViewerPrefs.sharp,
-                enabled: Features.pictureQuality, width: width
-            ) { quality("auto") })
-        menu.addItem(
-            ActionItem(
-                "Sharp Text (4:4:4)", hint: ViewerPrefs.sharp && facts.codec != "–" ? "\(facts.codec) now" : "HEVC, uses more data",
-                checked: ViewerPrefs.sharp, enabled: Features.pictureQuality, width: width
-            ) { quality("sharp") })
+        for p in PictureProfile.allCases {
+            menu.addItem(
+                ActionItem(
+                    p.label, hint: p == profile && facts.codec != "–" ? "\(facts.codec) now" : p.hint, checked: p == profile,
+                    enabled: Features.pictureQuality && !host.isEmpty, width: width
+                ) { choose(p) })
+        }
+        menu.addItem(.separator())
+        let details = NSMenu()
+        details.autoenablesItems = false
+        details.minimumWidth = width
         // HDR is asked for by itself when this Mac's screen can show it; this turns that off or on
         // (the next connection follows it).
         let canHDR = ViewerSession.screenHeadroom > 1.05
-        menu.addItem(
+        details.addItem(
             ActionItem(
                 "HDR", hint: session.streamHDR ? "on now" : canHDR ? "next connection" : "this screen can't show it",
                 checked: ViewerPrefs.hdr && canHDR, enabled: canHDR, width: width
             ) {
                 UserDefaults.standard.set(!ViewerPrefs.hdr, forKey: ViewerPrefs.hdrKey)
             })
-        menu.addItem(.separator())
-        menu.header("Refresh rate")
+        details.addItem(.separator())
+        details.header("Refresh rate")
         let top = NSScreen.main?.maximumFramesPerSecond ?? 60
         let can60 = Features.refreshRateChoice && top > 60
         func full(_ on: Bool) {
@@ -710,22 +715,31 @@ enum SessionMenus {
             UserDefaults.standard.set(on, forKey: ViewerPrefs.fullRefreshKey)
             model.reconnect()
         }
-        menu.addItem(
-            ActionItem("\(top) Hz", hint: "This display", checked: ViewerPrefs.fullRefresh || top <= 60, enabled: can60, width: width) { full(true) })
+        let held = profile.refreshCap.flatMap { $0 < top ? "\(profile.label): up to \($0) Hz" : nil }
+        details.addItem(
+            ActionItem("\(top) Hz", hint: held ?? "This display", checked: ViewerPrefs.fullRefresh || top <= 60, enabled: can60, width: width) { full(true) })
         if top > 60 {
-            menu.addItem(ActionItem("60 Hz", checked: !ViewerPrefs.fullRefresh, enabled: can60, width: width) { full(false) })
+            details.addItem(ActionItem("60 Hz", checked: !ViewerPrefs.fullRefresh, enabled: can60, width: width) { full(false) })
         }
-        menu.addItem(.separator())
-        menu.header("The most the picture may use")
+        details.addItem(.separator())
+        details.header("The most the picture may use")
         let can = Features.bitrateLimit && session.has("configure")
-        for bits in [0, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000] {
+        var ceilings = [0, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
+        // The one the profile or the computer's settings chose, when it isn't one of these.
+        if session.bitrateLimit > 0, !ceilings.contains(session.bitrateLimit) {
+            ceilings.insert(session.bitrateLimit, at: ceilings.firstIndex { $0 > 0 && $0 < session.bitrateLimit } ?? ceilings.count)
+        }
+        for bits in ceilings {
             let now = bits == 0 && session.hostBitrate > 0 ? String(format: "%.0f Mb/s now", Double(session.hostBitrate) / 1_000_000) : ""
-            menu.addItem(
+            details.addItem(
                 ActionItem(
                     bits == 0 ? "Automatic" : "Up to \(bits / 1_000_000) Mb/s", hint: now, checked: session.bitrateLimit == bits,
                     enabled: can, width: width
                 ) { session.setBitrateLimit(bits) })
         }
+        let more = NSMenuItem(title: "Details", action: nil, keyEquivalent: "")
+        more.submenu = details
+        menu.addItem(more)
         menu.addItem(.separator())
         let figures = ActionItem("Show Figures", checked: session.showStats, width: width) { session.showStats.toggle() }
         figures.keyEquivalent = "i"

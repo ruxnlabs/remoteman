@@ -91,6 +91,17 @@ struct ComputerSettingsScreen: View {
                             )
                             .id(sideChanged)
                             ChoiceRow(
+                                title: "Picture",
+                                value: Binding(
+                                    get: { ViewerPrefs.ownProfile(for: target(c))?.rawValue ?? "" },
+                                    set: { v in
+                                        ViewerPrefs.saveProfile(PictureProfile(rawValue: v), for: target(c))
+                                        sideChanged += 1
+                                    }),
+                                choices: [("", "As in Settings")] + PictureProfile.allCases.map { ($0.rawValue, $0.label) }
+                            )
+                            .id(sideChanged)
+                            ChoiceRow(
                                 title: "Bitrate, at most",
                                 value: Binding(
                                     get: { String(ViewerSession.BitrateCap.saved(for: target(c))) },
@@ -270,7 +281,7 @@ struct SettingsScreen: View {
                         Row(title: "Show the session handle", last: true) { Toggle("", isOn: $showHandle).labelsHidden() }
                     }
                     InsetGroup(header: "Picture and sound") {
-                        ChoiceRow(title: "Default quality", value: $quality, choices: [("auto", "Automatic"), ("sharp", "Sharp text (4:4:4)")])
+                        ChoiceRow(title: "Picture", value: $quality, choices: PictureProfile.allCases.map { ($0.rawValue, $0.label) })
                             .available(Features.pictureQuality)
                         ChoiceRow(
                             title: "On mobile data",
