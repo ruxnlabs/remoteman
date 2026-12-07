@@ -550,7 +550,7 @@ final class ViewerSession: ObservableObject {
         if d == display, p == placement { return true }
         display = d
         placement = p
-        let ask = PictureSize.saved(for: target).fit(d)
+        let ask = Self.asked(d, for: target)
         var display: [String: Any] = ["width": ask.width, "height": ask.height, "scale": Double(ask.scale), "refresh": ask.refresh, "placement": p.rawValue]
         if let h = Self.hdrAsk {
             display["hdr"] = true
@@ -647,17 +647,27 @@ final class ViewerSession: ObservableObject {
     private var timer: Timer?
     private var gamepads: Gamepads?
 
-    /// The decoders this device has in hardware, most preferred first, as the core wants them.
-    static var decoders: String {
+    /// The decoders this device has in hardware, most preferred first as the default picture
+    /// profile wants them, as the core wants them.
+    static var decoders: String { decoderList(for: ViewerPrefs.profile) }
+
+    /// The same, in the order `profile` wants them.
+    static func decoderList(for profile: PictureProfile) -> String {
         #if os(macOS)
             VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
         #endif
         var list: [String] = []
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) { list.append("av1") }
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { list += ["hevc444", "hevc"] }
-        // "Sharp text": full colour detail (4:4:4) ahead of everything else.
-        if ViewerPrefs.sharp, let i = list.firstIndex(of: "hevc444") { list.insert(list.remove(at: i), at: 0) }
-        return list.joined(separator: ",")
+        return profile.order(list).joined(separator: ",")
+    }
+
+    /// What is asked of a computer for this screen: the size chosen for it, and no faster than
+    /// its picture profile wants.
+    static func asked(_ display: Display, for target: String) -> Display {
+        var d = PictureSize.saved(for: target).fit(display)
+        if let cap = ViewerPrefs.profile(for: target).refreshCap { d.refresh = min(d.refresh, cap) }
+        return d
     }
 
     /// Forget a computer's key, so that it has to be paired again. `host` as given to connect.
@@ -689,7 +699,7 @@ final class ViewerSession: ObservableObject {
     // MARK: Sources
 
     func connect(
-        host: String, pair: Bool, name: String, display: Display, decoders: String = ViewerSession.decoders,
+        host: String, pair: Bool, name: String, display: Display, decoders: String? = nil,
         placement: Placement = .extend, unlock: String? = nil, attachOnly: Bool = false
     ) {
         guard !isActive || retrying else { return }
@@ -710,8 +720,11 @@ final class ViewerSession: ObservableObject {
         closeCode = -1
         self.display = display
         self.placement = placement
-        // `self.display` stays this screen's own; what is asked for may be smaller.
-        let display = PictureSize.saved(for: target).fit(display)
+        // `self.display` stays this screen's own; what is asked for may be smaller, or slower.
+        let display = Self.asked(display, for: target)
+        // Unless given (a test), in the order this computer's picture profile wants them.
+        let profile = ViewerPrefs.profile(for: target)
+        let decoders = decoders ?? Self.decoderList(for: profile)
         let config = CoreClient.Config(
             host: target, stateDir: Self.stateDir, name: name, pair: pair, width: display.width,
             height: display.height, scale: display.scale, refresh: display.refresh, decoders: decoders,
@@ -847,8 +860,10 @@ final class ViewerSession: ObservableObject {
                         if self.remembered("mic"), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { self.setMic(true) }
                         if self.remembered("camera"), AVCaptureDevice.authorizationStatus(for: .video) == .authorized { self.setCamera(true) }
                     }
-                    // The ceiling chosen for this computer; on mobile data the saving one, if lower.
-                    let cap = BitrateCap.saved(for: self.target) * 1_000_000
+                    // The ceiling chosen for this computer, else its picture profile's; on mobile
+                    // data the saving one, if lower.
+                    let chosen = BitrateCap.saved(for: self.target) * 1_000_000
+                    let cap = chosen > 0 ? chosen : profile.ceiling(width: display.width, height: display.height, refresh: display.refresh)
                     if cap > 0, self.bitrateLimit == 0, self.has("configure") { self.setBitrateLimit(cap) }
                     #if os(iOS)
                         if Self.onMobileData, ViewerPrefs.saveData, self.bitrateLimit == 0 || self.bitrateLimit > ViewerPrefs.mobileLimit, self.has("configure") {
