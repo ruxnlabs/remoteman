@@ -891,6 +891,8 @@ fn control(shared: &Shared, words: &str, uid: u32) -> String {
                 "pending": if theirs { host.pending() } else { None },
                 "devices": devices,
                 "paused": shared.users.off(if admin { None } else { Some(uid) }),
+                "version": env!("CARGO_PKG_VERSION"),
+                "update": crate::updater::status(),
             });
             format!("{status}\n")
         }
@@ -915,6 +917,21 @@ fn control(shared: &Shared, words: &str, uid: u32) -> String {
             }
             "ok\n".into()
         }
+        // Updates are the computer's: anybody with a session may look; only root and the
+        // `--user` user, whose desktop it is, may install one or change how.
+        "update" => {
+            let (what, more) = (words.next(), words.next());
+            if !matches!(what, None | Some("status" | "check")) && !(admin || owner == Some(uid)) {
+                return "only root and the computer's owner may install updates\n".into();
+            }
+            let Some(host) = shared.host() else { return "the daemon isn't listening\n".into() };
+            crate::updater::answer(&host, what, more)
+        }
+        "set" => match (words.next(), words.next()) {
+            (Some("updates"), Some(how)) if admin || owner == Some(uid) => crate::updater::set(how),
+            (Some("updates"), _) => "only root and the computer's owner may change how updates are installed\n".into(),
+            _ => "set updates off|check|install\n".into(),
+        },
         "devices" | "revoke" | "drop" | "pair" => {
             let Some(host) = shared.host() else { return "the daemon isn't listening\n".into() };
             // One `pair` request at a time, and none while a new device is given its user.
@@ -995,7 +1012,7 @@ fn control(shared: &Shared, words: &str, uid: u32) -> String {
                 },
             }
         }
-        other => format!("unknown command {other}: status, owner, sharing on|off, switch N, prefer N, devices, revoke FINGERPRINT, drop, pair on|ask|off|accept|decline\n"),
+        other => format!("unknown command {other}: status, owner, sharing on|off, switch N, prefer N, devices, revoke FINGERPRINT, drop, pair on|ask|off|accept|decline, update [check | install [anyway]], set updates off|check|install\n"),
     }
 }
 
