@@ -5,285 +5,308 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>remoteman: your computers, from any of your devices</title>
 <meta name="description" content="remoteman streams your computer's desktop to your other devices at full quality, with sound, microphone, camera, pen and game controllers. Direct and encrypted end to end. Windows, Mac, Linux, iPhone, iPad, Android and Android TV.">
-<meta name="theme-color" content="#070b1a">
+<meta name="theme-color" content="#07070a" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eff1f5" media="(prefers-color-scheme: light)">
+<meta name="color-scheme" content="dark light">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <style>
   :root {
-    --bg: #070b1a; --ink: #eef1fb; --ink-2: #aab3cf; --ink-3: #7480a3;
-    --blue: #2458f5; --blue-2: #5b84ff; --line: rgba(160, 178, 230, 0.14); --card: rgba(255, 255, 255, 0.035);
-    --radius: 18px; --font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", Roboto, sans-serif;
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", Roboto, sans-serif;
+    --font-mono: ui-monospace, "Cascadia Code", "SF Mono", Consolas, monospace;
+    --radius-card: 12px;
+    --radius-tile: 10px;
+    --radius-btn: 7px;
+    color-scheme: dark;
+    --mantle: #040406;
+    --bg: #07070a;
+    --surface0: #121218;
+    --text: #f2f4f8;
+    --subtext: #c8ccd8;
+    --muted: #9095a5;
+    --border: rgba(255, 255, 255, 0.09);
+    --border-strong: rgba(255, 255, 255, 0.16);
+    --hover-bg: rgba(255, 255, 255, 0.07);
+    --nav-bg: rgba(4, 4, 6, 0.84);
+    --card-surface: rgba(12, 12, 16, 0.78);
+    --well-bg: rgba(5, 5, 7, 0.85);
+    --accent: #89b4fa;
+    --on-accent: #050507;
+    --accent-bg: rgba(137, 180, 250, 0.15);
+    --accent-border: rgba(137, 180, 250, 0.42);
+    --green: #a6e3a1;
+    --green-bg: rgba(166, 227, 161, 0.14);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      color-scheme: light;
+      --mantle: #e6e9ef;
+      --bg: #eff1f5;
+      --surface0: #dce0e8;
+      --text: #4c4f69;
+      --subtext: #5c5f77;
+      --muted: #6c6f85;
+      --border: rgba(0, 0, 0, 0.10);
+      --border-strong: rgba(0, 0, 0, 0.18);
+      --hover-bg: rgba(0, 0, 0, 0.06);
+      --nav-bg: rgba(230, 233, 239, 0.78);
+      --card-surface: rgba(255, 255, 255, 0.78);
+      --well-bg: rgba(220, 224, 232, 0.78);
+      --accent: #1e66f5;
+      --on-accent: #ffffff;
+      --accent-bg: rgba(30, 102, 245, 0.14);
+      --accent-border: rgba(30, 102, 245, 0.42);
+      --green: #40a02b;
+      --green-bg: rgba(64, 160, 43, 0.14);
+    }
   }
   * { box-sizing: border-box; }
   html { scroll-behavior: smooth; }
-  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--font); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
-  a { color: inherit; }
-  a:focus-visible { outline: 2px solid var(--blue-2); outline-offset: 3px; border-radius: 10px; }
-  .wrap { max-width: 1180px; margin: 0 auto; padding: 0 24px; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 14px/1.55 var(--font-sans); -webkit-font-smoothing: antialiased; overflow-x: hidden; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  code, .mono { font-family: var(--font-mono); }
+  code { font-size: 0.88em; color: var(--text); background: var(--surface0); border: 1px solid var(--border); padding: 1px 6px; border-radius: 5px; }
+  .wrap { width: 100%; max-width: 1120px; margin: 0 auto; padding: 0 20px; }
 
-  /* The light behind the top of the page: a soft blue glow and a faint grid that fades out. */
-  .sky { position: absolute; inset: 0 0 auto 0; height: 1100px; pointer-events: none; z-index: 0; overflow: hidden; }
-  .sky::before { content: ""; position: absolute; left: 50%; top: -340px; width: 1400px; height: 900px; transform: translateX(-50%);
-    background: radial-gradient(closest-side, rgba(36, 88, 245, 0.55), rgba(36, 88, 245, 0.12) 55%, transparent 75%); filter: blur(10px); }
-  .sky::after { content: ""; position: absolute; inset: 0;
-    background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
-    background-size: 64px 64px; -webkit-mask-image: radial-gradient(ellipse 70% 60% at 50% 20%, #000 20%, transparent 70%); mask-image: radial-gradient(ellipse 70% 60% at 50% 20%, #000 20%, transparent 70%); opacity: 0.55; }
+  .site-tb { position: sticky; top: 0; z-index: 20; min-height: 48px; background: var(--nav-bg); border-bottom: 1px solid var(--border); backdrop-filter: blur(14px) saturate(140%); -webkit-backdrop-filter: blur(14px) saturate(140%); }
+  .site-tb-inner { min-height: 48px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-block: 6px; }
+  .brand { display: inline-flex; align-items: center; gap: 9px; color: var(--text); font-weight: 600; font-size: 13.5px; }
+  .brand:hover { text-decoration: none; }
+  .brand img { width: 22px; height: 22px; display: block; border-radius: 5px; flex: none; }
+  .chip { padding: 2px 7px; border-radius: 5px; background: var(--surface0); border: 1px solid var(--border); font: 500 11px/1.3 var(--font-mono); color: var(--subtext); white-space: nowrap; }
+  .tb-tabs { display: inline-flex; align-items: center; gap: 2px; padding: 3px; border-radius: 8px; background: var(--card-surface); border: 1px solid var(--border); }
+  .tb-tabs a { color: var(--muted); font: 500 12px/1 var(--font-sans); padding: 5px 10px; border-radius: 6px; white-space: nowrap; }
+  .tb-tabs a:hover { background: var(--hover-bg); color: var(--text); text-decoration: none; }
+  .tb-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; }
 
-  header.nav { position: sticky; top: 0; z-index: 10; -webkit-backdrop-filter: saturate(160%) blur(14px); backdrop-filter: saturate(160%) blur(14px); background: rgba(7, 11, 26, 0.62); border-bottom: 1px solid var(--line); }
-  .nav .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
-  .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font-weight: 700; font-size: 18px; letter-spacing: -0.01em; }
-  .brand img { width: 30px; height: 30px; border-radius: 8px; }
-  .nav nav { display: flex; gap: 22px; margin-left: auto; font-size: 15px; }
-  .nav nav a { color: var(--ink-2); text-decoration: none; }
-  .nav nav a:hover { color: var(--ink); }
-  .button { display: inline-flex; align-items: center; gap: 8px; padding: 12px 20px; border-radius: 12px; font-weight: 600; font-size: 15px; text-decoration: none; white-space: nowrap; transition: transform .15s ease, background .15s ease; }
-  .button.primary { background: var(--blue); color: #fff; box-shadow: 0 8px 30px -8px rgba(36, 88, 245, 0.9), inset 0 1px 0 rgba(255,255,255,.25); }
-  .button.primary:hover { background: #3466ff; transform: translateY(-1px); }
-  .button.ghost { background: rgba(255,255,255,.06); color: var(--ink); border: 1px solid var(--line); }
-  .button.ghost:hover { background: rgba(255,255,255,.1); }
-  .nav .button { padding: 8px 14px; font-size: 14px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-btn); font: 500 12.5px/1 var(--font-sans); border: 1px solid transparent; white-space: nowrap; transition: background 120ms ease, border-color 120ms ease; }
+  .btn:hover { text-decoration: none; }
+  .btn-lg { height: 36px; padding: 0 16px; font-size: 13px; }
+  .btn-primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .btn-primary:hover { filter: brightness(1.06); color: var(--on-accent); }
+  .btn-secondary { background: var(--surface0); color: var(--text); border-color: var(--border-strong); }
+  .btn-secondary:hover { background: var(--hover-bg); color: var(--text); }
 
-  main { position: relative; z-index: 1; }
-  .hero { text-align: center; padding: 96px 0 0; }
-  .eyebrow { display: inline-flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--ink-2); font-size: 13px; font-weight: 500; }
-  .eyebrow b { color: var(--blue-2); font-weight: 600; }
-  h1 { font-size: clamp(44px, 7.4vw, 88px); line-height: 1.02; letter-spacing: -0.045em; margin: 22px auto; max-width: 13ch; font-weight: 750;
-    background: linear-gradient(180deg, #fff 30%, #b9c6f5 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .lede { font-size: clamp(17px, 2vw, 21px); color: var(--ink-2); max-width: 640px; margin: 0 auto 34px; }
-  .actions { display: flex; flex-wrap: wrap; gap: 12px; justify-content: center; }
-  .platforms-line { margin: 26px 0 0; color: var(--ink-3); font-size: 14px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; font: 600 11px/1.45 var(--font-sans); white-space: nowrap; border: 1px solid transparent; }
+  .pill-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
+  .pill-green { background: var(--green-bg); color: var(--green); }
+  .pill-muted { background: var(--surface0); color: var(--subtext); border-color: var(--border); }
+  .pill-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
-  /* The screenshot, in a window, lit from behind. */
-  .stage { position: relative; margin: 64px auto 0; max-width: 1120px; }
-  .stage::before { content: ""; position: absolute; inset: 8% 6% -6%; background: radial-gradient(closest-side, rgba(36,88,245,.6), transparent); filter: blur(60px); z-index: -1; }
-  .window { border-radius: 16px; overflow: hidden; border: 1px solid rgba(190, 205, 255, 0.18); background: #000; box-shadow: 0 60px 120px -40px rgba(0,0,0,.9); }
-  .window .titlebar { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; background: linear-gradient(#1b2033, #141828); border-bottom: 1px solid rgba(255,255,255,.06); }
-  .window .titlebar i { width: 11px; height: 11px; border-radius: 50%; background: #3a4058; }
-  .window .titlebar span { margin-left: 10px; font-size: 12px; color: var(--ink-3); }
-  .window img { display: block; width: 100%; height: auto; }
-  .caption { text-align: center; color: var(--ink-3); font-size: 13px; margin: 16px 0 0; }
+  main { padding-block: 28px 44px; display: flex; flex-direction: column; gap: 28px; }
+  section { scroll-margin-top: 64px; }
+  .sec-head { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; }
+  .sec-label { margin: 0; font: 600 10.5px/1 var(--font-sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .sec-head h2 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: -0.02em; color: var(--text); }
+  .sec-head p { margin: 0; font-size: 13.5px; color: var(--subtext); max-width: 68ch; }
 
-  section { padding: 110px 0 0; }
-  .section-head { max-width: 680px; margin: 0 0 44px; }
-  .kicker { color: var(--blue-2); font-weight: 600; font-size: 14px; letter-spacing: .06em; text-transform: uppercase; margin: 0 0 10px; }
-  h2 { font-size: clamp(32px, 4.4vw, 52px); line-height: 1.08; letter-spacing: -0.035em; margin: 0 0 14px; font-weight: 720; }
-  .section-head p, .body { color: var(--ink-2); font-size: 18px; margin: 0; }
+  .g-card { background: var(--card-surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+  .gpui-hero-card { background: var(--card-surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 20px; display: grid; grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr); gap: 24px; align-items: center; }
+  .hero-media { margin: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #050608; }
+  .hero-media img { display: block; width: 100%; height: auto; }
+  .hero-media figcaption { padding: 10px 14px; border-top: 1px solid var(--border); font-size: 12px; color: var(--subtext); background: var(--card-surface); }
+  .hero-meta { display: flex; flex-direction: column; gap: 12px; align-items: flex-start; min-width: 0; }
+  .hero-h1 { margin: 0; font-size: clamp(24px, 3.3vw, 35px); line-height: 1.1; letter-spacing: -0.028em; font-weight: 700; color: var(--text); text-wrap: balance; }
+  .hero-lead { margin: 0; font-size: 14px; line-height: 1.55; color: var(--subtext); }
+  .hero-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .platforms-line { margin: 0; font-size: 12px; color: var(--muted); }
 
-  .facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; margin-top: 80px; text-align: left; }
-  .facts div { background: var(--bg); padding: 26px 24px; }
-  .facts b { display: block; font-size: 24px; letter-spacing: -0.02em; }
-  .facts span { color: var(--ink-3); font-size: 14px; }
+  .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .stat-tile { background: var(--card-surface); border: 1px solid var(--border); border-radius: var(--radius-tile); padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .stat-tile h4 { margin: 0; font: 600 10.5px/1 var(--font-sans); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+  .stat-tile strong { font: 700 16px/1.25 var(--font-sans); color: var(--text); }
+  .stat-tile p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.45; }
 
-  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
-  .card { position: relative; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 28px 26px 26px; overflow: hidden; }
-  .card::after { content: ""; position: absolute; inset: 0; border-radius: inherit; background: radial-gradient(400px 160px at 0% 0%, rgba(36,88,245,.14), transparent 70%); pointer-events: none; }
-  .card svg { width: 30px; height: 30px; color: var(--blue-2); margin-bottom: 16px; }
-  .card h3 { font-size: 19px; margin: 0 0 8px; letter-spacing: -0.01em; }
-  .card p { margin: 0; color: var(--ink-2); font-size: 15.5px; }
-  .card.wide { grid-column: span 2; }
+  .rm-gallery { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; align-items: start; }
+  .rm-shot { margin: 0; background: var(--card-surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+  .rm-shot.span2 { grid-column: span 2; }
+  .rm-shot.span3 { grid-column: 1 / -1; }
+  .rm-shot img { display: block; width: 100%; height: auto; border-radius: 8px; border: 1px solid var(--border); }
+  .rm-shot.tall img { max-width: 240px; margin: 0 auto; }
+  .rm-shot.panel img { max-width: 310px; margin: 0 auto; }
+  .rm-shot figcaption { font-size: 12.5px; color: var(--subtext); }
+  .rm-shot figcaption b { display: block; color: var(--text); font-size: 13px; margin-bottom: 2px; }
 
-  .private { display: grid; grid-template-columns: 1.1fr 1fr; gap: 48px; align-items: center; }
-  .flow { display: flex; align-items: center; gap: 14px; padding: 40px 28px; border-radius: var(--radius); border: 1px solid var(--line); background: linear-gradient(135deg, rgba(36,88,245,.16), rgba(11,20,55,.4)); }
-  .flow .node { flex: 0 0 auto; text-align: center; font-size: 13px; color: var(--ink-2); }
-  .flow .node div { width: 72px; height: 72px; border-radius: 18px; display: grid; place-items: center; background: rgba(255,255,255,.06); border: 1px solid var(--line); margin: 0 auto 10px; }
-  .flow .node svg { width: 34px; height: 34px; color: var(--ink); }
-  .flow .line { flex: 1; height: 2px; background: linear-gradient(90deg, transparent, var(--blue-2), transparent); position: relative; }
-  .flow .line span { position: absolute; left: 50%; top: -30px; transform: translateX(-50%); white-space: nowrap; font-size: 12px; color: var(--blue-2); font-weight: 600; letter-spacing: .04em; }
-  .checks { list-style: none; padding: 0; margin: 26px 0 0; display: grid; gap: 12px; }
-  .checks li { display: flex; gap: 12px; color: var(--ink-2); }
-  .checks li::before { content: ""; flex: 0 0 20px; height: 20px; border-radius: 50%; margin-top: 3px;
-    background: var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M5.5 10.5l3 3 6-7' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/20px no-repeat; }
-  .more { display: inline-block; margin: 22px 0 0; color: var(--blue-2); text-decoration: none; font-weight: 600; }
-  .more:hover { text-decoration: underline; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .card-icon { width: 24px; height: 24px; color: var(--accent); flex: none; }
+  .g-card h3 { margin: 0; font-size: 15.5px; font-weight: 600; color: var(--text); }
+  .g-card p.body { margin: 0; font-size: 13px; color: var(--subtext); line-height: 1.55; }
 
-  .downloads { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
-  .platform { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 26px; display: flex; flex-direction: column; }
-  .platform header { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
-  .platform header svg { width: 26px; height: 26px; color: var(--ink); }
-  .platform h3 { margin: 0; font-size: 21px; letter-spacing: -0.01em; }
-  .platform .req { color: var(--ink-3); font-size: 14px; margin: 0 0 18px; }
-  .files { display: grid; gap: 10px; margin-top: auto; }
-  .file { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 12px; background: rgba(255,255,255,.04); border: 1px solid var(--line); text-decoration: none; transition: background .15s, border-color .15s; }
-  a.file:hover { background: rgba(36,88,245,.16); border-color: rgba(91,132,255,.5); }
-  .file svg { width: 18px; height: 18px; color: var(--blue-2); flex: 0 0 auto; }
-  .file .name { font-weight: 600; }
-  .file .meta { margin-left: auto; color: var(--ink-3); font-size: 13px; font-variant-numeric: tabular-nums; }
-  .sums { margin: 12px 0 0; font-size: 13px; color: var(--ink-3); }
-  .sums a { color: var(--ink-3); }
-  .note { color: var(--ink-3); font-size: 14px; margin: 22px 0 0; }
+  .private-grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 20px; align-items: center; }
+  .checks { list-style: none; padding: 0; margin: 4px 0 6px; display: grid; gap: 8px; font-size: 13px; color: var(--subtext); }
+  .checks li { padding-left: 16px; position: relative; }
+  .checks li::before { content: ""; position: absolute; left: 0; top: 7px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .flow { display: flex; align-items: center; gap: 12px; padding: 24px 18px; border-radius: var(--radius-tile); border: 1px solid var(--border); background: var(--well-bg); }
+  .flow .node { flex: 0 0 auto; text-align: center; font-size: 12px; color: var(--subtext); }
+  .flow .node div { width: 52px; height: 52px; border-radius: 12px; display: grid; place-items: center; background: var(--card-surface); border: 1px solid var(--border); margin: 0 auto 8px; }
+  .flow .node svg { width: 24px; height: 24px; color: var(--text); }
+  .flow .line { flex: 1; height: 1px; background: linear-gradient(90deg, transparent, var(--accent), transparent); position: relative; }
+  .flow .line span { position: absolute; left: 50%; top: -22px; transform: translateX(-50%); white-space: nowrap; font: 600 10.5px/1 var(--font-mono); color: var(--accent); letter-spacing: 0.06em; }
 
-  /* The gallery: each screenshot in a frame for its device. */
-  .gallery { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px 24px; align-items: center; }
-  .shot { margin: 0; }
-  .shot.span2 { grid-column: span 2; }
-  .shot.span3 { grid-column: 1 / -1; width: 100%; max-width: 940px; justify-self: center; }
-  .device { position: relative; background: #0b0d14; border: 1px solid rgba(190, 205, 255, 0.18); box-shadow: 0 40px 80px -30px rgba(0,0,0,.85), 0 0 0 6px rgba(255,255,255,.025); }
-  .device img { display: block; width: 100%; height: auto; }
-  .tablet .device { border-radius: 30px; padding: 14px; } .tablet .device img { border-radius: 18px; }
-  .phone .device { border-radius: 42px; padding: 11px; } .phone .device img { border-radius: 32px; }
-  .phone.tall .device { max-width: 270px; margin: 0 auto; }
-  .mac .device { border-radius: 12px; padding: 0; overflow: hidden; } .mac .device img { border-radius: 0; }
-  .panel img { display: block; width: 100%; max-width: 342px; height: auto; margin: 0 auto; border-radius: 16px; border: 1px solid rgba(190, 205, 255, 0.18); box-shadow: 0 40px 80px -30px rgba(0,0,0,.85); }
-  .shot figcaption { margin: 16px auto 0; color: var(--ink-2); font-size: 14.5px; max-width: 46ch; text-align: center; }
-  .shot figcaption b { display: block; color: var(--ink); font-size: 15px; margin-bottom: 2px; }
+  .plat-head { display: flex; align-items: center; gap: 10px; }
+  .plat-head svg { width: 20px; height: 20px; color: var(--text); flex: none; }
+  .plat-head .chip { margin-left: auto; }
+  .req { margin: 0; font-size: 13px; color: var(--subtext); line-height: 1.5; }
+  .files { display: flex; flex-direction: column; gap: 6px; margin-top: auto; }
+  .file { display: flex; align-items: center; gap: 9px; padding: 9px 11px; border-radius: 8px; background: var(--surface0); border: 1px solid var(--border); color: var(--text); transition: background 120ms ease, border-color 120ms ease; }
+  .file:hover { text-decoration: none; background: var(--hover-bg); border-color: var(--border-strong); }
+  .file svg { width: 15px; height: 15px; color: var(--accent); flex: none; }
+  .file .name { font-size: 13px; font-weight: 600; }
+  .file .meta { margin-left: auto; font: 11.5px var(--font-mono); color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .sums { margin: 0; font-size: 12px; color: var(--muted); }
+  .sums a { color: var(--subtext); }
+  .cta-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
 
-  .cta { margin: 120px 0 0; padding: 64px 32px; text-align: center; border-radius: 28px; border: 1px solid var(--line);
-    background: radial-gradient(600px 260px at 50% 0%, rgba(36,88,245,.45), transparent 70%), linear-gradient(180deg, #0d1640, #090e24); }
-  .cta h2 { margin-bottom: 10px; }
-  .cta p { color: var(--ink-2); margin: 0 0 28px; font-size: 18px; }
-
-  footer.foot { margin-top: 96px; border-top: 1px solid var(--line); padding: 28px 0 48px; color: var(--ink-3); font-size: 14px; }
-  footer.foot .wrap { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
-  footer.foot a { color: var(--ink-2); text-decoration: none; }
-  footer.foot a:hover { color: var(--ink); }
-  footer.foot .brand { font-size: 15px; } footer.foot .brand img { width: 22px; height: 22px; border-radius: 6px; }
-  footer.foot .right { margin-left: auto; }
-  footer.foot .marks { flex-basis: 100%; font-size: 12.5px; }
+  .site-foot { border-top: 1px solid var(--border); background: var(--mantle); padding: 20px 0 28px; color: var(--muted); font-size: 12px; }
+  .foot-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 18px; margin-bottom: 10px; }
+  .foot-links { display: flex; flex-wrap: wrap; gap: 16px; }
+  .foot-links a { color: var(--subtext); }
+  .marks { margin: 0; font-size: 11.5px; line-height: 1.6; color: var(--muted); }
 
   @media (max-width: 900px) {
-    .gallery { grid-template-columns: 1fr; } .shot.span2, .shot.span3 { grid-column: auto; }
-    .grid { grid-template-columns: 1fr 1fr; } .card.wide { grid-column: span 2; }
-    .private { grid-template-columns: 1fr; } .facts { grid-template-columns: 1fr 1fr; } .downloads { grid-template-columns: 1fr; }
+    .gpui-hero-card, .grid-3, .private-grid, .rm-gallery { grid-template-columns: minmax(0, 1fr); }
+    .rm-shot.span2, .rm-shot.span3 { grid-column: auto; }
+    .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
-  @media (max-width: 600px) {
-    .wrap { padding: 0 16px; } .nav nav { display: none; } .hero { padding-top: 64px; }
-    .grid { grid-template-columns: 1fr; } .card.wide { grid-column: auto; } .facts { grid-template-columns: 1fr; }
-    .flow { padding: 30px 14px; } .flow .node div { width: 56px; height: 56px; } .flow .line span { font-size: 10px; }
-    .file .meta { font-size: 12px; } footer.foot .right { margin-left: 0; }
+  @media (max-width: 720px) {
+    .tb-tabs { display: none; }
+    .grid-2 { grid-template-columns: minmax(0, 1fr); }
+    .stat-grid { grid-template-columns: minmax(0, 1fr); }
   }
-  @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .button, .file { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
-<div class="sky" aria-hidden="true"></div>
-
-<header class="nav">
-  <div class="wrap">
-    <a class="brand" href="/"><img src="/icon.svg" alt="">remoteman</a>
-    <nav aria-label="Sections">
+<header class="site-tb">
+  <div class="wrap site-tb-inner">
+    <a class="brand" href="/"><img src="/icon.svg" alt="" width="22" height="22"><span>remoteman</span></a>
+    <span class="chip">0.1.5</span>
+    <nav class="tb-tabs" aria-label="Sections">
+      <a href="#screens">Screens</a>
       <a href="#features">Features</a>
       <a href="#private">Privacy</a>
       <a href="#download">Download</a>
       <a href="https://github.com/ruxnlabs/remoteman">Source</a>
     </nav>
-    <a class="button primary" href="#download">Download</a>
+    <div class="tb-actions">
+      <a class="btn btn-secondary" href="/privacy/">Privacy Policy</a>
+      <a class="btn btn-primary" href="#download">Download</a>
+    </div>
   </div>
 </header>
 
-<main>
-  <section class="hero">
-    <div class="wrap">
-      <span class="eyebrow"><b>New in 0.1.5</b> Intel Arc: AV1, when your device asks for it</span>
-      <h1>Your computers, on every screen you own.</h1>
-      <p class="lede">remoteman streams your computer's desktop to your other devices at full quality, with its sound, your microphone and camera, your pen and your game controller. Straight from device to computer, encrypted end to end. No accounts. Nothing in between.</p>
-      <div class="actions">
-        <a class="button primary" href="#download">Download for free</a>
-        <a class="button ghost" href="#features">See what it does</a>
+<main class="wrap">
+  <section class="gpui-hero-card" aria-label="Overview">
+    <figure class="hero-media">
+      <img src="/shots/windows-viewer.jpg" width="1904" height="1063" alt="The remoteman viewer on Windows showing another computer's Windows 11 desktop at 1920 by 1080 and 240 Hz, with its session bar: Disconnect, Send keys, Display, Picture, sound, microphone, camera and sharing.">
+      <figcaption>Windows 11 computer desktop in the remoteman viewer, 1920 x 1080 at 240 Hz.</figcaption>
+    </figure>
+    <div class="hero-meta">
+      <div class="pill-row">
+        <span class="pill pill-green"><span class="pill-dot"></span>Direct · TLS 1.3 QUIC</span>
+        <span class="pill pill-muted">New in 0.1.5 · Intel Arc AV1</span>
+      </div>
+      <h1 class="hero-h1">Your computers, on every screen you own.</h1>
+      <p class="hero-lead">remoteman streams your computer's desktop to your other devices at full quality, with its sound, your microphone and camera, your pen and your game controller. Straight from device to computer, encrypted end to end. No accounts. Nothing in between.</p>
+      <div class="hero-actions">
+        <a class="btn btn-lg btn-primary" href="#download">Download for free</a>
+        <a class="btn btn-lg btn-secondary" href="#features">See what it does</a>
       </div>
       <p class="platforms-line">A host for the computer you reach. A viewer for the device you reach it from.</p>
-
-      <div class="stage">
-        <div class="window">
-          <div class="titlebar" aria-hidden="true"><i></i><i></i><i></i><span>remoteman viewer on Windows</span></div>
-          <img src="/shots/windows-viewer.jpg" width="1904" height="1063" alt="The remoteman viewer on Windows showing another computer's Windows 11 desktop at 1920 by 1080 and 240 Hz, with its session bar: Disconnect, Send keys, Display, Picture, sound, microphone, camera and sharing.">
-        </div>
-        <p class="caption">A Windows 11 computer's desktop in the remoteman viewer, 1920 × 1080 at 240 Hz.</p>
-      </div>
-
-      <div class="facts">
-        <div><b>AV1 · HEVC · H.264</b><span>Encoded on the computer's graphics card</span></div>
-        <div><b>10-bit HDR</b><span>When both screens can show it</span></div>
-        <div><b>Up to 240 Hz</b><span>Follows the screen you watch on</span></div>
-        <div><b>TLS 1.3 over QUIC</b><span>Encrypted end to end, direct</span></div>
-      </div>
     </div>
   </section>
 
+  <section class="stat-grid" aria-label="Technical highlights">
+    <div class="stat-tile"><h4>Hardware codecs</h4><strong>AV1 · HEVC · H.264</strong><p>Encoded directly on the computer's graphics card.</p></div>
+    <div class="stat-tile"><h4>Color depth</h4><strong>10-bit HDR</strong><p>When both screens can show it.</p></div>
+    <div class="stat-tile"><h4>Refresh rate</h4><strong>Up to 240 Hz</strong><p>Follows the screen you watch on.</p></div>
+    <div class="stat-tile"><h4>Transport</h4><strong>TLS 1.3 QUIC</strong><p>Encrypted end to end, peer-to-peer direct.</p></div>
+  </section>
+
   <section id="screens">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="kicker">On every screen</p>
-        <h2>The same computer, wherever you pick it up.</h2>
-        <p>On a tablet on the sofa, a phone on the train or another computer at your desk: the same desktop, the same windows, just where you left them.</p>
-      </div>
-      <div class="gallery">
-        <figure class="shot tablet span2">
-          <div class="device"><img src="/shots/ipad-session.jpg" width="1800" height="1350" loading="lazy" alt="remoteman on an iPad showing a Mac's desktop with Preview, a note and Calculator open, and the session bar: Studio Mac, attached, 120 Hz, HDR."></div>
-          <figcaption><b>iPad</b>A Mac's desktop at 120 Hz in HDR, with the session bar pulled down.</figcaption>
-        </figure>
-        <figure class="shot phone tall">
-          <div class="device"><img src="/shots/iphone-list.jpg" width="760" height="1652" loading="lazy" alt="remoteman's computer list on an iPhone: Studio Mac with a picture of its desktop, Design PC on Windows and Render Box on Linux."></div>
-          <figcaption><b>iPhone</b>Your computers, each with a picture of where you left it.</figcaption>
-        </figure>
-        <figure class="shot mac span2">
-          <div class="device"><img src="/shots/mac-viewer.jpg" width="1800" height="1122" loading="lazy" alt="The remoteman viewer in its own window on a Mac, showing another Mac's desktop."></div>
-          <figcaption><b>Mac</b>Another computer in a window of its own, next to your own apps.</figcaption>
-        </figure>
-        <figure class="shot panel">
-          <img src="/shots/mac-host.jpg" width="684" height="724" loading="lazy" alt="The remoteman host's menu-bar panel on a Mac: sharing Studio Mac, a MacBook Pro connected as an extra display at 2880 by 1800 and 60 Hz in HEVC 10-bit, with sound, microphone and camera offered.">
-          <figcaption><b>The host</b>Who's connected, as which display, and in what quality, from the menu bar.</figcaption>
-        </figure>
-        <figure class="shot phone span3">
-          <div class="device"><img src="/shots/iphone-session.jpg" width="1800" height="828" loading="lazy" alt="remoteman on an iPhone in landscape, showing a Mac's desktop with Preview and a note open."></div>
-          <figcaption><b>iPhone</b>A whole desktop in your pocket. Turn it sideways and it fills the screen.</figcaption>
-        </figure>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">On every screen</p>
+      <h2>The same computer, wherever you pick it up.</h2>
+      <p>On a tablet on the sofa, a phone on the train or another computer at your desk: the same desktop, the same windows, just where you left them.</p>
+    </div>
+    <div class="rm-gallery">
+      <figure class="rm-shot span2">
+        <img src="/shots/ipad-session.jpg" width="1800" height="1350" loading="lazy" alt="remoteman on an iPad showing a Mac's desktop with Preview, a note and Calculator open, and the session bar: Studio Mac, attached, 120 Hz, HDR.">
+        <figcaption><b>iPad</b>A Mac's desktop at 120 Hz in HDR, with the session bar pulled down.</figcaption>
+      </figure>
+      <figure class="rm-shot tall">
+        <img src="/shots/iphone-list.jpg" width="760" height="1652" loading="lazy" alt="remoteman's computer list on an iPhone: Studio Mac with a picture of its desktop, Design PC on Windows and Render Box on Linux.">
+        <figcaption><b>iPhone</b>Your computers, each with a picture of where you left it.</figcaption>
+      </figure>
+      <figure class="rm-shot span2">
+        <img src="/shots/mac-viewer.jpg" width="1800" height="1122" loading="lazy" alt="The remoteman viewer in its own window on a Mac, showing another Mac's desktop.">
+        <figcaption><b>Mac</b>Another computer in a window of its own, next to your own apps.</figcaption>
+      </figure>
+      <figure class="rm-shot panel">
+        <img src="/shots/mac-host.jpg" width="684" height="724" loading="lazy" alt="The remoteman host's menu-bar panel on a Mac: sharing Studio Mac, a MacBook Pro connected as an extra display at 2880 by 1800 and 60 Hz in HEVC 10-bit, with sound, microphone and camera offered.">
+        <figcaption><b>The host</b>Who's connected, as which display, and in what quality, from the menu bar.</figcaption>
+      </figure>
+      <figure class="rm-shot span3">
+        <img src="/shots/iphone-session.jpg" width="1800" height="828" loading="lazy" alt="remoteman on an iPhone in landscape, showing a Mac's desktop with Preview and a note open.">
+        <figcaption><b>iPhone landscape</b>A whole desktop in your pocket. Turn it sideways and it fills the screen.</figcaption>
+      </figure>
     </div>
   </section>
 
   <section id="features">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="kicker">Features</p>
-        <h2>Everything a computer does, wherever you are.</h2>
-        <p>Not a picture of a screen: the whole computer, with what you hear, say, draw and play.</p>
-      </div>
-      <div class="grid">
-        <article class="card">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg>
-          <h3>A picture worth sitting in front of</h3>
-          <p>The computer encodes its desktop on its own graphics card, in AV1, HEVC or H.264, up to 10-bit HDR, at the refresh rate of the screen you watch on. Text stays sharp when nothing moves, and motion stays smooth when it does.</p>
-        </article>
-        <article class="card">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><path d="M13 17h8M17 13v8"/></svg>
-          <h3>A display of its own</h3>
-          <p>Your device becomes another display of the computer, its main display, or its only one, as you choose.</p>
-        </article>
-        <article class="card">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
-          <h3>Sound, both ways</h3>
-          <p>Hear the computer on your device, and talk through your device's microphone as the computer's own.</p>
-        </article>
-        <article class="card">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 10l4.6-2.3A1 1 0 0 1 21 8.6v6.8a1 1 0 0 1-1.4.9L15 14"/><rect x="3" y="6" width="12" height="12" rx="2.5"/></svg>
-          <h3>Your camera as its webcam</h3>
-          <p>Calls on the computer see you through your phone, tablet or laptop camera, as a camera every app can pick.</p>
-        </article>
-        <article class="card">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 11h4M8 9v4"/><circle cx="15.5" cy="10.5" r="1"/><circle cx="17.5" cy="12.5" r="1"/><path d="M7.5 6h9a5 5 0 0 1 4.8 6.3l-1 3.7a2.6 2.6 0 0 1-4.5 1L14 15h-4l-1.8 2a2.6 2.6 0 0 1-4.5-1l-1-3.7A5 5 0 0 1 7.5 6z"/></svg>
-          <h3>Pen, touch and controllers</h3>
-          <p>Draw with pressure, scroll with your fingers, and play with the game controller in your hands.</p>
-        </article>
-        <article class="card">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="11" height="14" rx="2"/><path d="M5 7v11a2 2 0 0 0 2 2h9"/></svg>
-          <h3>Clipboard and files</h3>
-          <p>Copy on one, paste on the other, and send files across, when you switch it on.</p>
-        </article>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">Features</p>
+      <h2>Everything a computer does, wherever you are.</h2>
+      <p>Not a picture of a screen: the whole computer, with what you hear, say, draw and play.</p>
+    </div>
+    <div class="grid-3">
+      <article class="g-card">
+        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="19" height="13" rx="2.5"/><path d="M8 21h8M12 17v4"/></svg>
+        <h3>A picture worth sitting in front of</h3>
+        <p class="body">The computer encodes its desktop on its own graphics card, in AV1, HEVC or H.264, up to 10-bit HDR, at the refresh rate of the screen you watch on. Text stays sharp when nothing moves, and motion stays smooth when it does.</p>
+      </article>
+      <article class="g-card">
+        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><path d="M13 17h8M17 13v8"/></svg>
+        <h3>A display of its own</h3>
+        <p class="body">Your device becomes another display of the computer, its main display, or its only one, as you choose.</p>
+      </article>
+      <article class="g-card">
+        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/></svg>
+        <h3>Sound, both ways</h3>
+        <p class="body">Hear the computer on your device, and talk through your device's microphone as the computer's own.</p>
+      </article>
+      <article class="g-card">
+        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 10l4.6-2.3A1 1 0 0 1 21 8.6v6.8a1 1 0 0 1-1.4.9L15 14"/><rect x="3" y="6" width="12" height="12" rx="2.5"/></svg>
+        <h3>Your camera as its webcam</h3>
+        <p class="body">Calls on the computer see you through your phone, tablet or laptop camera, as a camera every app can pick.</p>
+      </article>
+      <article class="g-card">
+        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 11h4M8 9v4"/><circle cx="15.5" cy="10.5" r="1"/><circle cx="17.5" cy="12.5" r="1"/><path d="M7.5 6h9a5 5 0 0 1 4.8 6.3l-1 3.7a2.6 2.6 0 0 1-4.5 1L14 15h-4l-1.8 2a2.6 2.6 0 0 1-4.5-1l-1-3.7A5 5 0 0 1 7.5 6z"/></svg>
+        <h3>Pen, touch and controllers</h3>
+        <p class="body">Draw with pressure, scroll with your fingers, and play with the game controller in your hands.</p>
+      </article>
+      <article class="g-card">
+        <svg class="card-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="11" height="14" rx="2"/><path d="M5 7v11a2 2 0 0 0 2 2h9"/></svg>
+        <h3>Clipboard and files</h3>
+        <p class="body">Copy on one, paste on the other, and send files across, when you switch it on.</p>
+      </article>
     </div>
   </section>
 
-  <section id="private">
-    <div class="wrap private">
+  <section id="private" class="g-card">
+    <div class="private-grid">
       <div>
-        <p class="kicker">Private by design</p>
-        <h2>Just your devices. Nobody in the middle.</h2>
+        <p class="sec-label">Private by design</p>
+        <h2 style="margin:6px 0 8px;font-size:20px;font-weight:650;letter-spacing:-0.02em;">Just your devices. Nobody in the middle.</h2>
         <p class="body">remoteman has no accounts and no servers of ours. Your device pairs with your computer once, and from then on they talk to each other directly, on your network or one you choose.</p>
         <ul class="checks">
           <li>Encrypted end to end with TLS 1.3 over QUIC, each side proven by its own key.</li>
           <li>Nothing about you is collected: no analytics, no crash reports, no tracking.</li>
           <li>Your pairings and settings stay on your devices.</li>
         </ul>
-        <a class="more" href="/privacy/">Read the privacy policy →</a>
+        <a class="btn btn-secondary" href="/privacy/">Read the privacy policy</a>
       </div>
       <div class="flow" role="img" aria-label="Your device connects directly to your computer, encrypted end to end.">
         <div class="node"><div><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2.5" width="14" height="19" rx="3"/><path d="M10.5 18.5h3"/></svg></div>Your device</div>
@@ -294,75 +317,85 @@
   </section>
 
   <section id="download">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="kicker">Download</p>
-        <h2>Free, on everything you use.</h2>
-        <p>Install the host on the computer you want to reach, and the viewer on the device you reach it from. Mac is on 0.1.14, Windows on 0.1.13, Linux on 0.1.15, and the iPhone, iPad and Android viewers are in beta.</p>
-      </div>
-      <div class="downloads">
-        <article class="platform">
-          <header><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5l7.5-1v7H3zM11.5 4.4 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.4z"/></svg><h3>Windows</h3></header>
-          <p class="req">Windows 11, x64. Not code-signed yet: if Windows says it protected your PC, choose More info, then Run anyway.</p>
-          <div class="files">
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Host</span><span class="meta">Installer · 20.9 MB</span></a>
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.13.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer</span><span class="meta">Installer · 48.8 MB</span></a>
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-windows-0.1.13.zip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer, no install</span><span class="meta">Zip · 67.7 MB</span></a>
-          </div>
-          <p class="sums">SHA-256: <a href="https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe.sha256">host</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.13.exe.sha256">viewer</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-windows-0.1.13.zip.sha256">zip</a></p>
-        </article>
-        <article class="platform">
-          <header><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.4 12.6c0-2.5 2-3.6 2.1-3.7-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.8-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.4.8 1.4 0 2.3-1.3 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.8-1-2.9-4.3zM13.9 5.1c.7-.9 1.2-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg><h3>Mac</h3></header>
-          <p class="req">Apple silicon. Signed and notarized by Apple: open the disk image and drag the app to Applications.</p>
-          <div class="files">
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.14-macos.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Host</span><span class="meta">Disk image · 2.3 MB</span></a>
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.14-macos.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer</span><span class="meta">Disk image · 2.5 MB</span></a>
-          </div>
-          <p class="sums">SHA-256: <a href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.14-macos.dmg.sha256">host</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.14-macos.dmg.sha256">viewer</a></p>
-        </article>
-        <article class="platform">
-          <header><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c-2.2 0-3.4 1.9-3.4 4.4 0 1.6-.6 2.6-1.6 4-1.3 1.8-2.5 3.8-2.5 6.1 0 .9.4 1.6 1.2 1.9M12 3c2.2 0 3.4 1.9 3.4 4.4 0 1.6.6 2.6 1.6 4 1.3 1.8 2.5 3.8 2.5 6.1 0 .9-.4 1.6-1.2 1.9"/><path d="M8.5 20.5c1-1 2.2-1.5 3.5-1.5s2.5.5 3.5 1.5"/><circle cx="10.5" cy="7.5" r=".6" fill="currentColor"/><circle cx="13.5" cy="7.5" r=".6" fill="currentColor"/></svg><h3>Linux</h3></header>
-          <p class="req">GNOME or KDE Plasma 6.8 on x86_64. GTK 4 and libadwaita come inside the AppImage for computers that don't have them; a computer with its own needs GTK 4.20 and libadwaita 1.6 or newer. Make the AppImage executable, then open it. Sharing before anyone has signed in needs GDM or Plasma Login as the login screen: on KDE with SDDM, install Plasma Login (on Arch, plasma-login-manager), run <code>sudo systemctl disable sddm</code> and <code>sudo systemctl enable plasmalogin</code>, and restart.</p>
-          <div class="files">
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.15-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Host</span><span class="meta">AppImage · 45.0 MB</span></a>
-            <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.15-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer</span><span class="meta">AppImage · 36.1 MB</span></a>
-          </div>
-          <p class="sums">SHA-256: <a href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.15-x86_64.AppImage.sha256">host</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.15-x86_64.AppImage.sha256">viewer</a></p>
-        </article>
-        <article class="platform">
-          <header><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2.5" width="14" height="19" rx="3"/><path d="M10.5 18.5h3"/></svg><h3>iPhone and iPad</h3></header>
-          <p class="req">The viewer, in beta through Apple's TestFlight.</p>
-          <div class="files">
-            <a class="file" href="https://testflight.apple.com/join/5wRbTvXB"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Join on TestFlight</span><span class="meta">Viewer · beta</span></a>
-          </div>
-          <p class="sums">Install TestFlight from the App Store, then open this link on your iPhone or iPad.</p>
-        </article>
-        <article class="platform">
-          <header><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17a8 8 0 0 1 16 0z"/><path d="M7 9.5 5 6.5M17 9.5l2-3"/><circle cx="9" cy="13.5" r=".6" fill="currentColor"/><circle cx="15" cy="13.5" r=".6" fill="currentColor"/></svg><h3>Android and Android TV</h3></header>
-          <p class="req">The viewer for phones, tablets and TVs on Android 10 or newer, in beta on Google Play. On a TV, the remote and a game controller drive it.</p>
-          <div class="files">
-            <a class="file" href="https://play.google.com/apps/testing/com.ruxn.remoteman"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Join the test on Google Play</span><span class="meta">Viewer · beta</span></a>
-          </div>
-          <p class="sums">Open this link signed in with your Google account, choose Become a tester, then install remoteman from Google Play.</p>
-        </article>
-      </div>
-      <p class="note">Each SHA-256 file holds the download's checksum, to check that the file you got is the one published.</p>
-
-      <div class="cta">
-        <h2>Pick up where your computer is.</h2>
-        <p>Install the host once. Then every device you own is a way in.</p>
-        <a class="button primary" href="#download">Choose your download</a>
-      </div>
+    <div class="sec-head">
+      <p class="sec-label">Download</p>
+      <h2>Free, on everything you use.</h2>
+      <p>Install the host on the computer you want to reach, and the viewer on the device you reach it from. Mac is on 0.1.14, Windows on 0.1.13, Linux on 0.1.15, and the iPhone, iPad and Android viewers are in beta.</p>
     </div>
+    <div class="grid-2">
+      <article class="g-card">
+        <div class="plat-head"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.5l7.5-1v7H3zM11.5 4.4 21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.4z"/></svg><h3>Windows</h3><span class="chip">0.1.13</span></div>
+        <p class="req">Windows 11, x64. Not code-signed yet: if Windows says it protected your PC, choose More info, then Run anyway.</p>
+        <div class="files">
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Host</span><span class="meta">Installer · 20.9 MB</span></a>
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.13.exe"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer</span><span class="meta">Installer · 48.8 MB</span></a>
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-windows-0.1.13.zip"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer, no install</span><span class="meta">Zip · 67.7 MB</span></a>
+        </div>
+        <p class="sums">SHA-256: <a href="https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.13.exe.sha256">host</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.13.exe.sha256">viewer</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-windows-0.1.13.zip.sha256">zip</a></p>
+      </article>
+      <article class="g-card">
+        <div class="plat-head"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.4 12.6c0-2.5 2-3.6 2.1-3.7-1.2-1.7-3-1.9-3.6-2-1.5-.2-3 .9-3.8.9-.8 0-2-.9-3.3-.8-1.7 0-3.3 1-4.2 2.5-1.8 3.1-.5 7.7 1.3 10.2.9 1.2 1.9 2.6 3.2 2.6 1.3-.1 1.8-.8 3.3-.8 1.6 0 2 .8 3.4.8 1.4 0 2.3-1.3 3.1-2.5 1-1.4 1.4-2.8 1.4-2.9-.1 0-2.8-1-2.9-4.3zM13.9 5.1c.7-.9 1.2-2 1-3.1-1 0-2.2.7-2.9 1.5-.6.7-1.2 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"/></svg><h3>Mac</h3><span class="chip">0.1.14</span></div>
+        <p class="req">Apple silicon. Signed and notarized by Apple: open the disk image and drag the app to Applications.</p>
+        <div class="files">
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.14-macos.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Host</span><span class="meta">Disk image · 2.3 MB</span></a>
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.14-macos.dmg"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer</span><span class="meta">Disk image · 2.5 MB</span></a>
+        </div>
+        <p class="sums">SHA-256: <a href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.14-macos.dmg.sha256">host</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.14-macos.dmg.sha256">viewer</a></p>
+      </article>
+      <article class="g-card">
+        <div class="plat-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3c-2.2 0-3.4 1.9-3.4 4.4 0 1.6-.6 2.6-1.6 4-1.3 1.8-2.5 3.8-2.5 6.1 0 .9.4 1.6 1.2 1.9M12 3c2.2 0 3.4 1.9 3.4 4.4 0 1.6.6 2.6 1.6 4 1.3 1.8 2.5 3.8 2.5 6.1 0 .9-.4 1.6-1.2 1.9"/><path d="M8.5 20.5c1-1 2.2-1.5 3.5-1.5s2.5.5 3.5 1.5"/><circle cx="10.5" cy="7.5" r=".6" fill="currentColor"/><circle cx="13.5" cy="7.5" r=".6" fill="currentColor"/></svg><h3>Linux</h3><span class="chip">0.1.15</span></div>
+        <p class="req">GNOME or KDE Plasma 6.8 on x86_64. GTK 4 and libadwaita come inside the AppImage for computers that don't have them; a computer with its own needs GTK 4.20 and libadwaita 1.6 or newer. Make the AppImage executable, then open it. Sharing before anyone has signed in needs GDM or Plasma Login as the login screen: on KDE with SDDM, install Plasma Login (on Arch, plasma-login-manager), run <code>sudo systemctl disable sddm</code> and <code>sudo systemctl enable plasmalogin</code>, and restart.</p>
+        <div class="files">
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.15-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Host</span><span class="meta">AppImage · 45.0 MB</span></a>
+          <a class="file" href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.15-x86_64.AppImage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span class="name">Viewer</span><span class="meta">AppImage · 36.1 MB</span></a>
+        </div>
+        <p class="sums">SHA-256: <a href="https://files.ruxn.com/p/remoteman/remoteman-host-0.1.15-x86_64.AppImage.sha256">host</a> · <a href="https://files.ruxn.com/p/remoteman/remoteman-viewer-0.1.15-x86_64.AppImage.sha256">viewer</a></p>
+      </article>
+      <article class="g-card">
+        <div class="plat-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="2.5" width="14" height="19" rx="3"/><path d="M10.5 18.5h3"/></svg><h3>iPhone and iPad</h3><span class="chip">Beta</span></div>
+        <p class="req">The viewer, in beta through Apple's TestFlight.</p>
+        <div class="files">
+          <a class="file" href="https://testflight.apple.com/join/5wRbTvXB"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Join on TestFlight</span><span class="meta">Viewer · beta</span></a>
+        </div>
+        <p class="sums">Install TestFlight from the App Store, then open this link on your iPhone or iPad.</p>
+      </article>
+      <article class="g-card">
+        <div class="plat-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17a8 8 0 0 1 16 0z"/><path d="M7 9.5 5 6.5M17 9.5l2-3"/><circle cx="9" cy="13.5" r=".6" fill="currentColor"/><circle cx="15" cy="13.5" r=".6" fill="currentColor"/></svg><h3>Android and Android TV</h3><span class="chip">Beta</span></div>
+        <p class="req">The viewer for phones, tablets and TVs on Android 10 or newer, in beta on Google Play. On a TV, the remote and a game controller drive it.</p>
+        <div class="files">
+          <a class="file" href="https://play.google.com/apps/testing/com.ruxn.remoteman"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7M9 7h8v8"/></svg><span class="name">Join the test on Google Play</span><span class="meta">Viewer · beta</span></a>
+        </div>
+        <p class="sums">Open this link signed in with your Google account, choose Become a tester, then install remoteman from Google Play.</p>
+      </article>
+    </div>
+    <p class="sums" style="margin-top:10px;">Each SHA-256 file holds the download's checksum, to check that the file you got is the one published.</p>
+  </section>
+
+  <section class="g-card cta-bar" aria-label="Get started">
+    <div>
+      <h2 style="margin:0 0 4px;font-size:17px;font-weight:650;">Pick up where your computer is.</h2>
+      <p class="body">Install the host once. Then every device you own is a way in.</p>
+    </div>
+    <a class="btn btn-lg btn-primary" href="#download">Choose your download</a>
   </section>
 </main>
 
-<footer class="foot">
+<footer class="site-foot">
   <div class="wrap">
-    <a class="brand" href="/"><img src="/icon.svg" alt="">remoteman</a>
-    <span>© 2026 RUXN LLC and contributors · Free software, <a href="https://github.com/ruxnlabs/remoteman/blob/main/LICENSE">GPL-3.0-or-later</a> · <a href="https://github.com/ruxnlabs/remoteman">Source on GitHub</a></span>
-    <span class="right"><a href="/privacy/">Privacy</a> · <a href="https://ruxn.com/enterprise/">Enterprise</a> · <a href="https://discord.gg/rN3VARayZV">Discord</a> · <a href="mailto:x@ruxn.com">x@ruxn.com</a></span>
-    <span class="marks">A RUXN LLC project, not made, endorsed or supported by Microsoft, Apple, Google or Intel. Microsoft and Windows are trademarks of the Microsoft group of companies. Apple, Mac, macOS, iPhone, iPad, App Store and TestFlight are trademarks of Apple Inc. Google, Android, Android TV and Google Play are trademarks of Google LLC. Intel and Arc are trademarks of Intel Corporation. Linux is the registered trademark of Linus Torvalds. Other names are trademarks of their owners.</span>
+    <div class="foot-top">
+      <span>© 2026 <a href="https://ruxn.com">RUXN LLC</a> and contributors · Free software under <a href="https://github.com/ruxnlabs/remoteman/blob/main/LICENSE">GPL-3.0-or-later</a></span>
+      <div class="foot-links">
+        <a href="/privacy/">Privacy</a>
+        <a href="https://ruxn.com">ruxn labs</a>
+        <a href="https://ruxn.com/enterprise/">Enterprise</a>
+        <a href="https://guesthouse.ruxn.com">Guesthouse</a>
+        <a href="https://files.ruxn.com">Files</a>
+        <a href="https://github.com/ruxnlabs/remoteman">Source on GitHub</a>
+        <a href="https://discord.gg/rN3VARayZV">Discord</a>
+        <a href="mailto:x@ruxn.com">x@ruxn.com</a>
+      </div>
+    </div>
+    <p class="marks">A RUXN LLC project, not made, endorsed or supported by Microsoft, Apple, Google or Intel. Microsoft and Windows are trademarks of the Microsoft group of companies. Apple, Mac, macOS, iPhone, iPad, App Store and TestFlight are trademarks of Apple Inc. Google, Android, Android TV and Google Play are trademarks of Google LLC. Intel and Arc are trademarks of Intel Corporation. Linux is the registered trademark of Linus Torvalds. Other names are trademarks of their owners.</p>
   </div>
 </footer>
 </body>
