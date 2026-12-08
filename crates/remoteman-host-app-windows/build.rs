@@ -1,7 +1,6 @@
-//! On Windows: the exe's icon and version information, and the Windows App Runtime staged beside
-//! the exe (`windows-reactor-setup`: the runtime's DLLs and resources are copied into the
-//! profile's output folder, `target\release`, and a manifest that finds them there is embedded),
-//! so the app needs nothing installed. Elsewhere the crate is a stub and this does nothing.
+//! On Windows: the exe's icon, version information and manifest (per-monitor DPI awareness, as
+//! GPUI draws in real pixels, and Common Controls 6). Elsewhere the crate is a stub and this does
+//! nothing.
 //!
 //! The build dependencies are Windows-only, so the code that uses them is compiled only when the
 //! build itself runs on Windows (a build script is compiled for the machine that builds).
@@ -26,8 +25,23 @@ fn windows_only() {
     res.set("FileDescription", "Remoteman Host");
     res.set("OriginalFilename", "remoteman-host-app.exe");
     res.set("InternalName", "remoteman-host-app");
+    res.set_manifest(MANIFEST);
     res.compile().expect("embed the app's icon");
-    // The first build on a PC downloads the runtime from NuGet into %LOCALAPPDATA%\
-    // windows-reactor-setup; later builds use that copy.
-    windows_reactor_setup::as_self_contained();
 }
+
+#[cfg(windows)]
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+    <asmv3:application>
+        <asmv3:windowsSettings>
+            <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+            <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+        </asmv3:windowsSettings>
+    </asmv3:application>
+    <dependency>
+        <dependentAssembly>
+            <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
+                processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
+        </dependentAssembly>
+    </dependency>
+</assembly>"#;
