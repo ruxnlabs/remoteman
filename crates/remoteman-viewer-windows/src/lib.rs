@@ -1,15 +1,15 @@
 //! The engine of the Windows viewer, behind the app (`crates/remoteman-viewer-app-windows`,
-//! WinUI 3 through windows-reactor), which links it as a library. Everything below the
-//! interface is here: sessions with the
-//! shared core, FFmpeg's decoders, the picture in a swap chain the app puts into its
-//! `SwapChainPanel`, input (touches too), sound, this PC's microphone and camera lent to the
+//! GPUI), which links it as a library. Everything below the interface is here: sessions with
+//! the shared core, FFmpeg's decoders, the picture in a window of the engine's own (a pane in
+//! the app's window, or full screen: `full.rs`), input (touches too), sound, this PC's microphone and camera lent to the
 //! computer, clipboard, files, the second display, the figures, finding and waking computers on
 //! the network, and the store of computers and settings. The app is the view: it shows the engine's state (one JSON
 //! document) and hands it what people do (`engine.rs` has the interface).
 //!
 //! For now this builds the old program's modules too, the hand-drawn kit among them: the
-//! engine drives the same `App`, which the old program draws with the kit. The kit goes when
-//! the WinUI 3 app does everything the old program did.
+//! engine drives the same `App`, which the old program draws with the kit. The kit also draws
+//! the session's bar, menus and figures in the engine's windows, restyled with the app's
+//! palette (`ui/theme.rs`).
 
 #![cfg_attr(not(windows), allow(unused))]
 #![allow(dead_code)]
@@ -84,4 +84,4 @@ mod window;
 
 // The interface the app calls (ngine.rs).
 #[cfg(windows)]
-pub use engine::{Notify, PanelChain, attach, button, command, focus, key, panel, pointer, say, start, state, stop, system_dark, touch, wheel};
+pub use engine::{Notify, attach, button, command, focus, key, panel, pointer, say, start, state, stop, system_dark, touch, wheel};

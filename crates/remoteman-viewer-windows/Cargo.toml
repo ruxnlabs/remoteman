@@ -7,13 +7,12 @@ publish.workspace = true
 
 # The Windows viewer's engine, and the old program on it (remoteman-windows.exe: a Win32 window
 # with an interface drawn by itself, Direct3D 11 on the shared core; kept for its tests,
-# --vrr-probe among them). The app people use is crates/remoteman-viewer-app-windows (WinUI 3
-# through windows-reactor), which links the engine and ships as remoteman.exe. Everything here
+# --vrr-probe among them). The app people use is crates/remoteman-viewer-app-windows (GPUI,
+# with remoteman-ui's look), which links the engine and ships as remoteman.exe. Everything here
 # is Windows-only, so on other systems the crate is an empty program and the workspace builds as
 # before. Not "remoteman": the Linux viewer's program has that name, and Cargo refuses two
 # programs of one name in a workspace build.
-# The engine behind the app (crates/remoteman-viewer-app-windows, WinUI 3 through
-# windows-reactor), which links it as a Rust library: sessions, decode, presentation, input,
+# The engine behind the app (crates/remoteman-viewer-app-windows, GPUI), which links it as a Rust library: sessions, decode, presentation, input,
 # sound, clipboard, files, the store, behind the interface in src/engine.rs. On other systems
 # it is empty.
 [lib]

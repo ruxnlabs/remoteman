@@ -10,10 +10,12 @@
 //! identity given, the saved one left as it is (the engine's `args.rs`). The engine takes the
 //! old program's words (HOST:PORT, --pair, --state, --log, --seconds, --size, --play, ...); these
 //! are the view's own: `--window` the window's size in the app's units, `--pos` where it goes in
-//! pixels, `--dark` / `--light` the theme (the engine is told too).
+//! pixels (both instead of where it was last), `--dark` / `--light` the theme (the engine is told
+//! too).
 //!
-//! WinUI 3 through windows-reactor, the view only: what is on screen is the engine's state
-//! (`app.rs`), and what people do goes back to the engine as its commands and typed calls.
+//! GPUI with remoteman-ui, in Guesthouse's look, the view only: what is on screen is the engine's
+//! state (`app.rs`), and what people do goes back to the engine as its commands. A session is
+//! the engine's to show, in a window of its own over this one's client area.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -22,13 +24,7 @@ mod app;
 #[cfg(windows)]
 mod dialogs;
 #[cfg(windows)]
-mod kit;
-#[cfg(windows)]
 mod pages;
-#[cfg(windows)]
-mod picture;
-#[cfg(windows)]
-mod session;
 #[cfg(windows)]
 mod system;
 
@@ -40,30 +36,31 @@ fn main() {
 
 /// What the view takes from the command line; the rest is the engine's.
 #[cfg(windows)]
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Options {
-    pub window: Option<(f64, f64)>,
+    pub window: Option<(f32, f32)>,
     pub pos: Option<(i32, i32)>,
-    pub theme: windows_reactor::WindowTheme,
+    pub theme: remoteman_ui::ThemeFlavor,
     pub engine: Vec<String>,
-    /// This is the second window of full screen: only the session's bar (it has no engine of its own).
-    pub bar: bool,
+    /// The state folder (the engine's `--state`, or its default), where the window's place is kept.
+    pub state: std::path::PathBuf,
 }
 
 #[cfg(windows)]
 fn options() -> Options {
-    let mut o = Options { window: None, pos: None, theme: windows_reactor::WindowTheme::System, engine: Vec::new(), bar: false };
+    use remoteman_ui::ThemeFlavor;
+    let mut o = Options { window: None, pos: None, theme: ThemeFlavor::System, engine: Vec::new(), state: std::path::PathBuf::new() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--window" => o.window = args.next().and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))),
             "--pos" => o.pos = args.next().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))),
             "--dark" => {
-                o.theme = windows_reactor::WindowTheme::Dark;
+                o.theme = ThemeFlavor::Dark;
                 o.engine.push(a);
             }
             "--light" => {
-                o.theme = windows_reactor::WindowTheme::Light;
+                o.theme = ThemeFlavor::Light;
                 o.engine.push(a);
             }
             _ => o.engine.push(a),
@@ -75,6 +72,13 @@ fn options() -> Options {
         o.engine.push("--state".into());
         o.engine.push(folder.join("remoteman").display().to_string());
     }
+    o.state = o
+        .engine
+        .iter()
+        .position(|w| w == "--state")
+        .and_then(|i| o.engine.get(i + 1))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("remoteman"));
     o
 }
 
@@ -82,8 +86,10 @@ fn options() -> Options {
 fn main() {
     let options = options();
     let packaged = system::package_folder().is_some();
-    if let Err(e) = windows_reactor::App::run_component::<app::Viewer>(options) {
-        let line = format!("the app ended with an error: {e}");
+    let std::panic::AssertUnwindSafe(run) = std::panic::AssertUnwindSafe(|| app::run(options));
+    if let Err(e) = std::panic::catch_unwind(run) {
+        let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        let line = format!("the app ended with an error: {why}");
         remoteman_engine::say(&line);
         // Without --log (as the Start menu starts it), still leave the reason somewhere.
         system::crash_note(&line, packaged);

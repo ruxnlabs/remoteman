@@ -1,5 +1,4 @@
-//! The engine's interface, for the app (`crates/remoteman-viewer-app-windows`, WinUI 3 through
-//! windows-reactor), which links this crate as a library and calls it on its UI thread, the
+//! The engine's interface, for the app (`crates/remoteman-viewer-app-windows`, GPUI), which links this crate as a library and calls it on its UI thread, the
 //! one that owns its window. Every call comes on that thread.
 //!
 //! The engine drives the same [`App`] the old program does: what is on screen, what each
@@ -23,7 +22,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -39,7 +37,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{Interface, w};
+use windows::core::w;
 
 use crate::app::{App, Choice, Dialog, Effect, Flag, Msg, Screen};
 use crate::features::FEATURES;
@@ -60,17 +58,15 @@ pub(crate) struct Engine {
     hwnd: isize,
     /// The app's window, and the panel's place in it: x, y, width, height in pixels.
     pub(crate) host: Cell<isize>,
-    panel: Cell<(i32, i32, i32, i32)>,
+    pub(crate) panel: Cell<(i32, i32, i32, i32)>,
     /// The panel's scale (pixels to the app's units), as last told.
-    panel_scale: Cell<(f32, f32)>,
+    pub(crate) panel_scale: Cell<(f32, f32)>,
     notify: Notify,
     /// The state as last told about.
     told: RefCell<String>,
     /// What only the app can do, until it has read the state.
     effects: RefCell<Vec<Value>>,
     pub(crate) drawing: RefCell<Option<JoinHandle<()>>>,
-    /// The panel's swap chain, kept for drawing into again after full screen.
-    chain: RefCell<Option<windows::Win32::Graphics::Dxgi::IDXGISwapChain1>>,
     /// The engine's own full-screen window while there is one (`full.rs`).
     pub(crate) full: RefCell<Option<Rc<crate::full::Full>>>,
     deadline: Cell<Option<Instant>>,
@@ -262,17 +258,12 @@ pub fn command(v: &Value) -> bool {
     ok
 }
 
-/// A swap chain (`IDXGISwapChain1`) for the app's `SwapChainPanel`, as a raw COM pointer the
-/// app now owns one reference of (it hands it to the panel and lets its own go). The engine's
-/// `windows` crate and the app's WinUI library are different versions of windows-rs, so it
-/// crosses as a pointer.
-pub struct PanelChain(pub *mut c_void);
-
-/// Give the engine the app's window (its handle) and get the swap chain for its panel; the
-/// engine draws into it from now on. Called once the panel has a size ([`panel`] first).
-pub fn attach(window: isize) -> Result<PanelChain> {
+/// Give the engine the app's window (its handle): sessions are shown in a child window of the
+/// engine's own over its client area (the pane, `full.rs`), drawn by the engine, from now on.
+/// It follows the window's size, and is shown only while the state is a session.
+pub fn attach(window: isize) -> Result<()> {
     let e = engine().context("the engine hasn't started")?;
-    e.attach(window).inspect_err(|err| say!("the panel can't show pictures: {err:#}"))
+    e.attach(window).inspect_err(|err| say!("the window can't show pictures: {err:#}"))
 }
 
 /// Where the panel is in the app's window and how large, in pixels, and its scale.
@@ -430,9 +421,11 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
     let dark = args.dark.unwrap_or_else(crate::window::system_dark);
     let seconds = args.seconds;
     let mut app = App::new(args, gpu, scene.clone(), decoders, dark)?;
-    app.panel = true;
-    app.mica = true;
-    app.native_bar = !app.args.kit_bar;
+    // The kit draws the session in the engine's own windows (the pane, full screen), its bar
+    // included, opaque.
+    app.panel = false;
+    app.mica = false;
+    app.native_bar = false;
     // SAFETY: Win32 calls with structures that live through each call.
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -454,7 +447,6 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
         told: RefCell::new(String::new()),
         effects: RefCell::new(Vec::new()),
         drawing: RefCell::new(None),
-        chain: RefCell::new(None),
         full: RefCell::new(None),
         deadline: Cell::new(seconds.map(|s| Instant::now() + Duration::from_secs(s))),
         held: RefCell::new(HashSet::new()),
@@ -487,16 +479,12 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
 }
 
 impl Engine {
-    fn attach(&self, window: isize) -> Result<PanelChain> {
+    fn attach(&self, window: isize) -> Result<()> {
         self.host.set(window);
         // Before anything connects: the hello says whether this monitor is in HDR.
         self.watch_monitor();
-        let gpu = self.app.borrow().gpu.clone();
-        let (_, _, w, h) = self.panel.get();
-        let swap = crate::draw::panel_chain(&gpu, w.max(8) as u32, h.max(8) as u32)?;
-        *self.chain.borrow_mut() = Some(swap.clone());
-        self.draw_panel()?;
-        say!("engine: the panel shows the picture");
+        crate::full::pane(self)?;
+        say!("engine: the app's window shows sessions in a pane of the engine's own");
         if self.app.borrow().args.watch_vblank {
             let scene = self.app.borrow().scene.clone();
             scene.measure.store(true, Ordering::Relaxed);
@@ -511,30 +499,6 @@ impl Engine {
             self.app.borrow_mut().start();
             self.publish();
         }
-        // The app's reference: it hands it to its panel.
-        Ok(PanelChain(swap.into_raw()))
-    }
-
-    /// Draw into the panel's swap chain (again, after full screen).
-    pub(crate) fn draw_panel(&self) -> Result<()> {
-        if self.drawing.borrow().is_some() {
-            return Ok(());
-        }
-        let Some(swap) = self.chain.borrow().clone() else { return Ok(()) };
-        struct Send1(windows::Win32::Graphics::Dxgi::IDXGISwapChain1);
-        // SAFETY: the swap chain is free-threaded; it is only used by the draw thread from
-        // here on (the panel only shows it).
-        unsafe impl Send for Send1 {}
-        let swap = Send1(swap);
-        let (gpu, scene, shot) = {
-            let app = self.app.borrow();
-            (app.gpu.clone(), app.scene.clone(), app.args.shot.clone())
-        };
-        let drawing = crate::draw::start_on(gpu, scene, move || {
-            let swap = swap;
-            crate::draw::Surface::Panel(swap.0)
-        }, shot)?;
-        *self.drawing.borrow_mut() = Some(drawing);
         Ok(())
     }
 
@@ -548,12 +512,6 @@ impl Engine {
         scene.stop_draw.store(false, Ordering::Relaxed);
     }
 
-    /// The panel's size and scale, told to the draw thread and the app again (after full
-    /// screen, which had its own).
-    pub(crate) fn repanel(&self) {
-        let (sx, sy) = self.panel_scale.get();
-        self.resync(sx, sy);
-    }
 
     /// The window that has the keyboard when the session has it: the app's, or the engine's
     /// own in full screen.
@@ -1210,6 +1168,7 @@ impl Engine {
         for effect in effects {
             self.apply(effect);
         }
+        crate::full::show(self);
         let changed = self.state_value().is_some_and(|v| *self.told.borrow() != v.to_string());
         let tell = changed || !self.effects.borrow().is_empty();
         if tell {
@@ -1220,7 +1179,7 @@ impl Engine {
 
     pub(crate) fn apply(&self, effect: Effect) {
         // What a file dialog belongs to: the app's window, or full screen's.
-        let host = HWND(self.full.borrow().as_ref().map_or(self.host.get(), |f| f.hwnd) as *mut _);
+        let host = HWND(self.full.borrow().as_ref().filter(|f| !f.child).map_or(self.host.get(), |f| f.hwnd) as *mut _);
         let out = |v: Value| self.effects.borrow_mut().push(v);
         match effect {
             Effect::Minimise => out(json!({"do": "minimise"})),
@@ -1238,8 +1197,9 @@ impl Engine {
                 } else {
                     crate::full::leave(self, true);
                 }
-                // Where the engine's window is, for the app's bar (a window of its own at its top edge).
-                let place = self.full.borrow().as_ref().map(|f| (f.hwnd, f.rect));
+                // Where the engine's full-screen window is, for the app's bar (a window of its own
+                // at its top edge); the session's pane in the app's window is not one.
+                let place = self.full.borrow().as_ref().filter(|f| !f.child).map(|f| (f.hwnd, f.rect));
                 let rect = place.map_or([0; 4], |p| [p.1.0, p.1.1, p.1.2, p.1.3]);
                 out(json!({"do": "fullscreen", "on": place.is_some(), "hwnd": place.map_or(0, |p| p.0), "rect": rect, "bar": self.app.borrow().native_bar}));
             }
