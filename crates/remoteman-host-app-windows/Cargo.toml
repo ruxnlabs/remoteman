@@ -7,7 +7,8 @@ publish.workspace = true
 
 # Remoteman Host, the owner's app on Windows: the window (Sharing, Devices, About), the icon in
 # the notification area with its menu and notifications, and the question put to the owner when
-# a new device wants to pair. WinUI 3 through Microsoft's windows-reactor (vendor/windows-reactor).
+# a new device wants to pair. GPUI with remoteman-ui (crates/remoteman-ui), in Guesthouse's look;
+# the icon in the notification area is Windows' own (Shell_NotifyIcon, tray.rs).
 # It holds no rule of the product: it speaks to the running host (remoteman-host.exe) over the
 # host's control pipe in the host's words. Everything it needs is Windows-only, so on other
 # systems this crate builds to a stub.
@@ -17,7 +18,9 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 serde_json = "1"
-windows-reactor = { path = "../../vendor/windows-reactor" }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+raw-window-handle = "0.6"
+remoteman-ui = { path = "../remoteman-ui" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -36,8 +39,5 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
-# Stages the Windows App Runtime beside the exe and embeds the manifest that finds it there, so
-# the app runs on a PC that never installed the runtime (self-contained).
-windows-reactor-setup = { path = "../../vendor/windows-rs/reactor-setup" }
-# The exe's icon and its name in Windows (notifications show it).
+# The exe's icon, its name in Windows (notifications show it) and its manifest.
 winresource = "0.1"

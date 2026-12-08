@@ -1,4 +1,5 @@
-# The whole of Remoteman Host walked through UI Automation against test\fakehost.ps1, with a
+# The whole of Remoteman Host walked against test\fakehost.ps1 (its window through remoteman-ui's
+# drive hook, the icon's menu and the file dialog through UI Automation; ui.ps1), with a
 # screenshot of each page, the icon's menu and the dialogs:
 #   pwsh -File walk.ps1 [-Theme dark|light] [-Out C:\rm\shots-host\dark] [-Exe ...\remoteman-host-app.exe]
 # Every word the app tells the host is checked in the fake host's log ("ok" or "FAIL" lines in
@@ -35,11 +36,12 @@ function Start-App([string]$extra = "") {
   Start-Sleep 3
   $p
 }
-function Close-Window { $w = Ui-Window; $o = $null; if ($w -and $w.TryGetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern, [ref]$o)) { $o.Close(); Start-Sleep 1.5 } }
+function Close-Window { if (Ui-Window) { Ui-Close; Start-Sleep 0.5 } }
 function Menu-Find {
   $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Menu)
   for ($i = 0; $i -lt 15; $i++) {
-    foreach ($t in Ui-Tops) { $m = $t.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c); if ($m) { return $m } }
+    # (Windows' popup menu is a top-level window of its own: the menu is the top itself.)
+    foreach ($t in Ui-Tops) { $m = $t.FindFirst([System.Windows.Automation.TreeScope]::Subtree, $c); if ($m) { return $m } }
     Start-Sleep -Milliseconds 200
   }
   $null
@@ -56,8 +58,14 @@ function Menu-Invoke([string]$name) {
     (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::MenuItem)),
     (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, $name)))
   $e = if ($m) { $m.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c) }
-  $o = $null
-  if ($e -and $e.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$o)) { $o.Invoke(); Ui-Say "menu: $name"; Start-Sleep -Milliseconds 800 }
+  # Clicked with the mouse, as the owner would: UI Automation's Invoke on an item of Windows' popup
+  # menu sometimes closes nothing and picks nothing.
+  if ($e) {
+    $b = $e.Current.BoundingRectangle
+    [HostUi]::SetCursorPos([int]($b.Left + $b.Width / 2), [int]($b.Top + $b.Height / 2)) | Out-Null; Start-Sleep -Milliseconds 150
+    [HostUi]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); [HostUi]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    Ui-Say "menu: $name"; Start-Sleep -Milliseconds 800
+  }
   else { Check $false "menu item: $name" }
 }
 function Menu-Items {
@@ -87,6 +95,21 @@ Ui-Invoke "Devices"
 Ui-Toggle "Share the clipboard with devices"; Told "allow clipboard on"
 Ui-Toggle "Receive files from devices"; Told "allow files on"
 Start-Sleep 1; Check ((Ui-IsOn "Receive files from devices") -eq $true) "the files switch follows the host"
+
+# What a second device does, from the choice.
+Ui-Invoke "When a second device connects: It watches"; Told "set second-device watch"
+Start-Sleep 1; Check ([bool](Ui-Wait "choice: When a second device connects = It watches" 4)) "the choice follows the host"
+
+# The second factor: the switch, the key, a code typed, Turn on.
+Ui-Toggle "Ask for a code from an authenticator app"; Told "second-factor on json"
+Check ([bool](Ui-Wait "JBSW Y3DP EHPK 3PXP" 5)) "the key to put into the app is shown"
+Check (-not ((Ui-State) -contains "button: Turn on")) "Turn on waits for six digits"
+Ui-Type "Code from the authenticator app" "123456"
+Check ([bool](Ui-Wait "Code from the authenticator app" 3) -and ((Ui-State) -contains "field: Code from the authenticator app = 123456")) "the code is in its field"
+Ui-Front; Ui-Shot "$Out\02b-second-factor.png"
+Ui-Invoke "Turn on"; Told "second-factor confirm 123456"
+Check ([bool](Ui-Wait "Forget remembered devices" 5)) "the second factor is on"
+Ui-Toggle "Ask for a code from an authenticator app"; Told "second-factor off"
 
 # The icon's menu, and pairing from it.
 Tray-Menu
@@ -129,17 +152,24 @@ Escape
 # Send a file: Windows' file dialog, a file picked, the device takes it.
 $file = "$Out\a file to send.txt"; Set-Content $file "hello from the walk"
 Ui-Invoke "Send a file…"
-# (UI Automation shows the dialog under the window it belongs to.)
-$dlg = Ui-Wait "Send a file to the device" 6
+$dlg = Ui-Dialog "Send a file to the device" 6
 Check ([bool]$dlg) "the file dialog opens"
 if ($dlg) {
   [HostUi]::SetForegroundWindow([IntPtr]$dlg.Current.NativeWindowHandle) | Out-Null; Start-Sleep -Milliseconds 400
   $b = $dlg.Current.BoundingRectangle; Ui-ShotRect ([int]$b.Left) ([int]$b.Top) ([int]$b.Width) ([int]$b.Height) "$Out\11-file-dialog.png"
-  $c = New-Object System.Windows.Automation.AndCondition(
-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
-    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, "File name:")))
-  $edit = $dlg.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $c)
-  $o = $null; if ($edit -and $edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$o)) { $o.SetValue($file) }
+  # The box is "File name:" in Windows' own dialog, "File name" in a replacement such as Files'.
+  $c = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+  $edit = $dlg.FindAll([System.Windows.Automation.TreeScope]::Descendants, $c) | Where-Object { $_.Current.Name -like "File name*" } | Select-Object -First 1
+  $o = $null; if ($edit -and $edit.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$o)) { $edit.SetFocus(); $o.SetValue($file) }
+  else {
+    # A replacement dialog that shows nothing to UI Automation (the Files app's): its name box is
+    # along the bottom, left of Open; clicked, then the path typed, as the owner would.
+    Ui-Say "no file name box: clicking where it is and typing the path"
+    $b = $dlg.Current.BoundingRectangle
+    [HostUi]::SetCursorPos([int]($b.Left + $b.Width * 0.55), [int]($b.Bottom - 34)) | Out-Null; Start-Sleep -Milliseconds 150
+    [HostUi]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero); [HostUi]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 300
+    [System.Windows.Forms.SendKeys]::SendWait($file); Start-Sleep -Milliseconds 300; [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+  }
   $c = New-Object System.Windows.Automation.AndCondition(
     (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)),
     (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::NameProperty, "Open")))

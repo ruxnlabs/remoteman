@@ -1,16 +1,11 @@
 //! Between the UI thread and everything that must not block it. The host is asked on a thread
-//! of its own (`status` once a second, and whatever the owner chose); its answers come back to
-//! the UI thread through a window nobody sees, whose procedure hands them to the application as
-//! messages. Reactor's applications have no timers or background work of their own (its
-//! components do, but the window comes and goes while the app lives on).
+//! of its own (`status` once a second, and whatever the owner chose); its answers go to the app
+//! as events (app.rs reads them on the UI thread).
 //!
-//! The same window is how a second start of the app reaches the first: it finds the window by
-//! its class and the port in its title, and sends it which page to open.
+//! A window nobody sees is how a second start of the app reaches the first: it finds the window
+//! by its class and the port in its title, and sends it which page to open.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -19,17 +14,14 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW, RegisterClassW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_COPYDATA, WNDCLASSW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, RegisterClassW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
-use windows_reactor::LocalSender;
 
-use crate::app::{AppMessage, Page};
+use crate::app::{Event, Page};
 use crate::host::{self, Status, Unreached};
 
 const CLASS: PCWSTR = w!("remoteman-host-app");
-/// "Answers are waiting": posted by the asking thread.
-const WM_ANSWERS: u32 = WM_APP + 1;
 /// WM_COPYDATA's tag for "open the window at this page" from a second start.
 const OPEN: usize = 0x524D_4F50;
 /// How often the host is asked how it stands.
@@ -47,34 +39,33 @@ pub enum Answer {
     Told { words: String, said: Result<String, Unreached> },
 }
 
-static ANSWERS: Mutex<VecDeque<Answer>> = Mutex::new(VecDeque::new());
-static WINDOW: AtomicIsize = AtomicIsize::new(0);
-
 thread_local! {
-    /// Where the hidden window's procedure hands things on: the application, while it runs.
-    static APP: RefCell<Option<LocalSender<AppMessage>>> = const { RefCell::new(None) };
+    /// Where the hidden window's procedure hands things on: the app.
+    static APP: RefCell<Option<Sender<Event>>> = const { RefCell::new(None) };
 }
 
 fn title(port: u16) -> HSTRING {
     HSTRING::from(format!("remoteman host app, port {port}"))
 }
 
-/// Make the hidden window on the UI thread and start asking the host. Returns where to send
-/// jobs for the host.
-pub fn start(port: u16, app: LocalSender<AppMessage>) -> Sender<Job> {
-    APP.with(|a| *a.borrow_mut() = Some(app));
+/// Make the hidden window on the UI thread and start asking the host; what comes back goes to
+/// `app`. Returns where to send jobs for the host.
+pub fn start(port: u16, app: Sender<Event>) -> Sender<Job> {
+    APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     // SAFETY: a window class and a message-only window of this module, on this thread.
     unsafe {
         let instance = GetModuleHandleW(None).unwrap_or_default();
         let class = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance.into(), lpszClassName: CLASS, ..Default::default() };
         RegisterClassW(&class);
-        match CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, &title(port), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance.into()), None) {
-            Ok(hwnd) => WINDOW.store(hwnd.0 as isize, Ordering::SeqCst),
-            Err(e) => crate::log::say(&format!("no hidden window ({e}): the host's answers won't reach the app")),
+        if let Err(e) = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, &title(port), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(instance.into()), None) {
+            crate::log::say(&format!("no hidden window ({e}): another start can't open this one's window"));
         }
     }
     let (jobs, inbox) = mpsc::channel::<Job>();
     let spawned = std::thread::Builder::new().name("host".into()).spawn(move || {
+        let deliver = |answer: Answer| {
+            let _ = app.send(Event::Host(answer));
+        };
         let mut next = Instant::now() + EVERY;
         loop {
             match inbox.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -99,16 +90,7 @@ pub fn start(port: u16, app: LocalSender<AppMessage>) -> Sender<Job> {
     jobs
 }
 
-fn deliver(answer: Answer) {
-    ANSWERS.lock().unwrap().push_back(answer);
-    let hwnd = WINDOW.load(Ordering::SeqCst);
-    if hwnd != 0 {
-        // SAFETY: plain call; the window lives as long as the app.
-        let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_ANSWERS, WPARAM(0), LPARAM(0)) };
-    }
-}
-
-fn to_app(message: AppMessage) {
+fn to_app(message: Event) {
     APP.with(|a| {
         if let Some(app) = a.borrow().as_ref() {
             let _ = app.send(message);
@@ -118,13 +100,6 @@ fn to_app(message: AppMessage) {
 
 unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
-        WM_ANSWERS => {
-            let answers: Vec<Answer> = ANSWERS.lock().unwrap().drain(..).collect();
-            for answer in answers {
-                to_app(AppMessage::Host(answer));
-            }
-            LRESULT(0)
-        }
         WM_COPYDATA => {
             // SAFETY: WM_COPYDATA's lParam is a COPYDATASTRUCT valid for this call.
             let data = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
@@ -135,7 +110,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             let bytes = unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) };
             let page = Page::from_tag(&String::from_utf8_lossy(bytes));
             crate::log::say(&format!("another start asked for the window ({})", page.map(Page::tag).unwrap_or("as it was")));
-            to_app(AppMessage::Open(page));
+            to_app(Event::Open(page));
             LRESULT(1)
         }
         // SAFETY: the default for everything else.
