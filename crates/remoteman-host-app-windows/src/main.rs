@@ -8,9 +8,10 @@
 //! and ends. `--port` is the host's port (7791 unless the host was told otherwise), which names
 //! its control pipe. `--theme` overrides Windows' light or dark.
 //!
-//! WinUI 3 through Microsoft's windows-reactor. The app holds no rule of the product: it shows
-//! what the running host (remoteman-host.exe) says over its control pipe and tells it what the
-//! owner chose. See app.rs for the application, window.rs for the window.
+//! GPUI with remoteman-ui, in Guesthouse's look; the icon in the notification area is Windows'
+//! own (tray.rs). The app holds no rule of the product: it shows what the running host
+//! (remoteman-host.exe) says over its control pipe and tells it what the owner chose. See app.rs
+//! for the application, window.rs for the window.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -25,6 +26,8 @@ mod log;
 #[cfg(windows)]
 mod system;
 #[cfg(windows)]
+mod tray;
+#[cfg(windows)]
 mod window;
 
 #[cfg(not(windows))]
@@ -35,13 +38,13 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use app::{HostApp, Page, Start};
-    use windows_reactor::{App, WindowTheme};
+    use app::{Page, Start};
+    use remoteman_ui::ThemeFlavor;
 
     let mut port = host::DEFAULT_PORT;
     let mut page = None;
     let mut background = false;
-    let mut theme = WindowTheme::System;
+    let mut theme = ThemeFlavor::System;
     let mut log_file = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -52,9 +55,9 @@ fn main() {
             "--log" => log_file = args.next().map(std::path::PathBuf::from),
             "--theme" => {
                 theme = match args.next().as_deref() {
-                    Some("dark") => WindowTheme::Dark,
-                    Some("light") => WindowTheme::Light,
-                    _ => WindowTheme::System,
+                    Some("dark") => ThemeFlavor::Dark,
+                    Some("light") => ThemeFlavor::Light,
+                    _ => ThemeFlavor::System,
                 }
             }
             _ => {}
@@ -71,9 +74,5 @@ fn main() {
     // out saying the host isn't running.
     let status = host::read(port);
     let start = Start { port, page: page.unwrap_or(Page::Sharing), background, theme, status };
-    if let Err(e) = App::run_application::<HostApp>(start) {
-        log::say(&format!("the app ended with an error: {e}"));
-        std::process::exit(1);
-    }
-    log::say("ended");
+    app::run(start);
 }

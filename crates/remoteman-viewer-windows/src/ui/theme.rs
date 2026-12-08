@@ -57,39 +57,41 @@ pub struct Theme {
     pub shadow: f32,
 }
 
+// Guesthouse's palette (remoteman-ui's `theme.rs`, its Light and Dark tokens), opaque: the
+// kit draws over the computer's picture, where nothing of the desktop shows through.
 pub const LIGHT: Theme = Theme {
     dark: false,
-    bg: rgb(0xF3F3F3),
-    pane: rgb(0xFAFAFA),
+    bg: rgb(0xEFF1F5),
+    pane: rgb(0xFFFFFF),
     card: rgb(0xFFFFFF),
     line: rgba(0x000000, 0.10),
-    tx: rgb(0x1B1B1B),
-    t2: rgb(0x5A5A5A),
-    ac: rgb(0x2458F5),
+    tx: rgb(0x4C4F69),
+    t2: rgb(0x5C5F77),
+    ac: rgb(0x1E66F5),
     on: rgb(0xFFFFFF),
-    at: rgb(0x1D4BDB),
-    sub: rgba(0x000000, 0.05),
-    ok: rgb(0x0F7B0F),
-    warn: rgb(0x8A5200),
-    bad: rgb(0xC42B1C),
+    at: rgb(0x1E66F5),
+    sub: rgba(0x000000, 0.06),
+    ok: rgb(0x40A02B),
+    warn: rgb(0xDF8E1D),
+    bad: rgb(0xD20F39),
     shadow: 0.20,
 };
 
 pub const DARK: Theme = Theme {
     dark: true,
-    bg: rgb(0x202020),
-    pane: rgb(0x2A2A2A),
-    card: rgb(0x2D2D2D),
-    line: rgba(0xFFFFFF, 0.11),
-    tx: rgb(0xFFFFFF),
-    t2: rgb(0xC8C8C8),
-    ac: rgb(0x8AB0FF),
-    on: rgb(0x0B1437),
-    at: rgb(0x9DBCFF),
-    sub: rgba(0xFFFFFF, 0.07),
-    ok: rgb(0x6CCB5F),
-    warn: rgb(0xF5C26B),
-    bad: rgb(0xFF99A4),
+    bg: rgb(0x09090C),
+    pane: rgb(0x111116),
+    card: rgb(0x111116),
+    line: rgba(0xFFFFFF, 0.10),
+    tx: rgb(0xF2F4F8),
+    t2: rgb(0xC8CCD8),
+    ac: rgb(0x89B4FA),
+    on: rgb(0x050507),
+    at: rgb(0x89B4FA),
+    sub: rgba(0xFFFFFF, 0.08),
+    ok: rgb(0xA6E3A1),
+    warn: rgb(0xF9E2AF),
+    bad: rgb(0xF38BA8),
     shadow: 0.55,
 };
 
@@ -100,13 +102,13 @@ pub const DARK_ON_MICA: Theme = Theme { card: rgba(0xFFFFFF, 0.0512), line: rgba
 
 /// The bar that floats over the picture, and its menus: dark whatever the system says, since
 /// what is under it is somebody's desktop.
-pub const OVER: Theme = Theme { line: rgba(0xFFFFFF, 0.13), sub: rgba(0xFFFFFF, 0.08), ..DARK };
+pub const OVER: Theme = Theme { line: rgba(0xFFFFFF, 0.18), sub: rgba(0xFFFFFF, 0.08), ..DARK };
 
 /// The floating bar's own fill.
-pub const OVER_BAR: Color = rgba(0x202020, 0.94);
+pub const OVER_BAR: Color = rgba(0x111116, 0.94);
 /// The figures panel.
-pub const FIGURES_FILL: Color = rgba(0x121216, 0.86);
+pub const FIGURES_FILL: Color = rgba(0x050507, 0.86);
 pub const FIGURES_LINE: Color = rgba(0xFFFFFF, 0.14);
-pub const FIGURES_KEY: Color = rgb(0xB9C0CC);
+pub const FIGURES_KEY: Color = rgb(0x9095A5);
 /// The product's own blue, in the logo whatever the theme.
 pub const LOGO: Color = rgb(0x2458F5);

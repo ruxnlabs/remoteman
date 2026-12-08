@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# remoteman for Windows: the app. WinUI 3 written in Rust with Microsoft's windows-reactor
-# (vendor/windows-reactor), the view only: the engine (crates/remoteman-viewer-windows, linked
-# as a library) holds the product (sessions, decode, presentation, input, sound, the store) and
-# says what is on screen as a JSON state; this crate shows it and hands back what people do.
-# Everything it needs is Windows-only, so on other systems this crate builds to a stub.
+# remoteman for Windows: the app. GPUI with remoteman-ui (crates/remoteman-ui), in Guesthouse's
+# look, for the pages and dialogs; the engine (crates/remoteman-viewer-windows, linked as a
+# library) holds the product (sessions, decode, presentation, input, sound, the store), says what
+# is on screen as a JSON state, and shows a session itself, in a window of its own inside this
+# one (its own swap chain, its own bar). Nothing needs installing beside the exe: no WinUI, no
+# Windows App Runtime. Everything it needs is Windows-only, so on other systems this crate builds
+# to a stub.
 #
 # The program is remoteman-app.exe: not "remoteman", which is the Linux viewer's program, and
 # Cargo refuses two programs of one name in a workspace build. Whatever packages it copies it to
@@ -20,28 +22,18 @@ path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
 remoteman-viewer-windows = { path = "../remoteman-viewer-windows" }
+remoteman-ui = { path = "../remoteman-ui" }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+raw-window-handle = "0.6"
 serde_json = "1"
-windows-reactor = { path = "../../vendor/windows-reactor" }
-# Reactor's own windows-core (that commit's), for the IUnknown the panel is given its swap
-# chain as; the engine's `windows` (0.62) hands it over as a raw pointer.
-windows-core = { path = "../../vendor/windows-rs/core" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_Packaging_Appx",
-    "Win32_System_Threading",
     "Win32_UI_HiDpi",
-    "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
-# Stages the Windows App Runtime beside the exe and embeds the manifest that finds it there, so
-# the app runs on a PC that never installed the runtime (self-contained). Not for the Store's
-# MSIX, which depends on the runtime's framework package instead
-# (REMOTEMAN_FRAMEWORK_DEPENDENT=1 at build time leaves this out).
-windows-reactor-setup = { path = "../../vendor/windows-rs/reactor-setup" }
-# The exe's name in Windows.
+# The exe's icon, its name in Windows and its manifest.
 winresource = "0.1"
