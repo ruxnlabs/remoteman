@@ -3,9 +3,7 @@
      remoteman.exe, FFmpeg's DLLs and the assets). PLACEHOLDERS until the Microsoft Store
      reserves the name: Identity Name and Publisher, PublisherDisplayName. Partner Center gives
      the real ones (Product identity page); the Store signs the package with its own
-     certificate. The Windows App Runtime is not inside: the package depends on its framework
-     package (the version windows-reactor's bootstrap asks for), which the Store installs with
-     the app. -->
+     certificate. The app is GPUI's, drawn with DirectX: it depends on no framework package. -->
 <Package
   xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
@@ -22,7 +20,6 @@
 
   <Dependencies>
     <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
-    <PackageDependency Name="Microsoft.WindowsAppRuntime.2" MinVersion="2.6.4.0" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" />
   </Dependencies>
 
   <Resources>

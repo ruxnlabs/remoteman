@@ -1,18 +1,29 @@
-//! The one window: the title bar (the pill during a session), the page the engine's state calls
-//! for, its dialogs, and a line of news at the bottom. The words are the design's
-//! (docs/design/windows); what each control does is the engine's to decide, through its
-//! commands (`kit::cmd`) and the picture's typed calls (`picture.rs`).
+//! The one window: the page the engine's state calls for, in Guesthouse's look (a titlebar, a
+//! sidebar with Computers and Settings, the page), its dialogs, and a line of news. The words are
+//! the design's (docs/design/windows); what each control does is the engine's to decide, through
+//! its commands. During a session the engine shows the picture and its bar itself, in a window of
+//! its own over this one's client area (the engine's `full.rs`), and this one waits under it.
+//!
+//! The engine calls `notify` when its state has changed; that only marks it, and the state is
+//! read on the next tick (every 16 ms), never from inside the call.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::Duration;
 
+use gpui::{
+    AnyElement, App, AppContext, Application, ClickEvent, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use remoteman_ui::text_input::{self, TextInput};
+use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, window_placement};
 use serde_json::{Value, json};
-use windows_reactor::*;
 
 use crate::Options;
-use crate::kit::{J, cmd};
+use crate::system::Place;
 
 /// What the process ends with, set when the window closes and the engine stops.
 static CODE: AtomicI32 = AtomicI32::new(0);
@@ -21,647 +32,495 @@ pub fn exit_code() -> i32 {
     CODE.load(Ordering::Relaxed)
 }
 
-/// The mark from the design boards.
-const LOGO_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" rx="3.5" fill="#2458F5"/><rect x="6" y="5" width="7" height="5" rx="1.2" fill="none" stroke="#fff" stroke-width="1.2"/><path d="M2.5 6h2M2 7.8h2.5M3 9.5h1.5" stroke="#fff" stroke-width="1.1" stroke-linecap="round"/></svg>"##;
+/// The window's size the first time (in the app's units), and its least.
+const SIZE: (f32, f32) = (1180.0, 760.0);
+const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 
-// Full screen's bar: the engine's full-screen window is the picture's, and this window (a
-// second `Viewer`, with only the session's bar in it) hangs at its top edge. The two share what is
-// here, the app's thread being the only one that touches it.
-thread_local! {
-    /// The state the main window last took (what the bar window shows).
-    static STATE: RefCell<Value> = const { RefCell::new(Value::Null) };
-    /// The full-screen window (its handle) and where it is (left, top, width, height), or 0.
-    static FULL: Cell<(isize, [i32; 4])> = const { Cell::new((0, [0; 4])) };
-    /// The bar window, once it has been asked for, and a way to tell it things.
-    static BAR: RefCell<Option<LocalSender<Msg>>> = const { RefCell::new(None) };
-    static BAR_ASKED: Cell<bool> = const { Cell::new(false) };
-    /// The engine said to close: what the window shows stays as it is until it has gone.
-    static CLOSING: Cell<bool> = const { Cell::new(false) };
+/// The state's fields, with nothing where a field is missing or of another kind.
+pub trait J {
+    fn o(&self, key: &str) -> &Value;
+    fn s(&self, key: &str) -> &str;
+    fn b(&self, key: &str) -> bool;
+    fn n(&self, key: &str) -> f64;
+    fn a(&self, key: &str) -> &[Value];
 }
 
-/// The bar window's size, in the app's units.
-const BAR_WIDTH: f64 = 1180.0;
-const BAR_HEIGHT: f64 = 44.0;
+static NULL: Value = Value::Null;
 
-fn tell_bar(m: Msg) {
-    BAR.with(|b| {
-        if let Some(b) = b.borrow().as_ref() {
-            let _ = b.send(m);
+impl J for Value {
+    fn o(&self, key: &str) -> &Value {
+        self.get(key).unwrap_or(&NULL)
+    }
+    fn s(&self, key: &str) -> &str {
+        self.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+    fn b(&self, key: &str) -> bool {
+        self.get(key).and_then(Value::as_bool).unwrap_or(false)
+    }
+    fn n(&self, key: &str) -> f64 {
+        self.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+    }
+    fn a(&self, key: &str) -> &[Value] {
+        self.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
+    }
+}
+
+/// An engine command: `{"do": what, ...more}`.
+pub fn cmd(what: &str, more: Value) -> Value {
+    let mut v = if more.is_object() { more } else { Value::Object(Default::default()) };
+    v["do"] = Value::String(what.into());
+    v
+}
+
+pub struct Viewer {
+    /// Why the engine didn't start, if it didn't.
+    pub failed: Option<String>,
+    pub state: Value,
+    pub hwnd: isize,
+    flavor: ThemeFlavor,
+    pub palette: Palette,
+    /// The engine said something has changed.
+    pending: Rc<Cell<bool>>,
+    /// The menu or drop-down that is open, by its id.
+    pub open_menu: Option<String>,
+    /// What is being typed: the pair dialog's address, the edit dialog's, the locked page's
+    /// password (and the second factor's code), a computer's new name. And "Remember it".
+    pub pair_input: Entity<TextInput>,
+    pub address_input: Entity<TextInput>,
+    pub password_input: Entity<TextInput>,
+    pub name_input: Entity<TextInput>,
+    pub remember: Option<bool>,
+    /// The computer the name being typed is for, and how many times it was typed into (a rename
+    /// goes to the engine when the typing has stopped for a moment).
+    name_for: String,
+    name_typed: u64,
+    /// The dialog shown, as `dialogs::key` has it.
+    dialog_key: String,
+    /// A line of news that was closed.
+    toast_closed: Option<String>,
+    /// For tests: a file whose words are the next walk step for the engine, and the last one.
+    walk: Option<(PathBuf, String)>,
+    state_folder: PathBuf,
+    focus: FocusHandle,
+    closing: bool,
+}
+
+pub fn run(options: Options) {
+    Application::new().run(move |cx| {
+        text_input::bind_keys(cx);
+        // Where it was last (or where the command line says): on that monitor, put there once
+        // the window is made; otherwise centred on the monitor under the pointer.
+        let place = match options.pos {
+            Some(pos) => Some(Place::given(pos, options.window.unwrap_or(SIZE))),
+            None => Place::load(&options.state),
+        };
+        let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
+        let (display_id, bounds) = match place {
+            Some(p) => {
+                let (left, top, k) = p.monitor();
+                let (x, y) = (left as f32 / k, top as f32 / k);
+                let display = cx
+                    .displays()
+                    .into_iter()
+                    .min_by(|a, b| {
+                        let d = |o: gpui::Point<gpui::Pixels>| (f32::from(o.x) - x).powi(2) + (f32::from(o.y) - y).powi(2);
+                        d(a.bounds().origin).total_cmp(&d(b.bounds().origin))
+                    })
+                    .map(|d| d.id());
+                (display, gpui::Bounds::centered(display, size, cx))
+            }
+            None => window_placement::centered_window_bounds(size, cx),
+        };
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions { title: Some("remoteman".into()), appears_transparent: true, traffic_light_position: None }),
+                window_background: BackdropMode::FrostedGlass.window_background(),
+                display_id,
+                show: false,
+                focus: false,
+                window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title("remoteman");
+                let view = cx.new(|cx| Viewer::new(options, window, cx));
+                let closing = view.clone();
+                window.on_window_should_close(cx, move |_, cx| {
+                    closing.update(cx, |v, _| v.close());
+                    cx.quit();
+                    true
+                });
+                drive::attach(&view, window, cx);
+                // The engine's news every 16 ms; the walk file every 300 ms.
+                let app = view.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let mut n = 0u32;
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(16)).await;
+                            n += 1;
+                            let walk = n.is_multiple_of(19);
+                            let done = cx.update(|window, cx| {
+                                app.update(cx, |v, cx| {
+                                    if walk {
+                                        v.walk_tick(window, cx);
+                                    }
+                                    if v.pending.replace(false) {
+                                        v.refresh(window, cx);
+                                        cx.notify();
+                                    }
+                                })
+                            });
+                            if done.is_err() {
+                                return;
+                            }
+                        }
+                    })
+                    .detach();
+                view
+            },
+        );
+        match opened {
+            Ok(window) => {
+                let _ = window.update(cx, |v, window, cx| {
+                    v.hwnd = hwnd_of(window);
+                    v.attach(window, cx);
+                    match place {
+                        Some(p) => p.apply(v.hwnd),
+                        None => window.activate_window(),
+                    }
+                    remoteman_engine::say(&format!("window: shown{}", place.map(|p| format!(" where it was, {:?}{}", (p.rect.left, p.rect.top, p.rect.right - p.rect.left, p.rect.bottom - p.rect.top), if p.maximised { ", maximised" } else { "" })).unwrap_or_default()));
+                });
+            }
+            Err(e) => {
+                remoteman_engine::say(&format!("window: can't be opened: {e}"));
+                cx.quit();
+            }
         }
     });
 }
 
-pub struct Viewer {
-    /// This is full screen's bar window, not the app's.
-    pub bar_role: bool,
-    options: Options,
-    /// Why the engine didn't start, if it didn't.
-    failed: Option<String>,
-    pub state: Value,
-    pub hwnd: isize,
-    /// The window's title as the engine last said it.
-    title: String,
-    pub panel: ElementRef<SwapChainPanel>,
-    _surface: ElementObservation,
-    binding: Option<SwapChainPanelBinding>,
-    /// The panel's size and scale as last told to the engine.
-    metrics: Option<(f64, f64, f32, f32)>,
-    attached: bool,
-    pub picture: crate::picture::Picture,
-    /// What is being typed: the pair dialog's address, the edit dialog's, the locked page's
-    /// password and its "Remember it", a computer's new name (its address and the text).
-    pub pair_text: Option<String>,
-    pub address_text: Option<String>,
-    pub password: String,
-    pub remember: Option<bool>,
-    pub name_text: Option<(String, String)>,
-    /// The dialog shown last, and one whose primary button was pressed: kept away until the
-    /// engine's dialog changes, as the C# view kept it open instead.
-    dialog_key: String,
-    dialog_hidden: Option<String>,
-    /// The pill floating over the picture: brought out at the top edge, gone again a little
-    /// after the pointer leaves it (unless a menu of it is open).
-    pub bar_peek: bool,
-    bar_timer: Option<ComponentTimer>,
-    pub over_bar: bool,
-    /// The window's own title bar is taken away during a session in a window.
-    captionless: bool,
-    pub session_view: bool,
-    pending: Rc<Cell<bool>>,
-    theme: WindowTheme,
-    /// For tests: a file whose words are the next walk step for the engine, and the last step
-    /// taken from it, looked at every 300 ms.
-    walk: Option<(std::path::PathBuf, String, Option<ComponentTimer>)>,
-    window_size: (f64, f64),
-    pos: Option<(i32, i32)>,
-}
-
-#[derive(Clone)]
-pub enum Msg {
-    /// The engine says its state has changed.
-    Changed,
-    Hwnd(isize),
-    Surface(SwapChainPanelEvent),
-    /// A command for the engine.
-    Do(Value),
-    /// A menu item: its key is the engine's command, as JSON (or the view's own word).
-    Menu(Key),
-    PairText(Rc<str>),
-    AddressText(Rc<str>),
-    Password(Rc<str>),
-    Remember,
-    Unlock,
-    NameText(Rc<str>),
-    NameCommit,
-    Dialog(ContentDialogResult),
-    /// The pill's window buttons, and a press on its words.
-    Window(&'static str),
-    Drag,
-    /// The pointer at the picture's top edge; the pill's timer; the pointer on the pill.
-    BarPeek,
-    BarAway,
-    /// For tests: look at the walk file again (`REMOTEMAN_WALK_FILE`).
-    WalkTick,
-    OverBar(bool),
-    Scheme(ColorScheme),
-    Bitrate(f64),
-    /// The bar window: bring it out, take it away, close it (the app is closing).
-    BarShow,
-    BarHide,
-    Shut,
-}
-
-impl Component for Viewer {
-    type Input = Options;
-    type Message = Msg;
-
-    fn create(options: &Options, context: &ComponentContext<Self>) -> Self {
-        if options.bar {
-            return Self::create_bar(options, context);
-        }
-        let pending = Rc::new(Cell::new(false));
-        let sender = context.sender();
-        let flag = pending.clone();
-        // Not now: this may be in the middle of a call into the engine. Read the state later.
-        let notify: remoteman_engine::Notify = Box::new(move || {
-            if !flag.replace(true) {
-                let _ = sender.send(Msg::Changed);
-            }
-        });
-        let failed = remoteman_engine::start(options.engine.clone(), notify).err().map(|e| format!("{e:#}"));
-        let _ = context.run_window(|window| Msg::Hwnd(window.as_raw() as isize));
-        let panel = ElementRef::<SwapChainPanel>::new();
-        let sender = context.sender();
-        let surface = panel.observe_surface_metrics(move |event| {
-            let _ = sender.send(Msg::Surface(event));
-        });
-        let picture = crate::picture::Picture::new(context.sender());
-        let state = remoteman_engine::state().unwrap_or(Value::Null);
-        remoteman_engine::say(&match &failed {
-            Some(why) => format!("window: the engine didn't start: {why}"),
-            None => "window: made, engine started".into(),
-        });
-        let mut viewer = Self {
-            bar_role: false,
-            options: options.clone(),
-            failed,
-            state: Value::Null,
-            hwnd: 0,
-            title: "remoteman".into(),
-            panel,
-            _surface: surface,
-            binding: None,
-            metrics: None,
-            attached: false,
-            picture,
-            pair_text: None,
-            address_text: None,
-            password: String::new(),
-            remember: None,
-            name_text: None,
-            dialog_key: String::new(),
-            dialog_hidden: None,
-            bar_peek: false,
-            bar_timer: None,
-            over_bar: false,
-            captionless: false,
-            session_view: false,
-            pending,
-            theme: options.theme,
-            // (Only with --ui, which the engine takes only for tests.)
-            walk: std::env::var_os("REMOTEMAN_WALK_FILE").filter(|_| options.engine.iter().any(|w| w == "--ui")).map(|p| (p.into(), String::new(), Some(context.set_local_timeout(Duration::from_millis(300), || Msg::WalkTick)))),
-            window_size: options.window.unwrap_or((984.0, 644.0)),
-            pos: options.pos,
-        };
-        viewer.take(state, context);
-        viewer
-    }
-
-    fn update(&mut self, message: Msg, context: &ComponentContext<Self>) {
-        match message {
-            Msg::Changed if self.bar_role => {
-                self.state = STATE.with(|s| s.borrow().clone());
-                if !self.state.b("fullscreen") && self.bar_peek {
-                    self.bar_peek = false;
-                    self.bar_timer = None;
-                    crate::system::bar_hide(self.hwnd, FULL.get().0);
-                }
-            }
-            Msg::Changed => {
-                self.pending.set(false);
-                self.refresh(context);
-            }
-            Msg::Hwnd(hwnd) if self.bar_role => {
-                self.hwnd = hwnd;
-                crate::system::bar_style(hwnd);
-                crate::system::bar_hide(hwnd, FULL.get().0);
-                remoteman_engine::say("full screen bar: its window is made, out of sight");
-            }
-            Msg::BarShow => {
-                if self.state.b("fullscreen") {
-                    let (full, rect) = FULL.get();
-                    let placed = crate::system::bar_show(self.hwnd, full, rect, BAR_WIDTH, BAR_HEIGHT);
-                    if !self.bar_peek {
-                        remoteman_engine::say(&format!("full screen bar: out, {placed}"));
-                    }
-                    self.bar_peek = true;
-                    self.bar_timer = Some(context.set_local_timeout(Duration::from_secs(2), || Msg::BarAway));
-                }
-            }
-            Msg::BarHide => {
-                if self.bar_peek {
-                    self.bar_peek = false;
-                    self.bar_timer = None;
-                    crate::system::bar_hide(self.hwnd, FULL.get().0);
-                }
-            }
-            Msg::Shut => {
-                let _ = context.close_window();
-            }
-            Msg::BarAway if self.bar_role => {
-                // Not while the pointer is on it or one of its menus is open.
-                let full = FULL.get().0;
-                if self.over_bar || crate::system::popup_open(&[self.hwnd, full]) {
-                    self.bar_timer = Some(context.set_local_timeout(Duration::from_secs(2), || Msg::BarAway));
-                } else {
-                    self.bar_peek = false;
-                    self.bar_timer = None;
-                    crate::system::bar_hide(self.hwnd, full);
-                    remoteman_engine::say("full screen bar: away");
-                }
-            }
-            Msg::Hwnd(hwnd) => {
-                self.hwnd = hwnd;
-                self.picture.hwnd.set(hwnd);
-                self.try_attach();
-            }
-            Msg::Surface(SwapChainPanelEvent::Metrics { binding, width, height, scale_x, scale_y }) => {
-                let rebound = self.binding != Some(binding);
-                self.binding = Some(binding);
-                self.picture.scale.set((scale_x, scale_y));
-                let m = (width, height, scale_x, scale_y);
-                if self.metrics != Some(m) {
-                    self.metrics = Some(m);
-                    // The panel fills the window during a session: it starts at its corner.
-                    remoteman_engine::panel(0, 0, (width * scale_x as f64).round() as i32, (height * scale_y as f64).round() as i32, scale_x, scale_y);
-                }
-                if rebound && self.attached {
-                    // A new panel (or the same one bound again): it is given the swap chain again.
-                    self.attached = false;
-                }
-                self.try_attach();
-            }
-            Msg::Surface(SwapChainPanelEvent::Rendering) => {}
-            Msg::Do(v) => self.command(&v, context),
-            Msg::Menu(key) => {
-                if let Some(text) = key.as_str() {
-                    match serde_json::from_str::<Value>(text) {
-                        Ok(v) => self.command(&v, context),
-                        Err(_) => remoteman_engine::say(&format!("a menu item nobody knows: {text}")),
-                    }
-                }
-            }
-            Msg::PairText(t) => self.pair_text = Some(t.to_string()),
-            Msg::AddressText(t) => self.address_text = Some(t.to_string()),
-            Msg::Password(t) => self.password = t.to_string(),
-            Msg::Remember => self.remember = Some(!self.remember.unwrap_or_else(|| self.state.b("remember"))),
-            Msg::Unlock => {
-                let v = cmd("unlock", json!({"password": self.password, "remember": self.remember.unwrap_or_else(|| self.state.b("remember"))}));
-                self.command(&v, context);
-            }
-            Msg::NameText(t) => {
-                let address = self.state.o("screen").s("address").to_owned();
-                self.name_text = Some((address, t.to_string()));
-            }
-            Msg::NameCommit => {
-                if let Some((address, name)) = self.name_text.take() {
-                    self.command(&cmd("rename", json!({"address": address, "name": name})), context);
-                }
-            }
-            Msg::Dialog(result) => self.dialog_closed(result, context),
-            Msg::Window(what) => match what {
-                "minimise" => crate::system::minimise(self.hwnd),
-                "maximise" => crate::system::maximise(self.hwnd),
-                _ => {
-                    let _ = context.close_window();
-                }
-            },
-            Msg::Drag => crate::system::drag(self.hwnd),
-            Msg::BarPeek => {
-                if !self.bar_peek {
-                    self.bar_peek = true;
-                    self.bar_timer = Some(context.set_local_timeout(Duration::from_secs(2), || Msg::BarAway));
-                }
-            }
-            Msg::BarAway => {
-                // Not while the pointer is on it.
-                if self.over_bar {
-                    self.bar_timer = Some(context.set_local_timeout(Duration::from_secs(2), || Msg::BarAway));
-                } else {
-                    self.bar_peek = false;
-                    self.bar_timer = None;
-                }
-            }
-            Msg::OverBar(on) => {
-                self.over_bar = on;
-                if !on && self.bar_peek {
-                    self.bar_timer = Some(context.set_local_timeout(Duration::from_secs(2), || Msg::BarAway));
-                }
-            }
-            Msg::WalkTick => {
-                let step = self.walk.as_ref().and_then(|w| std::fs::read_to_string(&w.0).ok()).map(|s| s.trim().to_owned()).unwrap_or_default();
-                if let Some(w) = &mut self.walk {
-                    if !step.is_empty() && step != w.1 {
-                        w.1 = step.clone();
-                        // A step's name, or an engine command as JSON (`{"do": "fullscreen"}`).
-                        let v = if step.starts_with('{') { serde_json::from_str(&step).unwrap_or(Value::Null) } else { cmd("walk", json!({"step": step})) };
-                        self.command(&v, context);
-                    }
-                }
-                if let Some(w) = &mut self.walk {
-                    w.2 = Some(context.set_local_timeout(Duration::from_millis(300), || Msg::WalkTick));
-                }
-            }
-            Msg::Scheme(scheme) => {
-                remoteman_engine::command(&cmd("dark", json!({"on": scheme == ColorScheme::Dark})));
-            }
-            Msg::Bitrate(step) => {
-                let step = step.round() as i64;
-                if self.state.o("session").n("bitrate_step") as i64 != step {
-                    self.command(&cmd("bitrate", json!({"step": step})), context);
-                }
-            }
-        }
-    }
-
-    fn view(&self, _: &Options, context: &mut ViewContext<Self>) -> View {
-        if self.bar_role {
-            context.window_title("remoteman: session bar");
-            context.window_visuals(WindowVisuals::new().client_size(BAR_WIDTH, BAR_HEIGHT).backdrop(WindowBackdrop::Acrylic).theme(WindowTheme::Dark).always_on_top(true).minimizable(false));
-            if self.state.o("session").s("name").is_empty() {
-                return Grid::new().into();
-            }
-            return Grid::new().children((crate::session::pill(self, context),)).into();
-        }
-        context.window_title(self.title.clone());
-        let mut visuals = WindowVisuals::new().client_size(self.window_size.0, self.window_size.1).backdrop(WindowBackdrop::Mica).theme(self.theme);
-        if let Some((x, y)) = self.pos {
-            visuals = visuals.initial_position(ScreenPoint::new(x, y));
-        }
-        context.window_visuals(visuals);
-        context.on_color_scheme(context.callback(Msg::Scheme));
-
-        if let Some(why) = &self.failed {
-            return Grid::new()
-                .rows([GridLength::Auto, GridLength::STAR])
-                .children((
-                    TitleBar::new().title("remoteman"),
-                    TextBlock::new().text(format!("remoteman can't start: {why}")).margin(32.0).text_wrapping(TextWrapping::Wrap).grid_row(1),
-                ))
-                .into();
-        }
-
-        let screen = self.state.o("screen");
-        let kind = screen.s("kind");
-        let session = self.session_view;
-        let mut layers: Vec<View> = Vec::new();
-        // The picture: always there (its panel keeps its swap chain), seen only in a session.
-        layers.push(self.picture.view(&self.panel, session, session && self.state.b("captured")).grid_row_span(2).into());
-        if session {
-            layers.push(Border::new().grid_row_span(2).content(crate::session::figures(&self.state)).into());
-            layers.push(Border::new().grid_row_span(2).content(crate::session::pill(self, context)).into());
-        } else {
-            let back = matches!(kind, "settings" | "computer" | "problem");
-            let title = self.title.strip_suffix(" - remoteman").unwrap_or(&self.title).to_owned();
-            layers.push(
-                TitleBar::new()
-                    .title(title)
-                    .icon(Icon::image_svg(EncodedImage::new(LOGO_SVG.to_vec())))
-                    .is_back_button_visible(back)
-                    .on_back_requested(crate::kit::act(context, "back", Value::Null))
-                    .preferred_height(WindowTitleBarHeight::Tall)
-                    .grid_row(0)
-                    .into(),
-            );
-            let page: View = match kind {
-                "connecting" | "problem" => crate::pages::status(self, context),
-                "settings" => crate::pages::settings(self, context),
-                "computer" => crate::pages::computer(self, context),
-                _ => crate::pages::computers(self, context),
-            };
-            layers.push(Border::new().grid_row(1).content(page).into());
-        }
-        let toast = self.state.get("toast").and_then(Value::as_str);
-        layers.push(
-            InfoBar::new()
-                .is_open(toast.is_some())
-                .is_closable(false)
-                .severity(InfoBarSeverity::Informational)
-                .message(toast.unwrap_or_default())
-                .vertical_alignment(VerticalAlignment::Bottom)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .margin(16.0)
-                .max_width(560.0)
-                .grid_row(1)
-                .into(),
-        );
-        let root = Grid::new().rows([GridLength::Auto, GridLength::STAR]).children(layers);
-        match crate::dialogs::dialog(self, context) {
-            Some(d) if self.dialog_hidden.as_deref() != Some(self.dialog_key.as_str()) => root.content_dialog(d),
-            _ => root.into(),
-        }
-    }
-}
-
-impl Drop for Viewer {
-    fn drop(&mut self) {
-        if self.bar_role {
-            BAR.with(|b| *b.borrow_mut() = None);
-            BAR_ASKED.set(false);
-            return;
-        }
-        // Its bar window goes with it, or the app would not end.
-        tell_bar(Msg::Shut);
-        let code = remoteman_engine::stop();
-        remoteman_engine::say(&format!("window: closed, leaving with {code}"));
-        CODE.store(code, Ordering::Relaxed);
+fn hwnd_of(window: &Window) -> isize {
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
     }
 }
 
 impl Viewer {
-    /// Hand the engine's state to the window: do what only the window can do, and keep it.
-    fn create_bar(options: &Options, context: &ComponentContext<Self>) -> Self {
-        let _ = context.run_window(|window| Msg::Hwnd(window.as_raw() as isize));
-        BAR.with(|b| *b.borrow_mut() = Some(context.sender()));
+    fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let pending = Rc::new(Cell::new(false));
+        let flag = pending.clone();
+        // Not now: this may be in the middle of a call into the engine. Read the state later.
+        let notify: remoteman_engine::Notify = Box::new(move || flag.set(true));
+        let failed = remoteman_engine::start(options.engine.clone(), notify).err().map(|e| format!("{e:#}"));
+        remoteman_engine::say(&match &failed {
+            Some(why) => format!("window: the engine didn't start: {why}"),
+            None => "window: made, engine started".into(),
+        });
+        let palette = Palette::build(options.theme, remoteman_ui::AccentColor::Blue, BackdropMode::FrostedGlass, &Default::default(), window.appearance());
+        cx.observe_window_appearance(window, |v, window, cx| {
+            v.palette = Palette::build(v.flavor, remoteman_ui::AccentColor::Blue, BackdropMode::FrostedGlass, &Default::default(), window.appearance());
+            v.tell_dark(window, cx);
+            cx.notify();
+        })
+        .detach();
+        let input = |placeholder: &str, cx: &mut Context<Self>| cx.new(|cx| TextInput::new(placeholder, cx));
+        let name_input = input("Name", cx);
+        cx.subscribe(&name_input, |v, _, _: &text_input::Changed, cx| v.name_changed(cx)).detach();
+        let walk = std::env::var_os("REMOTEMAN_WALK_FILE").filter(|_| options.engine.iter().any(|w| w == "--ui")).map(|p| (p.into(), String::new()));
         Self {
-            bar_role: true,
-            options: options.clone(),
-            failed: None,
-            state: STATE.with(|s| s.borrow().clone()),
+            failed,
+            state: Value::Null,
             hwnd: 0,
-            title: "remoteman".into(),
-            panel: ElementRef::<SwapChainPanel>::new(),
-            _surface: ElementRef::<SwapChainPanel>::new().observe_surface_metrics(|_| {}),
-            binding: None,
-            metrics: None,
-            attached: true,
-            picture: crate::picture::Picture::new(context.sender()),
-            pair_text: None,
-            address_text: None,
-            password: String::new(),
+            flavor: options.theme,
+            palette,
+            pending,
+            open_menu: None,
+            pair_input: input("workshop.local or 192.168.1.20", cx),
+            address_input: input("Address", cx),
+            password_input: input("Password", cx),
+            name_input,
             remember: None,
-            name_text: None,
+            name_for: String::new(),
+            name_typed: 0,
             dialog_key: String::new(),
-            dialog_hidden: None,
-            bar_peek: false,
-            bar_timer: None,
-            over_bar: false,
-            captionless: false,
-            session_view: true,
-            pending: Rc::new(Cell::new(false)),
-            theme: WindowTheme::Dark,
-            walk: None,
-            window_size: (BAR_WIDTH, BAR_HEIGHT),
-            pos: None,
+            toast_closed: None,
+            walk,
+            state_folder: options.state,
+            focus: cx.focus_handle(),
+            closing: false,
         }
     }
 
-    fn refresh(&mut self, context: &ComponentContext<Self>) {
-        if self.bar_role {
-            // The main window takes what the engine says (and carries out its effects).
+    /// The window is made: the engine is given it (sessions are shown in it from now on), and
+    /// told the theme.
+    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.failed.is_none()
+            && let Err(e) = remoteman_engine::attach(self.hwnd)
+        {
+            self.failed = Some(format!("{e:#}"));
+        }
+        self.tell_dark(window, cx);
+        self.refresh(window, cx);
+    }
+
+    fn tell_dark(&mut self, _: &mut Window, _: &mut Context<Self>) {
+        remoteman_engine::command(&cmd("dark", json!({"on": self.palette.is_dark})));
+    }
+
+    /// The window is closing: where it is is kept for the next start, and the engine stops.
+    fn close(&mut self) {
+        if self.closing {
             return;
         }
+        self.closing = true;
+        if let Some(place) = Place::of(self.hwnd) {
+            place.save(&self.state_folder);
+        }
+        let code = remoteman_engine::stop();
+        remoteman_engine::say(&format!("window: closed, leaving with {code}"));
+        CODE.store(code, Ordering::Relaxed);
+    }
+
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = remoteman_engine::state() {
-            self.take(state, context);
+            self.take(state, window, cx);
         }
     }
 
-    fn take(&mut self, mut state: Value, context: &ComponentContext<Self>) {
-        if state.is_null() {
+    /// Hand the engine's state to the window: do what only the window can do, and keep it.
+    fn take(&mut self, mut state: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if state.is_null() || self.closing {
             return;
         }
         let effects = state.get_mut("effects").map(Value::take).unwrap_or(Value::Null);
-        let effects = effects.as_array().map(Vec::as_slice).unwrap_or(&[]);
-        for effect in effects {
-            self.effect(effect, context);
+        for effect in effects.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            self.effect(effect, window, cx);
         }
-        // Closing: the window keeps what it shows rather than show the page the engine went
-        // back to (`remoteman connect`'s session left: the list of computers) as it goes.
-        if effects.iter().any(|e| matches!(e.s("do"), "close" | "quit")) {
-            CLOSING.set(true);
-        }
-        if CLOSING.get() {
+        if self.closing {
+            // What the window shows stays as it is while it goes.
             return;
         }
-        let kind = state.o("screen").s("kind").to_owned();
+        let screen = state.o("screen");
+        let kind = screen.s("kind").to_owned();
         if kind != self.state.o("screen").s("kind") {
             remoteman_engine::say(&format!("screen: {kind}"));
             // What was being typed belongs to the page that was.
-            self.name_text = None;
-            self.password.clear();
+            self.password_input.update(cx, |i, cx| i.set_text("", cx));
             self.remember = None;
+            self.open_menu = None;
         }
-        let session = kind == "session";
-        if session && !self.session_view {
-            // The picture takes the keyboard when the session's picture comes.
-            self.picture.focus();
+        // A computer's page: its name, to change.
+        if kind == "computer" {
+            let address = screen.s("address").to_owned();
+            if address != self.name_for {
+                let name = state.a("computers").iter().find(|c| c.s("address") == address).map(|c| c.s("name").to_owned()).unwrap_or_default();
+                self.name_for = address;
+                self.name_input.update(cx, |i, cx| i.set_text(&name, cx));
+            }
+        } else {
+            self.name_for.clear();
         }
-        self.session_view = session;
-        // The dialog: a new one, or the same with something new to say, comes out again.
+        // A new dialog starts with what it is about.
         let key = crate::dialogs::key(&state);
         if key != self.dialog_key {
-            if crate::dialogs::kind_of(&key) != crate::dialogs::kind_of(&self.dialog_key) {
-                self.pair_text = None;
-                self.address_text = None;
+            let d = state.o("dialog");
+            let (was, now) = (crate::dialogs::kind_of(&self.dialog_key).to_owned(), crate::dialogs::kind_of(&key).to_owned());
+            if now != was {
+                let address = d.s("address").to_owned();
+                self.pair_input.update(cx, |i, cx| i.set_text(&address, cx));
+                let short = address.strip_suffix(":7791").unwrap_or(&address).to_owned();
+                self.address_input.update(cx, |i, cx| i.set_text(&short, cx));
             }
             // A code that was wrong, or a dialog that is over: the field starts empty.
-            if crate::dialogs::kind_of(&key) == "second-factor" || crate::dialogs::kind_of(&self.dialog_key) == "second-factor" {
-                self.password.clear();
+            if now == "second-factor" || was == "second-factor" {
+                self.password_input.update(cx, |i, cx| i.set_text("", cx));
                 self.remember = None;
             }
             self.dialog_key = key;
-            self.dialog_hidden = None;
+            self.open_menu = None;
         }
         self.state = state;
-        STATE.with(|s| *s.borrow_mut() = self.state.clone());
-        tell_bar(Msg::Changed);
-        // No title bar of Windows' own during a session in a window: the pill has the buttons.
-        let captionless = self.session_view;
-        if captionless != self.captionless && self.hwnd != 0 {
-            self.captionless = captionless;
-            crate::system::caption(self.hwnd, !captionless);
-        }
-        if !self.session_view {
-            self.bar_peek = false;
-        }
     }
 
-    fn effect(&mut self, e: &Value, context: &ComponentContext<Self>) {
+    fn effect(&mut self, e: &Value, window: &mut Window, cx: &mut Context<Self>) {
         remoteman_engine::say(&format!("effect: {e}"));
         match e.s("do") {
-            "minimise" => crate::system::minimise(self.hwnd),
-            "maximise" => crate::system::maximise(self.hwnd),
+            "minimise" => window.minimize_window(),
+            "maximise" => crate::system::toggle_maximised(self.hwnd),
             "close" | "quit" => {
-                let _ = context.close_window();
+                self.close();
+                window.remove_window();
+                cx.quit();
             }
-            "title" => self.title = e.s("text").to_owned(),
+            "title" => window.set_window_title(e.s("text")),
             "size" => crate::system::resize_client(self.hwnd, e.n("width"), e.n("height")),
-            // Full screen is the engine's own window over the monitor (it hides this one).
-            "fullscreen" => {
-                let on = e.b("on");
-                let rect = e.a("rect");
-                let at = |i: usize| rect.get(i).and_then(Value::as_i64).unwrap_or(0) as i32;
-                FULL.set(if on { (e.n("hwnd") as isize, [at(0), at(1), at(2), at(3)]) } else { (0, [0; 4]) });
-                if on && e.b("bar") && !BAR_ASKED.replace(true) {
-                    let bar = Options { bar: true, ..self.options.clone() };
-                    if !context.open_window::<Viewer>(bar) {
-                        BAR_ASKED.set(false);
-                        remoteman_engine::say("full screen bar: the window can't be opened");
-                    }
-                }
-                if !on {
-                    tell_bar(Msg::BarHide);
-                }
-            }
-            // The pointer reached full screen's top edge.
-            "bar-edge" => tell_bar(Msg::BarShow),
+            // Full screen is the engine's own window over the monitor (it hides this one, and
+            // shows it again), and its bar is the engine's.
             _ => {}
         }
     }
 
-    pub fn command(&mut self, v: &Value, context: &ComponentContext<Self>) {
+    pub fn command(&mut self, v: &Value, window: &mut Window, cx: &mut Context<Self>) {
         if v.is_null() {
             return;
         }
         if !remoteman_engine::command(v) {
             remoteman_engine::say(&format!("the engine didn't take {v}"));
         }
-        self.refresh(context);
+        self.refresh(window, cx);
+        cx.notify();
     }
 
-    /// Give the panel its swap chain once the window and the panel's size are known.
-    fn try_attach(&mut self) {
-        if self.attached || self.hwnd == 0 || self.metrics.is_none() || self.failed.is_some() {
-            return;
-        }
-        match remoteman_engine::attach(self.hwnd) {
-            Ok(chain) => {
-                // SAFETY: the engine hands over one reference of an IDXGISwapChain1, which this
-                // IUnknown now owns.
-                let unknown = unsafe { <windows_core::IUnknown as windows_core::Interface>::from_raw(chain.0) };
-                let sent = self.panel.request_set_swap_chain(unknown, |result| {
-                    if let Err(e) = result {
-                        remoteman_engine::say(&format!("the panel refused its swap chain: {e:?}"));
-                    }
-                });
-                self.attached = sent;
-                remoteman_engine::say(if sent { "window: the panel has its swap chain" } else { "window: the panel isn't bound yet" });
-            }
-            Err(e) => {
-                remoteman_engine::say(&format!("the panel: {e:#}"));
-                self.attached = true;
-            }
+    /// A button's press, as the engine's command.
+    pub fn act(cx: &Context<Self>, what: &str, more: Value) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let v = cmd(what, more);
+        cx.listener(move |app, _: &ClickEvent, window, cx| app.command(&v, window, cx))
+    }
+
+    /// A switch's or a drop-down's change, as the engine's command made from what it became.
+    pub fn with<T: 'static>(cx: &Context<Self>, make: impl Fn(T) -> Value + 'static) -> impl Fn(T, &mut Window, &mut App) + 'static {
+        let app = cx.entity().downgrade();
+        move |value, window, cx| {
+            let v = make(value);
+            let _ = app.update(cx, |app, cx| app.command(&v, window, cx));
         }
     }
 
-    /// A dialog closed by its own button, or by Escape. Closed because the state moved on, it
-    /// says nothing (Reactor doesn't report those).
-    fn dialog_closed(&mut self, result: ContentDialogResult, context: &ComponentContext<Self>) {
-        let d = self.state.o("dialog").clone();
-        let kind = d.s("kind").to_owned();
-        if kind.is_empty() {
+    /// What opens and closes the menu `id`.
+    pub fn menu_open(cx: &Context<Self>, id: &str) -> impl Fn(bool, &mut Window, &mut App) + 'static {
+        let app = cx.entity().downgrade();
+        let id = id.to_owned();
+        move |open, _, cx| {
+            let _ = app.update(cx, |app, cx| {
+                if open {
+                    app.open_menu = Some(id.clone());
+                } else if app.open_menu.as_deref() == Some(id.as_str()) {
+                    app.open_menu = None;
+                }
+                cx.notify();
+            });
+        }
+    }
+
+    pub fn is_open(&self, id: &str) -> bool {
+        self.open_menu.as_deref() == Some(id)
+    }
+
+    /// A computer's name was typed into: renamed once the typing has stopped for a moment.
+    fn name_changed(&mut self, cx: &mut Context<Self>) {
+        self.name_typed += 1;
+        let typed = self.name_typed;
+        cx.spawn(async move |app, cx| {
+            cx.background_executor().timer(Duration::from_millis(700)).await;
+            let _ = app.update(cx, |app, cx| {
+                if app.name_typed == typed {
+                    app.rename(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let name = self.name_input.read(cx).text().trim().to_owned();
+        let known = self.state.a("computers").iter().find(|c| c.s("address") == self.name_for).map(|c| c.s("name").to_owned());
+        if name.is_empty() || self.name_for.is_empty() || known.as_deref() == Some(name.as_str()) {
             return;
         }
-        match (kind.as_str(), result) {
-            ("pair", ContentDialogResult::Primary) => {
-                // Kept away until the engine says what came of it (waiting, a problem, the code).
-                self.dialog_hidden = Some(self.dialog_key.clone());
-                let address = self.pair_text.clone().unwrap_or_else(|| d.s("address").to_owned());
-                self.command(&cmd("pair-go", json!({"address": address})), context);
-            }
-            ("address", ContentDialogResult::Primary) => {
-                self.dialog_hidden = Some(self.dialog_key.clone());
-                let address = self.address_text.clone().unwrap_or_else(|| d.s("address").trim_end_matches(":7791").to_owned());
-                self.command(&cmd("address-go", json!({"address": address})), context);
-            }
-            ("second-factor", ContentDialogResult::Primary) => {
-                self.dialog_hidden = Some(self.dialog_key.clone());
-                let (code, remember) = (self.password.clone(), self.remember.unwrap_or(false));
-                self.command(&cmd("second-factor-go", json!({"code": code, "remember": remember})), context);
-            }
-            ("paired" | "forget", ContentDialogResult::Primary) => {
-                self.dialog_hidden = Some(self.dialog_key.clone());
-                self.command(&cmd("ok", Value::Null), context);
-            }
-            _ => {
-                self.dialog_hidden = Some(self.dialog_key.clone());
-                self.command(&cmd("cancel", Value::Null), context);
-            }
+        remoteman_engine::command(&cmd("rename", json!({"address": self.name_for, "name": name})));
+        self.pending.set(true);
+    }
+
+    pub fn remembering(&self) -> bool {
+        self.remember.unwrap_or_else(|| self.state.b("remember"))
+    }
+
+    pub fn unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.password_input.read(cx).text().to_owned();
+        let v = cmd("unlock", json!({"password": password, "remember": self.remembering()}));
+        self.command(&v, window, cx);
+    }
+
+    /// For tests: the walk file's next step, if it has one.
+    fn walk_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((file, last)) = &mut self.walk else { return };
+        let step = std::fs::read_to_string(&*file).map(|s| s.trim().to_owned()).unwrap_or_default();
+        if step.is_empty() || step == *last {
+            return;
         }
-        // The engine kept the same dialog (an empty address, the same problem again): it comes
-        // out again, since it is still open there.
-        if self.dialog_hidden.as_deref() == Some(self.dialog_key.as_str()) && !self.dialog_key.is_empty() {
-            self.dialog_hidden = None;
+        *last = step.clone();
+        // A step's name, or an engine command as JSON (`{"do": "fullscreen"}`).
+        let v = if step.starts_with('{') { serde_json::from_str(&step).unwrap_or(Value::Null) } else { cmd("walk", json!({"step": step})) };
+        self.command(&v, window, cx);
+    }
+
+    /// The keys the window takes itself: Escape closes a menu or a dialog, Enter presses a
+    /// dialog's (or the locked page's) main button.
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" if self.open_menu.is_some() => {
+                self.open_menu = None;
+                cx.notify();
+            }
+            "escape" if !self.dialog_key.is_empty() => crate::dialogs::cancel(self, window, cx),
+            "enter" if !self.dialog_key.is_empty() => crate::dialogs::primary(self, window, cx),
+            "enter" if self.state.o("screen").o("problem").s("kind") == "locked" => self.unlock(window, cx),
+            _ => return,
         }
+        cx.stop_propagation();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_closed = self.state.get("toast").and_then(Value::as_str).map(str::to_owned);
+        cx.notify();
+    }
+}
+
+impl Focusable for Viewer {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        drive::begin_frame();
+        let p = self.palette;
+        let mut root = div()
+            .id("viewer")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(".SystemUIFont")
+            .text_color(p.text)
+            .on_key_down(cx.listener(Self::key));
+        let kind = self.state.o("screen").s("kind").to_owned();
+        if kind == "session" {
+            // The engine's pane is under it: GPUI's layer is composed over child windows, so it
+            // draws nothing here at all (any colour would lie over the picture).
+            drive::text("session");
+            drive::end_frame();
+            return root;
+        }
+        let title = remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &p);
+        root = root.child(title);
+        let body: AnyElement = match &self.failed {
+            Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("remoteman can't start: {why}"), &p)).into_any_element(),
+            None => crate::pages::body(self, window, cx),
+        };
+        root = root.child(body);
+        if let Some(toast) = self.state.get("toast").and_then(Value::as_str).filter(|t| self.toast_closed.as_deref() != Some(*t)) {
+            let toast = toast.to_owned();
+            root = root.child(remoteman_ui::app_window::toast(&toast, &p, cx.listener(|v, _: &ClickEvent, _, cx| v.dismiss_toast(cx))));
+        }
+        if let Some(dialog) = crate::dialogs::dialog(self, window, cx) {
+            root = root.child(dialog);
+        }
+        drive::end_frame();
+        root
     }
 }

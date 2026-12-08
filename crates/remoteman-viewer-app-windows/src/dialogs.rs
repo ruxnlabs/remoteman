@@ -1,18 +1,18 @@
-//! The dialogs the state calls for, as ContentDialogs, one at a time: pairing (the address, then
-//! the six-digit code to compare, then the key), forgetting a computer, editing its address, and
-//! About. Pressing a dialog's button closes it (Reactor's dialogs close on any button), so a
-//! primary button hands its words to the engine and the window keeps the dialog away until the
-//! engine's dialog has changed (`Viewer::dialog_closed`); when the state takes a dialog away,
-//! nothing is reported.
+//! The dialogs the state calls for, one at a time: pairing (the address, then the six-digit code
+//! to compare, then the key), the second factor's code, forgetting a computer, editing its
+//! address, and About. A dialog stays as long as the engine's state has it: its main button hands
+//! what was typed to the engine, which says what came of it (waiting, a problem, the next
+//! dialog, none); its other button, and Escape, cancel it.
 
-use serde_json::Value;
-use windows_reactor::*;
+use gpui::{AnyElement, ClickEvent, Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, px};
+use remoteman_ui::app_window::{button, caption, dialog as frame, switch, words};
+use remoteman_ui::components::{BtnKind, notice_banner};
+use remoteman_ui::{drive, text_input};
+use serde_json::{Value, json};
 
-use crate::app::{Msg, Viewer};
-use crate::kit::{J, caption};
+use crate::app::{J, Viewer, cmd};
 
-/// What makes a dialog a new one to show: its kind and what it is waiting for, its problem and
-/// its code.
+/// What makes a dialog a new one: its kind and what it is waiting for, its problem and its code.
 pub fn key(state: &Value) -> String {
     let d = state.o("dialog");
     if !d.is_object() {
@@ -25,102 +25,100 @@ pub fn kind_of(key: &str) -> &str {
     key.split('|').next().unwrap_or("")
 }
 
-fn problem(d: &Value) -> Option<View> {
-    let p = d.s("problem");
-    (!p.is_empty()).then(|| InfoBar::new().is_open(true).is_closable(false).severity(InfoBarSeverity::Error).message(p).into())
+/// The dialog's main button: what was typed goes to the engine.
+pub fn primary(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) {
+    let d = v.state.o("dialog").clone();
+    let command = match d.s("kind") {
+        "pair" if d.s("waiting").is_empty() => cmd("pair-go", json!({"address": v.pair_input.read(cx).text().trim()})),
+        "address" => cmd("address-go", json!({"address": v.address_input.read(cx).text().trim()})),
+        "second-factor" => cmd("second-factor-go", json!({"code": v.password_input.read(cx).text().trim(), "remember": v.remember.unwrap_or(false)})),
+        "paired" | "forget" => cmd("ok", Value::Null),
+        "about" => cmd("cancel", Value::Null),
+        _ => return,
+    };
+    v.command(&command, window, cx);
 }
 
-pub fn dialog(v: &Viewer, context: &ViewContext<Viewer>) -> Option<ContentDialog> {
-    let d = v.state.o("dialog");
+pub fn cancel(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) {
+    v.command(&cmd("cancel", Value::Null), window, cx);
+}
+
+fn problem(d: &Value, p: &remoteman_ui::Palette) -> Option<AnyElement> {
+    let said = d.s("problem");
+    (!said.is_empty()).then(|| {
+        drive::text(said);
+        notice_banner(said, true, p).into_any_element()
+    })
+}
+
+pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Option<AnyElement> {
+    let d = v.state.o("dialog").clone();
     if !d.is_object() {
         return None;
     }
-    let name = d.s("name");
-    let base = ContentDialog::new().is_open(true).on_closed(context.callback(Msg::Dialog));
+    let p = v.palette;
+    let name = d.s("name").to_owned();
+    let go = |label: &str, kind: BtnKind, enabled: bool, cx: &mut Context<Viewer>| button("dialog-primary", label, kind, enabled, &p, cx.listener(|v, _: &ClickEvent, window, cx| primary(v, window, cx)));
+    let close = |label: &str, cx: &mut Context<Viewer>| button("dialog-cancel", label, BtnKind::Secondary, true, &p, cx.listener(|v, _: &ClickEvent, window, cx| cancel(v, window, cx)));
     Some(match d.s("kind") {
         "pair" => {
-            let waiting = d.s("waiting");
-            let text = v.pair_text.clone().unwrap_or_else(|| d.s("address").to_owned());
-            let mut col: Vec<View> = vec![
-                TextBlock::new().text("Put the other computer in pairing mode, then enter its address here.").text_wrapping(TextWrapping::Wrap).into(),
-                TextBox::new()
-                    .header("Address")
-                    .placeholder_text("workshop.local or 192.168.1.20")
-                    .width(360.0)
-                    .text(text)
-                    .is_enabled(waiting.is_empty())
-                    .automation_name("Address")
-                    .on_text_changed(context.callback(Msg::PairText))
-                    .into(),
-                caption("A name or an IP address. Add a colon and the port if it is not 7791.").into(),
+            let waiting = d.s("waiting").to_owned();
+            let mut body: Vec<AnyElement> = vec![
+                words("Put the other computer in pairing mode, then enter its address here.", &p),
+                text_input::field(&v.pair_input, "Address", &p, cx).into_any_element(),
+                caption("A name or an IP address. Add a colon and the port if it is not 7791.", &p),
             ];
             if !waiting.is_empty() {
-                col.push(StackPanel::new().orientation(Orientation::Horizontal).spacing(8.0).children((ProgressRing::new().is_active(true).width(16.0).height(16.0), TextBlock::new().text(format!("Waiting for {waiting}…")))).into());
+                body.push(caption(&format!("Waiting for {waiting}…"), &p));
             }
-            col.extend(problem(d));
-            base.title("Pair a computer")
-                .content(StackPanel::new().spacing(12.0).children(col))
-                .primary_button_text("Pair")
-                .is_primary_button_enabled(waiting.is_empty())
-                .close_button_text("Cancel")
-                .default_button(ContentDialogButton::Primary)
+            body.extend(problem(&d, &p));
+            frame("Pair a computer", body, vec![close("Cancel", cx), go("Pair", BtnKind::Primary, waiting.is_empty(), cx)], &p)
         }
         "code" => {
             let code = d.s("code");
             let shown = if code.len() == 6 { format!("{} {}", &code[..3], &code[3..]) } else { code.to_owned() };
             let left = d.n("seconds") as i64;
-            base.title(format!("Pair with {name}?"))
-                .content(StackPanel::new().spacing(12.0).children((
-                    TextBlock::new().text(format!("Check that {name} shows the same code. If it shows a different one, cancel: something else answered at that address.")).text_wrapping(TextWrapping::Wrap),
-                    TextBlock::new().text(shown).font_size(40.0).font_weight(FontWeight::SEMI_BOLD).character_spacing(100).horizontal_alignment(HorizontalAlignment::Center),
-                    TextBlock::new().text(format!("Pairing closes in {}:{:02}", left / 60, left % 60)).foreground(ThemeBrush::SecondaryText).horizontal_alignment(HorizontalAlignment::Center),
-                    caption(&format!("Confirm it on {name}. After pairing, this PC and {name} keep each other's key. Nothing else has to be typed again.")),
-                )))
-                .close_button_text("Cancel")
-        }
-        // The six digits go through `Msg::Password` and "Don't ask again" through `Msg::Remember`, as the locked page's.
-        "second-factor" => {
-            let mut col: Vec<View> = vec![
-                TextBlock::new().text(format!("Open your authenticator app and type the six digits it shows for {name}.")).text_wrapping(TextWrapping::Wrap).into(),
-                TextBox::new().header("Code").placeholder_text("123456").width(200.0).text(v.password.clone()).automation_name("Code from the authenticator app").on_text_changed(context.callback(Msg::Password)).into(),
-                CheckBox::new().content("Don't ask again on this device for 30 days").is_checked(v.remember.unwrap_or(false)).on_click(context.message(Msg::Remember)).into(),
+            drive::text(&shown);
+            let body = vec![
+                words(&format!("Check that {name} shows the same code. If it shows a different one, cancel: something else answered at that address."), &p),
+                div().w_full().py(px(14.0)).rounded(px(10.0)).bg(p.well_bg).flex().justify_center().text_size(px(40.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(shown).into_any_element(),
+                div().w_full().flex().justify_center().child(caption(&format!("Pairing closes in {}:{:02}", left / 60, left % 60), &p)).into_any_element(),
+                caption(&format!("Confirm it on {name}. After pairing, this PC and {name} keep each other's key. Nothing else has to be typed again."), &p),
             ];
-            col.extend(problem(d));
-            base.title("This computer asks for a code from your authenticator app")
-                .content(StackPanel::new().spacing(12.0).children(col))
-                .primary_button_text("Connect")
-                .close_button_text("Cancel")
-                .default_button(ContentDialogButton::Primary)
+            frame(&format!("Pair with {name}?"), body, vec![close("Cancel", cx)], &p)
         }
-        "paired" => base
-            .title(format!("Paired with {name}"))
-            .content(StackPanel::new().spacing(8.0).children((
-                TextBlock::new().text(format!("This PC and {name} keep each other's key. Its key:")).text_wrapping(TextWrapping::Wrap),
-                TextBlock::new().text(d.s("key")).font_family("Consolas").font_size(16.0),
-            )))
-            .primary_button_text("Connect")
-            .close_button_text("Not now")
-            .default_button(ContentDialogButton::Primary),
-        "forget" => base
-            .title(format!("Forget {name}?"))
-            .content(TextBlock::new().text("It has to be paired again before this PC can connect.").text_wrapping(TextWrapping::Wrap))
-            .primary_button_text("Forget")
-            .close_button_text("Cancel"),
+        "second-factor" => {
+            let flip = cx.entity().downgrade();
+            let remember = switch("dont-ask", "Don't ask again on this device for 30 days", v.remember.unwrap_or(false), true, &p, move |on, _, cx| {
+                let _ = flip.update(cx, |v, cx| {
+                    v.remember = Some(on);
+                    cx.notify();
+                });
+            });
+            let mut body: Vec<AnyElement> = vec![
+                words(&format!("Open your authenticator app and type the six digits it shows for {name}."), &p),
+                div().w(px(200.0)).child(text_input::field(&v.password_input, "Code from the authenticator app", &p, cx)).into_any_element(),
+                div().flex().items_center().justify_between().gap(px(12.0)).child(words("Don't ask again on this device for 30 days", &p)).child(remember).into_any_element(),
+            ];
+            body.extend(problem(&d, &p));
+            frame("This computer asks for a code from your authenticator app", body, vec![close("Cancel", cx), go("Connect", BtnKind::Primary, true, cx)], &p)
+        }
+        "paired" => {
+            let key = d.s("key").to_owned();
+            drive::text(&key);
+            let body = vec![
+                words(&format!("This PC and {name} keep each other's key. Its key:"), &p),
+                div().text_size(px(15.0)).font_family(remoteman_ui::theme::monospace_family()).text_color(p.text).child(key).into_any_element(),
+            ];
+            frame(&format!("Paired with {name}"), body, vec![close("Not now", cx), go("Connect", BtnKind::Primary, true, cx)], &p)
+        }
+        "forget" => frame(&format!("Forget {name}?"), vec![words("It has to be paired again before this PC can connect.", &p)], vec![close("Cancel", cx), go("Forget", BtnKind::Danger, true, cx)], &p),
         "address" => {
-            let address = d.s("address");
-            let text = v.address_text.clone().unwrap_or_else(|| address.strip_suffix(":7791").unwrap_or(address).to_owned());
-            let mut col: Vec<View> = vec![TextBox::new().header("Address").text(text).width(360.0).automation_name("Address").on_text_changed(context.callback(Msg::AddressText)).into()];
-            col.extend(problem(d));
-            base.title("Edit address")
-                .content(StackPanel::new().spacing(12.0).children(col))
-                .primary_button_text("Save")
-                .close_button_text("Cancel")
-                .default_button(ContentDialogButton::Primary)
+            let mut body: Vec<AnyElement> = vec![text_input::field(&v.address_input, "Address", &p, cx).into_any_element()];
+            body.extend(problem(&d, &p));
+            frame("Edit address", body, vec![close("Cancel", cx), go("Save", BtnKind::Primary, true, cx)], &p)
         }
-        "about" => base
-            .title("remoteman")
-            .content(TextBlock::new().text(format!("Version {}\nSee and use another computer's screen from this one.", d.s("version"))).text_wrapping(TextWrapping::Wrap))
-            .close_button_text("Close"),
+        "about" => frame("remoteman", vec![words(&format!("Version {}\nSee and use another computer's screen from this one.", d.s("version")), &p)], vec![close("Close", cx)], &p),
         _ => return None,
     })
 }
