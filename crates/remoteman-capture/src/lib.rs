@@ -7,6 +7,16 @@ pub use pipewire::channel::{Receiver as QuitReceiver, Sender as QuitSender, chan
 use pipewire as pw;
 use pw::spa;
 
+mod syncobj;
+
+// PipeWire 1.6 explicit-sync SPA constants, written out so builds against older libpipewire
+// headers (such as the Ubuntu 25.10 AppImage container) still compile and speak explicit sync
+// when run against PipeWire 1.6+ / Mutter 51.2.
+const SPA_POD_PROP_FLAG_DROP: u32 = 1 << 5;
+const SPA_PARAM_META_FEATURES: u32 = 3;
+const SPA_META_FEATURE_SYNC_TIMELINE_RELEASE: u32 = 1;
+const SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE: u32 = 1;
+
 
 /// One frame as the compositor made it.
 pub struct RawFrame {
@@ -43,6 +53,14 @@ struct CursorMeta(spa::sys::spa_meta_cursor);
 
 impl spa::buffer::meta::Metadata for CursorMeta {
     const META_TYPE: u32 = spa::sys::SPA_META_Cursor;
+}
+
+/// Explicit sync's points for a buffer (see [`syncobj`]).
+#[repr(transparent)]
+struct SyncMeta(spa::sys::spa_meta_sync_timeline);
+
+impl spa::buffer::meta::Metadata for SyncMeta {
+    const META_TYPE: u32 = spa::sys::SPA_META_SyncTimeline;
 }
 
 /// The largest cursor image asked for, as Mutter offers it.
@@ -144,6 +162,8 @@ pub enum Event<'a> {
 
 struct State {
     cursor: bool,
+    /// For explicit sync; `None` if this computer has no DRM device to wait on (then it isn't offered).
+    sync: Option<syncobj::Syncobjs>,
     format: spa::param::video::VideoInfoRaw,
     on_event: Box<dyn FnMut(Event)>,
 }
@@ -168,7 +188,7 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
         },
     )?;
     let _listener = stream
-        .add_local_listener_with_user_data(State { cursor, format: Default::default(), on_event })
+        .add_local_listener_with_user_data(State { cursor, sync: syncobj::Syncobjs::open().inspect_err(|e| eprintln!("explicit sync: {e:#}")).ok(), format: Default::default(), on_event })
         .param_changed(|stream, st, id, param| {
             let Some(param) = param else { return };
             if id == spa::sys::SPA_PARAM_Tag {
@@ -187,8 +207,16 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
             let s = st.format.size();
             (st.on_event)(Event::Format { width: s.width, height: s.height, modifier: st.format.modifier() });
             let mut params = Vec::new();
+            // Explicit sync first (Mutter on NVIDIA shares DMA-BUFs only so), then without it
+            // (KWin), whichever the compositor takes.
+            if let (Some(_), Ok(b)) = (&st.sync, buffers_param_synced()) {
+                params.push(b);
+            }
             if let Ok(b) = buffers_param(true) {
                 params.push(b);
+            }
+            if let (Some(_), Ok(m)) = (&st.sync, sync_meta_param()) {
+                params.push(m);
             }
             if st.cursor {
                 if let Ok(m) = cursor_meta_param() {
@@ -207,13 +235,45 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
             }
             let size = st.format.size();
             let modifier = st.format.modifier();
+            // With explicit sync: the picture's syncobjs are the second and third data.
+            let sync = buffer.find_meta::<SyncMeta>().map(|m| m as *const SyncMeta as *mut SyncMeta);
             let datas = buffer.datas_mut();
+            let points = match (sync, &st.sync) {
+                (Some(m), Some(_)) if datas.len() >= 3 && datas[1].type_().as_raw() == spa::sys::SPA_DATA_SyncObj && datas[2].type_().as_raw() == spa::sys::SPA_DATA_SyncObj => {
+                    // SAFETY: the meta is this buffer's, shared with the compositor for exactly
+                    // this: we say we will signal the release point ourselves.
+                    let m = unsafe { &mut (*m).0 };
+                    m.flags &= !SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
+                    Some((datas[1].fd(), m.acquire_point, datas[2].fd(), m.release_point))
+                }
+                _ => None,
+            };
+            // Whatever happens to the picture, the buffer goes back to the compositor.
+            struct Release<'a>(Option<(&'a syncobj::Syncobjs, i32, u64)>);
+            impl Drop for Release<'_> {
+                fn drop(&mut self) {
+                    if let Some((s, fd, point)) = self.0
+                        && let Err(e) = s.signal(fd, point)
+                    {
+                        eprintln!("{e:#}");
+                    }
+                }
+            }
+            let _release = Release(points.zip(st.sync.as_ref()).map(|((_, _, fd, point), s)| (s, fd, point)));
             let Some(d) = datas.first_mut() else { return };
             if d.type_() != spa::buffer::DataType::DmaBuf {
                 return;
             }
             let chunk = d.chunk();
-            if chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) {
+            // A buffer with no new picture (the cursor moved, nothing else) has no acquire point
+            // that will ever be reached: waiting for it only held the stream up.
+            if chunk.flags().contains(spa::buffer::ChunkFlags::CORRUPTED) || chunk.size() == 0 {
+                return;
+            }
+            if let (Some((fd, point, _, _)), Some(s)) = (points, &st.sync)
+                && let Err(e) = s.wait(fd, point, std::time::Duration::from_millis(100))
+            {
+                eprintln!("{e:#}");
                 return;
             }
             let stride = match chunk.stride() {
@@ -308,6 +368,34 @@ fn format_param(formats: &[spa::param::video::VideoFormat], modifiers: Option<&[
         type_: SpaTypes::ObjectParamFormat.as_raw(),
         id: spa::param::ParamType::EnumFormat.as_raw(),
         properties,
+    })
+}
+
+/// The Buffers param for explicit sync: DMA-BUFs, each with two syncobjs and the timeline meta.
+fn buffers_param_synced() -> Result<Vec<u8>> {
+    use spa::pod::{Property, PropertyFlags, Value};
+    serialize(spa::pod::Object {
+        type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
+        id: spa::param::ParamType::Buffers.as_raw(),
+        properties: vec![
+            Property { key: spa::sys::SPA_PARAM_BUFFERS_dataType, flags: PropertyFlags::empty(), value: Value::Int((1 << spa::sys::SPA_DATA_DmaBuf) | (1 << spa::sys::SPA_DATA_SyncObj)) },
+            Property { key: spa::sys::SPA_PARAM_BUFFERS_metaType, flags: PropertyFlags::MANDATORY, value: Value::Int(1 << spa::sys::SPA_META_SyncTimeline) },
+        ],
+    })
+}
+
+/// The Meta param for explicit sync's timeline points, with the release point ours to signal.
+fn sync_meta_param() -> Result<Vec<u8>> {
+    use spa::pod::{Property, PropertyFlags, Value};
+    serialize(spa::pod::Object {
+        type_: spa::sys::SPA_TYPE_OBJECT_ParamMeta,
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            Property { key: spa::sys::SPA_PARAM_META_type, flags: PropertyFlags::empty(), value: Value::Id(spa::utils::Id(spa::sys::SPA_META_SyncTimeline)) },
+            Property { key: spa::sys::SPA_PARAM_META_size, flags: PropertyFlags::empty(), value: Value::Int(std::mem::size_of::<spa::sys::spa_meta_sync_timeline>() as i32) },
+            // Dropped if the compositor doesn't have it.
+            Property { key: SPA_PARAM_META_FEATURES, flags: PropertyFlags::from_bits_retain(SPA_POD_PROP_FLAG_DROP), value: Value::Int(SPA_META_FEATURE_SYNC_TIMELINE_RELEASE as i32) },
+        ],
     })
 }
 

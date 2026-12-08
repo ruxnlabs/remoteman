@@ -23,6 +23,7 @@
 mod host;
 
 use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -30,6 +31,17 @@ use adw::prelude::*;
 use gtk::{glib, graphene};
 use host::{Device, State};
 use ksni::blocking::TrayMethods;
+
+/// Write a line to stdout without panicking when the reader is gone (e.g. launched from an
+/// AppImage manager whose pipe closed).
+fn say(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stdout(), "{args}");
+}
+
+/// The same for stderr.
+fn say_err(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{args}");
+}
 
 /// Where this program keeps its own two choices (the host's are the host's).
 fn state_dir() -> std::path::PathBuf {
@@ -399,7 +411,7 @@ impl Ui {
                 let note = gtk::gio::Notification::new(&format!("{name} connected"));
                 note.set_body(Some(&format!("It is using {} now.", self.name)));
                 self.app.send_notification(Some("device"), &note);
-                println!("notified: {name} connected");
+                say(format_args!("notified: {name} connected"));
             }
         }
         // A new device waits for a yes or no: ask, with the code it should be showing. The
@@ -437,7 +449,7 @@ impl Ui {
                 let note = gtk::gio::Notification::new(&format!("{name} wants to pair"));
                 note.set_body(Some(&format!("Its code should be {}. Answer in Remoteman Host.", device.code)));
                 self.app.send_notification(Some("pair"), &note);
-                println!("asking: pair with {name}? code {}", device.code);
+                say(format_args!("asking: pair with {name}? code {}", device.code));
             }
         }
         // The device answered for a file sent to it.
@@ -578,7 +590,7 @@ impl Ui {
             let note = gtk::gio::Notification::new(&title);
             note.set_body(Some(&text));
             self.app.send_notification(Some("update"), &note);
-            println!("notified: {title}: {text}");
+            say(format_args!("notified: {title}: {text}"));
             *self.told_update.borrow_mut() = Some(version);
         }
     }
@@ -617,14 +629,14 @@ impl Ui {
         }
         match command.spawn() {
             Ok(_) => {
-                println!("moved to {}", appimage.display());
+                say(format_args!("moved to {}", appimage.display()));
                 self.moving.set(true);
                 if let Some(icon) = self.icon.borrow_mut().take() {
                     icon.shutdown().wait();
                 }
                 self.app.quit();
             }
-            Err(e) => eprintln!("remoteman-tray: couldn't start {} ({e}); this one goes on", appimage.display()),
+            Err(e) => say_err(format_args!("remoteman-tray: couldn't start {} ({e}); this one goes on", appimage.display())),
         }
     }
 
@@ -966,8 +978,8 @@ fn shoot(window: &adw::ApplicationWindow, path: &str) {
     paintable.snapshot(&snapshot, w as f64, h as f64);
     let saved = snapshot.to_node().zip(window.native().and_then(|n| n.renderer())).map(|(node, renderer)| renderer.render_texture(&node, Some(&graphene::Rect::new(0.0, 0.0, w, h))).save_to_png(path));
     match saved {
-        Some(Ok(())) => println!("saved {path}"),
-        _ => println!("couldn't save {path}"),
+        Some(Ok(())) => say(format_args!("saved {path}")),
+        _ => say(format_args!("couldn't save {path}")),
     }
 }
 
@@ -985,13 +997,13 @@ fn main() -> glib::ExitCode {
     {
         use std::os::unix::process::CommandExt;
         let e = command_for(&better).args(&args).exec();
-        eprintln!("remoteman-tray: couldn't run {} ({e}); this one goes on", better.display());
+        say_err(format_args!("remoteman-tray: couldn't run {} ({e}); this one goes on", better.display()));
     }
     // An entry that opens this program at sign-in names the AppImage to start from now on.
     if autostart().exists()
         && let Err(e) = set_autostart(true)
     {
-        eprintln!("remoteman-tray: the entry that opens it at sign-in couldn't be written ({e})");
+        say_err(format_args!("remoteman-tray: the entry that opens it at sign-in couldn't be written ({e})"));
     }
 
     // One of it: opening it again brings the window of the one that runs.
@@ -1011,7 +1023,7 @@ fn main() -> glib::ExitCode {
         match (Icon { state: State::Paused, name: built.name.clone(), tx }).assume_sni_available(background).spawn() {
             Ok(handle) => *built.icon.borrow_mut() = Some(handle),
             // No place for icons on this desktop: the window is all there is.
-            Err(e) => eprintln!("remoteman-tray: no icon in the top bar ({e}); use the window"),
+            Err(e) => say_err(format_args!("remoteman-tray: no icon in the top bar ({e}); use the window")),
         }
         built.refresh();
         // Said once at start, since the icon may be all that is shown.

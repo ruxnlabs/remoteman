@@ -45,7 +45,19 @@ put() {
 }
 if [ -n "${APPIMAGE:-}" ] && [ -z "${REMOTEMAN_NO_INTEGRATION:-}" ]; then
     tmp=$(mktemp -d)
-    (cd "$here/usr/share/icons" && find . -name 'dev.remoteman.Host*' -type f) | while read -r icon; do put "$here/usr/share/icons/$icon" "$data/icons/$icon" || true; done
+    (cd "$here/usr/share/icons" && find . -name 'dev.remoteman.Host*' -type f) | while read -r icon; do
+        if put "$here/usr/share/icons/$icon" "$data/icons/$icon"; then
+            : > "$tmp/icons"
+        fi
+    done
+    # Refresh the icon theme cache so a running desktop (GNOME Shell, KDE) sees newly placed
+    # launcher and top-bar icons without restarting, and heal a stale cache from an earlier run.
+    cache="$data/icons/hicolor/icon-theme.cache"
+    if [ -e "$tmp/icons" ] || { [ -e "$cache" ] && [ "$data/icons/hicolor/scalable/apps/dev.remoteman.Host.svg" -nt "$cache" ]; }; then
+        gtk4-update-icon-cache -q -t -f "$data/icons/hicolor" 2>/dev/null \
+            || gtk-update-icon-cache -q -t -f "$data/icons/hicolor" 2>/dev/null \
+            || { rm -f "$cache"; touch "$data/icons/hicolor"; }
+    fi
     # An AppImage manager (Gear Lever, AppImageLauncher, appimaged) that added this AppImage
     # to the applications writes its own launcher entry and starts the AppImage with
     # DESKTOPINTEGRATION set, the AppImage convention for "already integrated". A second entry
@@ -55,7 +67,9 @@ if [ -n "${APPIMAGE:-}" ] && [ -z "${REMOTEMAN_NO_INTEGRATION:-}" ]; then
     entry="$data/applications/dev.remoteman.Host.desktop"
     sed "s|^Exec=remoteman-tray|Exec=\"$APPIMAGE\"|" "$here/dev.remoteman.Host.desktop" > "$tmp/entry"
     [ -n "${DESKTOPINTEGRATION:-}" ] && printf 'NoDisplay=true\n' >> "$tmp/entry"
-    put "$tmp/entry" "$entry" || true
+    if put "$tmp/entry" "$entry"; then
+        update-desktop-database -q "$data/applications" 2>/dev/null || true
+    fi
     if [ ! -e /etc/systemd/user/remoteman-agent.service ]; then
         sed "s|=/usr/lib/remoteman/remoteman-agent|=\"$APPIMAGE\" agent|" "$here/usr/share/remoteman/systemd/user/remoteman-host.service" > "$tmp/unit"
         put "$tmp/unit" "$config/systemd/user/remoteman-host.service" && systemctl --user daemon-reload 2>/dev/null
