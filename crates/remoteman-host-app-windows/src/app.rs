@@ -1,21 +1,32 @@
-//! The application: what lives while the app runs, whether or not its window is open. It keeps
+//! The application: what lives while the app runs, whether or not its window is shown. It keeps
 //! the host's last answer (asked once a second on another thread, bridge.rs), the icon in the
-//! notification area with its tooltip and menu, the notifications, and the pairing question; the
-//! window (window.rs) is declared here and opened when it is wanted. Closing the window keeps the
-//! icon; only Quit ends the app, and the host runs on either way.
+//! notification area with its tooltip and menu (tray.rs), the notifications, and the pairing
+//! question; the window (window.rs draws it) is hidden when it is closed and shown again when it
+//! is wanted. Closing the window keeps the icon; only Quit ends the app, and the host runs on
+//! either way.
+//!
+//! GPUI ends an app whose last window closes, so the window is never closed: it hides.
 
-use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
 
-use windows_reactor::*;
+use gpui::{
+    AppContext, Application, ClickEvent, Context, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use remoteman_ui::text_input::{self, TextInput};
+use remoteman_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
 
 use crate::bridge::{self, Answer, Job};
-use crate::host::{self, Pending, Status, Unreached};
+use crate::host::{self, Device, Pending, Status, Unreached};
 use crate::system::{self, Icons};
-use crate::window::{Callbacks, HostWindow, Shown};
+use crate::tray::{self, Item};
 
-const WINDOW: &str = "main";
-const TRAY: &str = "tray";
+const TITLE: &str = "Remoteman Host";
+const SIZE: (f32, f32) = (900.0, 680.0);
+const MIN_SIZE: (f32, f32) = (640.0, 480.0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -49,22 +60,77 @@ pub struct Start {
     pub page: Page,
     /// The icon only, as at sign-in: no window until it is wanted.
     pub background: bool,
-    pub theme: WindowTheme,
+    pub theme: ThemeFlavor,
     /// The host's first answer, asked before anything is shown.
     pub status: Result<Status, Unreached>,
 }
 
+/// What reaches the app from outside its window: the host's answers, another start, the icon.
+pub enum Event {
+    Host(Answer),
+    /// Show the window, at this page.
+    Open(Option<Page>),
+    /// An item of the icon's menu, by its key.
+    Menu(&'static str),
+}
+
+/// What the owner does in the window.
+#[derive(Clone)]
+pub enum AppMessage {
+    Page(Page),
+    /// Words for the host, as they are.
+    Tell(String),
+    Share(bool),
+    Clipboard(bool),
+    Files(bool),
+    LockOnLeave(bool),
+    Speakers(bool),
+    /// What a second device that connects does: the choice's index (0 takes over, 1 watches,
+    /// 2 controls too).
+    SecondDevice(usize),
+    Notify(bool),
+    /// The switch "Ask for a code from an authenticator app".
+    SecondFactor(bool),
+    SecondFactorConfirm,
+    /// The pairing question: the codes match (true), or refused.
+    Answer(bool),
+    NewsClosed,
+    SendFile,
+    /// Revoke… on a device: its dialog.
+    Revoke(Device),
+    Revoked(bool),
+    /// Install, on the update's notice.
+    Install,
+    /// The answer to installing while a device is connected.
+    Installed(bool),
+}
+
+/// What the owner needs to put into an authenticator app (the code typed to confirm it is in
+/// `HostApp::code`).
+#[derive(Clone, PartialEq)]
+pub struct SecondFactorSetup {
+    /// The key in groups of four, for typing in (no QR code: the app has no encoder for one).
+    pub grouped: String,
+    /// The `otpauth://` link; some apps open it from the clipboard.
+    pub uri: String,
+}
+
 pub struct HostApp {
-    port: u16,
-    status: Result<Status, Unreached>,
-    page: Page,
+    pub(crate) port: u16,
+    pub(crate) status: Result<Status, Unreached>,
+    pub(crate) page: Page,
     /// A line at the bottom of the window.
-    news: Option<String>,
+    pub(crate) news: Option<String>,
     /// The device whose pairing question is showing.
-    asking: Option<Pending>,
-    /// The second factor being turned on: the secret to put into an authenticator app, and the
-    /// first code typed to confirm it (it is on only after the host has had a right code).
-    second_factor: Option<crate::window::SecondFactorSetup>,
+    pub(crate) asking: Option<Pending>,
+    /// The second factor being turned on: the secret to put into an authenticator app (it is on
+    /// only after the host has had a right code from it, typed into `code`).
+    pub(crate) second_factor: Option<SecondFactorSetup>,
+    pub(crate) code: Entity<TextInput>,
+    /// The device whose Revoke… dialog is showing.
+    pub(crate) revoking: Option<Device>,
+    /// The update whose "a device is connected" question is showing, and the device's name.
+    pub(crate) installing: Option<(String, String)>,
     /// The fingerprint of the device asked about last, so it is asked once.
     asked: Option<String>,
     /// How many files the device had answered for when last seen.
@@ -76,40 +142,144 @@ pub struct HostApp {
     told_update: Option<String>,
     jobs: Sender<Job>,
     icons: Icons,
-    theme: WindowTheme,
+    theme: ThemeFlavor,
+    hwnd: isize,
+    /// Whether the window is on screen, and whether it ever was (a window opened hidden is first
+    /// shown by GPUI, which puts it where it was meant to be).
+    shown: bool,
+    shown_once: bool,
 }
 
-#[derive(Clone)]
-pub enum AppMessage {
-    /// The host answered.
-    Host(Answer),
-    /// Show the window, at this page.
-    Open(Option<Page>),
-    Page(Option<Rc<str>>),
-    Tell(String),
-    Share(bool),
-    Clipboard(bool),
-    Files(bool),
-    LockOnLeave(bool),
-    Speakers(bool),
-    /// What a second device that connects does: the choice's index (0 takes over, 1 watches,
-    /// 2 controls too).
-    SecondDevice(Option<usize>),
-    Notify(bool),
-    /// The switch "Ask for a code from an authenticator app".
-    SecondFactor(bool),
-    /// What was typed into the code field.
-    SecondFactorCode(Rc<str>),
-    SecondFactorConfirm,
-    Answer(ContentDialogResult),
-    NewsClosed,
-    SendFile,
-    Menu(Key),
+/// Runs the app until Quit.
+pub fn run(start: Start) {
+    Application::new().run(move |cx| {
+        text_input::bind_keys(cx);
+        let (events, inbox) = mpsc::channel::<Event>();
+        let size = gpui::size(px(SIZE.0), px(SIZE.1));
+        let (display_id, bounds) = window_placement::centered_window_bounds(size, cx);
+        let background = start.background;
+        let opened = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
+                window_background: BackdropMode::FrostedGlass.window_background(),
+                display_id,
+                show: !background,
+                focus: !background,
+                window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_window_title(TITLE);
+                if !background {
+                    window_placement::place_window_centered_on_cursor_monitor(window, SIZE.0, SIZE.1);
+                }
+                let view = cx.new(|cx| HostApp::new(start, events, window, cx));
+                // Closing hides the window; the app lives on with its icon.
+                let closing = view.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    closing.update(cx, |app, cx| {
+                        app.hide();
+                        cx.notify();
+                    });
+                    let _ = window;
+                    false
+                });
+                drive::attach(&view, window, cx);
+                // What the host, the icon and other starts send, every 50 ms.
+                let app = view.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(50)).await;
+                            let got: Vec<Event> = inbox.try_iter().collect();
+                            if got.is_empty() {
+                                continue;
+                            }
+                            let done = cx.update(|window, cx| {
+                                app.update(cx, |app, cx| {
+                                    for event in got {
+                                        app.event(event, window, cx);
+                                    }
+                                    app.sync_tray();
+                                    cx.notify();
+                                })
+                            });
+                            if done.is_err() {
+                                return;
+                            }
+                        }
+                    })
+                    .detach();
+                view
+            },
+        );
+        match opened {
+            Ok(window) => {
+                let _ = window.update(cx, |app, window, cx| {
+                    app.hwnd = hwnd_of(window);
+                    if !background {
+                        app.show(None, window, cx);
+                    }
+                });
+            }
+            Err(e) => {
+                crate::log::say(&format!("the window couldn't open: {e}"));
+                cx.quit();
+                return;
+            }
+        }
+        crate::log::say(&format!("started{}", if background { " in the background" } else { "" }));
+    });
+}
+
+fn hwnd_of(window: &Window) -> isize {
+    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
 }
 
 impl HostApp {
+    fn new(start: Start, events: Sender<Event>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let jobs = bridge::start(start.port, events.clone());
+        let icons = system::icons();
+        tray::start(&icons.paused, "remoteman", events);
+        let code = cx.new(|cx| TextInput::new("123456", cx).max_chars(6));
+        cx.subscribe(&code, |_, _, _: &text_input::Changed, cx| cx.notify()).detach();
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify()).detach();
+        let mut app = HostApp {
+            port: start.port,
+            status: Err(Unreached::NoHost),
+            page: start.page,
+            news: None,
+            asking: None,
+            second_factor: None,
+            code,
+            revoking: None,
+            installing: None,
+            asked: None,
+            answered: None,
+            seen_notice: None,
+            told_update: None,
+            jobs,
+            icons,
+            theme: start.theme,
+            hwnd: 0,
+            shown: false,
+            shown_once: false,
+        };
+        app.take(start.status, window, cx);
+        app.sync_tray();
+        app
+    }
+
+    pub(crate) fn palette(&self, window: &Window) -> Palette {
+        Palette::build(self.theme, AccentColor::Blue, BackdropMode::FrostedGlass, &CustomThemeColors::default(), window.appearance())
+    }
+
     /// This PC's name as devices are told it.
-    fn pc(&self) -> String {
+    pub(crate) fn pc(&self) -> String {
         match &self.status {
             Ok(s) if !s.name.is_empty() => s.name.clone(),
             _ => system::computer_name(),
@@ -122,8 +292,45 @@ impl HostApp {
         let _ = self.jobs.send(Job::Tell(words));
     }
 
+    /// The window on screen, in front, at `page`.
+    fn show(&mut self, page: Option<Page>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = page {
+            self.page = page;
+        }
+        if self.shown_once && self.hwnd != 0 {
+            // SAFETY: plain call on our own window.
+            unsafe {
+                let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_SHOW);
+            }
+        }
+        window.activate_window();
+        if !self.shown {
+            crate::log::say("window: open");
+        }
+        self.shown = true;
+        self.shown_once = true;
+        cx.notify();
+    }
+
+    /// The window off screen; what only the window held (an open Revoke… or install question)
+    /// goes with it. The pairing question stays: it is asked again in the next window.
+    fn hide(&mut self) {
+        if self.hwnd != 0 {
+            // SAFETY: plain call on our own window.
+            unsafe {
+                let _ = ShowWindow(HWND(self.hwnd as *mut _), SW_HIDE);
+            }
+        }
+        self.revoking = None;
+        self.installing = None;
+        if self.shown {
+            crate::log::say("window: closed (the icon stays)");
+        }
+        self.shown = false;
+    }
+
     /// The host answered one of the `second-factor` words.
-    fn second_factor_told(&mut self, words: &str, said: Result<String, Unreached>) {
+    fn second_factor_told(&mut self, words: &str, said: Result<String, Unreached>, cx: &mut Context<Self>) {
         let Ok(said) = said else {
             self.news = Some("The host isn't running, so nothing was changed.".into());
             return;
@@ -133,7 +340,8 @@ impl HostApp {
             match serde_json::from_str::<serde_json::Value>(&said) {
                 Ok(v) if v.get("secret").is_some() => {
                     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
-                    self.second_factor = Some(crate::window::SecondFactorSetup { grouped: s("grouped"), uri: s("uri"), code: String::new() });
+                    self.second_factor = Some(SecondFactorSetup { grouped: s("grouped"), uri: s("uri") });
+                    self.code.update(cx, |c, cx| c.set_text("", cx));
                 }
                 _ => self.news = Some(said),
             }
@@ -151,15 +359,8 @@ impl HostApp {
         }
     }
 
-    fn open(&mut self, page: Option<Page>, context: &ApplicationContext<Self>) {
-        if let Some(page) = page {
-            self.page = page;
-        }
-        context.show_window(WINDOW);
-    }
-
     /// A new answer to `status`: what it means beyond what is shown.
-    fn take(&mut self, status: Result<Status, Unreached>, context: &ApplicationContext<Self>) {
+    fn take(&mut self, status: Result<Status, Unreached>, window: &mut Window, cx: &mut Context<Self>) {
         if status.is_ok() != self.status.is_ok() || matches!((&status, &self.status), (Err(a), Err(b)) if a != b) {
             crate::log::say(match &status {
                 Ok(_) => "the host answers",
@@ -180,11 +381,10 @@ impl HostApp {
                     ("The file didn't reach the device", format!("The file didn't reach the device: {}", s.said))
                 };
                 self.news = Some(text);
-                self.notify(context, head, &s.said);
+                notify(head, &s.said);
             }
             self.answered = Some(s.answered);
         }
-        // A device that just connected (not one already connected when the app started).
         // What the host reported about devices since the last answer (not what happened before
         // the app started): a device connected, was refused, or was paired. Said when the owner
         // wants to be told.
@@ -207,7 +407,7 @@ impl HostApp {
                             "refused" => format!("{} tried to connect to {pc}: {}", n.name, n.reason),
                             _ => format!("{} can now connect to {pc}.", n.name),
                         };
-                        self.notify(context, &n.words(), &text);
+                        notify(&n.words(), &text);
                     }
                 }
             }
@@ -224,18 +424,19 @@ impl HostApp {
             if let Some((version, title, text)) = news
                 && self.told_update.as_deref() != Some(version.as_str())
             {
-                self.notify(context, &title, &text);
+                notify(&title, &text);
                 self.told_update = Some(version);
             }
         }
         // A device that wants to pair is put to the owner, once.
+        let mut open = false;
         match status.as_ref().ok().and_then(|s| s.pending.clone()) {
             Some(p) if self.asked.as_deref() != Some(p.fingerprint.as_str()) => {
                 self.asked = Some(p.fingerprint.clone());
-                self.notify(context, &format!("{} wants to pair", p.name), &format!("Its code should be {}. Answer in Remoteman Host.", host::code(&p.code)));
+                notify(&format!("{} wants to pair", p.name), &format!("Its code should be {}. Answer in Remoteman Host.", host::code(&p.code)));
                 crate::log::say(&format!("asking: pair with {}? code {}", p.name, p.code));
                 self.asking = Some(p);
-                self.open(Some(Page::Devices), context);
+                open = true;
             }
             Some(_) => {}
             None => {
@@ -246,110 +447,22 @@ impl HostApp {
             }
         }
         self.status = status;
-    }
-
-    fn notify(&self, context: &ApplicationContext<Self>, title: &str, text: &str) {
-        crate::log::say(&format!("notified: {title}: {text}"));
-        context.notify(TRAY, title, text);
-    }
-
-    /// The icon's menu: what the state is called and a line or two, then what can be done.
-    fn menu(&self) -> Vec<MenuItem> {
-        let mut items = Vec::new();
-        let line = |items: &mut Vec<MenuItem>, text: &str| {
-            let key = format!("line{}", items.len());
-            items.push(MenuItem::disabled(key, menu_text(text)));
-        };
-        match &self.status {
-            Err(why) => {
-                line(&mut items, "Sharing couldn't start");
-                line(&mut items, if *why == Unreached::Refused { "The host's pipe refused this user." } else { "The host isn't running." });
-            }
-            Ok(s) => {
-                let (title, lines) = s.words(&self.pc());
-                line(&mut items, &title);
-                for l in &lines {
-                    line(&mut items, l);
-                }
-                items.push(MenuItem::separator("sep1"));
-                if s.client.is_some() {
-                    if s.files {
-                        items.push(MenuItem::item("send", "Send a file to the device…"));
-                    }
-                    items.push(MenuItem::item("drop", "Disconnect"));
-                }
-                items.push(if s.paused { MenuItem::item("resume", "Resume sharing") } else { MenuItem::item("pause", "Pause sharing") });
-                if !s.paused {
-                    items.push(MenuItem::item("pair", "Pair a device…"));
-                }
-            }
-        }
-        items.push(MenuItem::item("settings", "Settings…"));
-        items.push(MenuItem::separator("sep2"));
-        items.push(MenuItem::item("quit", "Quit remoteman"));
-        items
-    }
-
-    /// Which icon, and what its tooltip says.
-    fn tray(&self) -> (&str, String) {
-        match &self.status {
-            Err(Unreached::NoHost) => (&self.icons.paused, "remoteman: the host isn't running".into()),
-            Err(Unreached::Refused) => (&self.icons.paused, "remoteman: the host's pipe refused this user".into()),
-            Ok(s) => {
-                let (title, lines) = s.words(&self.pc());
-                let icon = if s.paused {
-                    &self.icons.paused
-                } else if s.client.is_some() {
-                    &self.icons.connected
-                } else {
-                    &self.icons.sharing
-                };
-                (icon, tooltip(&format!("remoteman: {title}\n{}", lines.join("\n"))))
-            }
+        if open {
+            self.show(Some(Page::Devices), window, cx);
         }
     }
-}
 
-impl Application for HostApp {
-    type Input = Start;
-    type Message = AppMessage;
-
-    fn create(start: &Start, context: &ApplicationContext<Self>) -> Self {
-        let jobs = bridge::start(start.port, context.sender());
-        let mut app = HostApp {
-            port: start.port,
-            status: Err(Unreached::NoHost),
-            page: start.page,
-            news: None,
-            asking: None,
-            second_factor: None,
-            asked: None,
-            answered: None,
-            seen_notice: None,
-            told_update: None,
-            jobs,
-            icons: system::icons(),
-            theme: start.theme,
-        };
-        app.take(start.status.clone(), context);
-        if !start.background {
-            app.open(None, context);
-        }
-        crate::log::say(&format!("started{}", if start.background { " in the background" } else { "" }));
-        app
-    }
-
-    fn update(&mut self, message: AppMessage, context: &ApplicationContext<Self>) {
-        match message {
-            AppMessage::Host(Answer::Status(status)) => self.take(*status, context),
-            AppMessage::Host(Answer::Told { words, said }) => {
+    fn event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            Event::Host(Answer::Status(status)) => self.take(*status, window, cx),
+            Event::Host(Answer::Told { words, said }) => {
                 crate::log::say(&format!("told the host: {words} -> {}", match &said {
                     Ok(s) => s.as_str(),
                     Err(Unreached::NoHost) => "(no host)",
                     Err(Unreached::Refused) => "(refused)",
                 }));
                 if words.starts_with("second-factor ") {
-                    self.second_factor_told(&words, said);
+                    self.second_factor_told(&words, said, cx);
                 } else if words.starts_with("send ") {
                     self.news = Some(match said {
                         Ok(s) if s == "ok" => "Sending the file".into(),
@@ -365,15 +478,37 @@ impl Application for HostApp {
                     }
                 }
             }
-            AppMessage::Open(page) => self.open(page, context),
-            AppMessage::Page(tag) => {
-                if let Some(page) = tag.as_deref().and_then(Page::from_tag) {
-                    self.page = page;
+            Event::Open(page) => self.show(page, window, cx),
+            Event::Menu(key) => {
+                crate::log::say(&format!("tray menu: {key}"));
+                match key {
+                    "send" => self.update(AppMessage::SendFile, window, cx),
+                    "drop" => self.tell("drop"),
+                    "resume" => self.tell("sharing on"),
+                    "pause" => self.tell("sharing off"),
+                    "pair" => {
+                        self.tell("pair on");
+                        self.show(Some(Page::Devices), window, cx);
+                    }
+                    "settings" => self.show(Some(Page::Sharing), window, cx),
+                    "quit" => {
+                        crate::log::say("quitting (the host runs on)");
+                        tray::remove();
+                        crate::log::say("ended");
+                        cx.quit();
+                    }
+                    _ => {}
                 }
             }
+        }
+    }
+
+    /// What the owner did in the window.
+    pub(crate) fn update(&mut self, message: AppMessage, _window: &mut Window, cx: &mut Context<Self>) {
+        match message {
+            AppMessage::Page(page) => self.page = page,
             AppMessage::Tell(words) => self.tell(words),
-            // The switches: only a change is told (a switch set from the host's answer may
-            // report itself as toggled).
+            // The switches: only a change is told.
             AppMessage::Share(on) => {
                 if matches!(&self.status, Ok(s) if s.paused == on) {
                     self.tell(if on { "sharing on" } else { "sharing off" });
@@ -394,7 +529,7 @@ impl Application for HostApp {
                     self.tell(format!("set lock {}", if on { "on" } else { "off" }));
                 }
             }
-            AppMessage::SecondDevice(Some(i)) if i < 3 => {
+            AppMessage::SecondDevice(i) if i < 3 => {
                 let word = ["take-over", "watch", "control"][i];
                 if matches!(&self.status, Ok(s) if s.second_device != word.replace('-', "_")) {
                     self.tell(format!("set second-device {word}"));
@@ -420,21 +555,15 @@ impl Application for HostApp {
                     self.tell("second-factor off");
                 }
             }
-            AppMessage::SecondFactorCode(code) => {
-                if let Some(setup) = &mut self.second_factor {
-                    setup.code = code.to_string();
-                }
-            }
             AppMessage::SecondFactorConfirm => {
-                if let Some(setup) = &self.second_factor {
-                    let words = format!("second-factor confirm {}", setup.code.trim());
-                    self.tell(words);
+                if self.second_factor.is_some() {
+                    let code = self.code.read(cx).text().trim().to_string();
+                    self.tell(format!("second-factor confirm {code}"));
                 }
             }
-            AppMessage::Answer(result) => {
+            AppMessage::Answer(accept) => {
                 // Taken away (answered elsewhere, or its minute is up): nothing to say.
                 if let Some(p) = self.asking.take() {
-                    let accept = result == ContentDialogResult::Primary;
                     self.tell(if accept { "pair accept" } else { "pair decline" });
                     if accept {
                         self.news = Some(format!("{} was paired. Pairing has closed.", p.name));
@@ -444,71 +573,116 @@ impl Application for HostApp {
             AppMessage::NewsClosed => self.news = None,
             AppMessage::SendFile => {
                 let jobs = self.jobs.clone();
-                let owner = crate::window::HWND.with(|h| h.get());
+                let owner = if self.shown { self.hwnd } else { 0 };
                 system::pick_file(owner, move |path| {
                     let _ = jobs.send(Job::Tell(format!("send {path}")));
                 });
             }
-            AppMessage::Menu(key) => {
-                crate::log::say(&format!("tray menu: {}", key.as_str().unwrap_or("?")));
-                match key.as_str() {
-                    Some("send") => self.update(AppMessage::SendFile, context),
-                    Some("drop") => self.tell("drop"),
-                    Some("resume") => self.tell("sharing on"),
-                    Some("pause") => self.tell("sharing off"),
-                    Some("pair") => {
-                        self.tell("pair on");
-                        self.open(Some(Page::Devices), context);
-                    }
-                    Some("settings") => self.open(Some(Page::Sharing), context),
-                    Some("quit") => {
-                        crate::log::say("quitting (the host runs on)");
-                        context.exit();
-                    }
-                    _ => {}
+            AppMessage::Revoke(device) => self.revoking = Some(device),
+            AppMessage::Revoked(yes) => {
+                if let Some(device) = self.revoking.take()
+                    && yes
+                {
+                    self.tell(format!("revoke {}", device.fingerprint));
+                }
+            }
+            // One click, unless a device is connected: installing lets it go, so the owner is
+            // asked first, and the host is told to install anyway.
+            AppMessage::Install => {
+                let Ok(s) = &self.status else { return };
+                let newer = s.update.as_ref().and_then(|u| u.newer.clone()).unwrap_or_default();
+                let device = s.client.as_ref().map(|c| c.name.clone()).or_else(|| s.devices.iter().find(|d| d.connected).map(|d| d.name.clone()));
+                match device {
+                    Some(name) => self.installing = Some((newer, name)),
+                    None => self.tell("update install"),
+                }
+            }
+            AppMessage::Installed(yes) => {
+                if self.installing.take().is_some() && yes {
+                    self.tell("update install anyway");
                 }
             }
         }
+        cx.notify();
     }
 
-    fn view(&self, _: &Start, context: &ApplicationViewContext<Self>) -> ApplicationView {
-        let shown = Shown {
-            status: self.status.clone(),
-            pc: self.pc(),
-            port: self.port,
-            page: self.page,
-            news: self.news.clone(),
-            asking: self.asking.clone(),
-            second_factor: self.second_factor.clone(),
-            theme: self.theme,
-            icon: Rc::from(self.icons.sharing.as_str()),
-            on: Callbacks {
-                page: context.callback(AppMessage::Page),
-                tell: context.callback(AppMessage::Tell),
-                share: context.callback(AppMessage::Share),
-                clipboard: context.callback(AppMessage::Clipboard),
-                files: context.callback(AppMessage::Files),
-                lock_on_leave: context.callback(AppMessage::LockOnLeave),
-                speakers: context.callback(AppMessage::Speakers),
-                second_device: context.callback(AppMessage::SecondDevice),
-                notify: context.callback(AppMessage::Notify),
-                second_factor: context.callback(AppMessage::SecondFactor),
-                second_factor_code: context.callback(AppMessage::SecondFactorCode),
-                second_factor_confirm: context.callback(|()| AppMessage::SecondFactorConfirm),
-                answer: context.callback(AppMessage::Answer),
-                news_closed: context.callback(|()| AppMessage::NewsClosed),
-                send_file: context.callback(|()| AppMessage::SendFile),
-            },
-        };
-        let (icon, tip) = self.tray();
-        ApplicationView::new().window::<HostWindow>(WINDOW, shown).notify_icon(
-            TRAY,
-            NotifyIcon::new(icon)
-                .tooltip(tip)
-                .on_activate(context.callback(|_| AppMessage::Open(None)))
-                .menu(Menu::new(self.menu(), context.callback(AppMessage::Menu))),
-        )
+    /// A button's handler that does `message`.
+    pub(crate) fn on(cx: &Context<Self>, message: AppMessage) -> impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static {
+        cx.listener(move |app, _: &ClickEvent, window, cx| app.update(message.clone(), window, cx))
     }
+
+    /// A switch's handler: `message` with what it was switched to.
+    pub(crate) fn on_switch(cx: &Context<Self>, message: fn(bool) -> AppMessage) -> impl Fn(bool, &mut Window, &mut gpui::App) + 'static {
+        let app = cx.entity().downgrade();
+        move |on, window, cx| {
+            let _ = app.update(cx, |app, cx| app.update(message(on), window, cx));
+        }
+    }
+
+    /// The icon's picture, tooltip and menu, as things stand.
+    pub(crate) fn sync_tray(&self) {
+        let (icon, tip) = self.tray();
+        tray::set(icon, &tip);
+        tray::set_menu(self.menu());
+    }
+
+    /// The icon's menu: what the state is called and a line or two, then what can be done.
+    fn menu(&self) -> Vec<Item> {
+        let mut items = Vec::new();
+        let item = |key: &'static str, text: &str| Item::Action { key, text: text.to_string() };
+        match &self.status {
+            Err(why) => {
+                items.push(Item::Line(menu_text("Sharing couldn't start")));
+                items.push(Item::Line(menu_text(if *why == Unreached::Refused { "The host's pipe refused this user." } else { "The host isn't running." })));
+            }
+            Ok(s) => {
+                let (title, lines) = s.words(&self.pc());
+                items.push(Item::Line(menu_text(&title)));
+                for l in &lines {
+                    items.push(Item::Line(menu_text(l)));
+                }
+                items.push(Item::Separator);
+                if s.client.is_some() {
+                    if s.files {
+                        items.push(item("send", "Send a file to the device…"));
+                    }
+                    items.push(item("drop", "Disconnect"));
+                }
+                items.push(if s.paused { item("resume", "Resume sharing") } else { item("pause", "Pause sharing") });
+                if !s.paused {
+                    items.push(item("pair", "Pair a device…"));
+                }
+            }
+        }
+        items.push(item("settings", "Settings…"));
+        items.push(Item::Separator);
+        items.push(item("quit", "Quit remoteman"));
+        items
+    }
+
+    /// Which icon, and what its tooltip says.
+    fn tray(&self) -> (&str, String) {
+        match &self.status {
+            Err(Unreached::NoHost) => (&self.icons.paused, "remoteman: the host isn't running".into()),
+            Err(Unreached::Refused) => (&self.icons.paused, "remoteman: the host's pipe refused this user".into()),
+            Ok(s) => {
+                let (title, lines) = s.words(&self.pc());
+                let icon = if s.paused {
+                    &self.icons.paused
+                } else if s.client.is_some() {
+                    &self.icons.connected
+                } else {
+                    &self.icons.sharing
+                };
+                (icon, tooltip(&format!("remoteman: {title}\n{}", lines.join("\n"))))
+            }
+        }
+    }
+}
+
+fn notify(title: &str, text: &str) {
+    crate::log::say(&format!("notified: {title}: {text}"));
+    tray::notify(title, text);
 }
 
 /// A tooltip Windows takes: at most 127 UTF-16 units, no control characters but line breaks.
@@ -525,9 +699,10 @@ fn tooltip(text: &str) -> String {
     out
 }
 
-/// A menu item's words, without control characters (WinUI shows an ampersand as it is).
+/// A menu item's words, without control characters, and an ampersand shown as itself (Windows'
+/// menus take a single one as the next letter's underline).
 fn menu_text(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars().filter(|c| !c.is_control()).collect::<String>().replace('&', "&&")
 }
 
 #[cfg(test)]
@@ -542,6 +717,11 @@ mod tests {
         // A character outside the basic plane is not cut in half.
         let emoji = "😀".repeat(70);
         assert_eq!(tooltip(&emoji).encode_utf16().count(), 126);
+    }
+
+    #[test]
+    fn menu_words() {
+        assert_eq!(menu_text("Tom & Jerry\t"), "Tom && Jerry");
     }
 
     #[test]
