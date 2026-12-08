@@ -224,8 +224,8 @@ fn stage2_inner(args: &Args, me: &Path, elevated: bool) -> i32 {
         };
     }
 
-    // The pages, with the Windows App Runtime beside them, in a folder nobody unelevated can
-    // write to, so that no DLL in it is anyone else's.
+    // The pages (and any runtime files the archive carries for them) in a folder nobody
+    // unelevated can write to, so that no DLL in it is anyone else's.
     let archive = match Archive::open(me) {
         Ok(a) => a,
         Err(e) => return fail(&e.to_string()),

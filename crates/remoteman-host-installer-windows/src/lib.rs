@@ -18,10 +18,10 @@
 //! the viewer's takes the same steps less elevation and setup.ps1.
 //!
 //! The downloadable `remoteman-host-setup-VERSION.exe` is this program with an archive appended
-//! (src/archive.rs): the Windows App Runtime its pages need, and the files it installs. The
-//! uninstaller, `uninstall.exe` in the install folder, is this program with the runtime only.
+//! (src/archive.rs): the files it installs (the pages are GPUI's and need no runtime beside
+//! them). The uninstaller, `uninstall.exe` in the install folder, is this program with no files.
 //! The same for `remoteman-viewer-setup-VERSION.exe`, whose files are the viewer's folder
-//! (scripts/win-viewer-app.ps1): its runtime is the pages', carried once.
+//! (scripts/win-viewer-app.ps1).
 //!
 //! For an install nobody watches (a deployment tool, a scheduled task as SYSTEM):
 //! `--trust FILE` installs FILE as the host's trust list (one line per viewer: the SHA-256 of
@@ -35,9 +35,8 @@
 //! isn't one of those, or a number out of its range, ends the run with 1 at once. Installing over an install replaces the
 //! files and keeps the host's state, its identity above all, so its fingerprint stays the same.
 //!
-//! One run is three processes of this one exe, so that the pages draw on a PC that never
-//! installed the Windows App Runtime and nothing elevated loads code from a folder the user can
-//! write to:
+//! One run is three processes of this one exe, so that nothing elevated loads code from a
+//! folder the user can write to:
 //!
 //! 1. **the starter** (src/launch.rs), what was opened: asks Windows to run the same file
 //!    elevated (the one UAC prompt), waits, and returns its exit code. It stays unelevated, so
@@ -46,13 +45,11 @@
 //!    deployment tool, SYSTEM), or in a dry run, it asks nothing of Windows: it is the elevated
 //!    part itself (or, from the install folder, starts its copy as it is), so that it also runs
 //!    where nobody could answer a prompt (`launch::handover`).
-//! 2. **the elevated part** (`--stage2`, src/launch.rs): unpacks the runtime and a copy of the
-//!    bare exe into a new folder that only Administrators and SYSTEM can write to, runs the
-//!    pages from there and waits; deletes the folder after. With `--silent` it runs the steps
-//!    itself, with no pages and no runtime.
-//! 3. **the pages** (`--ui --source FILE`, src/ui.rs): WinUI 3 through windows-reactor, the
-//!    runtime beside it (the manifest `windows-reactor-setup` embeds finds it there), the steps
-//!    (src/engine.rs) on a thread of their own, the files read from FILE.
+//! 2. **the elevated part** (`--stage2`, src/launch.rs): unpacks a copy of the bare exe into a
+//!    new folder that only Administrators and SYSTEM can write to, runs the pages from there and
+//!    waits; deletes the folder after. With `--silent` it runs the steps itself, with no pages.
+//! 3. **the pages** (`--ui --source FILE`, src/ui.rs): GPUI with remoteman-ui's Guesthouse
+//!    look, the steps (src/engine.rs) on a thread of their own, the files read from FILE.
 //!
 //! `--dry-run` shows every page and walks every step without elevation and without changing
 //! the system: what would be done is logged, and the files are unpacked into

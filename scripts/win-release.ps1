@@ -127,13 +127,12 @@ $hostSetup = Join-Path $Out "remoteman-host-setup-$Version.exe"
 Copy-Item (Join-Path $hostWork "remoteman-host-setup-$Version.exe") $hostSetup
 
 # ---- 4. The viewer's installer, the same folder packed ----
-# win-host-setup.ps1 built both installers and gathered the Windows App Runtime their pages need
-# (hostWork\runtime); the viewer's folder has the same runtime beside remoteman.exe, carried once.
+# win-host-setup.ps1 built both installers; their pages are GPUI's and need no runtime.
 $meta = & cargo metadata --format-version 1 --locked --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
 $viewerSetup = Join-Path $Out "remoteman-viewer-setup-$Version.exe"
 $exe = Join-Path $meta.target_directory 'release\remoteman-viewer-setup.exe'
 $report = Join-Path $work 'viewer-pack.txt'
-$p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--runtime', "`"$(Join-Path $hostWork 'runtime')`"", '--payload', "`"$viewer`"", '--version', $Version, '--out', "`"$viewerSetup`"") `
+$p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--payload', "`"$viewer`"", '--version', $Version, '--out', "`"$viewerSetup`"") `
   -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
 Get-Content $report
 if ($p.ExitCode -ne 0) { throw "packing the viewer's installer failed ($($p.ExitCode))" }

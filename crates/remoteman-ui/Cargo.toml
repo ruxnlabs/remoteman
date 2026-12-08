@@ -1,0 +1,27 @@
+[package]
+name = "remoteman-ui"
+description = "remoteman's shared GPUI interface: Guesthouse's theme (Dark, Light, Custom, backdrops), its components, window chrome and installer pages."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The same stack and look as Guesthouse's apps (its `shared/ui`, guesthouse-ui): GPUI from
+# crates.io, drawn by GPUI's own DirectX renderer, no WinUI and no Windows App Runtime. The parts
+# here are the ones that hold no app's model: each app keeps its own view model and draws its
+# pages from these. Windows' apps use it now; the Linux and Mac apps are to move onto it later,
+# which adds GPUI for those targets below (Guesthouse's Linux one: features "wayland" and "x11").
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+raw-window-handle = "0.6"
+unicode-segmentation = "1"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }

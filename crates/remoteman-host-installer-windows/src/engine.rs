@@ -1067,7 +1067,7 @@ mod tests {
         write(&build, r"payload\app\remoteman-host-app.exe", b"new app");
         write(&build, "stub.exe", b"MZ stub");
         let source = build.join("setup.exe");
-        crate::archive::pack(&build.join("stub.exe"), &build.join("runtime"), &build.join("payload"), "9.9.9", &source).unwrap();
+        crate::archive::pack(&build.join("stub.exe"), Some(&build.join("runtime")), &build.join("payload"), "9.9.9", &source).unwrap();
         write(&dir, "installed.json", b"{\"driverInfs\":[\"oem42.inf\"]}");
         write(&dir, "remoteman-host.exe", b"old host");
         write(&dir, r"app\old.dll", b"an earlier runtime's");
@@ -1108,9 +1108,9 @@ mod tests {
         write(&build, "stub.exe", b"MZ stub");
         write(&build, r"no-viewer\setup.ps1", b"param()");
         let source = build.join("setup.exe");
-        let refused = crate::archive::pack(&build.join("stub.exe"), &build.join("runtime"), &build.join("no-viewer"), "9.9.9", &source).err().map(|e| e.to_string());
+        let refused = crate::archive::pack(&build.join("stub.exe"), Some(&build.join("runtime")), &build.join("no-viewer"), "9.9.9", &source).err().map(|e| e.to_string());
         assert!(refused.as_deref().unwrap_or_default().contains("remoteman.exe"), "{refused:?}");
-        crate::archive::pack(&build.join("stub.exe"), &build.join("runtime"), &build.join("payload"), "9.9.9", &source).unwrap();
+        crate::archive::pack(&build.join("stub.exe"), Some(&build.join("runtime")), &build.join("payload"), "9.9.9", &source).unwrap();
         write(&dir, "remoteman.exe", b"old viewer");
         write(&dir, "avcodec-62.dll", b"an earlier FFmpeg");
         write(&dir, "uninstall.exe", b"the uninstaller");
