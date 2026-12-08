@@ -1,4 +1,4 @@
-# Every page of the installer, walked through UI Automation with --dry-run (nothing on the PC is
+# Every page of the installer, walked through remoteman-ui's drive hook (ui.ps1) with --dry-run (nothing on the PC is
 # changed), with a screenshot of each, in light and dark:
 #   powershell -ExecutionPolicy Bypass -File walk.ps1 -Exe ...\remoteman-host-setup-0.1.0.exe [-Out C:\rm\shots-setup]
 # Installing (welcome, the steps, the close refused while they run, done, Open Remoteman Host),
