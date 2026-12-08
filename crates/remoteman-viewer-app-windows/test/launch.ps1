@@ -1,4 +1,4 @@
-# Start the Reactor viewer for a test: a scratch state, its log, a deadline; prints the pid.
+# Start the viewer for a test: a scratch state, its log, a deadline; prints the pid.
 param([string]$Exe = "$PSScriptRoot\..\..\..\target\debug\remoteman-app.exe",
       [string]$Log = "C:\rm\shots-viewer\run.log", [string]$State = "C:\rm\state-viewer", [int]$Seconds = 120,
       [string[]]$More = @())

@@ -1,109 +1,16 @@
-//! What the view asks of Windows itself: its window's buttons and size (Reactor has none of
-//! those for a window in a session, whose title bar is the pill), whether it runs from a package,
-//! and a note when it can't start.
+//! What the view asks of Windows itself: its window's size when the engine wants room for a
+//! picture, where the window was last (kept in the state folder, and put back at the next start),
+//! whether it runs from a package, and a note when it can't start.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromRect, MonitorFromWindow};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn hwnd(h: isize) -> HWND {
     HWND(h as *mut _)
-}
-
-pub fn minimise(h: isize) {
-    // SAFETY: calls on our own window.
-    unsafe {
-        let _ = ShowWindow(hwnd(h), SW_MINIMIZE);
-    }
-}
-
-/// Maximise, or back to its size if it is maximised.
-pub fn maximise(h: isize) {
-    // SAFETY: calls on our own window.
-    unsafe {
-        let _ = ShowWindow(hwnd(h), if IsZoomed(hwnd(h)).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
-    }
-}
-
-/// Windows' own title bar on the window, or none (a session in a window: the pill is its title
-/// bar, with the window's buttons). The frame for resizing stays, at the sides and the bottom:
-/// see [`frame`] for the top.
-pub fn caption(h: isize, show: bool) {
-    // SAFETY: calls on our own window.
-    unsafe {
-        let style = GetWindowLongPtrW(hwnd(h), GWL_STYLE);
-        let caption = WS_CAPTION.0 as isize;
-        let new = if show { style | caption } else { style & !caption };
-        if new != style {
-            // Before the style: the frame is measured again as it changes.
-            captionless(h, !show);
-            SetWindowLongPtrW(hwnd(h), GWL_STYLE, new);
-            let _ = SetWindowPos(hwnd(h), None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-}
-
-thread_local! {
-    /// The windows whose frame is watched ([`frame`]): the window, the procedure it had before,
-    /// whether it is without its title bar now.
-    static FRAMES: std::cell::RefCell<Vec<(isize, isize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Say whether the window is without its title bar, watching its frame from the first time on.
-fn captionless(h: isize, on: bool) {
-    FRAMES.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        if let Some(known) = frames.iter_mut().find(|f| f.0 == h) {
-            known.2 = on;
-            return;
-        }
-        // SAFETY: our own window, on its own thread; `frame` hands every message on to the
-        // procedure that was there, and stays for the window's life.
-        let before = unsafe { SetWindowLongPtrW(hwnd(h), GWLP_WNDPROC, frame as *const () as isize) };
-        frames.push((h, before, on));
-    });
-}
-
-/// The window's procedure while its frame is watched. A window with a frame for resizing and no
-/// title bar is given a strip as high as that frame above its client area, which nobody paints:
-/// a white line over the picture. So while there is no title bar there is none of Windows' own
-/// frame at the top either, and the client area starts where the window does; the frame at the
-/// sides and the bottom stays, for resizing (as the engine's own window does, `window.rs`).
-unsafe extern "system" fn frame(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> windows::Win32::Foundation::LRESULT {
-    let h = window.0 as isize;
-    let Some((before, bare)) = FRAMES.with(|frames| {
-        let mut frames = frames.borrow_mut();
-        let at = frames.iter().position(|f| f.0 == h)?;
-        let found = (frames[at].1, frames[at].2);
-        if msg == WM_NCDESTROY {
-            frames.remove(at);
-        }
-        Some(found)
-    }) else {
-        // SAFETY: passing the message on as it came.
-        return unsafe { DefWindowProcW(window, msg, w, l) };
-    };
-    // SAFETY: `before` is the procedure the window had when this one was put in its place.
-    let pass = || unsafe { CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(before), window, msg, w, l) };
-    if bare && msg == WM_NCCALCSIZE && w.0 != 0 {
-        // SAFETY: with a true `w`, `l` is the address of Windows' own NCCALCSIZE_PARAMS.
-        unsafe {
-            let params = &mut *(l.0 as *mut NCCALCSIZE_PARAMS);
-            let (left, top) = (params.rgrc[0].left, params.rgrc[0].top);
-            let result = pass();
-            // Maximised, Windows hangs the frame over the monitor's edge on every side: as far
-            // at the top as it has just said for the left. (Not the system's metrics for the
-            // frame: at 125 % they add up to a pixel more than the window hangs over, and that
-            // pixel is a white line again.)
-            params.rgrc[0].top = if IsZoomed(window).as_bool() { top + (params.rgrc[0].left - left).max(0) } else { top };
-            return result;
-        }
-    }
-    pass()
 }
 
 pub fn maximised(h: isize) -> bool {
@@ -111,13 +18,11 @@ pub fn maximised(h: isize) -> bool {
     unsafe { IsZoomed(hwnd(h)).as_bool() }
 }
 
-/// Start moving the window with the mouse, from a press on the pill's words (its title bar
-/// during a session).
-pub fn drag(h: isize) {
-    // SAFETY: the usual way to hand a press to the window's frame.
+/// Maximise, or back to its size if it is maximised.
+pub fn toggle_maximised(h: isize) {
+    // SAFETY: calls on our own window.
     unsafe {
-        let _ = ReleaseCapture();
-        let _ = SendMessageW(hwnd(h), WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+        let _ = ShowWindow(hwnd(h), if IsZoomed(hwnd(h)).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
     }
 }
 
@@ -151,6 +56,91 @@ pub fn resize_client(h: isize, w: f64, hh: f64) {
     }
 }
 
+/// Where the window is: its restored rectangle in pixels (as Windows keeps it for a window that
+/// is maximised or minimised too) and whether it is maximised.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub rect: RECT,
+    pub maximised: bool,
+}
+
+const PLACE_FILE: &str = "viewer-window";
+
+impl Place {
+    /// The window's place now.
+    pub fn of(h: isize) -> Option<Self> {
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        // SAFETY: a query on our own window.
+        unsafe { GetWindowPlacement(hwnd(h), &mut p).ok()? };
+        let minimised_from_max = p.showCmd == SW_SHOWMINIMIZED.0 as u32 && (p.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0;
+        let r = p.rcNormalPosition;
+        (r.right > r.left && r.bottom > r.top).then_some(Self { rect: r, maximised: p.showCmd == SW_SHOWMAXIMIZED.0 as u32 || minimised_from_max })
+    }
+
+    /// The place kept in the state folder, if it is on a monitor that is still there.
+    pub fn load(folder: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(folder.join(PLACE_FILE)).ok()?;
+        let n: Vec<i32> = text.split_whitespace().filter_map(|w| w.parse().ok()).collect();
+        let [l, t, r, b, m] = n[..] else { return None };
+        let place = Self { rect: RECT { left: l, top: t, right: r, bottom: b }, maximised: m != 0 };
+        // Not if the monitor it was on is gone (or the rectangle is nonsense).
+        // SAFETY: a plain query.
+        let on = unsafe { !MonitorFromRect(&place.rect, MONITOR_DEFAULTTONULL).is_invalid() };
+        (on && r - l >= 320 && b - t >= 240).then_some(place)
+    }
+
+    pub fn save(&self, folder: &Path) {
+        let r = self.rect;
+        let _ = std::fs::create_dir_all(folder);
+        let _ = std::fs::write(folder.join(PLACE_FILE), format!("{} {} {} {} {}\n", r.left, r.top, r.right, r.bottom, self.maximised as u8));
+    }
+
+    /// From the command line: `--pos` in pixels, `--window` in the app's units on that monitor.
+    pub fn given(pos: (i32, i32), size: (f32, f32)) -> Self {
+        let k = monitor_scale(pos);
+        let (w, h) = ((size.0 * k).round() as i32, (size.1 * k).round() as i32);
+        Self { rect: RECT { left: pos.0, top: pos.1, right: pos.0 + w, bottom: pos.1 + h }, maximised: false }
+    }
+
+    /// The monitor it is on: its left and top corner in pixels and its scale.
+    pub fn monitor(&self) -> (i32, i32, f32) {
+        // SAFETY: plain queries with structures that live through each call.
+        unsafe {
+            let m = MonitorFromRect(&self.rect, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let _ = GetMonitorInfoW(m, &mut info);
+            let (mut dx, mut dy) = (96u32, 96u32);
+            let k = if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 48 { dx as f32 / 96.0 } else { 1.0 };
+            (info.rcMonitor.left, info.rcMonitor.top, k)
+        }
+    }
+
+    /// Put the window there and show it (maximised if it was).
+    pub fn apply(&self, h: isize) {
+        let p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: if self.maximised { SW_SHOWMAXIMIZED.0 as u32 } else { SW_SHOWNORMAL.0 as u32 },
+            rcNormalPosition: self.rect,
+            ..Default::default()
+        };
+        // SAFETY: calls on our own window with a structure that lives through the call.
+        unsafe {
+            let _ = SetWindowPlacement(hwnd(h), &p);
+            let _ = SetForegroundWindow(hwnd(h));
+        }
+    }
+}
+
+/// The scale of the monitor at this point.
+fn monitor_scale(at: (i32, i32)) -> f32 {
+    // SAFETY: plain queries.
+    unsafe {
+        let m = MonitorFromPoint(POINT { x: at.0, y: at.1 }, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 48 { dx as f32 / 96.0 } else { 1.0 }
+    }
+}
+
 /// The package's own data folder (`LocalState`) when this runs from an MSIX package, as
 /// `ApplicationData.Current.LocalFolder` has it.
 pub fn package_folder() -> Option<PathBuf> {
@@ -179,83 +169,4 @@ pub fn crash_note(line: &str, packaged: bool) {
         use std::io::Write;
         writeln!(f, "{line}")
     });
-}
-
-/// The scancode of a key Windows didn't give one for (made up by software).
-pub fn scancode_of(vk: u32) -> u32 {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
-    // SAFETY: a plain conversion.
-    unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) }
-}
-
-/// Full screen's bar: a window of its own over the top of the full-screen window, that takes no
-/// focus (the keyboard stays with the picture's window), is out of the taskbar and Alt+Tab, and
-/// has no frame. Hidden until it is wanted.
-pub fn bar_style(h: isize) {
-    // SAFETY: calls on our own window.
-    unsafe {
-        let style = WS_POPUP.0 as isize;
-        SetWindowLongPtrW(hwnd(h), GWL_STYLE, style);
-        let ex = GetWindowLongPtrW(hwnd(h), GWL_EXSTYLE) | (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) as isize;
-        SetWindowLongPtrW(hwnd(h), GWL_EXSTYLE, ex);
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        let _ = ShowWindow(hwnd(h), SW_HIDE);
-    }
-}
-
-/// Bring the bar out at the top, in the middle of the full-screen window `full` (`rect`: its
-/// left, top, width and height in pixels), `width` by `height` in the app's units, without taking
-/// the keyboard from it.
-pub fn bar_show(h: isize, full: isize, rect: [i32; 4], width: f64, height: f64) -> String {
-    // SAFETY: calls on our own windows.
-    unsafe {
-        // Onto that monitor first, so that the window has the monitor's scale (and the content
-        // with it) before it is given its size.
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), rect[0] + rect[2] / 2, rect[1], 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-        let scale = GetDpiForWindow(hwnd(h)).max(96) as f64 / 96.0;
-        let w = ((width * scale).round() as i32).min(rect[2] - 16);
-        let ht = (height * scale).round() as i32;
-        let x = rect[0] + (rect[2] - w) / 2;
-        let y = rect[1] + (8.0 * scale).round() as i32;
-        let _ = SetWindowPos(hwnd(h), Some(HWND_TOPMOST), x, y, w, ht, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        // (The keyboard stays with the picture's window: this one takes no focus.)
-        if GetForegroundWindow() == hwnd(h) && full != 0 {
-            let _ = SetForegroundWindow(hwnd(full));
-        }
-        format!("at {x},{y}, {w}x{ht} px, {:.0} % scaling", scale * 100.0)
-    }
-}
-
-/// Take the bar away, and give the keyboard back to the picture's window if the bar had it.
-pub fn bar_hide(h: isize, full: isize) {
-    // SAFETY: calls on our own windows.
-    unsafe {
-        let _ = ShowWindow(hwnd(h), SW_HIDE);
-        if full != 0 && IsWindow(Some(hwnd(full))).as_bool() {
-            let _ = SetForegroundWindow(hwnd(full));
-        }
-    }
-}
-
-/// Whether a flyout of this thread's is open: WinUI puts its menus in windows of their own.
-pub fn popup_open(except: &[isize]) -> bool {
-    use std::cell::Cell;
-    unsafe extern "system" fn each(w: HWND, l: LPARAM) -> windows::core::BOOL {
-        // SAFETY: `l` is the address of the state `popup_open` keeps alive through the call.
-        let state = unsafe { &*(l.0 as *const (Cell<bool>, Vec<isize>)) };
-        let mut name = [0u16; 128];
-        // SAFETY: plain queries on a window of this thread.
-        let (n, visible) = unsafe { (GetClassNameW(w, &mut name), IsWindowVisible(w).as_bool()) };
-        let name = String::from_utf16_lossy(&name[..n.max(0) as usize]);
-        if visible && name.contains("Popup") && !state.1.contains(&(w.0 as isize)) {
-            state.0.set(true);
-        }
-        true.into()
-    }
-    let state = (Cell::new(false), except.to_vec());
-    // SAFETY: the state outlives the enumeration, which runs on this thread.
-    unsafe {
-        let _ = EnumThreadWindows(windows::Win32::System::Threading::GetCurrentThreadId(), Some(each), LPARAM(&state as *const _ as isize));
-    }
-    state.0.get()
 }

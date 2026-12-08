@@ -2,8 +2,8 @@
 //! monitor, with the old program's bar (drawn with Direct2D, `session.rs`) coming out at the top
 //! edge, the keyboard and the pointer. The app's window waits hidden behind it.
 //!
-//! Why not the app's own window in full screen: a picture inside WinUI's `SwapChainPanel` is
-//! composed by the desktop and never makes a monitor vary its refresh. What does is an
+//! Why not the app's own window in full screen: a picture composed by the desktop inside
+//! another window never makes a monitor vary its refresh. What does is an
 //! activated top-level window presenting into an HWND flip swap chain with tearing allowed
 //! (measured on an RTX 5090 with an ASUS XG32UCWMG at 240 Hz: `probe.rs`, and this window
 //! with `--watch-vblank`). With the "Variable refresh rate" switch on, the draw thread presents
@@ -14,26 +14,38 @@
 //! monitor keeps its own refresh (`varies`).
 //!
 //! Input here is the old window's: what isn't the bar's or its menus' goes to the computer.
+//!
+//! In the app's window a session is shown the same way, in a window of the engine's own: a child
+//! of the app's window over its whole client area (the pane, `pane`), presenting through the
+//! compositor with the kit's bar docked at its top (or floating, "Show the bar on hover") and
+//! its own window buttons. It is shown while the state is a session and hidden otherwise, when
+//! the app's own pages are what the window shows. Its bar's empty part moves the app's window,
+//! and its top edge sizes it. Full screen takes the picture from it and gives it back.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, MAPVK_VK_TO_VSC, MapVirtualKeyW, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use crate::app::{Msg, Pointer};
+use crate::app::{Hit, Msg, Pointer, Screen};
 use crate::engine::{Engine, engine};
 use crate::stream::{pack, pack_scale};
 
 pub(crate) struct Full {
     pub(crate) hwnd: isize,
+    /// The pane in the app's window, not full screen.
+    pub(crate) child: bool,
+    /// The pane is shown (a session is on).
+    shown: Cell<bool>,
     /// The monitor it covers (left, top, width, height), in pixels.
     pub(crate) rect: (i32, i32, i32, i32),
     /// Where the pointer last was, in pixels; whether Windows says when it leaves.
@@ -67,7 +79,12 @@ fn draw_into(e: &Engine, hwnd: isize, varies: bool) -> Result<std::thread::JoinH
     };
     struct SendHwnd(isize);
     let handle = SendHwnd(hwnd);
-    say!("full screen: {}", if varies { "presenting in the window's own swap chain: a monitor that varies its refresh follows the frames" } else { "presenting through the desktop's compositor: the monitor keeps its own refresh" });
+    let child = e.full.borrow().as_ref().is_some_and(|f| f.child && f.hwnd == hwnd);
+    if child {
+        say!("window: the session's pane presents through the desktop's compositor");
+    } else {
+        say!("full screen: {}", if varies { "presenting in the window's own swap chain: a monitor that varies its refresh follows the frames" } else { "presenting through the desktop's compositor: the monitor keeps its own refresh" });
+    }
     crate::draw::start_on(gpu, scene, move || {
         let handle = handle;
         let hwnd = HWND(handle.0 as *mut _);
@@ -79,6 +96,9 @@ fn draw_into(e: &Engine, hwnd: isize, varies: bool) -> Result<std::thread::JoinH
 /// presented: the draw thread starts again the other way.
 pub(crate) fn follow_refresh(e: &Engine) {
     let Some(full) = e.full.borrow().clone() else { return };
+    if full.child {
+        return;
+    }
     let now = varies(e);
     if full.varies.get() == now {
         return;
@@ -97,31 +117,23 @@ impl Full {
         HWND(self.hwnd as *mut _)
     }
 
+    /// The top-level window: the app's for the pane, its own in full screen.
+    fn root(&self) -> HWND {
+        // SAFETY: a plain query on our own window.
+        unsafe { GetAncestor(self.hwnd(), GA_ROOT) }
+    }
+
     fn scale(&self) -> f32 {
         // SAFETY: a query on our own window.
         unsafe { GetDpiForWindow(self.hwnd()).max(96) as f32 / 96.0 }
     }
 }
 
-/// Go full screen on the monitor the app's window is on.
-pub(crate) fn enter(e: &Engine) -> Result<()> {
-    if e.full.borrow().is_some() {
-        return Ok(());
-    }
-    let host = HWND(e.host.get() as *mut _);
-    let (.., r, _) = crate::window::monitor_of(host);
-    let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let (scene, title) = {
-        let app = e.app.borrow();
-        (app.scene.clone(), app.session.as_ref().map(|s| format!("{} - remoteman", s.target.name)).unwrap_or_else(|| "remoteman".into()))
-    };
-    // Whatever the computer was told is down is let go before the keyboard moves, and the one
-    // draw thread that presents the session's pictures moves from the panel to this window.
-    e.release_keys();
-    e.hold_pointer(false);
-    e.stop_drawing(&scene);
-    // SAFETY: Win32 calls with structures that live through each call; the window is ours.
-    let hwnd = unsafe {
+/// The class both windows are of.
+fn class() -> Result<windows::Win32::Foundation::HINSTANCE> {
+    // SAFETY: a class whose name and procedure live as long as the process; registering it again
+    // fails harmlessly.
+    unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSW {
             style: CS_DBLCLKS,
@@ -133,12 +145,145 @@ pub(crate) fn enter(e: &Engine) -> Result<()> {
             ..Default::default()
         };
         RegisterClassW(&class);
-        CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("remoteman-engine-full"), &windows::core::HSTRING::from(title), WS_POPUP, r.left, r.top, w, h, None, None, Some(instance.into()), None).context("the full-screen window")?
+        Ok(instance.into())
+    }
+}
+
+/// The client area's new size, told to the app and the draw thread; in the pane, also the
+/// monitor under the app's window and whether that is maximised.
+fn sized(e: &Engine, full: &Full, cw: u32, ch: u32) {
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let scale = full.scale();
+    // SAFETY: a plain query.
+    let maximised = full.child && unsafe { IsZoomed(full.root()).as_bool() };
+    if full.child {
+        e.panel.set((0, 0, cw as i32, ch as i32));
+        e.panel_scale.set((scale, scale));
+        let (mw, mh, hz, ..) = crate::window::monitor_of(full.root());
+        if let Ok(mut app) = e.app.try_borrow_mut() {
+            app.monitor = (mw, mh, hz);
+        }
+    }
+    event(e, |app| {
+        app.scene.client_size.store(pack(cw, ch), Ordering::Relaxed);
+        app.scene.panel_scale.store(pack_scale(1.0, 1.0), Ordering::Relaxed);
+        app.resized(cw as f32 / scale, ch as f32 / scale, scale, maximised);
+        app.scene.poke();
+    });
+}
+
+/// The pane: a child of the app's window over its client area, hidden until a session is on.
+/// The picture and the kit are drawn into it from now on (but in full screen).
+pub(crate) fn pane(e: &Engine) -> Result<()> {
+    if e.full.borrow().is_some() {
+        return Ok(());
+    }
+    let host = HWND(e.host.get() as *mut _);
+    let mut client = RECT::default();
+    // SAFETY: Win32 calls with structures that live through each call; the windows are ours.
+    let hwnd = unsafe {
+        GetClientRect(host, &mut client)?;
+        let instance = class()?;
+        CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("remoteman-engine-full"), w!("remoteman: the session"), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, client.right.max(1), client.bottom.max(1), Some(host), None, Some(instance), None).context("the session's pane")?
+    };
+    // SAFETY: a plain load.
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    let full = Rc::new(Full { hwnd: hwnd.0 as isize, child: true, shown: Cell::new(false), rect: (0, 0, client.right, client.bottom), mouse: Cell::new((-1, -1)), tracking: Cell::new(false), arrow, varies: Cell::new(false) });
+    *e.full.borrow_mut() = Some(full.clone());
+    e.app.borrow_mut().panel = false;
+    sized(e, &full, client.right.max(1) as u32, client.bottom.max(1) as u32);
+    match draw_into(e, hwnd.0 as isize, false) {
+        Ok(drawing) => *e.drawing.borrow_mut() = Some(drawing),
+        Err(err) => {
+            leave(e, false);
+            return Err(err);
+        }
+    }
+    // SAFETY: the app's window, on this thread: its size is the pane's, and its keyboard the
+    // pane's while a session is shown.
+    unsafe {
+        let _ = SetWindowSubclass(host, Some(hosting), 0x524d50, 0);
+    }
+    show(e);
+    Ok(())
+}
+
+/// The pane is shown while the state is a session, and hidden otherwise.
+pub(crate) fn show(e: &Engine) {
+    let Some(pane) = e.full.try_borrow().ok().and_then(|f| f.clone()).filter(|f| f.child) else { return };
+    let on = e.app.try_borrow().is_ok_and(|a| a.screen == Screen::Session && a.session.is_some());
+    if pane.shown.replace(on) == on {
+        return;
+    }
+    // SAFETY: our own window, on this thread.
+    unsafe {
+        let _ = SetWindowPos(pane.hwnd(), Some(HWND_TOP), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if on { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW });
+        if on && GetForegroundWindow() == pane.root() {
+            let _ = SetFocus(Some(pane.hwnd()));
+        } else if !on && GetFocus() == pane.hwnd() {
+            let _ = SetFocus(Some(pane.root()));
+        }
+    }
+    say!("window: the session's pane {}", if on { "is shown" } else { "is hidden: the app's page is seen" });
+}
+
+/// The app's window, subclassed: the pane follows its size and takes its keyboard.
+unsafe extern "system" fn hosting(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    // SAFETY: the next procedure in the chain, first.
+    let result = unsafe { DefSubclassProc(hwnd, msg, w, l) };
+    let pane = engine().and_then(|e| e.full.try_borrow().ok().and_then(|f| f.clone())).filter(|f| f.child);
+    if let Some(pane) = pane {
+        // SAFETY: our own child window, on this thread.
+        unsafe {
+            match msg {
+                WM_SIZE if w.0 as u32 != SIZE_MINIMIZED => {
+                    let (cw, ch) = ((l.0 & 0xFFFF) as i32, ((l.0 >> 16) & 0xFFFF) as i32);
+                    let _ = SetWindowPos(pane.hwnd(), None, 0, 0, cw.max(1), ch.max(1), SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                WM_SETFOCUS if pane.shown.get() => {
+                    let _ = SetFocus(Some(pane.hwnd()));
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+/// Go full screen on the monitor the app's window is on.
+pub(crate) fn enter(e: &Engine) -> Result<()> {
+    if e.full.borrow().as_ref().is_some_and(|f| !f.child) {
+        return Ok(());
+    }
+    let host = HWND(e.host.get() as *mut _);
+    let (.., r, _) = crate::window::monitor_of(host);
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    let (scene, title) = {
+        let app = e.app.borrow();
+        (app.scene.clone(), app.session.as_ref().map(|s| format!("{} - remoteman", s.target.name)).unwrap_or_else(|| "remoteman".into()))
+    };
+    // Whatever the computer was told is down is let go before the keyboard moves, and the one
+    // draw thread that presents the session's pictures moves from the pane to this window.
+    e.release_keys();
+    e.hold_pointer(false);
+    e.stop_drawing(&scene);
+    if let Some(pane) = e.full.borrow_mut().take() {
+        // SAFETY: our own window.
+        unsafe {
+            let _ = DestroyWindow(pane.hwnd());
+        }
+    }
+    // SAFETY: Win32 calls with structures that live through each call; the window is ours.
+    let hwnd = unsafe {
+        let instance = class()?;
+        CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("remoteman-engine-full"), &windows::core::HSTRING::from(title), WS_POPUP, r.left, r.top, w, h, None, None, Some(instance), None).context("the full-screen window")?
     };
     // SAFETY: a plain load.
     let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let presenting = varies(e);
-    *e.full.borrow_mut() = Some(Rc::new(Full { hwnd: hwnd.0 as isize, rect: (r.left, r.top, w, h), mouse: Cell::new((-1, -1)), tracking: Cell::new(false), arrow, varies: Cell::new(presenting) }));
+    *e.full.borrow_mut() = Some(Rc::new(Full { hwnd: hwnd.0 as isize, child: false, shown: Cell::new(true), rect: (r.left, r.top, w, h), mouse: Cell::new((-1, -1)), tracking: Cell::new(false), arrow, varies: Cell::new(presenting) }));
     let scale = e.full.borrow().as_ref().map_or(1.0, |f| f.scale());
     {
         let mut app = e.app.borrow_mut();
@@ -166,9 +311,12 @@ pub(crate) fn enter(e: &Engine) -> Result<()> {
     Ok(())
 }
 
-/// Back from full screen: the picture goes back to the app's panel (`back`), whose window comes
-/// out again. Without `back` (the app is closing) only the window goes.
+/// Back from full screen: the picture goes back to the pane in the app's window (`back`), which
+/// comes out again. Without `back` (the app is closing) only the window goes, the pane too.
 pub(crate) fn leave(e: &Engine, back: bool) {
+    if back && e.full.borrow().as_ref().is_some_and(|f| f.child) {
+        return;
+    }
     let Some(full) = e.full.borrow_mut().take() else { return };
     e.release_keys();
     e.hold_pointer(false);
@@ -178,23 +326,19 @@ pub(crate) fn leave(e: &Engine, back: bool) {
     unsafe {
         let _ = DestroyWindow(full.hwnd());
     }
-    {
-        let mut app = e.app.borrow_mut();
-        app.panel = true;
-        app.set_fullscreen(false);
-        // Nothing of the kit's is drawn in the panel.
-        *app.scene.frame.lock().unwrap() = None;
+    if full.child {
+        return;
     }
+    e.app.borrow_mut().set_fullscreen(false);
     if back {
-        if let Err(err) = e.draw_panel() {
-            say!("full screen: the panel can't show pictures again: {err:#}");
-        }
-        e.repanel();
         let host = HWND(e.host.get() as *mut _);
         // SAFETY: the app's window, which this process may bring to the front.
         unsafe {
             let _ = ShowWindow(host, SW_SHOW);
             let _ = SetForegroundWindow(host);
+        }
+        if let Err(err) = pane(e) {
+            say!("full screen: the app's window can't show pictures again: {err:#}");
         }
     }
     say!("full screen: left; the picture is in the app's window again");
@@ -202,7 +346,7 @@ pub(crate) fn leave(e: &Engine, back: bool) {
 
 /// The window's title (the session's), for the taskbar and Alt+Tab.
 pub(crate) fn title(e: &Engine, title: &str) {
-    if let Some(full) = e.full.borrow().as_ref() {
+    if let Some(full) = e.full.borrow().as_ref().filter(|f| !f.child) {
         // SAFETY: our own window.
         unsafe {
             let _ = SetWindowTextW(full.hwnd(), &windows::core::HSTRING::from(title));
@@ -338,6 +482,13 @@ fn wheel(e: &Engine, full: &Full, notches: f32, horizontal: bool) {
     }
 }
 
+/// A press on the pane's bar where nothing of it is: the window's caption.
+fn caption(e: &Engine, full: &Full, l: LPARAM) -> bool {
+    let (x, y) = point(l);
+    let scale = full.scale();
+    e.app.try_borrow().is_ok_and(|app| !app.captured && app.menu.is_none() && app.hit(x as f32 / scale, y as f32 / scale) == Hit::Caption)
+}
+
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // SAFETY: passing the message on as it came.
     let pass = || unsafe { DefWindowProcW(hwnd, msg, w, l) };
@@ -357,6 +508,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 full.mouse.set((-1, -1));
                 event(&e, |app| app.mouse_leave());
                 LRESULT(0)
+            }
+            // The pane's bar moves the app's window, and twice maximises it, as a title bar does.
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if full.child && caption(&e, &full, l) => {
+                let root = full.root();
+                if msg == WM_LBUTTONDBLCLK {
+                    let _ = ShowWindow(root, if IsZoomed(root).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                } else {
+                    let _ = ReleaseCapture();
+                    SendMessageW(root, WM_SYSCOMMAND, Some(WPARAM((SC_MOVE | 2) as usize)), Some(LPARAM(0)));
+                }
+                LRESULT(0)
+            }
+            // The pane's top edge sizes the app's window (which answers for it).
+            WM_NCHITTEST if full.child => {
+                let mut at = POINT { x: (l.0 & 0xFFFF) as i16 as i32, y: ((l.0 >> 16) & 0xFFFF) as i16 as i32 };
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at);
+                if !IsZoomed(full.root()).as_bool() && at.y < (5.0 * full.scale()) as i32 {
+                    LRESULT(HTTRANSPARENT as isize)
+                } else {
+                    LRESULT(HTCLIENT as isize)
+                }
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 button(&e, &full, 0, true, l);
@@ -427,15 +599,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 LRESULT(0)
             }
             WM_SIZE => {
-                let (cw, ch) = ((l.0 & 0xFFFF) as u32, ((l.0 >> 16) & 0xFFFF) as u32);
-                if cw > 0 && ch > 0 {
-                    let scale = full.scale();
-                    event(&e, |app| {
-                        app.scene.client_size.store(pack(cw, ch), Ordering::Relaxed);
-                        app.resized(cw as f32 / scale, ch as f32 / scale, scale, false);
-                        app.scene.poke();
-                    });
-                }
+                sized(&e, &full, (l.0 & 0xFFFF) as u32, ((l.0 >> 16) & 0xFFFF) as u32);
                 LRESULT(0)
             }
             WM_SETCURSOR if (l.0 & 0xFFFF) as u32 == HTCLIENT => {
@@ -450,7 +614,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             // Alt+F4 while a menu of the bar is open (otherwise it goes to the computer): out of
             // full screen, not out of the app.
-            WM_CLOSE => {
+            WM_CLOSE if !full.child => {
                 event(&e, |app| app.update(Msg::ToggleFullscreen));
                 LRESULT(0)
             }
