@@ -8,9 +8,9 @@ publish.workspace = true
 # remoteman's installers for Windows, one engine (the library, src/lib.rs) and a program for each
 # product: the host's, one downloadable file, remoteman-host-setup-VERSION.exe, and the
 # uninstaller Settings > Apps runs; and the viewer's, remoteman-viewer-setup-VERSION.exe, for
-# those who want the viewer without the Store. Their pages are WinUI 3 through Microsoft's
-# windows-reactor (vendor/windows-reactor); the files each installs, and the Windows App Runtime
-# its pages need, are packed into the exe itself (src/archive.rs). It holds no rule of the host's:
+# those who want the viewer without the Store. Their pages are drawn with GPUI through
+# remoteman-ui (crates/remoteman-ui), in Guesthouse's look; the files each installs are packed
+# into the exe itself (src/archive.rs). It holds no rule of the host's:
 # the host's system steps are windows/host-installer/setup.ps1's, which it only runs. src/lib.rs
 # says how the one file becomes the processes it runs as. Everything it needs is Windows-only, so
 # on other systems this crate builds to a stub.
@@ -29,7 +29,8 @@ name = "remoteman-viewer-setup"
 path = "src/viewer.rs"
 
 [target.'cfg(windows)'.dependencies]
-windows-reactor = { path = "../../vendor/windows-reactor" }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+remoteman-ui = { path = "../remoteman-ui" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -53,8 +54,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [target.'cfg(windows)'.build-dependencies]
-# Stages the Windows App Runtime beside the exe and embeds the manifest that finds it there; the
-# installer packs those files into itself (scripts/win-host-setup.ps1).
-windows-reactor-setup = { path = "../../vendor/windows-rs/reactor-setup" }
-# The exe's icon and its name in Windows (the UAC prompt shows it).
+# The exe's icon, its manifest (per-monitor DPI, Common Controls 6) and its name in Windows (the
+# UAC prompt shows it).
 winresource = "0.1"
