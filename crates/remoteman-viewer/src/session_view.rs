@@ -26,10 +26,22 @@ struct Kept {
 pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> AnyElement {
     let p = v.palette;
     let s = v.state.o("session").clone();
-    let hover = v.state.o("settings").b("hover_bar");
+    // In full screen the bar hides as with "Show the bar on hover".
+    let hover = v.state.o("settings").b("hover_bar") || v.state.b("fullscreen");
     let near = v.session_data.get_or_insert_with(|| Box::new(Kept::default())).downcast_ref::<Kept>().is_some_and(|k| k.near);
     let menu_open = v.open_menu.as_deref().is_some_and(|m| m.starts_with("session."));
     let shown = !hover || near || menu_open;
+    // Input goes to the computer while nothing of the app's own is in front of the session.
+    let forwarding = !menu_open && v.state.o("dialog").is_null();
+    let bar_over = hover && shown;
+    {
+        let mut input = crate::input::STATE.lock().unwrap();
+        if input.forwarding != forwarding {
+            input.forwarding = forwarding;
+            drop(input);
+            crate::input::wake();
+        }
+    }
 
     let mut root = div()
         .id("session")
@@ -51,7 +63,9 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
     root = root.child(
         gpui::canvas(
             |bounds, _, _| bounds,
-            |_, bounds: gpui::Bounds<gpui::Pixels>, _, _| {
+            move |_, bounds: gpui::Bounds<gpui::Pixels>, _, _| {
+                // Where the bar covers the picture: nothing goes to the computer there.
+                crate::input::STATE.lock().unwrap().bar = bar_over.then(|| crate::input::Rect { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), width: f32::from(bounds.size.width), height: BAR });
                 if let Some(p) = crate::present::SCREEN.lock().unwrap().as_mut() {
                     p.place(crate::present::Place { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), width: f32::from(bounds.size.width), height: f32::from(bounds.size.height) });
                 }
@@ -64,6 +78,10 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
         // With the title bar, the picture is under it, not behind it.
         .top(px(if hover { 0.0 } else { BAR })),
     );
+    // The computer draws its pointer in the picture: this one would be a second.
+    if s.b("draws_pointer") || s.b("captured") {
+        root = root.child(div().absolute().left_0().right_0().bottom_0().top(px(if hover { 0.0 } else { BAR })).cursor(gpui::CursorStyle::None));
+    }
     if !s.b("shown") {
         // Nothing shown yet: say so, in the middle of the dark window.
         root = root.bg(gpui::rgb(0x101010)).child(

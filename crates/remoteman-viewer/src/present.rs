@@ -349,6 +349,7 @@ impl Presenter {
         let (x, y) = (p.x + (p.width - w) / 2.0, p.y + (p.height - h) / 2.0);
         self.subsurface.set_position(whole(x), whole(y));
         self.viewport.set_destination(whole(w), whole(h));
+        crate::input::STATE.lock().unwrap().picture = crate::input::Rect { x: whole(x) as f32, y: whole(y) as f32, width: whole(w) as f32, height: whole(h) as f32 };
     }
 
     /// Say how the picture's YUV is to be read (BT.709, limited range, as every host encodes it),

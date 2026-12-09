@@ -307,7 +307,8 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
 }
 
 pub struct Session {
-    pub client: Client,
+    /// Shared with the input thread (weakly): the session ends when this goes.
+    pub client: Arc<Client>,
     pub shared: Arc<Shared>,
     /// The second display's side: its newest picture and figures.
     pub second: Arc<Shared>,
@@ -497,6 +498,6 @@ impl Session {
         if !shared.features_changed.load(Ordering::Relaxed) {
             *shared.features.lock().unwrap() = client.host_features.clone();
         }
-        Ok(Self { client, shared, second })
+        Ok(Self { client: Arc::new(client), shared, second })
     }
 }

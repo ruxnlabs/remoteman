@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::Args;
 use crate::features::{FEATURES, NOT_YET};
 use crate::nearby::Found;
+use crate::input::STATE as STATE_INPUT;
 use crate::present::{Presenter, SCREEN, Timing};
 use crate::status::{self, Problem, Reach};
 use crate::store::{self, Quality, SIZES, Store, WINDOW, host_part, key_words, os_name, when, with_port};
@@ -477,7 +478,7 @@ impl Engine {
         let Some(attempt) = self.attempt.take().filter(|a| a.id == id) else {
             // Nobody is waiting for this one any more.
             if let Ok(session) = result {
-                session.client.close();
+                drop(session);
             }
             return;
         };
@@ -625,6 +626,12 @@ impl Engine {
             live.session.set_camera(true, self.args.camera_from.as_deref());
             live.camera_on = true;
         }
+        STATE_INPUT.lock().unwrap().target = Some(crate::input::Target {
+            client: Arc::downgrade(&live.session.client),
+            os: live.session.client.host_os.clone(),
+            input: self.store.settings.input,
+            shortcuts: self.store.settings.shortcuts,
+        });
         self.live = Some(live);
         self.ended.clear();
         self.screen = Screen::Session;
@@ -639,10 +646,12 @@ impl Engine {
     /// another session is about to start.
     fn end(&mut self, stay: bool) -> bool {
         let Some(live) = self.live.take() else { return false };
+        STATE_INPUT.lock().unwrap().target = None;
+        crate::input::wake();
         let _ = live.session.set_sound(false, None);
         let _ = live.session.set_microphone(false, None);
         live.session.set_camera(false, None);
-        live.session.client.close();
+        drop(live);
         if stay {
             self.refull = self.fullscreen;
         } else if self.fullscreen {
@@ -1031,7 +1040,8 @@ impl Engine {
             let quality = QUALITIES.iter().find(|q| q.0 == l.quality).map_or("automatic", |q| if q.0 == Quality::Sharp { "sharp" } else { "automatic" });
             json!({
                 "address": l.target.address, "name": l.target.name, "os": l.session.client.host_os, "features": *l.session.shared.features.lock().unwrap(),
-                "view_only": false,
+                "view_only": false, "draws_pointer": self.store.settings.input.draw_pointer,
+                "captured": crate::input::CAPTURED.load(Ordering::Relaxed), "released": crate::input::RELEASED.load(Ordering::Relaxed),
                 "placement": placement_key(l.placement), "quality": quality, "bitrate": l.bitrate,
                 "bitrate_step": BITRATES.iter().position(|b| *b == l.bitrate).unwrap_or(BITRATES.len() - 1),
                 "sound": l.sound_on, "clipboard": l.clipboard_on, "second": false, "mic": l.mic_on, "camera": l.camera_on,
@@ -1280,7 +1290,7 @@ impl Engine {
             // The connection kept from pairing isn't wanted now.
             Some(Dialog::Paired { .. }) => {
                 if let Some((session, _)) = self.held.take() {
-                    session.client.close();
+                    drop(session);
                 }
             }
             _ => {}
@@ -1433,6 +1443,27 @@ impl Engine {
         }
         if let Some(address) = self.first.take() {
             self.connect(&address);
+        }
+        // Input: nothing goes to a computer outside its session; settings changed in the window
+        // apply at once; F11 is full screen.
+        {
+            let mut input = STATE_INPUT.lock().unwrap();
+            let session = self.screen == Screen::Session && self.dialog.is_none();
+            if !session && input.forwarding {
+                input.forwarding = false;
+                drop(input);
+                crate::input::wake();
+            } else if let Some(t) = input.target.as_mut()
+                && (t.input != self.store.settings.input || t.shortcuts != self.store.settings.shortcuts)
+            {
+                t.input = self.store.settings.input;
+                t.shortcuts = self.store.settings.shortcuts;
+                drop(input);
+                crate::input::wake();
+            }
+        }
+        if crate::input::FULLSCREEN_ASKED.swap(false, Ordering::Relaxed) {
+            self.want_fullscreen = Some(!self.fullscreen);
         }
         // Answers to attempts.
         while let Ok((id, result)) = self.results.1.try_recv() {
@@ -1600,6 +1631,7 @@ impl Platform for Linux {
         let presenter = Presenter::new(window);
         self.engine.say(if presenter.is_some() { "the picture has a surface of its own" } else { "no picture surface: not on Wayland, or the compositor lacks subsurfaces or viewporter" });
         *SCREEN.lock().unwrap() = presenter;
+        crate::input::start(window);
         Ok(())
     }
 

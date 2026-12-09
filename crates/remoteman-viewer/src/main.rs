@@ -25,6 +25,7 @@ mod decode;
 mod engine;
 mod features;
 mod gpu;
+mod input;
 mod keyring;
 mod nearby;
 mod present;
