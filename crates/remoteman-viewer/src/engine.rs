@@ -119,6 +119,8 @@ pub struct Live {
     /// Pictures shown when it began, to tell whether it showed any.
     shown_before: u64,
     said_no_444: bool,
+    /// HDR was asked for.
+    hdr: bool,
 }
 
 impl Live {
@@ -223,6 +225,9 @@ pub struct Engine {
     /// Go back to full screen when the next session starts (it was left to reconnect).
     refull: bool,
     pub monitor: Monitor,
+    /// The screen the picture is on is in HDR, by how many times brighter than its SDR white
+    /// it goes (as the compositor says).
+    screen_headroom: Option<f32>,
     pub figures: Figures,
     /// Pictures shown in all, and since the last second.
     pub shown_total: u64,
@@ -293,6 +298,7 @@ impl Engine {
             shown_second: 0,
             last_second: Instant::now(),
             asked: None,
+            screen_headroom: None,
             wanted: (0, 0),
             window_size: (1180.0, 760.0),
             said_placement,
@@ -386,13 +392,17 @@ impl Engine {
         quality.order(&self.args.decoders)
     }
 
-    /// How many pixels the picture has to itself in the window, at this scale: all of it, as
-    /// the bar floats over the picture.
+    /// How many pixels the picture has to itself in the window, at this scale: all of it
+    /// below the bar, or all of it when the bar floats over the picture (full screen, or "Show
+    /// the bar on hover").
     fn picture_pixels(&self, scale: f32) -> (u32, u32) {
         let (mut w, mut h) = self.window_size;
         if self.live.is_none() && !self.fullscreen && (w < 1280.0 || h < 800.0) {
             // Not connected yet: the size the window is about to have.
             (w, h) = (1280.0, 800.0);
+        }
+        if !self.fullscreen && !self.store.settings.hover_bar {
+            h -= crate::session_view::BAR;
         }
         let pixels = |points: f32| (((points.max(1.0) * scale).round() as u32) & !1).clamp(320, 8192);
         (pixels(w), pixels(h))
@@ -413,7 +423,9 @@ impl Engine {
         if most == WINDOW && self.args.size.is_none() && placement != Placement::Mirror {
             (w, h) = self.picture_pixels(scale);
         }
-        Display { width: w & !1, height: h & !1, scale, refresh: self.args.refresh.unwrap_or(refresh), placement, hdr: false, headroom: 0.0 }
+        // HDR while the switch is on and the screen is in HDR; the computer then may send PQ.
+        let headroom = self.screen_headroom.filter(|_| FEATURES.hdr && self.store.settings.hdr);
+        Display { width: w & !1, height: h & !1, scale, refresh: self.args.refresh.unwrap_or(refresh), placement, hdr: headroom.is_some(), headroom: headroom.unwrap_or(0.0) }
     }
 
     // ---- Connecting ----
@@ -603,6 +615,7 @@ impl Engine {
             bitrate,
             shown_before: self.shown_total,
             said_no_444: false,
+            hdr: self.display_for(Some(&target.address), placement).hdr,
         };
         // What this computer's sessions start with, as its settings say.
         if (self.store.settings.media.clipboard || media.clipboard) && live.offers("clipboard") {
@@ -647,6 +660,7 @@ impl Engine {
     fn end(&mut self, stay: bool) -> bool {
         let Some(live) = self.live.take() else { return false };
         STATE_INPUT.lock().unwrap().target = None;
+        *crate::present::LIGHT.lock().unwrap() = None;
         crate::input::wake();
         let _ = live.session.set_sound(false, None);
         let _ = live.session.set_microphone(false, None);
@@ -789,7 +803,36 @@ impl Engine {
             println!("{} | {} shown, {} decoded a second · {:.1} ms old · decode up to {:.1} ms | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, f.lost, f.replaced, f.round_trip_ms);
         }
         self.follow_window();
+        self.follow_hdr();
         self.changed = true;
+    }
+
+    /// When whether HDR is wanted changes in a session (the switch, the screen's HDR, the
+    /// window taken to another screen), the computer is asked again, and its picture starts
+    /// afresh; one that can't change during a session sends it from the next.
+    fn follow_hdr(&mut self) {
+        let Some(live) = self.live.as_ref() else { return };
+        let (address, placement) = (live.target.address.clone(), live.placement);
+        let mut display = self.display_for(Some(&address), placement);
+        let Some(live) = self.live.as_mut() else { return };
+        if display.hdr == live.hdr {
+            return;
+        }
+        live.hdr = display.hdr;
+        if !live.offers("hdr") {
+            return;
+        }
+        if !live.offers("configure") {
+            self.say(&format!("HDR {}: from the next session (this computer can't change its picture during one)", if display.hdr { "on" } else { "off" }));
+            return;
+        }
+        if let Some((w, h)) = self.asked {
+            (display.width, display.height) = (w, h);
+        }
+        self.say(&format!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom));
+        if let Some(live) = self.live.as_ref() {
+            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+        }
     }
 
     /// While connected with "The window's size": when the window has changed size and has
@@ -1017,7 +1060,7 @@ impl Engine {
             "match_refresh": st.match_refresh, "ctrl_as_command": st.input.ctrl_as_command, "shortcuts": st.shortcuts,
             "sound": st.media.sound, "clipboard": st.media.clipboard, "figures": st.figures, "fullscreen": st.fullscreen,
             "hover_bar": st.hover_bar, "capture": st.input.capture, "scroll_reversed": st.input.scroll_reversed,
-            "hdr": false, "variable_refresh": st.variable_refresh, "picture_timing": self.options("picture-timing", None),
+            "hdr": st.hdr, "variable_refresh": st.variable_refresh, "picture_timing": self.options("picture-timing", None),
             "folder": self.store.receive_folder().display().to_string(),
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
@@ -1048,7 +1091,7 @@ impl Engine {
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
                 "format": *l.session.shared.format.lock().unwrap(),
                 "shown": self.shown_total != l.shown_before,
-                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
             })
         });
         let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);
@@ -1188,6 +1231,7 @@ impl Engine {
                         "sound" => st.media.sound = !st.media.sound,
                         "clipboard" => st.media.clipboard = !st.media.clipboard,
                         "variable-refresh" => st.variable_refresh = !st.variable_refresh,
+                        "hdr" => st.hdr = !st.hdr,
                         _ => return false,
                     }
                     self.store.save_settings();
@@ -1407,8 +1451,18 @@ impl Engine {
     /// What the window's thread does every 16 ms.
     pub fn tick(&mut self, window: &mut Window, cx: &mut App) -> bool {
         // The window: its size, the monitor it is on, full screen.
+        // The window's own area: without the frame's shadow on the edges that aren't against
+        // something (client-side decorations).
         let size = window.viewport_size();
-        self.window_size = (f32::from(size.width), f32::from(size.height));
+        let (mut w, mut h) = (f32::from(size.width), f32::from(size.height));
+        if let gpui::Decorations::Client { tiling } = window.window_decorations()
+            && !window.is_fullscreen()
+        {
+            let edge = |tiled: bool| if tiled { 0.0 } else { remoteman_ui::frame::INSET };
+            w -= edge(tiling.left) + edge(tiling.right);
+            h -= edge(tiling.top) + edge(tiling.bottom);
+        }
+        self.window_size = (w, h);
         // The picture's surface: shown only in a session, timed as the settings say; what it heard.
         if let Some(p) = SCREEN.lock().unwrap().as_mut() {
             if self.screen != Screen::Session {
@@ -1419,6 +1473,7 @@ impl Engine {
             if let Some(rate) = p.refresh() {
                 self.monitor.refresh = rate;
             }
+            self.screen_headroom = p.screen_headroom();
             self.on_screen = p.shown();
         }
         let presented = self.on_screen.presented;

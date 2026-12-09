@@ -45,6 +45,12 @@ use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
 use wayland_client::protocol::wl_subsurface::WlSubsurface;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1};
+use wayland_protocols::wp::color_management::v1::client::wp_color_management_surface_v1::WpColorManagementSurfaceV1;
+use wayland_protocols::wp::color_management::v1::client::wp_color_manager_v1::{self, WpColorManagerV1};
+use wayland_protocols::wp::color_management::v1::client::wp_image_description_creator_params_v1::WpImageDescriptionCreatorParamsV1;
+use wayland_protocols::wp::color_management::v1::client::wp_image_description_info_v1::{self, WpImageDescriptionInfoV1};
+use wayland_protocols::wp::color_management::v1::client::wp_image_description_v1::{self, WpImageDescriptionV1};
 use wayland_protocols::wp::color_representation::v1::client::wp_color_representation_manager_v1::{self, WpColorRepresentationManagerV1};
 use wayland_protocols::wp::color_representation::v1::client::wp_color_representation_surface_v1::{self, WpColorRepresentationSurfaceV1};
 use wayland_protocols::wp::content_type::v1::client::wp_content_type_manager_v1::WpContentTypeManagerV1;
@@ -67,6 +73,17 @@ pub static SCREEN: Mutex<Option<Presenter>> = Mutex::new(None);
 /// Show a decoded picture on the window's picture surface, if there is one; else it is given back.
 /// A picture that can't be shown as it is sets `in_memory`, which has the decoder hand pictures
 /// over in memory from the next one on.
+/// An HDR stream's light (BT.2020 primaries, PQ): where its SDR white and its brightest sit, in
+/// nits. Said by the stream when it starts; `None` for SDR (BT.709).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Light {
+    pub white: u32,
+    pub peak: u32,
+}
+
+/// The main stream's light now (the stream's thread says it, the decoder's pictures follow it).
+pub static LIGHT: Mutex<Option<Light>> = Mutex::new(None);
+
 pub fn offer(picture: Picture, arrived: i64, in_memory: &AtomicBool) -> Option<Picture> {
     let mut screen = SCREEN.lock().unwrap();
     let Some(p) = screen.as_mut() else { return Some(picture) };
@@ -141,8 +158,50 @@ struct State {
     /// Coefficients and ranges the compositor takes (color-representation's list).
     coefficients: HashSet<(u32, u32)>,
     shown: Shown,
+    /// The formats wl_shm takes.
+    shm_formats: HashSet<u32>,
+    /// What color-management offers: features, transfer functions, primaries.
+    cm_features: HashSet<u32>,
+    cm_tfs: HashSet<u32>,
+    cm_primaries: HashSet<u32>,
+    /// The answer for an image description of ours: ready, or failed.
+    described: Option<bool>,
+    /// The screen the picture is on as the compositor would have it drawn (its preferred image
+    /// description): being gathered, and the last complete one.
+    gathering: ScreenLight,
+    screen: Option<ScreenLight>,
     /// The clock presentation times are on (CLOCK_MONOTONIC on every compositor seen).
     clock: u32,
+}
+
+/// How a screen shows light: its transfer function, where its SDR white sits and how bright it
+/// goes, in nits.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ScreenLight {
+    pq: bool,
+    reference: u32,
+    target_max: u32,
+}
+
+impl ScreenLight {
+    /// How many times brighter than its SDR white it goes, if it is in HDR (PQ, or headroom to
+    /// speak of).
+    fn headroom(&self) -> Option<f32> {
+        // PQ's whole range (10000 nits) is the compositor not knowing the screen's brightest:
+        // taken as 1000, what HDR screens go to.
+        let peak = if self.target_max >= 10_000 { 1000 } else { self.target_max };
+        let headroom = peak as f32 / self.reference.max(1) as f32;
+        (self.pq || headroom >= 1.5).then_some(headroom.max(1.0))
+    }
+}
+
+/// Which image description an answer is about.
+#[derive(Clone, Copy)]
+enum Description {
+    /// The screen's, for what it is.
+    Preferred,
+    /// The picture's, made here.
+    Ours,
 }
 
 enum Hold {
@@ -186,6 +245,14 @@ pub struct Presenter {
     /// BT.709, limited range, said of the YUV pictures (and only of them: a compositor ends the
     /// connection over a representation said of an RGB buffer).
     representation: Option<WpColorRepresentationSurfaceV1>,
+    /// The coefficients said with it.
+    said_coefficients: Option<wp_color_representation_surface_v1::Coefficients>,
+    /// color-management: the picture's surface's, the light it was said to have, and the
+    /// screen's preferences heard through feedback.
+    color_manager: Option<WpColorManagerV1>,
+    color_surface: Option<WpColorManagementSurfaceV1>,
+    light: Option<Light>,
+    _color_feedback: Option<WpColorManagementSurfaceFeedbackV1>,
     /// DMA-BUFs already made into buffers, by (device, inode).
     imported: HashMap<(u64, u64), Imported>,
     /// Formats the compositor refused: their pictures come in memory instead.
@@ -234,6 +301,7 @@ impl Presenter {
         let tearing_manager: Option<WpTearingControlManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         let content_manager: Option<WpContentTypeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
         let representation_manager: Option<WpColorRepresentationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+        let color_manager: Option<WpColorManagerV1> = globals.bind(&qh, 1..=2, ()).ok();
         bind_outputs(&globals, &qh);
 
         let nothing = compositor.create_region(&qh, ());
@@ -259,6 +327,13 @@ impl Presenter {
                 content.push(m.get_surface_content_type(s, &qh, ()));
             }
         }
+        let color_surface = color_manager.as_ref().map(|m| m.get_surface(&surface, &qh, ()));
+        // What the screen under the picture is like, now and whenever that changes.
+        let color_feedback = color_manager.as_ref().map(|m| {
+            let f = m.get_surface_feedback(&surface, &qh, ());
+            f.get_preferred(&qh, Description::Preferred);
+            f
+        });
         let mut state = State { clock: libc::CLOCK_MONOTONIC as u32, ..State::default() };
         // The formats, the outputs' modes, the coefficients taken.
         queue.roundtrip(&mut state).ok()?;
@@ -283,6 +358,11 @@ impl Presenter {
             tearing,
             representation_manager,
             representation: None,
+            said_coefficients: None,
+            color_manager,
+            color_surface,
+            light: None,
+            _color_feedback: color_feedback,
             imported: HashMap::new(),
             refused: HashSet::new(),
             place: Place::default(),
@@ -354,22 +434,82 @@ impl Presenter {
 
     /// Say how the picture's YUV is to be read (BT.709, limited range, as every host encodes it),
     /// or take that back before an RGB buffer goes on.
+    /// (BT.2020's matrix for an HDR stream.)
     fn say_yuv(&mut self, yuv: bool) {
-        if !yuv {
-            if let Some(r) = self.representation.take() {
-                r.destroy();
-            }
+        use wp_color_representation_surface_v1::{ChromaLocation, Coefficients, Range};
+        let wanted = yuv.then_some(if self.light.is_some() { Coefficients::Bt2020 } else { Coefficients::Bt709 });
+        if wanted == self.said_coefficients && (self.representation.is_some() || wanted.is_none()) {
             return;
         }
-        if self.representation.is_some() {
-            return;
+        // A representation's coefficients are set once: a change is a new one.
+        if let Some(r) = self.representation.take() {
+            r.destroy();
         }
-        let (bt709, limited) = (wp_color_representation_surface_v1::Coefficients::Bt709 as u32, wp_color_representation_surface_v1::Range::Limited as u32);
-        let Some(m) = self.representation_manager.as_ref().filter(|_| self.state.coefficients.contains(&(bt709, limited))) else { return };
+        self.said_coefficients = wanted;
+        let Some(coefficients) = wanted else { return };
+        let Some(m) = self.representation_manager.as_ref().filter(|_| self.state.coefficients.contains(&(coefficients as u32, Range::Limited as u32))) else { return };
         let r = m.get_surface(&self.surface, &self.queue.handle(), ());
-        r.set_coefficients_and_range(wp_color_representation_surface_v1::Coefficients::Bt709, wp_color_representation_surface_v1::Range::Limited);
-        r.set_chroma_location(wp_color_representation_surface_v1::ChromaLocation::Type0);
+        r.set_coefficients_and_range(coefficients, Range::Limited);
+        r.set_chroma_location(ChromaLocation::Type0);
         self.representation = Some(r);
+    }
+
+    /// Say what light the picture's values are in: BT.2020 with PQ, its SDR white where the
+    /// stream says (the compositor puts that on the screen's own SDR white, and fits the rest
+    /// to what the screen can do), or nothing said, which is sRGB.
+    fn say_light(&mut self, light: Option<Light>) {
+        if light == self.light {
+            return;
+        }
+        self.light = light;
+        let Some(surface) = self.color_surface.as_ref() else { return };
+        let Some(light) = light else {
+            surface.unset_image_description();
+            return;
+        };
+        use wp_color_manager_v1::{Feature, Primaries, RenderIntent, TransferFunction};
+        let s = &self.state;
+        let Some(m) = self.color_manager.as_ref().filter(|_| {
+            s.cm_features.contains(&(Feature::Parametric as u32)) && s.cm_tfs.contains(&(TransferFunction::St2084Pq as u32)) && s.cm_primaries.contains(&(Primaries::Bt2020 as u32))
+        }) else {
+            eprintln!("remoteman: the compositor can't be told of an HDR picture: it shows as SDR, too bright and washed out");
+            return;
+        };
+        let qh = self.queue.handle();
+        let creator = m.create_parametric_creator(&qh, ());
+        creator.set_tf_named(TransferFunction::St2084Pq);
+        creator.set_primaries_named(Primaries::Bt2020);
+        let (white, peak) = (light.white.clamp(1, 10_000), light.peak.clamp(1, 10_000));
+        if s.cm_features.contains(&(Feature::SetLuminances as u32)) {
+            // 0.005 nits to PQ's 10000, SDR white where the stream has it.
+            creator.set_luminances(50, 10_000, white);
+        }
+        if s.cm_features.contains(&(Feature::SetMasteringDisplayPrimaries as u32)) && peak > 1 {
+            creator.set_mastering_luminance(50, peak);
+            creator.set_max_cll(peak);
+        }
+        self.state.described = None;
+        let description = creator.create(&qh, Description::Ours);
+        let _ = self.connection.flush();
+        let until = std::time::Instant::now() + Duration::from_millis(500);
+        while self.state.described.is_none() && std::time::Instant::now() < until {
+            if self.queue.blocking_dispatch(&mut self.state).is_err() {
+                break;
+            }
+        }
+        if self.state.described == Some(true) {
+            surface.set_image_description(&description, RenderIntent::Perceptual);
+        } else {
+            eprintln!("remoteman: the compositor didn't take the HDR picture's description");
+        }
+        description.destroy();
+    }
+
+    /// The screen the picture is on is in HDR, and by how many times brighter than its SDR
+    /// white it goes; `None` for SDR, or a compositor that won't say.
+    pub fn screen_headroom(&mut self) -> Option<f32> {
+        self.catch_up();
+        self.state.screen.and_then(|s| s.headroom())
     }
 
     /// Let go of the buffers made of DMA-BUFs the compositor isn't reading now.
@@ -463,6 +603,8 @@ impl Presenter {
     /// compositor won't take): the decoder should hand pictures over in memory from now on.
     pub fn show(&mut self, picture: Picture, arrived: i64) -> bool {
         self.catch_up();
+        let light = *LIGHT.lock().unwrap();
+        self.say_light(light);
         let (width, height) = (picture.width, picture.height);
         let buffer = match picture.pixels {
             Pixels::Dmabuf { fourcc, modifier, planes, hold } => match self.dmabuf_buffer(width, height, fourcc, modifier, &planes) {
@@ -473,9 +615,9 @@ impl Presenter {
                 }
                 None => return false,
             },
-            Pixels::Memory { layout, data, planes } => match self.shm_buffer(width, height, layout, &data, &planes) {
-                Some(b) => {
-                    self.say_yuv(false);
+            Pixels::Memory { layout, data, planes } => match self.shm_buffer(width, height, layout, &data, &planes, light.is_some()) {
+                Some((b, yuv)) => {
+                    self.say_yuv(yuv);
                     b
                 }
                 None => return true,
@@ -558,8 +700,35 @@ impl Presenter {
         }
     }
 
-    /// A picture in memory, converted to RGB in a shared-memory buffer.
-    fn shm_buffer(&mut self, width: u32, height: u32, layout: Layout, data: &[u8], planes: &[(usize, usize)]) -> Option<WlBuffer> {
+    /// A picture in memory, in a shared-memory buffer: as it is (NV12, P010) where the
+    /// compositor takes that, which is a copy; else converted to RGB here. Also says whether
+    /// the buffer is YUV.
+    fn shm_buffer(&mut self, width: u32, height: u32, layout: Layout, data: &[u8], planes: &[(usize, usize)], bt2020: bool) -> Option<(WlBuffer, bool)> {
+        let as_is = match layout {
+            Layout::Nv12 => Some((wl_shm::Format::Nv12, 1)),
+            Layout::P010 => Some((wl_shm::Format::P010, 2)),
+            _ => None,
+        }
+        .filter(|(f, _)| self.state.shm_formats.contains(&(*f as u32)));
+        if let Some((format, bytes)) = as_is {
+            // The planes one after the other, at one stride: the chroma plane starts where the
+            // luma plane ends (as wl_shm has a multi-planar buffer).
+            let (w, h) = (width as usize, height as usize);
+            let stride = w * bytes;
+            let chroma_rows = h.div_ceil(2);
+            let size = stride * (h + chroma_rows);
+            let (fd, out) = self.shm_map(size)?;
+            for (plane, rows, at) in [(0, h, 0), (1, chroma_rows, stride * h)] {
+                let (start, pitch) = planes[plane];
+                for row in 0..rows {
+                    let from = start + row * pitch;
+                    out[at + row * stride..at + (row + 1) * stride].copy_from_slice(&data[from..from + stride]);
+                }
+            }
+            // SAFETY: the mapping made by `shm_map`.
+            unsafe { libc::munmap(out.as_mut_ptr().cast(), size) };
+            return Some((self.shm_wrap(fd, size, width, height, stride, format), true));
+        }
         let stride = width as usize * 4;
         let size = stride * height as usize;
         let fd = memfd(size)?;
@@ -570,14 +739,30 @@ impl Presenter {
         }
         // SAFETY: the mapping just made, `size` bytes.
         let out = unsafe { std::slice::from_raw_parts_mut(map.cast::<u8>(), size) };
-        to_rgb(width as usize, height as usize, layout, data, planes, out);
+        to_rgb(width as usize, height as usize, layout, data, planes, bt2020, out);
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(map, size) };
+        Some((self.shm_wrap(fd, size, width, height, stride, wl_shm::Format::Xrgb8888), false))
+    }
+
+    /// A fresh shared-memory file of `size` bytes, mapped for writing (unmapped by the caller).
+    fn shm_map(&self, size: usize) -> Option<(OwnedFd, &'static mut [u8])> {
+        let fd = memfd(size)?;
+        // SAFETY: a fresh file of `size` bytes, mapped for writing; the caller unmaps it.
+        let map = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, std::os::fd::AsRawFd::as_raw_fd(&fd), 0) };
+        if map == libc::MAP_FAILED {
+            return None;
+        }
+        // SAFETY: the mapping just made, `size` bytes, alive until the caller unmaps it.
+        Some((fd, unsafe { std::slice::from_raw_parts_mut(map.cast::<u8>(), size) }))
+    }
+
+    fn shm_wrap(&mut self, fd: OwnedFd, size: usize, width: u32, height: u32, stride: usize, format: wl_shm::Format) -> WlBuffer {
         let qh = self.queue.handle();
         let pool = self.shm.create_pool(fd.as_fd(), size as i32, &qh, ());
-        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, wl_shm::Format::Xrgb8888, &qh, ());
+        let buffer = pool.create_buffer(0, width as i32, height as i32, stride as i32, format, &qh, ());
         self.state.held.insert(buffer.id(), Hold::Shm(pool));
-        Some(buffer)
+        buffer
     }
 }
 
@@ -624,8 +809,11 @@ fn identity(fd: i32) -> Option<(u64, u64)> {
     (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
 }
 
-/// BT.709, limited range, to 8-bit RGB (XRGB8888 in memory order: B, G, R, X).
-fn to_rgb(width: usize, height: usize, layout: Layout, data: &[u8], planes: &[(usize, usize)], out: &mut [u8]) {
+/// BT.709 (or BT.2020: an HDR stream's, which stays in PQ), limited range, to 8-bit R'G'B'
+/// (XRGB8888 in memory order: B, G, R, X).
+fn to_rgb(width: usize, height: usize, layout: Layout, data: &[u8], planes: &[(usize, usize)], bt2020: bool, out: &mut [u8]) {
+    // The matrix, times 256: Cb to B, Cb and Cr to G, Cr to R.
+    let (cb_b, cb_g, cr_g, cr_r) = if bt2020 { (548, 48, 167, 430) } else { (541, 55, 136, 459) };
     // Every sample as 8 bits.
     let sample = |plane: usize, x: usize, y: usize, wide: bool| -> i32 {
         let (start, pitch) = planes[plane];
@@ -646,8 +834,6 @@ fn to_rgb(width: usize, height: usize, layout: Layout, data: &[u8], planes: &[(u
             let (luma, cb, cr) = match layout {
                 Layout::Nv12 | Layout::P010 => {
                     let (cx, cy) = (x / 2 * 2, y / 2);
-                    let step = if wide { 1 } else { 0 };
-                    let _ = step;
                     (sample(0, x, y, wide), sample(1, cx, cy, wide), sample(1, cx + 1, cy, wide))
                 }
                 Layout::Yuv444High16 | Layout::Yuv444Low10 => (sample(0, x, y, true), sample(1, x, y, true), sample(2, x, y, true)),
@@ -656,9 +842,9 @@ fn to_rgb(width: usize, height: usize, layout: Layout, data: &[u8], planes: &[(u
             let (d, e) = (cb - 128, cr - 128);
             let clamp = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u8;
             let at = (y * width + x) * 4;
-            out[at] = clamp(c + 541 * d);
-            out[at + 1] = clamp(c - 55 * d - 136 * e);
-            out[at + 2] = clamp(c + 459 * e);
+            out[at] = clamp(c + cb_b * d);
+            out[at + 1] = clamp(c - cb_g * d - cr_g * e);
+            out[at + 2] = clamp(c + cr_r * e);
             out[at + 3] = 255;
         }
     }
@@ -756,11 +942,80 @@ impl Dispatch<WpColorRepresentationManagerV1, ()> for State {
     }
 }
 
+impl Dispatch<WpColorManagerV1, ()> for State {
+    fn event(state: &mut Self, _: &WpColorManagerV1, event: wp_color_manager_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wp_color_manager_v1::Event::SupportedFeature { feature: WEnum::Value(f) } => _ = state.cm_features.insert(f as u32),
+            wp_color_manager_v1::Event::SupportedTfNamed { tf: WEnum::Value(t) } => _ = state.cm_tfs.insert(t as u32),
+            wp_color_manager_v1::Event::SupportedPrimariesNamed { primaries: WEnum::Value(p) } => _ = state.cm_primaries.insert(p as u32),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<WpColorManagementSurfaceFeedbackV1, ()> for State {
+    fn event(_: &mut Self, feedback: &WpColorManagementSurfaceFeedbackV1, event: wp_color_management_surface_feedback_v1::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
+        if matches!(event, wp_color_management_surface_feedback_v1::Event::PreferredChanged { .. } | wp_color_management_surface_feedback_v1::Event::PreferredChanged2 { .. }) {
+            feedback.get_preferred(qh, Description::Preferred);
+        }
+    }
+}
+
+impl Dispatch<WpImageDescriptionV1, Description> for State {
+    fn event(state: &mut Self, description: &WpImageDescriptionV1, event: wp_image_description_v1::Event, kind: &Description, _: &Connection, qh: &QueueHandle<Self>) {
+        let ready = match event {
+            wp_image_description_v1::Event::Ready { .. } | wp_image_description_v1::Event::Ready2 { .. } => true,
+            wp_image_description_v1::Event::Failed { .. } => false,
+            _ => return,
+        };
+        match kind {
+            Description::Ours => state.described = Some(ready),
+            Description::Preferred => {
+                if ready {
+                    state.gathering = ScreenLight::default();
+                    description.get_information(qh, ());
+                }
+                description.destroy();
+            }
+        }
+    }
+}
+
+impl Dispatch<WpImageDescriptionInfoV1, ()> for State {
+    fn event(state: &mut Self, _: &WpImageDescriptionInfoV1, event: wp_image_description_info_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            wp_image_description_info_v1::Event::TfNamed { tf } => state.gathering.pq = matches!(tf, WEnum::Value(wp_color_manager_v1::TransferFunction::St2084Pq)),
+            wp_image_description_info_v1::Event::Luminances { reference_lum, max_lum, .. } => {
+                state.gathering.reference = reference_lum;
+                if state.gathering.target_max == 0 {
+                    state.gathering.target_max = max_lum;
+                }
+            }
+            wp_image_description_info_v1::Event::TargetLuminance { max_lum, .. } => state.gathering.target_max = max_lum,
+            wp_image_description_info_v1::Event::Done => {
+                if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+                    eprintln!("present: the screen: {:?}, HDR headroom {:?}", state.gathering, state.gathering.headroom());
+                }
+                state.screen = Some(state.gathering);
+            }
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(State: ignore WpColorManagementSurfaceV1);
+delegate_noop!(State: ignore WpImageDescriptionCreatorParamsV1);
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlSubcompositor);
 delegate_noop!(State: ignore WlSubsurface);
 delegate_noop!(State: ignore WlRegion);
-delegate_noop!(State: ignore WlShm);
+impl Dispatch<WlShm, ()> for State {
+    fn event(state: &mut Self, _: &WlShm, event: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_shm::Event::Format { format: WEnum::Value(f) } = event {
+            state.shm_formats.insert(f as u32);
+        }
+    }
+}
 delegate_noop!(State: ignore WlShmPool);
 delegate_noop!(State: ignore WpViewporter);
 delegate_noop!(State: ignore WpViewport);

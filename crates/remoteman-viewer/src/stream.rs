@@ -120,6 +120,13 @@ struct Feed {
 impl Handler for Feed {
     fn stream(&mut self, info: &StreamInfo) {
         *self.shared.format.lock().unwrap() = Some((info.width, info.height, info.refresh));
+        // The pictures that follow are in this light.
+        // (REMOTEMAN_TEST_PQ: an SDR stream taken as PQ, to try the HDR path without an HDR host.)
+        let hdr = info.colour == "bt2020-pq" || std::env::var_os("REMOTEMAN_TEST_PQ").is_some();
+        if hdr {
+            eprintln!("remoteman: an HDR stream, SDR white at {} nits, brightest {}", info.sdr_white, info.peak);
+        }
+        *crate::present::LIGHT.lock().unwrap() = hdr.then(|| crate::present::Light { white: if info.sdr_white > 0 { info.sdr_white } else { 203 }, peak: if info.peak > 0 { info.peak } else { 1000 } });
         let _ = self.tx.send(Msg::Stream(info.clone()));
     }
 

@@ -221,6 +221,8 @@ pub struct Settings {
     pub timing: crate::present::Timing,
     /// Let the display's refresh follow the pictures, where the compositor and display can.
     pub variable_refresh: bool,
+    /// HDR pictures, when the computer offers them and the screen is in HDR.
+    pub hdr: bool,
 }
 
 pub struct Store {
@@ -261,6 +263,7 @@ impl Store {
             graphics: crate::gpu::Choice::from_key(&get("graphics-card").unwrap_or_default()),
             timing: crate::present::Timing::from_key(&get("picture-timing").unwrap_or_default()),
             variable_refresh: yes("variable-refresh", true),
+            hdr: yes("hdr", true),
             media: Media { sound: yes("sound", false), microphone: yes("microphone", false), camera: yes("camera", false), clipboard: yes("clipboard", false) },
             input: Input {
                 super_key: Stand::from_key(&get("super-key").unwrap_or_default()),
@@ -439,7 +442,7 @@ impl Store {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
         let out = format!(
-            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nfolder={}\n",
+            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
             yes(s.figures),
@@ -458,6 +461,7 @@ impl Store {
             s.graphics.key(),
             s.timing.key(),
             yes(s.variable_refresh),
+            yes(s.hdr),
             s.folder.replace(['\n', '\r'], " ")
         );
         let _ = std::fs::create_dir_all(&self.dir);

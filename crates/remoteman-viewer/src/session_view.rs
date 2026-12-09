@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 /// How close to the top the pointer must come for a hidden bar to come out, in the app's units.
 const REACH: f32 = 6.0;
-const BAR: f32 = 44.0;
+pub const BAR: f32 = 44.0;
 
 /// What the layer keeps between frames.
 #[derive(Default)]
@@ -110,8 +110,9 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
     if figures {
         let f = s.o("figures");
         let text = format!(
-            "{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
+            "{}{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
             f.s("decoder"),
+            if f.b("hdr") { " HDR" } else { "" },
             f.n("shown"),
             f.n("refresh"),
             if f.s("timing") == "immediate" { "vsync off" } else { "vsync" },

@@ -72,7 +72,7 @@ pub const FEATURES: Features = Features {
     files: true,
     sharing_settings: true,
     receive_files: true,
-    hdr: false,
+    hdr: true,
     refresh_choice: true,
     pointer_capture: true,
     pointer_choice: true,
