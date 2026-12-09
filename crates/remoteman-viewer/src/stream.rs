@@ -219,7 +219,9 @@ impl Handler for Feed {
 
 /// Start a thread that decodes one picture stream into `shared` (its newest picture, its
 /// figures, and why it stopped if it did).
-fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
+/// The thread that decodes a stream's frames. `main`: the session's own picture, shown on the
+/// window's picture surface the moment it is decoded; the second display's is kept for its window.
+fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
     let (tx, rx) = mpsc::sync_channel::<Msg>(8);
     let s = shared;
     std::thread::Builder::new().name("decode".into()).spawn(move || {
@@ -263,7 +265,12 @@ fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
                             }
                             *s.picture_at.lock().unwrap() = Some(std::time::Instant::now());
                             *s.picture_arrived.lock().unwrap() = Some(arrived);
-                            if s.picture.lock().unwrap().replace(picture).is_some() {
+                            // Shown at once on the window's picture surface; kept for the window if
+                            // there is none (X11).
+                            let kept = if main { crate::present::offer(picture, arrived, &s.no_dmabuf) } else { Some(picture) };
+                            if let Some(picture) = kept
+                                && s.picture.lock().unwrap().replace(picture).is_some()
+                            {
                                 s.replaced.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -479,10 +486,10 @@ impl Session {
     pub fn start(r: Request) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         *shared.folder.lock().unwrap() = r.folder.clone();
-        let tx = decoding(shared.clone())?;
+        let tx = decoding(shared.clone(), true)?;
         // The second display's picture, when there is one, is decoded apart and kept apart.
         let second = Arc::new(Shared::default());
-        let tx2 = decoding(second.clone())?;
+        let tx2 = decoding(second.clone(), false)?;
         let hostname = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "Linux".into());
         let options = Options { host: r.host, state: r.state, name: hostname, pair: r.pair, display: r.display, decoders: r.decoders, test_drop_one_in: None, test_delay_lost_ms: None, unlock: r.unlock.clone(), attach_only: r.attach_only, cursor: r.cursor, wan_relay: None };
         let client = Client::connect(options, Feed { tx, tx2, shared: shared.clone(), arriving: HashMap::new(), files: Default::default(), pairing: r.pairing.clone() })?;

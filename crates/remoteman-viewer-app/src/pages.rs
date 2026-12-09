@@ -399,7 +399,15 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
                 setting("Default quality", &pc("Automatic picks the best stream this PC decodes on its graphics card"), Some(choice(v, cx, s.o("default_quality"), "Default quality", "default-quality", None, true)), true, true, &p),
                 setting("Match this monitor's refresh rate", "Otherwise 60 Hz", Some(toggle(cx, "match-refresh", "Match this monitor's refresh rate", s.b("match_refresh"), f.b("refresh_choice"), &p, flag("match-refresh"))), f.b("refresh_choice"), false, &p),
                 setting("HDR", "Used when the computer offers it and this monitor is in HDR", Some(toggle(cx, "hdr", "HDR", s.b("hdr"), f.b("hdr"), &p, flag("hdr"))), f.b("hdr"), false, &p),
-            ],
+            ]
+            .into_iter()
+            .chain(s.get("picture_timing").map(|timing| {
+                setting("Picture timing", "With vsync off, a session in full screen shows each picture the moment it arrives, and may tear", Some(choice(v, cx, timing, "Picture timing", "picture-timing", None, true)), true, false, &p)
+            }))
+            .chain(s.get("picture_timing").map(|_| {
+                setting("Variable refresh rate", "The display follows the computer's pictures, where it and this desktop can", Some(toggle(cx, "variable-refresh", "Variable refresh rate", s.b("variable_refresh"), f.b("variable_refresh"), &p, flag("variable-refresh"))), f.b("variable_refresh"), false, &p)
+            }))
+            .collect(),
             &p,
         ),
         section(

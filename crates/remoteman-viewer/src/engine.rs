@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::Args;
 use crate::features::{FEATURES, NOT_YET};
 use crate::nearby::Found;
+use crate::present::{Presenter, SCREEN, Timing};
 use crate::status::{self, Problem, Reach};
 use crate::store::{self, Quality, SIZES, Store, WINDOW, host_part, key_words, os_name, when, with_port};
 use crate::stream::{Request, Session};
@@ -250,6 +251,9 @@ pub struct Engine {
     waking: Option<(String, Instant)>,
     dark: bool,
     changed: bool,
+    /// What the picture's surface last said, and how many pictures it had put on the display.
+    pub on_screen: crate::present::Shown,
+    presented: u64,
     /// The computer named on the command line, connected to at the first tick, once the
     /// monitor the window is on is known.
     first: Option<String>,
@@ -301,6 +305,8 @@ impl Engine {
             waking: None,
             dark: false,
             changed: true,
+            on_screen: Default::default(),
+            presented: 0,
             first: None,
             args,
         }
@@ -801,10 +807,13 @@ impl Engine {
         }
     }
 
-    /// A picture was shown (by the picture's layer).
-    pub fn picture_shown(&mut self) {
-        self.shown_total += 1;
-        self.shown_second += 1;
+    /// Pictures were put on the display (as the picture's surface heard).
+    pub fn pictures_shown(&mut self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.shown_total += count;
+        self.shown_second += count as u32;
         // A picture: whatever the computer was doing before it let this device in is over, and
         // a password that got this device in is one worth keeping, if that was asked.
         self.logging_in = 0;
@@ -848,6 +857,7 @@ impl Engine {
                 store::Stand::ALL.iter().position(|s| s.0 == st.input.super_key).unwrap_or(0),
             ),
             "pointer" => (vec![("Follows this pointer".into(), true), ("Captured".into(), true)], st.input.capture as usize),
+            "picture-timing" => (vec![("Vsync".into(), true), ("Vsync off (may tear)".into(), true)], (st.timing == Timing::Immediate) as usize),
             "placement" => {
                 let now = c.map_or(Placement::Extend, |c| c.placement);
                 (PLACEMENT_NAMES.iter().map(|p| (p.1.to_owned(), p.0 != Placement::Mirror || FEATURES.mirror)).collect(), PLACEMENT_NAMES.iter().position(|p| p.0 == now).unwrap_or(0))
@@ -901,6 +911,10 @@ impl Engine {
             }
             "pointer" => {
                 self.store.settings.input.capture = n == 1;
+                self.store.save_settings();
+            }
+            "picture-timing" => {
+                self.store.settings.timing = if n == 1 { Timing::Immediate } else { Timing::Vsync };
                 self.store.save_settings();
             }
             "placement" => {
@@ -994,7 +1008,7 @@ impl Engine {
             "match_refresh": st.match_refresh, "ctrl_as_command": st.input.ctrl_as_command, "shortcuts": st.shortcuts,
             "sound": st.media.sound, "clipboard": st.media.clipboard, "figures": st.figures, "fullscreen": st.fullscreen,
             "hover_bar": st.hover_bar, "capture": st.input.capture, "scroll_reversed": st.input.scroll_reversed,
-            "hdr": false, "variable_refresh": false,
+            "hdr": false, "variable_refresh": st.variable_refresh, "picture_timing": self.options("picture-timing", None),
             "folder": self.store.receive_folder().display().to_string(),
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
@@ -1024,7 +1038,7 @@ impl Engine {
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
                 "format": *l.session.shared.format.lock().unwrap(),
                 "shown": self.shown_total != l.shown_before,
-                "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
             })
         });
         let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);
@@ -1047,7 +1061,7 @@ impl Engine {
             "features": {
                 "discovery": FEATURES.discovery, "presence": FEATURES.presence, "wake": FEATURES.wake, "pairing_code": FEATURES.pairing_code,
                 "sound": FEATURES.sound, "microphone": FEATURES.microphone, "camera": FEATURES.camera, "clipboard": FEATURES.clipboard,
-                "files": FEATURES.files, "folder_choice": FEATURES.receive_files, "hdr": FEATURES.hdr, "variable_refresh": false,
+                "files": FEATURES.files, "folder_choice": FEATURES.receive_files, "hdr": FEATURES.hdr, "variable_refresh": true,
                 "refresh_choice": FEATURES.refresh_choice, "follow_window": true, "sharp_text": true,
                 "pointer_capture": FEATURES.pointer_capture, "ctrl_as_command": true, "scroll_direction": FEATURES.scroll_direction,
                 "touch": FEATURES.touch, "gamepad": false, "system_shortcuts": true, "key_mapping": FEATURES.key_mapping,
@@ -1163,6 +1177,7 @@ impl Engine {
                         "shortcuts" => st.shortcuts = !st.shortcuts,
                         "sound" => st.media.sound = !st.media.sound,
                         "clipboard" => st.media.clipboard = !st.media.clipboard,
+                        "variable-refresh" => st.variable_refresh = !st.variable_refresh,
                         _ => return false,
                     }
                     self.store.save_settings();
@@ -1384,6 +1399,21 @@ impl Engine {
         // The window: its size, the monitor it is on, full screen.
         let size = window.viewport_size();
         self.window_size = (f32::from(size.width), f32::from(size.height));
+        // The picture's surface: shown only in a session, timed as the settings say; what it heard.
+        if let Some(p) = SCREEN.lock().unwrap().as_mut() {
+            if self.screen != Screen::Session {
+                p.hide();
+            }
+            p.set_timing(self.store.settings.timing);
+            p.set_game(self.store.settings.variable_refresh);
+            if let Some(rate) = p.refresh() {
+                self.monitor.refresh = rate;
+            }
+            self.on_screen = p.shown();
+        }
+        let presented = self.on_screen.presented;
+        let new = presented.saturating_sub(std::mem::replace(&mut self.presented, presented));
+        self.pictures_shown(new);
         if let Some(display) = window.display(cx) {
             let b = display.bounds();
             let scale = window.scale_factor();
@@ -1565,12 +1595,17 @@ impl Platform for Linux {
         self.engine.say(line);
     }
 
-    fn shown(&mut self, _window: &mut Window) -> Result<(), String> {
+    fn shown(&mut self, window: &mut Window) -> Result<(), String> {
+        // The picture's own surface, under the window's (Wayland only).
+        let presenter = Presenter::new(window);
+        self.engine.say(if presenter.is_some() { "the picture has a surface of its own" } else { "no picture surface: not on Wayland, or the compositor lacks subsurfaces or viewporter" });
+        *SCREEN.lock().unwrap() = presenter;
         Ok(())
     }
 
     fn close(&mut self, _window: &Window) -> i32 {
         self.engine.stop(None);
+        SCREEN.lock().unwrap().take();
         0
     }
 

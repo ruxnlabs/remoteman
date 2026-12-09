@@ -217,6 +217,10 @@ pub struct Settings {
     pub folder: String,
     /// The graphics card to run on where there are two (from the next start).
     pub graphics: crate::gpu::Choice,
+    /// When pictures are shown: at the next refresh, or at once (tearing, in full screen).
+    pub timing: crate::present::Timing,
+    /// Let the display's refresh follow the pictures, where the compositor and display can.
+    pub variable_refresh: bool,
 }
 
 pub struct Store {
@@ -255,6 +259,8 @@ impl Store {
             match_refresh: yes("match-refresh", true),
             folder: get("folder").unwrap_or_default(),
             graphics: crate::gpu::Choice::from_key(&get("graphics-card").unwrap_or_default()),
+            timing: crate::present::Timing::from_key(&get("picture-timing").unwrap_or_default()),
+            variable_refresh: yes("variable-refresh", true),
             media: Media { sound: yes("sound", false), microphone: yes("microphone", false), camera: yes("camera", false), clipboard: yes("clipboard", false) },
             input: Input {
                 super_key: Stand::from_key(&get("super-key").unwrap_or_default()),
@@ -433,7 +439,7 @@ impl Store {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
         let out = format!(
-            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\nfolder={}\n",
+            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
             yes(s.figures),
@@ -450,6 +456,8 @@ impl Store {
             yes(s.input.touch),
             yes(s.match_refresh),
             s.graphics.key(),
+            s.timing.key(),
+            yes(s.variable_refresh),
             s.folder.replace(['\n', '\r'], " ")
         );
         let _ = std::fs::create_dir_all(&self.dir);

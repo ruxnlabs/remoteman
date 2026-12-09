@@ -5030,10 +5030,12 @@ name = "remoteman-viewer"
 version = "0.1.17"
 dependencies = [
  "anyhow",
+ "ash",
  "ffmpeg-next",
  "futures",
  "gpui",
  "libc",
+ "raw-window-handle",
  "remoteman-audio",
  "remoteman-camera",
  "remoteman-core",
@@ -5041,6 +5043,7 @@ dependencies = [
  "remoteman-ui",
  "remoteman-viewer-app",
  "serde_json",
+ "wayland-backend",
  "wayland-client",
  "wayland-protocols 0.32.13",
  "zbus",

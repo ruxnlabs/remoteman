@@ -20,12 +20,14 @@
 //! `decode` (the picture), `status` (why there is no session), `nearby`, `keyring`, `gpu`,
 //! `features` (what isn't built yet).
 
+mod cuda_export;
 mod decode;
 mod engine;
 mod features;
 mod gpu;
 mod keyring;
 mod nearby;
+mod present;
 mod session_view;
 mod status;
 mod store;

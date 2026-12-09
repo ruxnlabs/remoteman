@@ -46,6 +46,24 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
                 }
             }
         }));
+    // The session's area, as painted, goes to the picture's surface: its position takes effect
+    // with this frame of the window's.
+    root = root.child(
+        gpui::canvas(
+            |bounds, _, _| bounds,
+            |_, bounds: gpui::Bounds<gpui::Pixels>, _, _| {
+                if let Some(p) = crate::present::SCREEN.lock().unwrap().as_mut() {
+                    p.place(crate::present::Place { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), width: f32::from(bounds.size.width), height: f32::from(bounds.size.height) });
+                }
+            },
+        )
+        .absolute()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        // With the title bar, the picture is under it, not behind it.
+        .top(px(if hover { 0.0 } else { BAR })),
+    );
     if !s.b("shown") {
         // Nothing shown yet: say so, in the middle of the dark window.
         root = root.bg(gpui::rgb(0x101010)).child(
@@ -74,9 +92,13 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
     if figures {
         let f = s.o("figures");
         let text = format!(
-            "{} · {:.0} fps · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
+            "{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
             f.s("decoder"),
             f.n("shown"),
+            f.n("refresh"),
+            if f.s("timing") == "immediate" { "vsync off" } else { "vsync" },
+            f.n("latency_ms"),
+            if f.b("zero_copy") { " (direct scanout)" } else { "" },
             f.n("age_ms"),
             f.n("decode_ms"),
             f.n("megabits"),
