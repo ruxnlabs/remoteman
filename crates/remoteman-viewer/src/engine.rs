@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{App, Window};
 use remoteman_core::{Chroma, Codec, Display, Message, Mode, Placement, Side};
+use remoteman_core::update::appimage::Updater;
+use remoteman_core::update::{LINUX_VIEWER, Mode as UpdateMode, State as UpdateState};
 use remoteman_viewer_app::{J, Notify, Platform};
 use serde_json::{Value, json};
 
@@ -210,6 +212,8 @@ pub struct Engine {
     toast: Option<(String, Instant)>,
     effects: Vec<Value>,
     notify: Option<Arc<Notify>>,
+    /// This AppImage's own updates, where it was opened from one.
+    updater: Option<Updater>,
     /// The password typed for a locked computer, for the next try and no longer.
     unlock: Option<String>,
     unlocking: Option<Unlocking>,
@@ -284,6 +288,7 @@ impl Engine {
             toast: None,
             effects: Vec::new(),
             notify: None,
+            updater: None,
             unlock: None,
             unlocking: None,
             logging_in: 0,
@@ -879,6 +884,36 @@ impl Engine {
         }
     }
 
+    /// This AppImage's updates, for the settings page; `null` where it wasn't opened from one.
+    fn updates(&self) -> Value {
+        let Some(u) = &self.updater else { return Value::Null };
+        let st = u.status();
+        let (failed, downloading) = (matches!(st.state, UpdateState::Failed(_)), matches!(st.state, UpdateState::Downloading(_)));
+        json!({
+            "version": st.this.to_string(), "words": sentence(&st.words()), "mode": st.mode.as_str(), "auto": st.mode == UpdateMode::Install && st.can_install(),
+            "can": st.can_install(), "why": st.appimage.as_ref().err().map(|w| sentence(w)), "where": st.appimage.as_ref().ok().map(|p| p.display().to_string()),
+            "newer": st.newer.as_ref().map(|v| v.to_string()), "ready": st.ready.as_ref().map(|v| v.to_string()), "busy": st.busy(), "failed": failed, "downloading": downloading,
+            "live": self.live.is_some(),
+        })
+    }
+
+    /// Start the version an update put in place of this AppImage, and leave. Not during a
+    /// session: it would end it.
+    fn restart_into_update(&mut self) {
+        if self.live.is_some() {
+            self.toast("The viewer restarts into the new version once this session ends.");
+            return;
+        }
+        let Some(mut command) = self.updater.as_ref().and_then(Updater::restart_command) else { return };
+        match command.spawn() {
+            Ok(_) => {
+                self.say("updates: restarting into the new version");
+                self.effects.push(json!({"do": "quit"}));
+            }
+            Err(e) => self.toast(&format!("The new version couldn't be started: {e}")),
+        }
+    }
+
     fn quit_after(&mut self) {
         let Some(secs) = self.args.quit_after else { return };
         if self.quit_said || self.started.elapsed() < Duration::from_secs(secs as u64) {
@@ -1065,6 +1100,7 @@ impl Engine {
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
             "touch": st.input.touch, "gamepad": false, "allow_microphone": st.media.microphone, "allow_camera": st.media.camera,
+            "updates": self.updates(),
         });
         let address = match &self.screen {
             Screen::Computer(a) => Some(a.clone()),
@@ -1137,6 +1173,25 @@ impl Engine {
                 self.screen = Screen::Computers;
             }
             "settings" => self.screen = Screen::Settings,
+            "update-check" => {
+                if let Some(u) = &self.updater {
+                    u.check();
+                }
+            }
+            "update-install" => {
+                if let Some(u) = &self.updater {
+                    u.install();
+                }
+            }
+            "update-auto" => {
+                if let Some(u) = &self.updater {
+                    let on = u.status().mode != UpdateMode::Install;
+                    if let Err(e) = u.set_mode(if on { UpdateMode::Install } else { UpdateMode::Check }) {
+                        self.toast(&format!("The choice couldn't be kept: {e}"));
+                    }
+                }
+            }
+            "update-restart" => self.restart_into_update(),
             "computer" => self.screen = Screen::Computer(s("address")),
             "about" => self.dialog = Some(Dialog::About),
             "pair" => self.dialog = Some(Dialog::Pair { waiting: None, problem: None, address: address().unwrap_or_default() }),
@@ -1655,6 +1710,11 @@ impl Platform for Linux {
     fn start(&mut self, notify: Notify) -> Result<(), String> {
         let notify = Arc::new(notify);
         self.engine.notify = Some(notify.clone());
+        // Opened from an AppImage: it updates itself (or says why it can't).
+        if std::env::var_os("APPIMAGE").is_some() {
+            let n = notify.clone();
+            self.engine.updater = Some(Updater::start(LINUX_VIEWER, &self.engine.args.state, move || n()));
+        }
         if FEATURES.discovery {
             let n = notify.clone();
             crate::nearby::watch(self.engine.nearby.clone(), move || n());
@@ -1716,4 +1776,15 @@ impl Platform for Linux {
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
     }
+}
+
+/// Words as a sentence: a capital first, a full stop last.
+fn sentence(words: &str) -> String {
+    let mut chars = words.trim().chars();
+    let mut out: String = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+    out.push_str(chars.as_str());
+    if !out.is_empty() && !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
 }

@@ -383,7 +383,8 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     let flag = |name: &str| cmd("toggle", json!({"flag": name}));
     let set = |what: &str| cmd("set", json!({"what": what}));
     let head = div().flex().flex_col().gap(px(4.0)).child(page_title("Settings", &p)).child(caption("For every computer. One computer can differ: open its own settings from the list.", &p)).into_any_element();
-    vec![
+    let updates = updates(cx, s.get("updates").filter(|u| u.is_object()), &p);
+    let mut page = vec![
         head,
         section(
             Some("Session window"),
@@ -447,8 +448,42 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             ],
             &p,
         ),
-        div().flex().child(button("about-link", "remoteman 0.1 · About", BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null))).into_any_element(),
-    ]
+    ];
+    page.extend(updates);
+    page.push(div().flex().child(button("about-link", "remoteman 0.1 · About", BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null))).into_any_element());
+    page
+}
+
+/// The viewer's own updates, where the platform has them (Linux, opened from an AppImage):
+/// what is ready or available, Check now, and the switch to install them by themselves.
+fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyElement> {
+    let u = u?;
+    let mut rows = Vec::new();
+    if !u.s("ready").is_empty() {
+        let about = if u.b("live") { "It is in place of this AppImage and runs from the next start: restart once the session ends" } else { "It is in place of this AppImage and runs from the next start" };
+        rows.push(setting(&format!("remoteman {} is ready", u.s("ready")), about, Some(button("update-restart", "Restart now", BtnKind::Primary, !u.b("live"), p, Viewer::act(cx, "update-restart", Value::Null))), true, rows.is_empty(), p));
+    } else if !u.s("newer").is_empty() {
+        let newer = u.s("newer");
+        let (about, label) = if u.b("downloading") {
+            (format!("Downloading {newer}…"), None)
+        } else if !u.b("can") {
+            (format!("This AppImage is {}. {}", u.s("version"), u.s("why")), None)
+        } else if u.b("failed") {
+            (format!("This AppImage is {}. {}", u.s("version"), u.s("words")), Some("Try again"))
+        } else {
+            (format!("This AppImage is {}. Installing puts {newer} from remoteman.ruxn.com in its place.", u.s("version")), Some("Install"))
+        };
+        let control = label.map(|l| button("update-install", l, BtnKind::Primary, true, p, Viewer::act(cx, "update-install", Value::Null)));
+        rows.push(setting(&format!("remoteman {newer} is available"), &about, control, true, rows.is_empty(), p));
+    }
+    let mut said = u.s("words").to_owned();
+    if u.s("mode") == "off" {
+        said.push_str(" It doesn't look for updates by itself.");
+    }
+    rows.push(setting(&format!("Version {}", u.s("version")), &said, Some(button("update-check", "Check now", BtnKind::Secondary, !u.b("busy"), p, Viewer::act(cx, "update-check", Value::Null))), true, rows.is_empty(), p));
+    let about = if u.b("can") { format!("New versions are put in place of {}, and run from the next start", u.s("where")) } else { u.s("why").to_owned() };
+    rows.push(setting("Install updates by themselves", &about, Some(toggle(cx, "update-auto", "Install updates by themselves", u.b("auto"), u.b("can"), p, cmd("update-auto", Value::Null))), true, false, p));
+    Some(section(Some("Updates"), rows, p))
 }
 
 // ---- One computer ----

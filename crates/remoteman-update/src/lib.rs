@@ -1,8 +1,14 @@
-//! Updates of an installed host, the part every system shares: where the newest release is read
+//! Updates, the part every system shares: where the newest release is read
 //! from, how versions compare, the `.sha256` beside each file and the signature over it, which
 //! downloads to delete, and how the state is said. Each host does the rest its own way: the
 //! Windows host runs its installer (crates/remoteman-host-windows/src/updater.rs), the Linux
 //! daemon its AppImage's whole-computer install (crates/remoteman-daemon/src/updater.rs).
+
+// Fetching with the system's curl, and an AppImage that replaces itself.
+#[cfg(unix)]
+pub mod fetch;
+#[cfg(target_os = "linux")]
+pub mod appimage;
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -36,6 +42,9 @@ pub const WINDOWS_HOST: Kind = Kind { prefix: "remoteman-host-setup-", suffix: "
 
 /// The Linux host's AppImage, `remoteman-host-X.Y.Z-x86_64.AppImage`.
 pub const LINUX_HOST: Kind = Kind { prefix: "remoteman-host-", suffix: "-x86_64.AppImage" };
+
+/// The Linux viewer's AppImage, `remoteman-viewer-X.Y.Z-x86_64.AppImage`.
+pub const LINUX_VIEWER: Kind = Kind { prefix: "remoteman-viewer-", suffix: "-x86_64.AppImage" };
 
 impl Kind {
     /// The file of a version.
@@ -277,6 +286,9 @@ pub enum State {
     Installing(Version),
     /// This host was installed by an update from that version (said once, after the update).
     Updated(Version),
+    /// An AppImage that updates itself: that version has been put in its place, and is what
+    /// runs from the next start (appimage.rs).
+    Ready(Version),
     Failed(String),
 }
 
@@ -291,6 +303,7 @@ impl State {
             State::Downloading(_) => "downloading",
             State::Installing(_) => "installing",
             State::Updated(_) => "updated",
+            State::Ready(_) => "ready",
             State::Failed(_) => "failed",
         }
     }
@@ -307,6 +320,7 @@ impl State {
             State::Downloading(v) => format!("downloading {v}"),
             State::Installing(v) => format!("installing {v}"),
             State::Updated(from) => format!("updated from {from} to {this}"),
+            State::Ready(v) => format!("{v} is downloaded: it runs from the next start"),
             State::Failed(why) => format!("failed: {why}"),
         }
     }

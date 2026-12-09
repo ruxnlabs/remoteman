@@ -21,6 +21,9 @@
 //! the programs, and this program runs from that copy whenever it isn't older than this one
 //! (`system::better_appimage`): opened from another AppImage it moves there at once, and when an
 //! update has replaced the copy it moves to the new one. So the app is updated with the host.
+//! Opened from any other AppImage, it updates that AppImage itself (core.rs, `own_changed`, and
+//! crates/remoteman-update/src/appimage.rs): the new version is put in its place, and this
+//! program restarts into it, the sharing service with it once no device is connected.
 //!
 //! `--background` starts with the icon only (for starting at login). For tests:
 //! `REMOTEMAN_HOST_SOCKET` and `REMOTEMAN_HOST_UNIT` point it at a host other than the everyday

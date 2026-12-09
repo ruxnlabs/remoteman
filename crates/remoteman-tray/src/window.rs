@@ -22,6 +22,8 @@ use remoteman_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeF
 
 use crate::core::{Action, Controller, Core, Dialog, Page, Whole};
 use crate::host::{self, Device, Pending, State, Update};
+use remoteman_update::appimage::Status;
+use remoteman_update::{Mode, State as UpdateState};
 use crate::system::{self, GRAPHICS, GRAPHICS_SAID, UNLOCKS, sentence};
 use crate::tray::words;
 
@@ -475,8 +477,14 @@ impl HostWindow {
             Some(State::Failed(why)) => sentence(why),
         };
         c.row("Host", Some(&host), None);
-        // A standalone host, or a daemon from before updates, says nothing of them.
-        let Some(u) = &core.update else { return c.done() };
+        // The whole-computer host's updates where its daemon says how they stand; otherwise this
+        // AppImage's own; with neither (not an AppImage), nothing.
+        let Some(u) = &core.update else {
+            if let Some(own) = &core.own {
+                self.own_updates(own, &mut c, p);
+            }
+            return c.done();
+        };
         c.heading("Updates");
         self.update_notice(u, &mut c, p);
         let mut said = sentence(&u.words);
@@ -501,6 +509,46 @@ impl HostWindow {
         };
         c.row("Install updates by themselves", Some(&about), Some(ui::switch("auto-update", "Install updates by themselves", auto, !u.said && u.can_install, p, toggled)));
         c.done()
+    }
+
+    /// This AppImage's own updates (crates/remoteman-update/src/appimage.rs): what is ready or
+    /// available, Check now, and the switch to install them by themselves.
+    fn own_updates(&self, own: &Status, c: &mut Cards, p: &Palette) {
+        c.heading("Updates");
+        if let Some(ready) = &own.ready {
+            c.row(
+                &format!("remoteman host {ready} is ready"),
+                Some("It is in place of this AppImage and runs from the next start. Restarting takes a few seconds; sharing restarts with it once no device is connected."),
+                Some(ui::button("own-restart", "Restart now", BtnKind::Primary, true, p, self.on(Action::OwnRestart))),
+            );
+        } else if let Some(newer) = &own.newer {
+            let (said, button) = match (&own.state, &own.appimage) {
+                (UpdateState::Downloading(_), _) => (format!("Downloading {newer}…"), None),
+                (_, Err(why)) => (format!("This AppImage is {}. {}", own.this, sentence(why)), None),
+                (UpdateState::Failed(why), _) => (format!("This AppImage is {}. {}", own.this, sentence(why)), Some("Try again")),
+                _ => (format!("This AppImage is {}. Installing puts {newer} from remoteman.ruxn.com in its place.", own.this), Some("Install")),
+            };
+            let button = button.map(|text| ui::button("own-install", text, BtnKind::Primary, true, p, self.on(Action::OwnInstall)));
+            c.row(&format!("remoteman host {newer} is available"), Some(&said), button);
+        }
+        let mut said = sentence(&own.words());
+        if own.mode == Mode::Off {
+            said.push_str(" It doesn't look for updates by itself.");
+        }
+        c.row(&format!("Version {}", own.this), Some(&said), Some(ui::button("own-check", "Check now", BtnKind::Secondary, !own.busy(), p, self.on(Action::OwnCheck))));
+        let auto = own.mode == Mode::Install && own.can_install();
+        let about = match &own.appimage {
+            Ok(path) => format!("New versions are put in place of {}, and run from the next start.", path.display()),
+            Err(why) => sentence(why),
+        };
+        let ctrl = self.ctrl.clone();
+        let toggled = move |now: bool, window: &mut Window, _: &mut gpui::App| {
+            if now != auto {
+                ctrl.act(Action::OwnAuto(now));
+            }
+            window.refresh();
+        };
+        c.row("Install updates by themselves", Some(&about), Some(ui::switch("own-auto", "Install updates by themselves", auto, own.can_install(), p, toggled)));
     }
 
     /// The row that says a newer host is out, with Install (or why it can't be, or how it goes).
