@@ -163,6 +163,9 @@ struct State {
     /// Each output's refresh in mHz, and the one the picture is on.
     outputs: HashMap<ObjectId, Output>,
     entered: Option<ObjectId>,
+    /// Where the window is, in the compositor's (logical) space: for finding its output when
+    /// the one entered isn't one of ours (KWin names the output by GPUI's `wl_output`).
+    window_at: Option<(i32, i32)>,
     /// Coefficients and ranges the compositor takes (color-representation's list).
     coefficients: HashSet<(u32, u32)>,
     shown: Shown,
@@ -269,6 +272,8 @@ pub struct Presenter {
     color_manager: Option<WpColorManagerV1>,
     color_surface: Option<WpColorManagementSurfaceV1>,
     light: Option<Light>,
+    /// The screen's headroom when the light was said: the brightest said follows it.
+    said_headroom: Option<f32>,
     _color_feedback: Option<WpColorManagementSurfaceFeedbackV1>,
     /// DMA-BUFs already made into buffers, by (device, inode).
     imported: HashMap<(u64, u64), Imported>,
@@ -385,6 +390,7 @@ impl Presenter {
             color_manager,
             color_surface,
             light: None,
+            said_headroom: None,
             _color_feedback: color_feedback,
             imported: HashMap::new(),
             refused: HashSet::new(),
@@ -481,10 +487,12 @@ impl Presenter {
     /// stream says (the compositor puts that on the screen's own SDR white, and fits the rest
     /// to what the screen can do), or nothing said, which is sRGB.
     fn say_light(&mut self, light: Option<Light>) {
-        if light == self.light {
+        let headroom = self.state.screen.and_then(|s| s.headroom());
+        if light == self.light && headroom == self.said_headroom {
             return;
         }
         self.light = light;
+        self.said_headroom = headroom;
         let Some(surface) = self.color_surface.as_ref() else { return };
         let Some(light) = light else {
             surface.unset_image_description();
@@ -502,7 +510,14 @@ impl Presenter {
         let creator = m.create_parametric_creator(&qh, ());
         creator.set_tf_named(TransferFunction::St2084Pq);
         creator.set_primaries_named(Primaries::Bt2020);
-        let (white, peak) = (light.white.clamp(1, 10_000), light.peak.clamp(1, 10_000));
+        let (white, mut peak) = (light.white.clamp(1, 10_000), light.peak.clamp(1, 10_000));
+        // A compositor tone-maps a picture brighter than its screen goes above SDR white, and
+        // KWin's curve takes the whole picture down with the highlights (SDR white comes out at
+        // two thirds or less). Said to go no brighter than the screen can, SDR white lands on
+        // the screen's own and only what is brighter than the screen goes is clipped.
+        if let Some(h) = headroom {
+            peak = peak.min(((white as f32 * h) as u32).max(white));
+        }
         if s.cm_features.contains(&(Feature::SetLuminances as u32)) {
             // 0.005 nits to PQ's 10000, SDR white where the stream has it.
             creator.set_luminances(50, 10_000, white);
@@ -609,20 +624,21 @@ impl Presenter {
     /// The refresh rate of the display the picture is on, in Hz, as its mode says.
     pub fn refresh(&mut self) -> Option<u32> {
         self.catch_up();
-        let mhz = match &self.state.entered {
-            Some(id) => self.state.outputs.get(id).map(|o| o.refresh),
-            None => self.state.outputs.values().map(|o| o.refresh).max(),
-        }?;
+        let mhz = match self.state.here() {
+            Some(o) => o.refresh,
+            None => self.state.outputs.values().map(|o| o.refresh).max()?,
+        };
         (mhz > 0).then(|| (mhz + 500) / 1000)
     }
 
     /// The size in pixels of the monitor the picture is on, or (before it is on one) of the one
-    /// at `at` in the compositor's space, where the window is. (GPUI takes the last mode an
-    /// output lists for its size, which is not the current one where a compositor lists all.)
+    /// at `at` in the compositor's (logical) space, where the window is. (GPUI takes the last
+    /// mode an output lists for its size, which is not the current one where a compositor
+    /// lists all.)
     pub fn monitor_size(&mut self, at: (i32, i32)) -> Option<(u32, u32)> {
         self.catch_up();
-        let outputs = &self.state.outputs;
-        let output = self.state.entered.as_ref().and_then(|id| outputs.get(id)).or_else(|| outputs.values().find(|o| o.position == at))?;
+        self.state.window_at = Some(at);
+        let output = self.state.here()?;
         (output.size.0 > 0 && output.size.1 > 0).then_some(output.size)
     }
 
@@ -959,6 +975,18 @@ impl Dispatch<WlOutput, ()> for State {
             wl_output::Event::Geometry { x, y, .. } => entry.position = (x, y),
             _ => {}
         }
+    }
+}
+
+impl State {
+    /// The output the picture is on: the one entered, if it is one of ours, else the one where
+    /// the window is.
+    fn here(&self) -> Option<&Output> {
+        if let Some(o) = self.entered.as_ref().and_then(|id| self.outputs.get(id)) {
+            return Some(o);
+        }
+        let (x, y) = self.window_at?;
+        self.outputs.values().find(|o| (o.position.0 - x).abs() <= 1 && (o.position.1 - y).abs() <= 1)
     }
 }
 

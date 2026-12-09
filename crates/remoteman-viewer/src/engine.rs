@@ -123,6 +123,8 @@ pub struct Live {
     said_no_444: bool,
     /// HDR was asked for.
     hdr: bool,
+    /// The picture's size the window was last given the shape of.
+    fitted: Option<(u32, u32)>,
 }
 
 impl Live {
@@ -449,7 +451,9 @@ impl Engine {
             pair: purpose == Purpose::Pair || self.args.pair,
             display,
             decoders: self.decoders(quality),
-            cursor: self.store.settings.input.draw_pointer,
+            // Held in the window, the pointer has no place of its own to wear the computer's:
+            // the computer draws it into the picture.
+            cursor: self.store.settings.input.draw_pointer && !self.store.settings.input.capture,
             unlock: self.unlock.take(),
             attach_only: self.store.find(&target.address).is_some_and(|c| c.attach_only),
             folder: self.store.receive_folder(),
@@ -620,6 +624,7 @@ impl Engine {
             bitrate,
             shown_before: self.shown_total,
             said_no_444: false,
+            fitted: None,
             hdr: self.display_for(Some(&target.address), placement).hdr,
         };
         // What this computer's sessions start with, as its settings say.
@@ -838,6 +843,36 @@ impl Engine {
         if let Some(live) = self.live.as_ref() {
             live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
         }
+    }
+
+    /// The window in the picture's shape, so it has no black bars: once for each size of
+    /// picture, keeping the window's width (narrower if the screen is too short for that), and
+    /// not when maximized or full screen, or when the picture follows the window anyway.
+    fn fit_window(&mut self, window: &mut Window, cx: &App, frame: (f32, f32)) {
+        let Some(live) = self.live.as_mut() else { return };
+        let Some((pw, ph, _)) = *live.session.shared.format.lock().unwrap() else { return };
+        if pw == 0 || ph == 0 || live.fitted == Some((pw, ph)) {
+            return;
+        }
+        live.fitted = Some((pw, ph));
+        let most = self.store.find(&live.target.address).map_or(0, |c| c.max_height);
+        if most == WINDOW || window.is_maximized() || window.is_fullscreen() {
+            self.say(&format!("window: not fitted to the picture (follows the window: {}, maximized: {}, full screen: {})", most == WINDOW, window.is_maximized(), window.is_fullscreen()));
+            return;
+        }
+        let bar = if self.store.settings.hover_bar { 0.0 } else { crate::session_view::BAR };
+        let (mut w, _) = self.window_size;
+        let mut h = w * ph as f32 / pw as f32 + bar;
+        if let Some(d) = window.display(cx) {
+            let room = f32::from(d.bounds().size.height) * 0.9 - frame.1;
+            if h > room {
+                h = room;
+                w = (h - bar) * pw as f32 / ph as f32;
+            }
+        }
+        let to = ((w + frame.0).round(), (h + frame.1).round());
+        self.say(&format!("window: {:.0}x{:.0} for a picture of {pw}x{ph} (it was {:.0}x{:.0}, frame {:?})", to.0, to.1, self.window_size.0, self.window_size.1, frame));
+        window.resize(gpui::size(gpui::px(to.0), gpui::px(to.1)));
     }
 
     /// While connected with "The window's size": when the window has changed size and has
@@ -1318,14 +1353,14 @@ impl Engine {
             }
             "place" => {
                 let Some(p) = crate::PLACEMENTS.iter().find(|p| p.1 == v.s("placement")).map(|p| p.0) else { return false };
-                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let Some(a) = self.live.as_ref().filter(|l| l.placement != p).map(|l| l.target.address.clone()) else { return true };
                 self.said_placement = None;
                 self.store.update(&a, |c| c.placement = p);
                 self.reconnect();
             }
             "pick" => {
                 let q = if v.s("quality") == "sharp" { Quality::Sharp } else { Quality::Automatic };
-                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let Some(a) = self.live.as_ref().filter(|l| l.quality != q).map(|l| l.target.address.clone()) else { return true };
                 self.store.update(&a, |c| c.quality = q);
                 self.reconnect();
             }
@@ -1518,6 +1553,7 @@ impl Engine {
             h -= edge(tiling.top) + edge(tiling.bottom);
         }
         self.window_size = (w, h);
+        self.fit_window(window, cx, (f32::from(size.width) - w, f32::from(size.height) - h));
         // The picture's surface: shown only in a session, timed as the settings say; what it heard.
         if let Some(p) = SCREEN.lock().unwrap().as_mut() {
             if self.screen != Screen::Session {
@@ -1541,7 +1577,7 @@ impl Engine {
             self.monitor.height = (f32::from(b.size.height) * scale).round() as u32;
             self.monitor.scale = scale;
             // The size as the picture's surface heard it, where it heard it (see `monitor_size`).
-            let at = ((f32::from(b.origin.x) * scale).round() as i32, (f32::from(b.origin.y) * scale).round() as i32);
+            let at = (f32::from(b.origin.x).round() as i32, f32::from(b.origin.y).round() as i32);
             if let Some((w, h)) = SCREEN.lock().unwrap().as_mut().and_then(|p| p.monitor_size(at)) {
                 (self.monitor.width, self.monitor.height) = (w, h);
             }

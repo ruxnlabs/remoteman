@@ -634,6 +634,8 @@ impl Viewer {
     #[cfg(target_os = "linux")]
     fn frame(&mut self, root: gpui::Stateful<gpui::Div>, window: &mut Window) -> gpui::AnyElement {
         let p = self.palette;
-        remoteman_ui::frame::framed(div().size_full().child(root), &p, window, &mut self.blur).into_any_element()
+        // In a session the window is clear over the picture's surface: no shadow across it.
+        let shadow = self.state.o("screen").s("kind") != "session";
+        remoteman_ui::frame::framed_with(div().size_full().child(root), &p, window, &mut self.blur, shadow).into_any_element()
     }
 }

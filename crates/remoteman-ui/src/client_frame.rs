@@ -42,6 +42,13 @@ pub fn corner_radius(window: &Window) -> Pixels {
 ///
 /// Also asks the compositor to blur behind the window when its backdrop is see-through (`blur.rs`).
 pub fn framed(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurRequest) -> Div {
+    framed_with(content, p, window, blur, true)
+}
+
+/// As [`framed`]; without the shadow where the content leaves the window see-through to a
+/// surface under it (a remote picture): GPUI draws a shadow as a whole blurred rectangle, its
+/// inside meant to be covered by the content, so over such a surface it would darken all of it.
+pub fn framed_with(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurRequest, shadow: bool) -> Div {
     let see_through = p.main_bg.a < 1.0;
     let size = window.viewport_size();
     let Decorations::Client { tiling } = window.window_decorations() else {
@@ -93,7 +100,10 @@ pub fn framed(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurReq
         .on_mouse_move(|_, _, cx| cx.stop_propagation())
         .child(content);
     if floating {
-        inner = inner.rounded(radius).border_1().border_color(border).shadow(vec![gpui::BoxShadow {
+        inner = inner.rounded(radius).border_1().border_color(border);
+    }
+    if floating && shadow {
+        inner = inner.shadow(vec![gpui::BoxShadow {
             color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.4 },
             blur_radius: inset / 2.0,
             spread_radius: px(0.0),

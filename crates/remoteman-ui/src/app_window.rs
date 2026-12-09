@@ -75,12 +75,7 @@ pub fn titlebar(title: &str, maximized: bool, layout: &crate::window_buttons::Bu
 /// right, as given.
 fn titlebar_parts(title: &str, left_buttons: Option<Div>, right_buttons: Option<Div>, p: &Palette) -> Div {
     drive::text(title);
-    let drag = |d: Div| {
-        let d = d.window_control_area(WindowControlArea::Drag);
-        #[cfg(target_os = "linux")]
-        let d = crate::client_frame::drag_to_move(d);
-        d
-    };
+    let drag = moves_window;
     let has_left = left_buttons.is_some();
     let left = drag(
         div()
@@ -598,6 +593,37 @@ pub fn dropdown(
         .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(shown))
         .child(div().text_size(px(10.0)).text_color(p.subtext).child("▾"));
     menu(id, name, button, items, open, enabled, p, on_open)
+}
+
+/// An area that moves the window when dragged, as a title bar does (and on Linux maximizes it on
+/// a double click and opens the window menu on a right click).
+pub fn moves_window(d: Div) -> Div {
+    let d = d.window_control_area(WindowControlArea::Drag);
+    #[cfg(target_os = "linux")]
+    let d = crate::client_frame::drag_to_move(d);
+    d
+}
+
+/// A button with words on it and a mark that it opens a menu ("Display ▾").
+pub fn menu_button(id: &str, label: &str, p: &Palette) -> Stateful<Div> {
+    let hover = p.hover_bg;
+    div()
+        .id(SharedString::from(id.to_owned()))
+        .flex_shrink_0()
+        .h(px(30.0))
+        .px(px(10.0))
+        .gap(px(6.0))
+        .rounded(px(7.0))
+        .bg(p.surface0)
+        .border_1()
+        .border_color(p.border_strong)
+        .flex()
+        .items_center()
+        .text_size(px(13.0))
+        .text_color(p.text)
+        .hover(move |s| s.bg(hover))
+        .child(label.to_owned())
+        .child(div().text_size(px(10.0)).text_color(p.subtext).child("▼"))
 }
 
 /// A small square button with a sign on it (the "…" that opens a menu, a back arrow).
