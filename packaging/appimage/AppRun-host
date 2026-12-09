@@ -76,7 +76,8 @@ if [ -n "${APPIMAGE:-}" ] && [ -z "${REMOTEMAN_NO_INTEGRATION:-}" ]; then
     fi
     rm -rf "$tmp"
 fi
-# GTK 4 and libadwaita from inside the AppImage, where the computer lacks them.
-. "$here/usr/lib/gtk/fallback.sh"
+# GPUI's xkbcommon and XCB from inside the AppImage, where the computer lacks them.
+packed="$here/usr/lib/fallback"
+. "$packed/fallback.sh"
 export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 exec "$here/usr/bin/remoteman-tray" "$@"

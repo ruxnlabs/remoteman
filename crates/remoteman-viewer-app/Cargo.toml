@@ -1,0 +1,21 @@
+[package]
+name = "remoteman-viewer-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The viewer's window, shared by Windows (crates/remoteman-viewer-app-windows) and Linux
+# (crates/remoteman-viewer): GPUI with remoteman-ui, in Guesthouse's look. What is on screen is
+# the platform's engine's state, as JSON; what people do goes back to it as its commands
+# (`Platform`, src/view.rs). On other systems it is empty.
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+remoteman-ui = { path = "../remoteman-ui" }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }

@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# remoteman for Linux: a GTK 4 viewer on the shared core.
+# remoteman for Linux: the viewer on GPUI (crates/remoteman-viewer-app), on the shared core.
 [[bin]]
 name = "remoteman"
 path = "src/main.rs"
@@ -16,15 +16,18 @@ remoteman-audio = { path = "../remoteman-audio" }
 remoteman-camera = { path = "../remoteman-camera" }
 anyhow = "1"
 serde_json = "1"
-gtk = { package = "gtk4", version = "0.11", features = ["v4_20"] }
-adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
-# Pointer capture: GTK has no way to lock the pointer, so the two Wayland protocols for it are
-# spoken directly, on GTK's own connection.
-gdk4-wayland = { version = "0.11", features = ["wayland_crate"] }
+remoteman-ui = { path = "../remoteman-ui" }
+remoteman-viewer-app = { path = "../remoteman-viewer-app" }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
+futures = "0.3"
+libc = "0.2"
+# NVDEC's pictures into memory that leaves as a DMA-BUF (cuda_export.rs).
+ash = "0.38"
+# The picture's own surface and the input devices, spoken directly on GPUI's Wayland connection.
+raw-window-handle = "0.6"
 wayland-client = "0.31"
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 remoteman-gpu = { path = "../remoteman-gpu" }
 ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format"] }
-
-[build-dependencies]
-cc = "1"

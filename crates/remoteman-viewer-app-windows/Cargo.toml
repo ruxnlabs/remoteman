@@ -23,6 +23,7 @@ path = "src/main.rs"
 [target.'cfg(windows)'.dependencies]
 remoteman-viewer-windows = { path = "../remoteman-viewer-windows" }
 remoteman-ui = { path = "../remoteman-ui" }
+remoteman-viewer-app = { path = "../remoteman-viewer-app" }
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
 raw-window-handle = "0.6"
 serde_json = "1"

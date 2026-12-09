@@ -32,8 +32,8 @@ type Pick = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// As Guesthouse's: each part of the window paints its own background (the sidebar's over the
 /// sidebar, the page's over the page) and nothing paints under them, so the backdrop's blur shows
 /// through one translucent layer; two stacked would come out nearly opaque.
+#[cfg(windows)]
 pub fn titlebar(title: &str, maximized: bool, p: &Palette) -> Div {
-    drive::text(title);
     let hook = |button: WindowButton, el: Stateful<Div>| {
         el.window_control_area(match button {
             WindowButton::Minimize => WindowControlArea::Min,
@@ -41,21 +41,64 @@ pub fn titlebar(title: &str, maximized: bool, p: &Palette) -> Div {
             WindowButton::Close => WindowControlArea::Close,
         })
     };
-    let left = div()
-        .w(px(SIDEBAR_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .bg(p.sidebar_bg)
-        .border_r_1()
-        .border_b_1()
-        .border_color(p.border)
-        .pl(px(16.0))
-        .window_control_area(WindowControlArea::Drag)
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(p.accent))
-        .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string()));
+    let buttons = window_buttons(&[WindowButton::Minimize, WindowButton::Maximize, WindowButton::Close], maximized, p, &hook);
+    titlebar_parts(title, None, Some(buttons), p)
+}
+
+/// What the close button does on Linux (hide the window, say, rather than end the app).
+#[cfg(target_os = "linux")]
+pub type OnClose = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The titlebar on Linux: as on Windows, with the window's buttons where the desktop's layout puts
+/// them (`frame::watch_button_layout`), and the window moved, maximized and given its menu by the
+/// titlebar itself (GPUI's `WindowControlArea` is Windows' hit test and does nothing here).
+#[cfg(target_os = "linux")]
+pub fn titlebar(title: &str, maximized: bool, layout: &crate::window_buttons::ButtonLayout, on_close: OnClose, p: &Palette) -> Div {
+    // A script closes the window as the button does.
+    let close = on_close.clone();
+    drive::control("Close the window", Some(Rc::new(move |_: &ClickEvent, window: &mut Window, cx: &mut App| close(window, cx))));
+    let hook = move |button: WindowButton, el: Stateful<Div>| {
+        let on_close = on_close.clone();
+        el.on_click(move |_, window, cx| match button {
+            WindowButton::Minimize => window.minimize_window(),
+            WindowButton::Maximize => window.zoom_window(),
+            WindowButton::Close => on_close(window, cx),
+        })
+        // A press on a button is not the start of a move.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    };
+    let side = |buttons: &[WindowButton]| (!buttons.is_empty()).then(|| div().flex().items_center().child(window_buttons(buttons, maximized, p, &hook)));
+    titlebar_parts(title, side(&layout.left), side(&layout.right), p)
+}
+
+/// The titlebar's two halves, with the window's buttons on the left (before the title) and on the
+/// right, as given.
+fn titlebar_parts(title: &str, left_buttons: Option<Div>, right_buttons: Option<Div>, p: &Palette) -> Div {
+    drive::text(title);
+    let drag = |d: Div| {
+        let d = d.window_control_area(WindowControlArea::Drag);
+        #[cfg(target_os = "linux")]
+        let d = crate::client_frame::drag_to_move(d);
+        d
+    };
+    let has_left = left_buttons.is_some();
+    let left = drag(
+        div()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(p.sidebar_bg)
+            .border_r_1()
+            .border_b_1()
+            .border_color(p.border)
+            .pl(px(if has_left { 8.0 } else { 16.0 }))
+            .flex()
+            .items_center()
+            .gap(px(8.0)),
+    )
+    .children(left_buttons)
+    .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(p.accent))
+    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).whitespace_nowrap().child(title.to_string()));
     let right = div()
         .flex_1()
         .min_w_0()
@@ -66,8 +109,8 @@ pub fn titlebar(title: &str, maximized: bool, p: &Palette) -> Div {
         .pr(px(8.0))
         .flex()
         .items_center()
-        .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-        .child(window_buttons(&[WindowButton::Minimize, WindowButton::Maximize, WindowButton::Close], maximized, p, &hook));
+        .child(drag(div().flex_1().h_full()))
+        .children(right_buttons);
     div().h(px(TITLEBAR_HEIGHT)).w_full().flex_shrink_0().flex().child(left).child(right)
 }
 

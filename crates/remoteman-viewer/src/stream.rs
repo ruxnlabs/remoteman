@@ -73,6 +73,9 @@ pub struct Shared {
     pub camera_failed: Mutex<Option<String>>,
     /// The stream the computer chose (its stream message), until the window has looked at it.
     pub stream_mode: Mutex<Option<Mode>>,
+    /// The computer wants a code from an authenticator app (with the tries left after a wrong
+    /// one), until the window has asked for it.
+    pub second_factor: Mutex<Option<Option<u32>>>,
     /// What was copied on the computer, whole, until the window takes it: its type and bytes.
     pub copies: Mutex<Vec<(String, Vec<u8>)>>,
     /// What became of files sent to the computer, until the window says so: whether it
@@ -117,6 +120,13 @@ struct Feed {
 impl Handler for Feed {
     fn stream(&mut self, info: &StreamInfo) {
         *self.shared.format.lock().unwrap() = Some((info.width, info.height, info.refresh));
+        // The pictures that follow are in this light.
+        // (REMOTEMAN_TEST_PQ: an SDR stream taken as PQ, to try the HDR path without an HDR host.)
+        let hdr = info.colour == "bt2020-pq" || std::env::var_os("REMOTEMAN_TEST_PQ").is_some();
+        if hdr {
+            eprintln!("remoteman: an HDR stream, SDR white at {} nits, brightest {}", info.sdr_white, info.peak);
+        }
+        *crate::present::LIGHT.lock().unwrap() = hdr.then(|| crate::present::Light { white: if info.sdr_white > 0 { info.sdr_white } else { 203 }, peak: if info.peak > 0 { info.peak } else { 1000 } });
         let _ = self.tx.send(Msg::Stream(info.clone()));
     }
 
@@ -129,7 +139,7 @@ impl Handler for Feed {
         if let Some(before) = self.shared.last_frame.lock().unwrap().replace(now) {
             self.shared.frame_gap_max.fetch_max((now - before).as_micros().min(u32::MAX as u128) as u32, Ordering::Relaxed);
         }
-        let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us, gtk::glib::monotonic_time()));
+        let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us, crate::monotonic_us()));
     }
 
     fn stream2(&mut self, info: &StreamInfo) {
@@ -137,7 +147,7 @@ impl Handler for Feed {
     }
 
     fn frame2(&mut self, frame: &Frame, age_us: Option<i64>) {
-        let _ = self.tx2.send(Msg::Frame(frame.data.clone(), age_us, gtk::glib::monotonic_time()));
+        let _ = self.tx2.send(Msg::Frame(frame.data.clone(), age_us, crate::monotonic_us()));
     }
 
     fn pairing(&mut self, code: &str, seconds: u32) {
@@ -216,7 +226,9 @@ impl Handler for Feed {
 
 /// Start a thread that decodes one picture stream into `shared` (its newest picture, its
 /// figures, and why it stopped if it did).
-fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
+/// The thread that decodes a stream's frames. `main`: the session's own picture, shown on the
+/// window's picture surface the moment it is decoded; the second display's is kept for its window.
+fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
     let (tx, rx) = mpsc::sync_channel::<Msg>(8);
     let s = shared;
     std::thread::Builder::new().name("decode".into()).spawn(move || {
@@ -260,7 +272,12 @@ fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
                             }
                             *s.picture_at.lock().unwrap() = Some(std::time::Instant::now());
                             *s.picture_arrived.lock().unwrap() = Some(arrived);
-                            if s.picture.lock().unwrap().replace(picture).is_some() {
+                            // Shown at once on the window's picture surface; kept for the window if
+                            // there is none (X11).
+                            let kept = if main { crate::present::offer(picture, arrived, &s.no_dmabuf) } else { Some(picture) };
+                            if let Some(picture) = kept
+                                && s.picture.lock().unwrap().replace(picture).is_some()
+                            {
                                 s.replaced.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -297,7 +314,8 @@ fn decoding(shared: Arc<Shared>) -> Result<mpsc::SyncSender<Msg>> {
 }
 
 pub struct Session {
-    pub client: Client,
+    /// Shared with the input thread (weakly): the session ends when this goes.
+    pub client: Arc<Client>,
     pub shared: Arc<Shared>,
     /// The second display's side: its newest picture and figures.
     pub second: Arc<Shared>,
@@ -476,10 +494,10 @@ impl Session {
     pub fn start(r: Request) -> Result<Self> {
         let shared = Arc::new(Shared::default());
         *shared.folder.lock().unwrap() = r.folder.clone();
-        let tx = decoding(shared.clone())?;
+        let tx = decoding(shared.clone(), true)?;
         // The second display's picture, when there is one, is decoded apart and kept apart.
         let second = Arc::new(Shared::default());
-        let tx2 = decoding(second.clone())?;
+        let tx2 = decoding(second.clone(), false)?;
         let hostname = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "Linux".into());
         let options = Options { host: r.host, state: r.state, name: hostname, pair: r.pair, display: r.display, decoders: r.decoders, test_drop_one_in: None, test_delay_lost_ms: None, unlock: r.unlock.clone(), attach_only: r.attach_only, cursor: r.cursor, wan_relay: None };
         let client = Client::connect(options, Feed { tx, tx2, shared: shared.clone(), arriving: HashMap::new(), files: Default::default(), pairing: r.pairing.clone() })?;
@@ -487,6 +505,6 @@ impl Session {
         if !shared.features_changed.load(Ordering::Relaxed) {
             *shared.features.lock().unwrap() = client.host_features.clone();
         }
-        Ok(Self { client, shared, second })
+        Ok(Self { client: Arc::new(client), shared, second })
     }
 }

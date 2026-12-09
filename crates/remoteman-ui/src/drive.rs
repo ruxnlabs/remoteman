@@ -141,8 +141,11 @@ pub fn attach<V: 'static>(view: &Entity<V>, window: &mut Window, cx: &mut App) {
     let _ = view;
     window
         .spawn(cx, async move |cx| {
-            let mut read = 0usize;
+            // Where the file was read to, for the whole process: a window opened anew (Linux opens
+            // one each time it is wanted) must not do again what an earlier one did.
+            static READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             loop {
+                let mut read = READ.load(std::sync::atomic::Ordering::Relaxed);
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 let Ok(all) = std::fs::read_to_string(&file) else { continue };
                 if all.len() < read {
@@ -152,6 +155,7 @@ pub fn attach<V: 'static>(view: &Entity<V>, window: &mut Window, cx: &mut App) {
                 let Some(end) = all[read..].rfind('\n').map(|n| read + n + 1) else { continue };
                 let lines: Vec<String> = all[read..end].lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
                 read = end;
+                READ.store(read, std::sync::atomic::Ordering::Relaxed);
                 for line in lines {
                     if let Some((label, value)) = line.strip_prefix("set ").and_then(|l| l.split_once(" = ")) {
                         let set = FRAME.with(|f| f.borrow().controls.iter().find(|c| c.label == label && c.set.is_some()).and_then(|c| c.set.clone()));

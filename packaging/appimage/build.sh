@@ -11,9 +11,9 @@
 #
 # What goes inside: the programs, FFmpeg (built in the container with only what remoteman
 # uses, LGPL), dav1d, OpenH264 and Opus, and their licences (usr/share/licenses/remoteman,
-# with FFmpeg-SOURCE.txt saying which FFmpeg it is and where its source is). GTK 4,
-# libadwaita and what they need go inside too (usr/lib/gtk), but are used only where the
-# computer has no copy of its own (a KDE desktop without libadwaita, say). What stays the
+# with FFmpeg-SOURCE.txt saying which FFmpeg it is and where its source is). The other
+# libraries the programs link to go inside too (usr/lib/fallback), but are used only where the
+# computer has no copy of its own. What stays the
 # computer's own: the C library, PipeWire, the graphics drivers and everything they load.
 set -eu
 root=$(dirname "$(dirname "$(dirname "$(readlink -f "$0")")")")

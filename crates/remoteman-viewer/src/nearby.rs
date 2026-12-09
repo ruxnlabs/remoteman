@@ -5,13 +5,10 @@
 //! ever "seen on this network now": a paired computer that isn't found may be reached another
 //! way (a VPN, another network), so not finding it says nothing.
 
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use gtk::prelude::*;
-use gtk::{gio, glib};
-
-use crate::computers;
-use crate::window::App;
+use zbus::blocking::{Connection, MessageIterator};
+use zbus::MatchRule;
 
 const AVAHI: &str = "org.freedesktop.Avahi";
 const SERVICE: &str = "_remoteman._udp";
@@ -105,98 +102,63 @@ pub fn computers_found(all: &[Found]) -> Vec<Found> {
     best
 }
 
-/// Start looking, for as long as the program runs. The list is `App::nearby`; the window's
-/// list of computers is redrawn when it changes. Without Avahi nothing is ever found.
-#[allow(deprecated)]
-pub fn watch(app: &Rc<App>) {
-    let Ok(bus) = gio::bus_get_sync(gio::BusType::System, gio::Cancellable::NONE) else { return };
-    // Listening comes first: the first sightings are sent as soon as browsing starts.
-    let weak = Rc::downgrade(app);
-    let resolver = bus.clone();
-    bus.signal_subscribe(Some(AVAHI), Some("org.freedesktop.Avahi.ServiceBrowser"), None, None, None, gio::DBusSignalFlags::NONE, move |_, _, _, _, signal, said| {
-        let Some(app) = weak.upgrade() else { return };
-        let Some((interface, protocol, name, kind, domain, _)) = said.get::<(i32, i32, String, String, String, u32)>() else { return };
-        if kind != SERVICE {
-            return;
+/// Start looking, for as long as the program runs, on a thread of its own: `list` is what is
+/// seen now, and `changed` is called when it changes. Without Avahi nothing is ever found.
+pub fn watch(list: Arc<Mutex<Vec<Found>>>, changed: impl Fn() + Send + Sync + 'static) {
+    let changed = Arc::new(changed);
+    let started = std::thread::Builder::new().name("nearby".into()).spawn(move || {
+        if let Err(e) = browse(&list, &changed) {
+            eprintln!("remoteman: not looking for computers on this network ({e})");
         }
-        match signal {
+    });
+    if let Err(e) = started {
+        eprintln!("remoteman: not looking for computers on this network ({e})");
+    }
+}
+
+fn browse(list: &Arc<Mutex<Vec<Found>>>, changed: &Arc<impl Fn() + Send + Sync + 'static>) -> zbus::Result<()> {
+    let bus = Connection::system()?;
+    // Listening comes first: the first sightings are sent as soon as browsing starts.
+    let rule = MatchRule::builder().msg_type(zbus::message::Type::Signal).sender(AVAHI)?.interface("org.freedesktop.Avahi.ServiceBrowser")?.build();
+    let signals = MessageIterator::for_match_rule(rule, &bus, Some(64))?;
+    // The browser lives as long as this connection.
+    bus.call_method(Some(AVAHI), "/", Some("org.freedesktop.Avahi.Server"), "ServiceBrowserNew", &(-1i32, -1i32, SERVICE, "", 0u32))?;
+    for message in signals {
+        let Ok(message) = message else { continue };
+        let header = message.header();
+        let Some(member) = header.member().map(|m| m.to_string()) else { continue };
+        let Ok((interface, protocol, name, kind, domain, _)) = message.body().deserialize::<(i32, i32, String, String, String, u32)>() else { continue };
+        if kind != SERVICE {
+            continue;
+        }
+        match member.as_str() {
             "ItemNew" => {
-                // Where it is and what it says of itself.
-                let app = app.clone();
-                let ask = (interface, protocol, name.as_str(), kind.as_str(), domain.as_str(), -1i32, 0u32).to_variant();
-                resolver.call(Some(AVAHI), "/", "org.freedesktop.Avahi.Server", "ResolveService", Some(&ask), None, gio::DBusCallFlags::NONE, 5000, gio::Cancellable::NONE, move |answer| {
+                // Where it is and what it says of itself, without holding up the next sighting.
+                let (bus, list, changed) = (bus.clone(), list.clone(), changed.clone());
+                std::thread::spawn(move || {
                     type Resolved = (i32, i32, String, String, String, String, i32, String, u16, Vec<Vec<u8>>, u32);
-                    let Some((interface, protocol, name, _, _, _, _, address, port, records, _)) = answer.ok().and_then(|a| a.get::<Resolved>()) else { return };
+                    let ask = (interface, protocol, name.as_str(), kind.as_str(), domain.as_str(), -1i32, 0u32);
+                    let Ok(answer) = bus.call_method(Some(AVAHI), "/", Some("org.freedesktop.Avahi.Server"), "ResolveService", &ask) else { return };
+                    let Ok((interface, protocol, name, _, _, _, _, address, port, records, _)) = answer.body().deserialize::<Resolved>() else { return };
                     let (key, os, cards) = read_records(&records);
                     let address = if address.contains(':') { format!("[{address}]:{port}") } else { format!("{address}:{port}") };
                     let found = Found { on: (interface, protocol), name, address, key, os, cards };
                     {
-                        let mut nearby = app.nearby.borrow_mut();
+                        let mut nearby = list.lock().unwrap();
                         nearby.retain(|f| !(f.on == found.on && f.name == found.name));
                         nearby.push(found);
                     }
-                    app.nearby_changed();
+                    changed();
                 });
             }
             "ItemRemove" => {
-                app.nearby.borrow_mut().retain(|f| !(f.on == (interface, protocol) && f.name == name));
-                app.nearby_changed();
+                list.lock().unwrap().retain(|f| !(f.on == (interface, protocol) && f.name == name));
+                changed();
             }
             _ => {}
         }
-    });
-    let browse = (-1i32, -1i32, SERVICE, "", 0u32).to_variant();
-    // The browser lives as long as this program's connection to the bus.
-    if let Err(e) = bus.call_sync(Some(AVAHI), "/", "org.freedesktop.Avahi.Server", "ServiceBrowserNew", Some(&browse), None, gio::DBusCallFlags::NONE, 3000, gio::Cancellable::NONE) {
-        eprintln!("remoteman: not looking for computers on this network ({})", e.message());
     }
-}
-
-impl App {
-    /// A paired computer seen on this network now: the sighting whose key is the start of
-    /// the key this device has for it.
-    pub fn seen(&self, address: &str) -> Option<Found> {
-        let key = self.store.borrow().key(address)?.to_ascii_lowercase();
-        self.nearby.borrow().iter().find(|f| !f.key.is_empty() && key.starts_with(&f.key)).cloned()
-    }
-
-    /// Remember the network cards of paired computers that are in sight, to wake them
-    /// another day.
-    pub fn remember_cards(&self) {
-        let paired: Vec<String> = self.store.borrow().computers.iter().map(|c| c.address.clone()).collect();
-        for address in paired {
-            if let Some(found) = self.seen(&address).filter(|f| !f.cards.is_empty()) {
-                let cards = found.cards.join(",");
-                if self.store.borrow().find(&address).is_some_and(|c| c.cards != cards) {
-                    self.store.borrow_mut().update(&address, |c| c.cards = cards);
-                }
-            }
-        }
-    }
-
-    /// What was found changed: show the list anew.
-    pub fn nearby_changed(self: &Rc<Self>) {
-        computers::refresh(self);
-    }
-
-    /// Try to wake a computer, then connect to it once it has had time to come up.
-    pub fn wake(self: &Rc<Self>, address: &str) {
-        let cards: Vec<String> = self.store.borrow().find(address).map(|c| c.cards.split(',').map(str::to_owned).collect()).unwrap_or_default();
-        let name = self.name_of(address);
-        if !wake(&cards) {
-            self.toast(&format!("{name} can't be woken from here: the waking packet couldn't be sent"));
-            return;
-        }
-        self.toast(&format!("Waking {name}: connecting in ten seconds"));
-        self.reach.borrow_mut().remove(address);
-        computers::refresh(self);
-        let (app, target) = (self.clone(), self.target_of(address));
-        glib::timeout_add_seconds_local_once(10, move || {
-            if !app.streaming() {
-                app.connect(target, false);
-            }
-        });
-    }
+    Ok(())
 }
 
 #[cfg(test)]

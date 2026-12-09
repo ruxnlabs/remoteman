@@ -1,12 +1,13 @@
-# Where the AppImages' programs are built: Ubuntu 25.10, the oldest release with the GTK the
-# viewer needs (4.20), so what is built here runs there and on anything newer (glibc 2.42).
+# Where the AppImages' programs are built: Ubuntu 25.10. Both are GPUI's (xkbcommon and XCB
+# linked, Wayland's client, Vulkan's loader and fontconfig opened when they run), so what is
+# built here runs there and on anything newer (glibc 2.42).
 # FFmpeg is built here too, with only what remoteman uses and nothing under the GPL, so it can
 # go inside the AppImages. Used by packaging/appimage/build.sh, from the repository's root.
 FROM ubuntu:25.10
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config nasm clang libclang-dev ca-certificates curl xz-utils file patchelf squashfs-tools desktop-file-utils \
-    libgtk-4-dev libadwaita-1-dev libepoxy-dev libwayland-dev libpipewire-0.3-dev libopus-dev libpam0g-dev \
+    libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfreetype-dev libfontconfig-dev libpipewire-0.3-dev libopus-dev libpam0g-dev \
     libva-dev libdrm-dev libvulkan-dev libdav1d-dev libopenh264-dev \
     && rm -rf /var/lib/apt/lists/*
 # NVIDIA's codec headers as FFmpeg looks for them (the repository carries them; nothing is
