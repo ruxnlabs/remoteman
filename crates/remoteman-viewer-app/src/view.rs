@@ -139,6 +139,10 @@ pub struct Viewer {
     pub state: Value,
     pub platform: Box<dyn Platform>,
     flavor: ThemeFlavor,
+    /// The theme the app was started with (`--theme`): it stands over the one in the settings.
+    asked: ThemeFlavor,
+    accent: remoteman_ui::AccentColor,
+    backdrop: BackdropMode,
     pub palette: Palette,
     /// The engine said something has changed.
     pending: Arc<AtomicBool>,
@@ -294,7 +298,7 @@ impl Viewer {
         });
         let palette = Palette::build(options.theme, remoteman_ui::AccentColor::Blue, BackdropMode::FrostedGlass, &Default::default(), window.appearance());
         cx.observe_window_appearance(window, |v, window, cx| {
-            v.palette = Palette::build(v.flavor, remoteman_ui::AccentColor::Blue, BackdropMode::FrostedGlass, &Default::default(), window.appearance());
+            v.palette = Palette::build(v.flavor, v.accent, v.backdrop, &Default::default(), window.appearance());
             v.tell_dark(window, cx);
             cx.notify();
         })
@@ -308,6 +312,9 @@ impl Viewer {
             state: Value::Null,
             platform,
             flavor: options.theme,
+            asked: options.theme,
+            accent: Default::default(),
+            backdrop: Default::default(),
             palette,
             pending,
             open_menu: None,
@@ -341,6 +348,26 @@ impl Viewer {
         }
         self.tell_dark(window, cx);
         self.refresh(window, cx);
+    }
+
+    /// The look chosen in the settings (an engine that keeps one says it): the palette, and what
+    /// the compositor does behind the window. The window stays see-through to the compositor
+    /// with a solid backdrop too, as a session's picture is on a surface under it; only the
+    /// blur goes.
+    fn take_look(&mut self, state: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(look) = state.o("settings").get("look").filter(|l| l.is_object()) else { return };
+        let (flavor, backdrop, accent) = remoteman_ui::theme::look_of(look.s("theme"), look.s("backdrop"), look.s("accent"));
+        let flavor = if self.asked == ThemeFlavor::System { flavor } else { self.asked };
+        if (flavor, accent, backdrop) == (self.flavor, self.accent, self.backdrop) {
+            return;
+        }
+        if backdrop != self.backdrop {
+            window.set_background_appearance(backdrop.framed_window_background());
+        }
+        (self.flavor, self.accent, self.backdrop) = (flavor, accent, backdrop);
+        self.palette = Palette::build(flavor, accent, backdrop, &Default::default(), window.appearance());
+        self.tell_dark(window, cx);
+        cx.notify();
     }
 
     fn tell_dark(&mut self, _: &mut Window, _: &mut Context<Self>) {
@@ -378,6 +405,7 @@ impl Viewer {
             // What the window shows stays as it is while it goes.
             return;
         }
+        self.take_look(&state, window, cx);
         let screen = state.o("screen");
         let kind = screen.s("kind").to_owned();
         if kind != self.state.o("screen").s("kind") {

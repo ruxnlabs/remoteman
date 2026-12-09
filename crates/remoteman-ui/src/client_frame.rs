@@ -69,7 +69,10 @@ pub fn framed_with(content: Div, p: &Palette, window: &mut Window, blur: &mut Bl
     window.set_client_inset(inset);
     let border = p.border;
     let floating = !tiling.is_tiled();
-    let radius = corner_radius(window);
+    // GPUI clips content to a rectangle, not to the round corners: what the content paints in
+    // them hardly shows through a see-through backdrop, and with a solid one it is a square
+    // corner outside the round border. So a solid window's corners are square.
+    let radius = if see_through { corner_radius(window) } else { px(0.0) };
 
     let mut outer = div().size_full().on_mouse_move(|_, window, _| window.refresh());
     if !tiling.top {

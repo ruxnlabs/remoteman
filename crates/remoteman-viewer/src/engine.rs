@@ -980,6 +980,9 @@ impl Engine {
             ),
             "pointer" => (vec![("Follows this pointer".into(), true), ("Captured".into(), true)], st.input.capture as usize),
             "picture-timing" => (vec![("Vsync".into(), true), ("Vsync off (may tear)".into(), true)], (st.timing == Timing::Immediate) as usize),
+            "theme" => (store::Look::THEMES.iter().map(|t| (t.1.to_owned(), true)).collect(), st.look.theme),
+            "backdrop" => (store::Look::BACKDROPS.iter().map(|b| (b.1.to_owned(), true)).collect(), st.look.backdrop),
+            "accent" => (store::Look::ACCENTS.iter().map(|a| (a.1.to_owned(), true)).collect(), st.look.accent),
             "placement" => {
                 let now = c.map_or(Placement::Extend, |c| c.placement);
                 (PLACEMENT_NAMES.iter().map(|p| (p.1.to_owned(), p.0 != Placement::Mirror || FEATURES.mirror)).collect(), PLACEMENT_NAMES.iter().position(|p| p.0 == now).unwrap_or(0))
@@ -1037,6 +1040,15 @@ impl Engine {
             }
             "picture-timing" => {
                 self.store.settings.timing = if n == 1 { Timing::Immediate } else { Timing::Vsync };
+                self.store.save_settings();
+            }
+            "theme" | "backdrop" | "accent" => {
+                let look = &mut self.store.settings.look;
+                match choice {
+                    "theme" => look.theme = n.min(store::Look::THEMES.len() - 1),
+                    "backdrop" => look.backdrop = n.min(store::Look::BACKDROPS.len() - 1),
+                    _ => look.accent = n.min(store::Look::ACCENTS.len() - 1),
+                }
                 self.store.save_settings();
             }
             "placement" => {
@@ -1131,6 +1143,9 @@ impl Engine {
             "sound": st.media.sound, "clipboard": st.media.clipboard, "figures": st.figures, "fullscreen": st.fullscreen,
             "hover_bar": st.hover_bar, "capture": st.input.capture, "scroll_reversed": st.input.scroll_reversed,
             "hdr": st.hdr, "variable_refresh": st.variable_refresh, "picture_timing": self.options("picture-timing", None),
+            "theme": self.options("theme", None), "backdrop": self.options("backdrop", None), "accent": self.options("accent", None),
+            // The look as the window takes it (`remoteman_ui`'s keys).
+            "look": {"theme": store::Look::THEMES[st.look.theme].0, "backdrop": store::Look::BACKDROPS[st.look.backdrop].0, "accent": store::Look::ACCENTS[st.look.accent].0},
             "folder": self.store.receive_folder().display().to_string(),
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
