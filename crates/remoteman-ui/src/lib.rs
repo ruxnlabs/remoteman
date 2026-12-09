@@ -53,7 +53,7 @@ pub use theme::{Palette, resolve_flavor};
 #[cfg(target_os = "linux")]
 pub mod frame {
     pub use crate::blur::BlurRequest;
-    pub use crate::client_frame::{INSET, corner_radius, drag_to_move, framed};
+    pub use crate::client_frame::{INSET, corner_radius, drag_to_move, framed, framed_with};
     pub use crate::desktop::{blur_offered, watch_button_layout};
 }
 
