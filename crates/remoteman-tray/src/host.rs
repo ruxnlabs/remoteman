@@ -88,6 +88,17 @@ pub fn start() {
     }
 }
 
+/// Restart the user service that shares, if it runs, so that it runs what its AppImage is now
+/// (after this AppImage's update). The daemon's agent is the daemon's to update.
+pub fn restart_service() {
+    if daemon() || daemon_installed() {
+        return;
+    }
+    if systemctl(&["is-active", &unit()]).as_deref() == Some("active") {
+        let _ = systemctl(&["restart", &unit()]);
+    }
+}
+
 /// Turn sharing off, now and at sign-in, until it is turned on again.
 pub fn stop() {
     kde_grant(false);

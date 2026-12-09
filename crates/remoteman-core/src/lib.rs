@@ -13,7 +13,8 @@ mod join;
 pub mod permissions;
 pub mod rate;
 pub mod second_factor;
-pub mod update;
+// Updates, in a crate of their own (Remoteman Host on Linux has it without the rest).
+pub use remoteman_update as update;
 pub mod receive;
 // The relay talks over a Unix socket.
 #[cfg(unix)]

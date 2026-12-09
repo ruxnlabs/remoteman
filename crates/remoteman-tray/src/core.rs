@@ -10,6 +10,9 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use remoteman_update::appimage::{self, Updater};
+use remoteman_update::{LINUX_HOST, Mode};
+
 use crate::host::{self, Device, Pending, State, Update};
 use crate::notify::Notifier;
 use crate::system::{self, say, say_err};
@@ -112,6 +115,12 @@ pub struct Core {
     pub quit: bool,
     /// There is an icon in the top bar (without one, the window is all there is).
     pub has_icon: bool,
+    /// This AppImage's own updates, where it was opened from an AppImage (not the
+    /// whole-computer host's copy, whose updates are `update`).
+    pub own: Option<appimage::Status>,
+    /// An update of this AppImage is in place, and the sharing service still runs the old
+    /// version: it restarts once no device is connected.
+    pub service_behind: bool,
 }
 
 /// What the window, the icon, a notification or another start ask for.
@@ -132,6 +141,12 @@ pub enum Action {
     Revoked(bool),
     /// Install, on the update's notice.
     Install,
+    /// This AppImage's own updates: look now, install now, install by themselves or not, and
+    /// restart into the version put in place.
+    OwnCheck,
+    OwnInstall,
+    OwnAuto(bool),
+    OwnRestart,
     Installed(bool),
     /// Install for the Whole Computer… (or Update…), and the answer to its question.
     Whole,
@@ -153,6 +168,8 @@ pub enum MainAsk {
 enum Job {
     Tell(String),
     Share(bool),
+    /// This AppImage's updates changed.
+    Own,
 }
 
 /// The controller: the state, and where jobs for the host and asks for the main thread go.
@@ -163,6 +180,7 @@ pub struct Controller {
     main: Sender<MainAsk>,
     notifier: Notifier,
     icon: Arc<Mutex<Option<tray::Handle>>>,
+    own: Option<Updater>,
 }
 
 /// How often the host is asked how it stands.
@@ -189,13 +207,22 @@ impl Controller {
             raise: false,
             quit: false,
             has_icon: false,
+            own: None,
+            service_behind: false,
         };
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (clicks, clicked) = mpsc::channel::<()>();
         let notifier = Notifier::start(move || {
             let _ = clicks.send(());
         });
-        let controller = Controller { core: Arc::new(Mutex::new(core)), jobs, main, notifier, icon: Arc::default() };
+        // Opened from an AppImage: it updates itself (or says why it can't).
+        let own = system::appimage().map(|_| {
+            let jobs = jobs.clone();
+            Updater::start(LINUX_HOST, &system::state_dir(), move || {
+                let _ = jobs.send(Job::Own);
+            })
+        });
+        let controller = Controller { core: Arc::new(Mutex::new(core)), jobs, main, notifier, icon: Arc::default(), own };
 
         let for_icon = controller.clone();
         // The name first: a guard in `match`'s head would be held through its arms, which lock
@@ -217,11 +244,13 @@ impl Controller {
 
         let host = controller.clone();
         let spawned = std::thread::Builder::new().name("host".into()).spawn(move || {
+            host.own_changed();
             host.refresh();
             let mut next = Instant::now() + EVERY;
             loop {
                 match inbox.recv_timeout(next.saturating_duration_since(Instant::now())) {
                     Ok(Job::Tell(line)) => host.tell_now(&line),
+                    Ok(Job::Own) => host.own_changed(),
                     Ok(Job::Share(on)) => {
                         if on { host::start() } else { host::stop() }
                         // A moment for the host to come up, or to have gone.
@@ -333,6 +362,24 @@ impl Controller {
             }
             // One click, unless a device is connected: installing lets it go, so its owner is
             // asked first, and the host is told to install anyway.
+            Action::OwnCheck => {
+                if let Some(own) = &self.own {
+                    own.check();
+                }
+            }
+            Action::OwnInstall => {
+                if let Some(own) = &self.own {
+                    own.install();
+                }
+            }
+            Action::OwnAuto(on) => {
+                if let Some(own) = &self.own
+                    && let Err(e) = own.set_mode(if on { Mode::Install } else { Mode::Check })
+                {
+                    core.news = Some(format!("The choice couldn't be kept: {e}"));
+                }
+            }
+            Action::OwnRestart => self.restart_into_update(&mut core),
             Action::Install => {
                 let newer = core.update.as_ref().and_then(|u| u.newer.clone()).unwrap_or_default();
                 let device = match &core.state {
@@ -436,6 +483,11 @@ impl Controller {
         let mut core = self.core();
         let before = core.state.clone();
         self.show_update(&mut core, update);
+        // An update of this AppImage waits for the sharing service to be free.
+        if core.service_behind && !connected(&state) {
+            core.service_behind = false;
+            host::restart_service();
+        }
         if before.as_ref() == Some(&state) {
             return;
         }
@@ -518,6 +570,47 @@ impl Controller {
         }
     }
 
+    /// This AppImage's updates changed: show it; tell of a newer one where it isn't installed by
+    /// itself; and once one is in place, restart into it (at once where the window is closed,
+    /// from the window's Restart now otherwise).
+    fn own_changed(&self) {
+        let Some(own) = &self.own else { return };
+        let status = own.status();
+        let mut core = self.core();
+        if core.own.as_ref() == Some(&status) {
+            return;
+        }
+        let was = core.own.replace(status.clone());
+        Self::changed(&mut core);
+        let ready_now = status.ready.is_some() && was.as_ref().and_then(|w| w.ready.clone()) != status.ready;
+        if ready_now {
+            say(format_args!("updates: {}", status.words()));
+            core.service_behind = true;
+            if !core.window_open {
+                self.restart_into_update(&mut core);
+            }
+            return;
+        }
+        let newly = status.newer.is_some() && was.as_ref().and_then(|w| w.newer.clone()) != status.newer;
+        if newly && (status.mode != Mode::Install || !status.can_install()) {
+            let newer = status.newer.clone().unwrap_or_else(remoteman_update::Version::this);
+            let text = if status.can_install() { "Install it in Remoteman Host, under About.".to_owned() } else { format!("Download it from remoteman.ruxn.com: {}.", status.appimage.clone().err().unwrap_or_default()) };
+            self.notifier.send("update", &format!("remoteman host {newer} is available"), &text);
+        }
+    }
+
+    /// Start the version of this AppImage that an update put in place: the sharing service now
+    /// if no device is connected (otherwise once none is), and this app, which leaves.
+    fn restart_into_update(&self, core: &mut Core) {
+        if core.service_behind && !core.state.as_ref().is_some_and(connected) {
+            core.service_behind = false;
+            host::restart_service();
+        }
+        if let Some(path) = core.own.as_ref().and_then(|o| o.appimage.clone().ok()) {
+            self.move_to(core, &path);
+        }
+    }
+
     /// Give way to `appimage`'s Remoteman Host: start it, and leave once it has started. The host
     /// itself runs on.
     fn move_to(&self, core: &mut Core, appimage: &std::path::Path) {
@@ -545,4 +638,9 @@ impl Controller {
             icon.shutdown().wait();
         }
     }
+}
+
+/// Whether a device is connected to the host.
+fn connected(state: &State) -> bool {
+    matches!(state, State::Sharing { client: Some(_), .. }) || matches!(state, State::Sharing { devices, .. } if devices.iter().any(|d| d.connected))
 }

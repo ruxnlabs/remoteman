@@ -1,0 +1,16 @@
+[package]
+name = "remoteman-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Updates, the part every program shares: where the newest release is read from, how versions
+# compare, the `.sha256` beside each file and the signature over it. On Linux also the fetching
+# (the system's curl) and an AppImage that replaces itself (appimage.rs). Apart from
+# remoteman-core so that Remoteman Host on Linux, which needs nothing else of it, can have it.
+[dependencies]
+ring = "0.17"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

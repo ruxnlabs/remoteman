@@ -14,6 +14,7 @@ crate-type = ["lib", "staticlib"]
 [dependencies]
 remoteman-proto = { path = "../remoteman-proto" }
 remoteman-transport = { path = "../remoteman-transport" }
+remoteman-update = { path = "../remoteman-update" }
 anyhow = "1"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
