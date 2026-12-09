@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -80,6 +80,14 @@ pub struct Light {
     pub white: u32,
     pub peak: u32,
 }
+
+/// The RGB format pictures from NVDEC are to be converted to, because the compositor refused
+/// them as YUV (`XB30`), or 0: YUV as they are. Said here, read by the exporter.
+pub static RGB: AtomicU32 = AtomicU32::new(0);
+
+/// The DMA-BUF formats and modifiers the compositor takes (linux-dmabuf's list), for the
+/// exporter to choose an RGB tiling from.
+pub static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
 /// The main stream's light now (the stream's thread says it, the decoder's pictures follow it).
 pub static LIGHT: Mutex<Option<Light>> = Mutex::new(None);
@@ -349,6 +357,12 @@ impl Presenter {
         if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
             let yuv: Vec<String> = state.formats.iter().filter(|(f, _)| [u32::from_le_bytes(*b"NV12"), u32::from_le_bytes(*b"P010")].contains(f)).map(|(f, m)| format!("{}:{m:#x}", String::from_utf8_lossy(&f.to_le_bytes()))).collect();
             eprintln!("present: {} DMA-BUF formats; YUV ones {yuv:?}; colour coefficients {:?}", state.formats.len(), state.coefficients);
+        }
+        *FORMATS.lock().unwrap() = state.formats.iter().copied().collect();
+        // (REMOTEMAN_TEST_RGB: NVDEC's pictures as RGB from the start, to try that path where
+        // the compositor would take YUV.)
+        if std::env::var_os("REMOTEMAN_TEST_RGB").is_some() {
+            RGB.store(u32::from_le_bytes(*b"XB30"), Ordering::Relaxed);
         }
         let mut me = Self {
             connection,
@@ -629,8 +643,23 @@ impl Presenter {
             Pixels::Dmabuf { fourcc, modifier, planes, hold } => match self.dmabuf_buffer(width, height, fourcc, modifier, &planes) {
                 Some(b) => {
                     self.state.held.insert(b.id(), Hold::Frame(hold));
-                    self.say_yuv(true);
+                    self.say_yuv(is_yuv(fourcc));
                     b
+                }
+                // YUV refused (Mutter on NVIDIA refuses P010): the next pictures come as RGB,
+                // converted on the GPU, where the compositor takes that. Only once: a decoder
+                // that can't convert (VA-API) is refused again, and its pictures come in memory.
+                None if is_yuv(fourcc) && RGB.load(Ordering::Relaxed) == 0 => {
+                    // In a tiling of the GPU's own (the exporter chooses which): LINEAR is what
+                    // was refused.
+                    let tiled = |f: &u32| self.state.formats.iter().any(|(g, m)| g == f && *m != 0 && *m != 0x00ff_ffff_ffff_ffff);
+                    let rgb = [*b"XB30"].map(u32::from_le_bytes).into_iter().find(tiled).unwrap_or(0);
+                    if rgb == 0 {
+                        return false;
+                    }
+                    eprintln!("remoteman: as RGB from now on ({}), converted on the GPU", String::from_utf8_lossy(&rgb.to_le_bytes()));
+                    RGB.store(rgb, Ordering::Relaxed);
+                    return true;
                 }
                 None => return false,
             },
@@ -826,6 +855,11 @@ fn identity(fd: i32) -> Option<(u64, u64)> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: as above.
     (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev, st.st_ino))
+}
+
+/// NV12 or P010, which the compositor has to be told how to read.
+fn is_yuv(fourcc: u32) -> bool {
+    [*b"NV12", *b"P010"].map(u32::from_le_bytes).contains(&fourcc)
 }
 
 /// BT.709 (or BT.2020: an HDR stream's, which stays in PQ), limited range, to 8-bit R'G'B'
