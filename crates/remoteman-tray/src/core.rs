@@ -198,7 +198,10 @@ impl Controller {
         let controller = Controller { core: Arc::new(Mutex::new(core)), jobs, main, notifier, icon: Arc::default() };
 
         let for_icon = controller.clone();
-        match tray::start(controller.core().name.clone(), background, move |action| for_icon.act(action)) {
+        // The name first: a guard in `match`'s head would be held through its arms, which lock
+        // the core again.
+        let name = controller.core().name.clone();
+        match tray::start(name, background, move |action| for_icon.act(action)) {
             Ok(handle) => {
                 *controller.icon.lock().unwrap() = Some(handle);
                 controller.core().has_icon = true;
@@ -471,12 +474,16 @@ impl Controller {
             self.notifier.send("file", title, &now.said);
             core.news = Some(format!("{title}: {}", now.said));
         }
-        if let Some(icon) = self.icon.lock().unwrap().as_ref() {
-            let for_icon = state.clone();
-            icon.update(move |i| i.state = for_icon);
-        }
+        let for_icon = state.clone();
         core.state = Some(state);
         Self::changed(&mut core);
+        // With the core let go: the icon's update waits for the icon's thread, which may be in
+        // a click that is waiting for the core.
+        drop(core);
+        let icon = self.icon.lock().unwrap().clone();
+        if let Some(icon) = icon {
+            icon.update(move |i| i.state = for_icon);
+        }
     }
 
     /// Take how the whole-computer host's updates stand: tell of a newer one or of an update that
