@@ -9,8 +9,7 @@ publish.workspace = true
 # The same stack and look as Guesthouse's apps (its `shared/ui`, guesthouse-ui): GPUI from
 # crates.io, drawn by GPUI's own DirectX renderer, no WinUI and no Windows App Runtime. The parts
 # here are the ones that hold no app's model: each app keeps its own view model and draws its
-# pages from these. Windows' apps use it now; the Linux and Mac apps are to move onto it later,
-# which adds GPUI for those targets below (Guesthouse's Linux one: features "wayland" and "x11").
+# pages from these. Windows' and Linux's apps use it; the Mac's are to move onto it later.
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -25,3 +24,24 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# On Linux GPUI draws with Vulkan (blade) and talks Wayland or X11, whichever the session has. The
+# Linux parts are Guesthouse's (its `shared/ui`): the frame the window draws itself, blur, the
+# titlebar's button layout, the file chooser and the check for a Vulkan device.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+raw-window-handle = "0.6"
+unicode-segmentation = "1"
+# The desktop's titlebar button layout from the Settings portal, and its file chooser with a title,
+# filters and the window as parent (`file_chooser.rs`), with GPUI's own ashpd and features.
+ashpd = { version = "0.11", default-features = false, features = ["async-std", "raw_handle"] }
+futures = "0.3"
+# Whether the compositor offers blur, and the ask for blur behind the window on GPUI's own
+# connection (`blur.rs`), and a token for another window to come forward with (`activation.rs`).
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# Hyprland's answer about its blur (`desktop/compositor.rs`).
+serde_json = "1"
+# Whether a Vulkan device can draw the window, asked as GPUI asks it, before GPUI panics on it.
+blade-graphics = "0.7"

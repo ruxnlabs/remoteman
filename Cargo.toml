@@ -11,3 +11,9 @@ publish = false
 [profile.release]
 debug = 1
 
+
+# GPUI on Linux reaches xattr 0.2.3 (gpui_http_client, zed-async-tar), which names libc's ENOATTR. libc
+# has none on Linux since 0.2.190, and mio needs that libc. The copy (Guesthouse's) says ENODATA,
+# Linux's name for it.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

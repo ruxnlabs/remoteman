@@ -10,7 +10,7 @@ linux=$src/packaging/linux
 version=${RM_VERSION:-0}
 
 # The libraries that go inside: FFmpeg's, and the three it or the programs need that not
-# every computer has. These are always used. GTK and the rest go in usr/lib/gtk (gtk below).
+# every computer has. These are always used. The toolkit's go in a fallback folder (fallback below).
 libs() {
     dest=$1; shift
     mkdir -p "$dest"
@@ -23,14 +23,15 @@ libs() {
     for lib in "$dest"/*.so*; do patchelf --set-rpath '$ORIGIN' "$lib"; done
 }
 
-# GTK 4, libadwaita and every library they and the program need, into usr/lib/gtk, for the
-# computers that lack some of them (usr/lib/gtk/fallback.sh, sourced by AppRun, picks out the
-# ones this computer lacks each time it starts). Left out, as always the computer's own: the C
+# Every library the program needs (for the viewer GTK 4 and libadwaita; for Remoteman Host,
+# GPUI's xkbcommon and XCB) into a folder of fallbacks, for the computers that lack some of
+# them (fallback.sh in that folder, sourced by AppRun, picks out the ones this computer lacks
+# each time it starts). Left out, as always the computer's own: the C
 # library and the compiler's, the graphics drivers' (GL, EGL, GBM, DRM, Vulkan's loader), udev
 # and systemd's, PipeWire, PAM and VA-API, which must match the system they talk to, and what
 # is in usr/lib already. No RUNPATH is set on these: a library found beside them must not pull
 # in a packed one where the computer has its own.
-gtk() {
+fallback() {
     dest=$1; shift
     mkdir -p "$dest"
     for program in "$@"; do
@@ -108,7 +109,7 @@ v=$out/Remoteman.AppDir
 rm -rf "$v"
 install -Dm755 "$bin/remoteman" "$v/usr/bin/remoteman"
 libs "$v/usr/lib" "$bin/remoteman"
-gtk "$v/usr/lib/gtk" "$bin/remoteman"
+fallback "$v/usr/lib/gtk" "$bin/remoteman"
 schemas "$v"
 patchelf --set-rpath '$ORIGIN/../lib' "$v/usr/bin/remoteman"
 licences "$v" "$v/usr/lib" "$v/usr/lib/gtk"
@@ -120,8 +121,8 @@ cp "$linux/dev.remoteman.Viewer.svg" "$v/"
 ln -s dev.remoteman.Viewer.svg "$v/.DirIcon"
 install -m755 "$src/packaging/appimage/AppRun-viewer" "$v/AppRun"
 desktop-file-validate "$v/dev.remoteman.Viewer.desktop"
-# The names say they are GNOME's: both are GTK and libadwaita programs, and the host shares a
-# GNOME session (through Mutter).
+# The names say they are GNOME's: the viewer is a GTK and libadwaita program, and the host
+# shares a GNOME session (through Mutter).
 pack "$v" "remoteman-viewer-$version-x86_64.AppImage"
 
 # The host: Remoteman Host, and under usr/lib/remoteman what the whole-computer install
@@ -132,10 +133,9 @@ install -Dm755 "$bin/remoteman-tray" "$h/usr/bin/remoteman-tray"
 install -Dm755 "$bin/remoteman-agent" "$h/usr/lib/remoteman/remoteman-agent"
 install -Dm755 "$bin/remotemand" "$h/usr/lib/remoteman/remotemand"
 libs "$h/usr/lib/remoteman/lib" "$bin/remoteman-agent" "$bin/remoteman-tray"
-gtk "$h/usr/lib/gtk" "$bin/remoteman-tray"
-schemas "$h"
+fallback "$h/usr/lib/fallback" "$bin/remoteman-tray"
 patchelf --set-rpath '$ORIGIN/lib' "$h/usr/lib/remoteman/remoteman-agent"
-licences "$h" "$h/usr/lib/remoteman/lib" "$h/usr/lib/gtk"
+licences "$h" "$h/usr/lib/remoteman/lib" "$h/usr/lib/fallback"
 install -Dm755 "$src/scripts/install-daemon.sh" "$h/usr/lib/remoteman/install-daemon.sh"
 # The version, which the whole-computer install keeps beside the programs.
 echo "$version" > "$h/usr/lib/remoteman/version"

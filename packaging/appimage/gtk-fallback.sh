@@ -1,4 +1,5 @@
-# Sourced by both AppRuns, with $here set to the AppImage's folder.
+# Sourced by both AppRuns, with $here set to the AppImage's folder and $packed to the folder of
+# fallback libraries (the viewer's usr/lib/gtk, the host's usr/lib/fallback).
 #
 # GTK 4 and libadwaita travel in usr/lib/gtk with the libraries they need, built on Ubuntu
 # 25.10 (GTK 4.20, libadwaita 1.8). The computer's own copy of each library is used wherever
@@ -8,7 +9,7 @@
 # for this run, and that folder goes first in LD_LIBRARY_PATH. Nothing else is in that folder,
 # so nothing the computer has is replaced.
 gtk_fallback() {
-    packed="$here/usr/lib/gtk"
+    packed="${packed:-$here/usr/lib/gtk}"
     [ -d "$packed" ] || return 0
     ldconfig=$(command -v ldconfig || for l in /sbin/ldconfig /usr/sbin/ldconfig /usr/bin/ldconfig; do [ -x "$l" ] && echo "$l" && break; done)
     # What the computer has: "libfoo.so.1 (libc6,x86-64...) => /usr/lib/libfoo.so.1". Without
