@@ -1485,6 +1485,11 @@ impl Engine {
             self.monitor.width = (f32::from(b.size.width) * scale).round() as u32;
             self.monitor.height = (f32::from(b.size.height) * scale).round() as u32;
             self.monitor.scale = scale;
+            // The size as the picture's surface heard it, where it heard it (see `monitor_size`).
+            let at = ((f32::from(b.origin.x) * scale).round() as i32, (f32::from(b.origin.y) * scale).round() as i32);
+            if let Some((w, h)) = SCREEN.lock().unwrap().as_mut().and_then(|p| p.monitor_size(at)) {
+                (self.monitor.width, self.monitor.height) = (w, h);
+            }
         }
         let full = window.is_fullscreen();
         if full != self.fullscreen {

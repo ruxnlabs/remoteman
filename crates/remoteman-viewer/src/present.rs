@@ -153,7 +153,7 @@ struct State {
     /// The answer to an asynchronous import: the buffer, or nothing if it was refused.
     created: Option<Option<WlBuffer>>,
     /// Each output's refresh in mHz, and the one the picture is on.
-    outputs: HashMap<ObjectId, u32>,
+    outputs: HashMap<ObjectId, Output>,
     entered: Option<ObjectId>,
     /// Coefficients and ranges the compositor takes (color-representation's list).
     coefficients: HashSet<(u32, u32)>,
@@ -172,6 +172,15 @@ struct State {
     screen: Option<ScreenLight>,
     /// The clock presentation times are on (CLOCK_MONOTONIC on every compositor seen).
     clock: u32,
+}
+
+/// An output as wl_output says: its current mode (refresh in mHz, size in pixels) and where it
+/// sits in the compositor's space.
+#[derive(Clone, Copy, Debug, Default)]
+struct Output {
+    refresh: u32,
+    size: (u32, u32),
+    position: (i32, i32),
 }
 
 /// How a screen shows light: its transfer function, where its SDR white sits and how bright it
@@ -587,10 +596,20 @@ impl Presenter {
     pub fn refresh(&mut self) -> Option<u32> {
         self.catch_up();
         let mhz = match &self.state.entered {
-            Some(id) => self.state.outputs.get(id).copied(),
-            None => self.state.outputs.values().copied().max(),
+            Some(id) => self.state.outputs.get(id).map(|o| o.refresh),
+            None => self.state.outputs.values().map(|o| o.refresh).max(),
         }?;
         (mhz > 0).then(|| (mhz + 500) / 1000)
+    }
+
+    /// The size in pixels of the monitor the picture is on, or (before it is on one) of the one
+    /// at `at` in the compositor's space, where the window is. (GPUI takes the last mode an
+    /// output lists for its size, which is not the current one where a compositor lists all.)
+    pub fn monitor_size(&mut self, at: (i32, i32)) -> Option<(u32, u32)> {
+        self.catch_up();
+        let outputs = &self.state.outputs;
+        let output = self.state.entered.as_ref().and_then(|id| outputs.get(id)).or_else(|| outputs.values().find(|o| o.position == at))?;
+        (output.size.0 > 0 && output.size.1 > 0).then_some(output.size)
     }
 
     /// Whether a DMA-BUF of this format can be handed over (else the picture should come in memory).
@@ -896,10 +915,15 @@ impl Dispatch<WlSurface, ()> for State {
 
 impl Dispatch<WlOutput, ()> for State {
     fn event(state: &mut Self, output: &WlOutput, event: wl_output::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_output::Event::Mode { flags: WEnum::Value(flags), refresh, .. } = event
-            && flags.contains(wl_output::Mode::Current)
-        {
-            state.outputs.insert(output.id(), refresh.max(0) as u32);
+        let entry = state.outputs.entry(output.id()).or_default();
+        match event {
+            // Only the current mode: compositors may list every mode (COSMIC does).
+            wl_output::Event::Mode { flags: WEnum::Value(flags), refresh, width, height } if flags.contains(wl_output::Mode::Current) => {
+                entry.refresh = refresh.max(0) as u32;
+                entry.size = (width.max(0) as u32, height.max(0) as u32);
+            }
+            wl_output::Event::Geometry { x, y, .. } => entry.position = (x, y),
+            _ => {}
         }
     }
 }

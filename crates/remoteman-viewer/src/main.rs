@@ -160,5 +160,11 @@ fn main() {
     remoteman_viewer_app::run(options, platform);
     // Not a return: nothing still running (a stuck decoder, the core's threads) may keep the
     // process alive.
-    std::process::exit(remoteman_viewer_app::exit_code());
+    // Without the libraries' exit handlers: everything of the viewer's is shut down by now,
+    // and NVIDIA's Vulkan driver, tearing itself down at exit while its own threads still run,
+    // can crash the process on its way out (seen on COSMIC).
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    // SAFETY: ends the process; nothing after it runs.
+    unsafe { libc::_exit(remoteman_viewer_app::exit_code()) }
 }
