@@ -169,6 +169,9 @@ impl Shape {
     }
 }
 
+/// The largest YUV picture handed out as it is (see `export`).
+const YUV_AT_MOST: u64 = 16 << 20;
+
 /// The compute shader's push constants (`yuv_to_rgb.comp`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -724,8 +727,16 @@ impl Exporter {
             ffi::AVPixelFormat::AV_PIX_FMT_P010LE => 2,
             _ => return Ok(None),
         };
-        // RGB where the compositor won't take YUV (said by the picture's surface).
-        let rgb = crate::present::RGB.load(Ordering::Relaxed);
+        // RGB where the compositor won't take YUV (said by the picture's surface), and where the
+        // YUV picture would be over 16 MiB: NVIDIA's EGL reads the chroma of a larger linear
+        // P010 or NV12 wrong (a 4K picture comes out red, luma only) and can crash the
+        // compositor (KWin did), though the buffer holds the right values.
+        let mut rgb = crate::present::RGB.load(Ordering::Relaxed);
+        let yuv = Shape { width, height, sample, rgb: 0, modifier: 0, bt2020: false };
+        let too_big = rgb == 0 && yuv.size() > YUV_AT_MOST;
+        if too_big {
+            rgb = u32::from_le_bytes(*b"XB30");
+        }
         let modifier = if rgb == 0 {
             0
         } else {
@@ -741,8 +752,15 @@ impl Exporter {
                     t
                 }
             };
-            let Some(m) = tiling else { return Ok(None) };
-            m
+            match tiling {
+                Some(m) => m,
+                // Only too big, with no tiling for RGB: YUV as before.
+                None if too_big => {
+                    rgb = 0;
+                    0
+                }
+                None => return Ok(None),
+            }
         };
         let bt2020 = rgb != 0 && crate::present::LIGHT.lock().unwrap().is_some();
         let shape = Shape { width, height, sample, rgb, modifier, bt2020 };

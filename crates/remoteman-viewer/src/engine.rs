@@ -123,6 +123,8 @@ pub struct Live {
     said_no_444: bool,
     /// HDR was asked for.
     hdr: bool,
+    /// The picture's size the window was last given the shape of.
+    fitted: Option<(u32, u32)>,
 }
 
 impl Live {
@@ -622,6 +624,7 @@ impl Engine {
             bitrate,
             shown_before: self.shown_total,
             said_no_444: false,
+            fitted: None,
             hdr: self.display_for(Some(&target.address), placement).hdr,
         };
         // What this computer's sessions start with, as its settings say.
@@ -840,6 +843,33 @@ impl Engine {
         if let Some(live) = self.live.as_ref() {
             live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
         }
+    }
+
+    /// The window in the picture's shape, so it has no black bars: once for each size of
+    /// picture, keeping the window's width (narrower if the screen is too short for that), and
+    /// not when maximized or full screen, or when the picture follows the window anyway.
+    fn fit_window(&mut self, window: &mut Window, cx: &App, frame: (f32, f32)) {
+        let Some(live) = self.live.as_mut() else { return };
+        let Some((pw, ph, _)) = *live.session.shared.format.lock().unwrap() else { return };
+        if pw == 0 || ph == 0 || live.fitted == Some((pw, ph)) {
+            return;
+        }
+        live.fitted = Some((pw, ph));
+        let most = self.store.find(&live.target.address).map_or(0, |c| c.max_height);
+        if most == WINDOW || window.is_maximized() || window.is_fullscreen() {
+            return;
+        }
+        let bar = if self.store.settings.hover_bar { 0.0 } else { crate::session_view::BAR };
+        let (mut w, _) = self.window_size;
+        let mut h = w * ph as f32 / pw as f32 + bar;
+        if let Some(d) = window.display(cx) {
+            let room = f32::from(d.bounds().size.height) * 0.9 - frame.1;
+            if h > room {
+                h = room;
+                w = (h - bar) * pw as f32 / ph as f32;
+            }
+        }
+        window.resize(gpui::size(gpui::px((w + frame.0).round()), gpui::px((h + frame.1).round())));
     }
 
     /// While connected with "The window's size": when the window has changed size and has
@@ -1520,6 +1550,7 @@ impl Engine {
             h -= edge(tiling.top) + edge(tiling.bottom);
         }
         self.window_size = (w, h);
+        self.fit_window(window, cx, (f32::from(size.width) - w, f32::from(size.height) - h));
         // The picture's surface: shown only in a session, timed as the settings say; what it heard.
         if let Some(p) = SCREEN.lock().unwrap().as_mut() {
             if self.screen != Screen::Session {
