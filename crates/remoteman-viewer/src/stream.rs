@@ -73,6 +73,9 @@ pub struct Shared {
     pub camera_failed: Mutex<Option<String>>,
     /// The stream the computer chose (its stream message), until the window has looked at it.
     pub stream_mode: Mutex<Option<Mode>>,
+    /// The computer wants a code from an authenticator app (with the tries left after a wrong
+    /// one), until the window has asked for it.
+    pub second_factor: Mutex<Option<Option<u32>>>,
     /// What was copied on the computer, whole, until the window takes it: its type and bytes.
     pub copies: Mutex<Vec<(String, Vec<u8>)>>,
     /// What became of files sent to the computer, until the window says so: whether it
@@ -129,7 +132,7 @@ impl Handler for Feed {
         if let Some(before) = self.shared.last_frame.lock().unwrap().replace(now) {
             self.shared.frame_gap_max.fetch_max((now - before).as_micros().min(u32::MAX as u128) as u32, Ordering::Relaxed);
         }
-        let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us, gtk::glib::monotonic_time()));
+        let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us, crate::monotonic_us()));
     }
 
     fn stream2(&mut self, info: &StreamInfo) {
@@ -137,7 +140,7 @@ impl Handler for Feed {
     }
 
     fn frame2(&mut self, frame: &Frame, age_us: Option<i64>) {
-        let _ = self.tx2.send(Msg::Frame(frame.data.clone(), age_us, gtk::glib::monotonic_time()));
+        let _ = self.tx2.send(Msg::Frame(frame.data.clone(), age_us, crate::monotonic_us()));
     }
 
     fn pairing(&mut self, code: &str, seconds: u32) {

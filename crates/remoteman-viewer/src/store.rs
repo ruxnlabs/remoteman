@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 
-use gtk::glib;
 use remoteman_core::{Chroma, Mode, Placement, Side};
 
 use crate::PLACEMENTS;
@@ -237,8 +236,8 @@ pub fn host_part(address: &str) -> &str {
     address.rsplit_once(':').map_or(address, |(h, _)| h)
 }
 
-fn now() -> i64 {
-    glib::DateTime::now_local().map_or(0, |d| d.to_unix())
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 impl Store {
@@ -317,7 +316,7 @@ impl Store {
         if !self.settings.folder.is_empty() {
             return PathBuf::from(&self.settings.folder);
         }
-        glib::user_special_dir(glib::UserDirectory::Downloads).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads"))
+        downloads()
     }
 
     /// Where the core keeps the fingerprint of the computer at this address.
@@ -477,31 +476,66 @@ pub fn key_words(fingerprint: &str, groups: usize) -> String {
     hex.chunks(4).take(groups).map(|g| g.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
 }
 
-/// A moment as people say it, to follow "Used" or "Paired": `today at 09:12`, `yesterday`,
-/// `Friday`, `2 November`.
-pub fn when(unix: i64) -> String {
-    let (Ok(then), Ok(now)) = (glib::DateTime::from_unix_local(unix), glib::DateTime::now_local()) else { return String::new() };
-    if now.to_unix() - unix < 120 {
-        return "just now".into();
+/// The desktop's Downloads folder: XDG_DOWNLOAD_DIR in user-dirs.dirs (`"$HOME/Downloads"`),
+/// else ~/Downloads.
+fn downloads() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".config"));
+    let said = std::fs::read_to_string(config.join("user-dirs.dirs")).ok().and_then(|text| {
+        text.lines().find_map(|l| l.trim().strip_prefix("XDG_DOWNLOAD_DIR=").map(|v| v.trim_matches('"').to_owned()))
+    });
+    match said {
+        Some(v) if v.starts_with("$HOME/") => home.join(&v["$HOME/".len()..]),
+        Some(v) if v.starts_with('/') => PathBuf::from(v),
+        _ => home.join("Downloads"),
     }
-    // Whole days since 1970, by this place's clock.
-    let day = |d: &glib::DateTime| (d.to_unix() + d.utc_offset().as_seconds()).div_euclid(86400);
-    let text = |d: &glib::DateTime, f: &str| d.format(f).map(|s| s.to_string()).unwrap_or_default();
-    match day(&now) - day(&then) {
-        0 => format!("today at {}", text(&then, "%H:%M")),
+}
+
+/// This place's offset from UTC now, in seconds.
+fn local_offset() -> i64 {
+    let t = now() as libc::time_t;
+    // SAFETY: localtime_r fills the structure given; both live through the call.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() { 0 } else { tm.tm_gmtoff }
+    }
+}
+
+/// Days since 1970 to a date (the usual algorithm, from Howard Hinnant's notes).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/// A moment as the design says it, to follow "used" or "paired": `today`, `yesterday`,
+/// `3 days ago`, `12 November` (as on Windows).
+pub fn when(unix: i64) -> String {
+    let offset = local_offset();
+    let day = |t: i64| (t + offset).div_euclid(86400);
+    let (then, today) = (day(unix), day(now()));
+    match today - then {
+        i64::MIN..=0 => "today".into(),
         1 => "yesterday".into(),
-        2..=6 => text(&then, "%A"),
-        _ if then.year() == now.year() => format!("{} {}", then.day_of_month(), text(&then, "%B")),
-        _ => format!("{} {}", then.day_of_month(), text(&then, "%B %Y")),
+        n @ 2..=6 => format!("{n} days ago"),
+        _ => {
+            let ((y, m, d), (this_year, _, _)) = (civil_from_days(then), civil_from_days(today));
+            let month = MONTHS[(m - 1).clamp(0, 11) as usize];
+            if y == this_year { format!("{d} {month}") } else { format!("{d} {month} {y}") }
+        }
     }
 }
 
 /// The picture sizes a computer can be asked for, in the order they are offered: the most
 /// lines (0: this screen's own) and what the choice is called.
 pub const SIZES: [(u32, &str); 4] = [(0, "This screen's own"), (WINDOW, "The window's size"), (1440, "Up to 1440 lines"), (1080, "Up to 1080 lines")];
-
-/// The bitrate ceilings offered, in Mbit/s (0: the computer's own choice).
-pub const BITRATES: [u32; 7] = [0, 20, 50, 100, 150, 300, 500];
 
 /// In place of a number of lines: a display of exactly the pixels the picture has in the
 /// viewer's window, asked for again when the window has changed size ("window" in the file).

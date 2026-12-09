@@ -10,7 +10,7 @@ use remoteman_ui::components::{BtnKind, notice_banner};
 use remoteman_ui::{drive, text_input};
 use serde_json::{Value, json};
 
-use crate::app::{J, Viewer, cmd};
+use crate::view::{J, Viewer, cmd, pc};
 
 /// What makes a dialog a new one: its kind and what it is waiting for, its problem and its code.
 pub fn key(state: &Value) -> String {
@@ -83,7 +83,7 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
                 words(&format!("Check that {name} shows the same code. If it shows a different one, cancel: something else answered at that address."), &p),
                 div().w_full().py(px(14.0)).rounded(px(10.0)).bg(p.well_bg).flex().justify_center().text_size(px(40.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(shown).into_any_element(),
                 div().w_full().flex().justify_center().child(caption(&format!("Pairing closes in {}:{:02}", left / 60, left % 60), &p)).into_any_element(),
-                caption(&format!("Confirm it on {name}. After pairing, this PC and {name} keep each other's key. Nothing else has to be typed again."), &p),
+                caption(&pc(&format!("Confirm it on {name}. After pairing, this PC and {name} keep each other's key. Nothing else has to be typed again.")), &p),
             ];
             frame(&format!("Pair with {name}?"), body, vec![close("Cancel", cx)], &p)
         }
@@ -107,12 +107,12 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
             let key = d.s("key").to_owned();
             drive::text(&key);
             let body = vec![
-                words(&format!("This PC and {name} keep each other's key. Its key:"), &p),
+                words(&pc(&format!("This PC and {name} keep each other's key. Its key:")), &p),
                 div().text_size(px(15.0)).font_family(remoteman_ui::theme::monospace_family()).text_color(p.text).child(key).into_any_element(),
             ];
             frame(&format!("Paired with {name}"), body, vec![close("Not now", cx), go("Connect", BtnKind::Primary, true, cx)], &p)
         }
-        "forget" => frame(&format!("Forget {name}?"), vec![words("It has to be paired again before this PC can connect.", &p)], vec![close("Cancel", cx), go("Forget", BtnKind::Danger, true, cx)], &p),
+        "forget" => frame(&format!("Forget {name}?"), vec![words(&pc("It has to be paired again before this PC can connect."), &p)], vec![close("Cancel", cx), go("Forget", BtnKind::Danger, true, cx)], &p),
         "address" => {
             let mut body: Vec<AnyElement> = vec![text_input::field(&v.address_input, "Address", &p, cx).into_any_element()];
             body.extend(problem(&d, &p));

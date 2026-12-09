@@ -23,8 +23,7 @@ libs() {
     for lib in "$dest"/*.so*; do patchelf --set-rpath '$ORIGIN' "$lib"; done
 }
 
-# Every library the program needs (for the viewer GTK 4 and libadwaita; for Remoteman Host,
-# GPUI's xkbcommon and XCB) into a folder of fallbacks, for the computers that lack some of
+# Every library the programs need (GPUI's xkbcommon and XCB, for both) into a folder of fallbacks, for the computers that lack some of
 # them (fallback.sh in that folder, sourced by AppRun, picks out the ones this computer lacks
 # each time it starts). Left out, as always the computer's own: the C
 # library and the compiler's, the graphics drivers' (GL, EGL, GBM, DRM, Vulkan's loader), udev
@@ -44,16 +43,7 @@ fallback() {
             cp -L "$lib" "$dest/$(basename "$lib")"
         done
     done
-    cp "$src/packaging/appimage/gtk-fallback.sh" "$dest/fallback.sh"
-}
-
-# GTK's settings schemas, compiled, for when GTK itself comes from usr/lib/gtk.
-schemas() {
-    dest=$1/usr/share/remoteman/gtk-schemas
-    mkdir -p "$dest"
-    cp /usr/share/glib-2.0/schemas/org.gtk.gtk4.*.gschema.xml "$dest/"
-    glib-compile-schemas "$dest"
-    rm "$dest"/*.xml
+    cp "$src/packaging/appimage/fallback.sh" "$dest/fallback.sh"
 }
 
 # The licences of what is inside, in usr/share/licenses/remoteman: remoteman's, FFmpeg's (its
@@ -109,10 +99,9 @@ v=$out/Remoteman.AppDir
 rm -rf "$v"
 install -Dm755 "$bin/remoteman" "$v/usr/bin/remoteman"
 libs "$v/usr/lib" "$bin/remoteman"
-fallback "$v/usr/lib/gtk" "$bin/remoteman"
-schemas "$v"
+fallback "$v/usr/lib/fallback" "$bin/remoteman"
 patchelf --set-rpath '$ORIGIN/../lib' "$v/usr/bin/remoteman"
-licences "$v" "$v/usr/lib" "$v/usr/lib/gtk"
+licences "$v" "$v/usr/lib" "$v/usr/lib/fallback"
 install -Dm644 "$linux/dev.remoteman.Viewer.desktop" "$v/usr/share/applications/dev.remoteman.Viewer.desktop"
 install -Dm644 "$linux/dev.remoteman.Viewer.svg" "$v/usr/share/icons/hicolor/scalable/apps/dev.remoteman.Viewer.svg"
 install -Dm644 "$linux/dev.remoteman.Viewer-symbolic.svg" "$v/usr/share/icons/hicolor/symbolic/apps/dev.remoteman.Viewer-symbolic.svg"
@@ -121,8 +110,7 @@ cp "$linux/dev.remoteman.Viewer.svg" "$v/"
 ln -s dev.remoteman.Viewer.svg "$v/.DirIcon"
 install -m755 "$src/packaging/appimage/AppRun-viewer" "$v/AppRun"
 desktop-file-validate "$v/dev.remoteman.Viewer.desktop"
-# The names say they are GNOME's: the viewer is a GTK and libadwaita program, and the host
-# shares a GNOME session (through Mutter).
+# The names say they are GNOME's: the host shares a GNOME session (through Mutter).
 pack "$v" "remoteman-viewer-$version-x86_64.AppImage"
 
 # The host: Remoteman Host, and under usr/lib/remoteman what the whole-computer install

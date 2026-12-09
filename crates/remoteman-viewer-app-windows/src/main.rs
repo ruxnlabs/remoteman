@@ -13,18 +13,15 @@
 //! pixels (both instead of where it was last), `--dark` / `--light` the theme (the engine is told
 //! too).
 //!
-//! GPUI with remoteman-ui, in Guesthouse's look, the view only: what is on screen is the engine's
-//! state (`app.rs`), and what people do goes back to the engine as its commands. A session is
-//! the engine's to show, in a window of its own over this one's client area.
+//! GPUI with remoteman-ui, in Guesthouse's look, the view only: the window is the viewer's
+//! shared one (crates/remoteman-viewer-app), what is on screen is the engine's state, and what
+//! people do goes back to the engine as its commands (`platform.rs`). A session is the engine's
+//! to show, in a window of its own over this one's client area.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
-mod app;
-#[cfg(windows)]
-mod dialogs;
-#[cfg(windows)]
-mod pages;
+mod platform;
 #[cfg(windows)]
 mod system;
 
@@ -86,7 +83,16 @@ fn options() -> Options {
 fn main() {
     let options = options();
     let packaged = system::package_folder().is_some();
-    let std::panic::AssertUnwindSafe(run) = std::panic::AssertUnwindSafe(|| app::run(options));
+    let engine = Box::new(platform::Engine::new(&options));
+    let view = remoteman_viewer_app::Options {
+        theme: options.theme,
+        window: options.window,
+        engine: options.engine.clone(),
+        state: options.state.clone(),
+        app_id: None,
+        session: None,
+    };
+    let std::panic::AssertUnwindSafe(run) = std::panic::AssertUnwindSafe(|| remoteman_viewer_app::run(view, engine));
     if let Err(e) = std::panic::catch_unwind(run) {
         let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
         let line = format!("the app ended with an error: {why}");
@@ -97,5 +103,5 @@ fn main() {
     }
     // Not a return: nothing still running (a stuck decoder, the core's threads) may keep the
     // process alive.
-    std::process::exit(app::exit_code());
+    std::process::exit(remoteman_viewer_app::exit_code());
 }

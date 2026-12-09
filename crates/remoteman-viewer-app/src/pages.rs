@@ -12,7 +12,7 @@ use remoteman_ui::components::{BtnKind, pill_badge};
 use remoteman_ui::{Palette, drive, text_input};
 use serde_json::{Value, json};
 
-use crate::app::{J, Viewer, cmd};
+use crate::view::{J, Viewer, cmd, pc};
 
 /// The thumbnail's colour for a computer's system.
 fn thumb(os: &str) -> Rgba {
@@ -114,7 +114,7 @@ fn computers(v: &mut Viewer, cx: &mut Context<Viewer>) -> AnyElement {
                 drive::text("No computers yet");
                 "No computers yet"
             }))
-            .child(div().text_center().child(words("See and use another computer's screen from this one. Pair a Linux PC, a Mac or another Windows PC that runs the remoteman host.", &p)))
+            .child(div().text_center().child(words(&pc("See and use another computer's screen from this one. Pair a Linux PC, a Mac or another Windows PC that runs the remoteman host."), &p)))
             .child(button("pair", "Pair a computer", BtnKind::Primary, true, &p, Viewer::act(cx, "pair", Value::Null)));
         return div().size_full().flex().flex_col().child(div().px(px(32.0)).pt(px(20.0)).child(page_title("Computers", &p))).child(div().flex_1().flex().items_center().justify_center().px(px(32.0)).child(empty)).into_any_element();
     }
@@ -285,14 +285,14 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
             }
             "not-paired" => {
                 top = sign(Some(p.amber), &p);
-                title = format!("{name} doesn't know this PC");
-                said = "It answered, but this PC is no longer on its list of paired devices. Put it in pairing mode and pair again.".into();
+                title = pc(&format!("{name} doesn't know this PC"));
+                said = pc("It answered, but this PC is no longer on its list of paired devices. Put it in pairing mode and pair again.");
                 add("Pair again…", act(cx, "pair", json!({"address": address})), true);
                 add("Back", act(cx, "back", Value::Null), false);
             }
             "changed" => {
                 top = sign(Some(p.red), &p);
-                title = format!("This isn't the {name} this PC paired with");
+                title = pc(&format!("This isn't the {name} this PC paired with"));
                 said = format!("Something else answered at {host}, with another key. If {name} was set up again, forget it and pair it again.");
                 add("Forget…", act(cx, "forget", json!({"address": address})), false);
                 add("Back", act(cx, "back", Value::Null), true);
@@ -315,7 +315,7 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
             "logging-in" => {
                 top = sign(None, &p);
                 title = format!("{name} is logging in");
-                said = if told.is_empty() { "This PC tries again by itself.".into() } else { format!("It said: {told}. This PC tries again by itself.") };
+                said = pc(&if told.is_empty() { "This PC tries again by itself.".to_owned() } else { format!("It said: {told}. This PC tries again by itself.") });
                 add("Try now", connect(cx), true);
                 add("Back", act(cx, "back", Value::Null), false);
             }
@@ -326,7 +326,7 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
                 let field = text_input::field(&v.password_input, "Password", &p, cx);
                 let remember = v.remembering();
                 let flip = cx.entity().downgrade();
-                let remember_switch = switch("remember", "Remember it on this PC", remember, true, &p, move |on, _, cx| {
+                let remember_switch = switch("remember", &pc("Remember it on this PC"), remember, true, &p, move |on, _, cx| {
                     let _ = flip.update(cx, |v, cx| {
                         v.remember = Some(on);
                         cx.notify();
@@ -339,7 +339,7 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
                         .flex_col()
                         .gap(px(10.0))
                         .child(field)
-                        .child(div().flex().items_center().justify_between().child(words("Remember it on this PC", &p)).child(remember_switch))
+                        .child(div().flex().items_center().justify_between().child(words(&pc("Remember it on this PC"), &p)).child(remember_switch))
                         .into_any_element(),
                 );
                 add("Unlock", Box::new(cx.listener(|v, _: &ClickEvent, window, cx| v.unlock(window, cx))), true);
@@ -396,7 +396,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
         section(
             Some("Picture"),
             vec![
-                setting("Default quality", "Automatic picks the best stream this PC decodes on its graphics card", Some(choice(v, cx, s.o("default_quality"), "Default quality", "default-quality", None, true)), true, true, &p),
+                setting("Default quality", &pc("Automatic picks the best stream this PC decodes on its graphics card"), Some(choice(v, cx, s.o("default_quality"), "Default quality", "default-quality", None, true)), true, true, &p),
                 setting("Match this monitor's refresh rate", "Otherwise 60 Hz", Some(toggle(cx, "match-refresh", "Match this monitor's refresh rate", s.b("match_refresh"), f.b("refresh_choice"), &p, flag("match-refresh"))), f.b("refresh_choice"), false, &p),
                 setting("HDR", "Used when the computer offers it and this monitor is in HDR", Some(toggle(cx, "hdr", "HDR", s.b("hdr"), f.b("hdr"), &p, flag("hdr"))), f.b("hdr"), false, &p),
             ],
@@ -405,10 +405,10 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
         section(
             Some("Keyboard"),
             vec![
-                setting("Send system shortcuts to the computer", "Alt+Tab, the Windows key and others, while a session is in front. Ctrl+Alt+Delete is always in Send keys.", Some(toggle(cx, "shortcuts", "Send system shortcuts to the computer", f.b("system_shortcuts") && s.b("shortcuts"), f.b("system_shortcuts"), &p, flag("shortcuts"))), f.b("system_shortcuts"), true, &p),
-                setting("Release the keyboard", "Gives shortcuts back to this PC, and takes them again", Some(pill_badge("Ctrl+Alt+Shift", p.subtext, p.surface0, false).into_any_element()), f.b("release_shortcut"), false, &p),
+                setting("Send system shortcuts to the computer", &pc("Alt+Tab, the Windows key and others, while a session is in front. Ctrl+Alt+Delete is always in Send keys."), Some(toggle(cx, "shortcuts", "Send system shortcuts to the computer", f.b("system_shortcuts") && s.b("shortcuts"), f.b("system_shortcuts"), &p, flag("shortcuts"))), f.b("system_shortcuts"), true, &p),
+                setting("Release the keyboard", &pc("Gives shortcuts back to this PC, and takes them again"), Some(pill_badge("Ctrl+Alt+Shift", p.subtext, p.surface0, false).into_any_element()), f.b("release_shortcut"), false, &p),
                 setting("On a Mac, Ctrl acts as Command", "Ctrl+C on this keyboard copies on a Mac, as it does here", Some(toggle(cx, "ctrl-as-command", "On a Mac, Ctrl acts as Command", s.b("ctrl_as_command"), f.b("ctrl_as_command"), &p, flag("ctrl-as-command"))), f.b("ctrl_as_command"), false, &p),
-                setting("Windows key", "Opens the overview on a Linux computer, Spotlight's key on a Mac. Another key can act as it too", Some(choice(v, cx, s.o("windows_key"), "Windows key", "windows-key", None, f.b("key_mapping"))), f.b("key_mapping"), false, &p),
+                setting(&pc("Windows key"), "Opens the overview on a Linux computer, Spotlight's key on a Mac. Another key can act as it too", Some(choice(v, cx, s.o("windows_key"), &pc("Windows key"), "windows-key", None, f.b("key_mapping"))), f.b("key_mapping"), false, &p),
             ],
             &p,
         ),
@@ -519,6 +519,6 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
             ],
             &p,
         ),
-        section(Some("Pairing"), vec![key_row, setting("Forget this computer", "It has to be paired again before this PC can connect", Some(forget), true, false, &p)], &p),
+        section(Some("Pairing"), vec![key_row, setting("Forget this computer", &pc("It has to be paired again before this PC can connect"), Some(forget), true, false, &p)], &p),
     ]
 }

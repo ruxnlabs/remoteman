@@ -3,7 +3,6 @@
 //! switches them on. Set a field to `true` once the core (and the code behind the control) can
 //! do it.
 
-use gtk::prelude::*;
 
 pub struct Features {
     /// Find computers running remoteman on this network: the list's "Nearby" group.
@@ -87,13 +86,3 @@ pub const FEATURES: Features = Features {
 };
 
 pub const NOT_YET: &str = "Not available yet";
-
-/// A control for something that may not exist yet: left alone if it does, otherwise greyed out
-/// and saying so.
-pub fn gate<W: IsA<gtk::Widget>>(widget: W, available: bool) -> W {
-    if !available {
-        widget.set_sensitive(false);
-        widget.set_tooltip_text(Some(NOT_YET));
-    }
-    widget
-}

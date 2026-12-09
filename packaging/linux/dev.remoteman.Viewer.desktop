@@ -6,6 +6,6 @@ Comment=Use another computer's desktop from this one
 Exec=remoteman
 Icon=dev.remoteman.Viewer
 Terminal=false
-Categories=Network;RemoteAccess;GTK;
+Categories=Network;RemoteAccess;
 Keywords=remote;desktop;screen;
 StartupNotify=true

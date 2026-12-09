@@ -1,29 +1,26 @@
 //! The one window: the page the engine's state calls for, in Guesthouse's look (a titlebar, a
 //! sidebar with Computers and Settings, the page), its dialogs, and a line of news. The words are
 //! the design's (docs/design/windows); what each control does is the engine's to decide, through
-//! its commands. During a session the engine shows the picture and its bar itself, in a window of
-//! its own over this one's client area (the engine's `full.rs`), and this one waits under it.
+//! its commands. The engine is the platform's ([`Platform`]): on Windows it shows a session itself,
+//! in a window of its own over this one's client area, and this one waits under it; on Linux the
+//! session's layer is drawn here (`Options::session`), over a picture the platform puts under the
+//! window's surface.
 //!
-//! The engine calls `notify` when its state has changed; that only marks it, and the state is
-//! read on the next tick (every 16 ms), never from inside the call.
+//! The engine says when its state has changed (from any thread); that only marks it, and the
+//! state is read on the next tick (every 16 ms), never from inside the call.
 
-use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Application, ClickEvent, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
+    AnyElement, App, AppContext, Application, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_ui::text_input::{self, TextInput};
 use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, window_placement};
 use serde_json::{Value, json};
-
-use crate::Options;
-use crate::system::Place;
 
 /// What the process ends with, set when the window closes and the engine stops.
 static CODE: AtomicI32 = AtomicI32::new(0);
@@ -33,8 +30,62 @@ pub fn exit_code() -> i32 {
 }
 
 /// The window's size the first time (in the app's units), and its least.
-const SIZE: (f32, f32) = (1180.0, 760.0);
+pub const SIZE: (f32, f32) = (1180.0, 760.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
+
+/// Says the engine's state has changed. It may be called on any thread.
+pub type Notify = Box<dyn Fn() + Send + Sync>;
+
+/// The engine, and what only the platform can do with the window. Every call comes on the
+/// window's thread.
+pub trait Platform: 'static {
+    /// Starts the engine.
+    fn start(&mut self, notify: Notify) -> Result<(), String>;
+    /// The whole state, if there is one to read.
+    fn state(&mut self) -> Option<Value>;
+    /// What people did; false if the engine didn't take it.
+    fn command(&mut self, v: &Value) -> bool;
+    /// A line for the log.
+    fn say(&self, line: &str);
+    /// Where the window opens: a monitor, and its bounds there. None: centred on the monitor
+    /// under the pointer.
+    fn bounds(&self, _cx: &App) -> Option<(Option<DisplayId>, Bounds<Pixels>)> {
+        None
+    }
+    /// The window is made: the engine is given it, and it goes where it was.
+    fn shown(&mut self, window: &mut Window) -> Result<(), String>;
+    /// The window closes: where it is is kept, and the engine stops. The process's exit code.
+    fn close(&mut self, window: &Window) -> i32;
+    /// What only the platform does with the window (`maximise`, `size`, full screen); false if
+    /// it isn't the platform's.
+    fn effect(&mut self, _e: &Value, _window: &mut Window) -> bool {
+        false
+    }
+    /// Every 16 ms, on the window's thread, for an engine that works there; true if the state
+    /// has changed.
+    fn tick(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
+        false
+    }
+    /// The engine itself, for the platform's own session layer.
+    fn as_any(&mut self) -> &mut dyn std::any::Any;
+}
+
+/// What draws the session's layer, where the view does (Linux).
+pub type SessionView = fn(&mut Viewer, &mut Window, &mut Context<Viewer>) -> AnyElement;
+
+pub struct Options {
+    pub theme: ThemeFlavor,
+    /// The window's size the first time, in the app's units.
+    pub window: Option<(f32, f32)>,
+    /// The engine's words, for the walk file (`--ui`).
+    pub engine: Vec<String>,
+    /// The state folder.
+    pub state: PathBuf,
+    /// The launcher entry's name (Linux), which the desktop takes the window's icon from; none
+    /// on Windows.
+    pub app_id: Option<&'static str>,
+    pub session: Option<SessionView>,
+}
 
 /// The state's fields, with nothing where a field is missing or of another kind.
 pub trait J {
@@ -66,6 +117,16 @@ impl J for Value {
 }
 
 /// An engine command: `{"do": what, ...more}`.
+/// Words written for Windows as this platform says them: a PC elsewhere is "this device", and
+/// its Windows key the Super key (as the GTK viewer said them).
+pub fn pc(words: &str) -> String {
+    if cfg!(windows) {
+        return words.to_owned();
+    }
+    let words = words.replace("this PC", "this device").replace("This PC", "This device").replace("Windows key", "Super key");
+    words.replace("Pair a Linux PC, a Mac or another Windows PC", "Pair a Windows PC, a Mac or another Linux computer")
+}
+
 pub fn cmd(what: &str, more: Value) -> Value {
     let mut v = if more.is_object() { more } else { Value::Object(Default::default()) };
     v["do"] = Value::String(what.into());
@@ -76,11 +137,11 @@ pub struct Viewer {
     /// Why the engine didn't start, if it didn't.
     pub failed: Option<String>,
     pub state: Value,
-    pub hwnd: isize,
+    pub platform: Box<dyn Platform>,
     flavor: ThemeFlavor,
     pub palette: Palette,
     /// The engine said something has changed.
-    pending: Rc<Cell<bool>>,
+    pending: Arc<AtomicBool>,
     /// The menu or drop-down that is open, by its id.
     pub open_menu: Option<String>,
     /// What is being typed: the pair dialog's address, the edit dialog's, the locked page's
@@ -100,57 +161,49 @@ pub struct Viewer {
     toast_closed: Option<String>,
     /// For tests: a file whose words are the next walk step for the engine, and the last one.
     walk: Option<(PathBuf, String)>,
-    state_folder: PathBuf,
     focus: FocusHandle,
     closing: bool,
+    session_view: Option<SessionView>,
+    /// For the session's layer (Linux): whatever it keeps between frames.
+    pub session_data: Option<Box<dyn std::any::Any>>,
+    #[cfg(target_os = "linux")]
+    blur: remoteman_ui::frame::BlurRequest,
+    #[cfg(target_os = "linux")]
+    buttons: Option<remoteman_ui::window_buttons::ButtonLayout>,
 }
 
-pub fn run(options: Options) {
+pub fn run(options: Options, platform: Box<dyn Platform>) {
     Application::new().run(move |cx| {
         text_input::bind_keys(cx);
-        // Where it was last (or where the command line says): on that monitor, put there once
-        // the window is made; otherwise centred on the monitor under the pointer.
-        let place = match options.pos {
-            Some(pos) => Some(Place::given(pos, options.window.unwrap_or(SIZE))),
-            None => Place::load(&options.state),
-        };
         let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
-        let (display_id, bounds) = match place {
-            Some(p) => {
-                let (left, top, k) = p.monitor();
-                let (x, y) = (left as f32 / k, top as f32 / k);
-                let display = cx
-                    .displays()
-                    .into_iter()
-                    .min_by(|a, b| {
-                        let d = |o: gpui::Point<gpui::Pixels>| (f32::from(o.x) - x).powi(2) + (f32::from(o.y) - y).powi(2);
-                        d(a.bounds().origin).total_cmp(&d(b.bounds().origin))
-                    })
-                    .map(|d| d.id());
-                (display, gpui::Bounds::centered(display, size, cx))
-            }
-            None => window_placement::centered_window_bounds(size, cx),
-        };
+        let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
+        let app_id = options.app_id;
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("remoteman".into()), appears_transparent: true, traffic_light_position: None }),
                 window_background: BackdropMode::FrostedGlass.window_background(),
                 display_id,
-                show: false,
-                focus: false,
+                show: cfg!(not(windows)),
+                focus: cfg!(not(windows)),
                 window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+                // Linux: the compositor draws no frame, the window draws its own.
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(gpui::WindowDecorations::Client),
+                app_id: app_id.map(Into::into),
                 ..Default::default()
             },
             move |window, cx| {
                 window.set_window_title("remoteman");
-                let view = cx.new(|cx| Viewer::new(options, window, cx));
+                let view = cx.new(|cx| Viewer::new(options, platform, window, cx));
                 let closing = view.clone();
-                window.on_window_should_close(cx, move |_, cx| {
-                    closing.update(cx, |v, _| v.close());
+                window.on_window_should_close(cx, move |window, cx| {
+                    closing.update(cx, |v, _| v.close(window));
                     cx.quit();
                     true
                 });
+                #[cfg(target_os = "linux")]
+                follow_button_layout(&view, cx);
                 drive::attach(&view, window, cx);
                 // The engine's news every 16 ms; the walk file every 300 ms.
                 let app = view.clone();
@@ -166,7 +219,10 @@ pub fn run(options: Options) {
                                     if walk {
                                         v.walk_tick(window, cx);
                                     }
-                                    if v.pending.replace(false) {
+                                    if v.platform.tick(window, cx) {
+                                        v.pending.store(true, Ordering::Release);
+                                    }
+                                    if v.pending.swap(false, Ordering::AcqRel) {
                                         v.refresh(window, cx);
                                         cx.notify();
                                     }
@@ -183,39 +239,56 @@ pub fn run(options: Options) {
         );
         match opened {
             Ok(window) => {
-                let _ = window.update(cx, |v, window, cx| {
-                    v.hwnd = hwnd_of(window);
-                    v.attach(window, cx);
-                    match place {
-                        Some(p) => p.apply(v.hwnd),
-                        None => window.activate_window(),
-                    }
-                    remoteman_engine::say(&format!("window: shown{}", place.map(|p| format!(" where it was, {:?}{}", (p.rect.left, p.rect.top, p.rect.right - p.rect.left, p.rect.bottom - p.rect.top), if p.maximised { ", maximised" } else { "" })).unwrap_or_default()));
-                });
+                let _ = window.update(cx, |v, window, cx| v.attach(window, cx));
             }
             Err(e) => {
-                remoteman_engine::say(&format!("window: can't be opened: {e}"));
+                eprintln!("remoteman: the window can't be opened: {e}");
                 cx.quit();
             }
         }
     });
 }
 
-fn hwnd_of(window: &Window) -> isize {
-    match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
-        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
-        _ => 0,
-    }
+/// The titlebar's buttons follow the desktop's layout, from the Settings portal, and its changes.
+/// With no portal, or none within a second, they are minimize, maximize and close on the right.
+#[cfg(target_os = "linux")]
+fn follow_button_layout(view: &Entity<Viewer>, cx: &mut App) {
+    use remoteman_ui::window_buttons::ButtonLayout;
+    view.update(cx, |_, cx| {
+        cx.spawn(async move |this, cx| {
+            remoteman_ui::frame::watch_button_layout(|layout| {
+                let _ = this.update(cx, |view, cx| {
+                    view.buttons = Some(ButtonLayout::parse(&layout));
+                    cx.notify();
+                });
+            })
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                view.buttons.get_or_insert_with(ButtonLayout::default);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.buttons.is_none() {
+                    view.buttons = Some(ButtonLayout::default());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    });
 }
 
 impl Viewer {
-    fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pending = Rc::new(Cell::new(false));
+    fn new(options: Options, mut platform: Box<dyn Platform>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let pending = Arc::new(AtomicBool::new(false));
         let flag = pending.clone();
         // Not now: this may be in the middle of a call into the engine. Read the state later.
-        let notify: remoteman_engine::Notify = Box::new(move || flag.set(true));
-        let failed = remoteman_engine::start(options.engine.clone(), notify).err().map(|e| format!("{e:#}"));
-        remoteman_engine::say(&match &failed {
+        let failed = platform.start(Box::new(move || flag.store(true, Ordering::Release))).err();
+        platform.say(&match &failed {
             Some(why) => format!("window: the engine didn't start: {why}"),
             None => "window: made, engine started".into(),
         });
@@ -233,7 +306,7 @@ impl Viewer {
         Self {
             failed,
             state: Value::Null,
-            hwnd: 0,
+            platform,
             flavor: options.theme,
             palette,
             pending,
@@ -248,44 +321,46 @@ impl Viewer {
             dialog_key: String::new(),
             toast_closed: None,
             walk,
-            state_folder: options.state,
             focus: cx.focus_handle(),
             closing: false,
+            session_view: options.session,
+            session_data: None,
+            #[cfg(target_os = "linux")]
+            blur: Default::default(),
+            #[cfg(target_os = "linux")]
+            buttons: None,
         }
     }
 
     /// The window is made: the engine is given it (sessions are shown in it from now on), and
     /// told the theme.
     fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.failed.is_none()
-            && let Err(e) = remoteman_engine::attach(self.hwnd)
-        {
-            self.failed = Some(format!("{e:#}"));
+        match self.platform.shown(window) {
+            Err(e) if self.failed.is_none() => self.failed = Some(e),
+            _ => {}
         }
         self.tell_dark(window, cx);
         self.refresh(window, cx);
     }
 
     fn tell_dark(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        remoteman_engine::command(&cmd("dark", json!({"on": self.palette.is_dark})));
+        let dark = self.palette.is_dark;
+        self.platform.command(&cmd("dark", json!({"on": dark})));
     }
 
     /// The window is closing: where it is is kept for the next start, and the engine stops.
-    fn close(&mut self) {
+    pub fn close(&mut self, window: &Window) {
         if self.closing {
             return;
         }
         self.closing = true;
-        if let Some(place) = Place::of(self.hwnd) {
-            place.save(&self.state_folder);
-        }
-        let code = remoteman_engine::stop();
-        remoteman_engine::say(&format!("window: closed, leaving with {code}"));
+        let code = self.platform.close(window);
+        self.platform.say(&format!("window: closed, leaving with {code}"));
         CODE.store(code, Ordering::Relaxed);
     }
 
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(state) = remoteman_engine::state() {
+        if let Some(state) = self.platform.state() {
             self.take(state, window, cx);
         }
     }
@@ -306,7 +381,7 @@ impl Viewer {
         let screen = state.o("screen");
         let kind = screen.s("kind").to_owned();
         if kind != self.state.o("screen").s("kind") {
-            remoteman_engine::say(&format!("screen: {kind}"));
+            self.platform.say(&format!("screen: {kind}"));
             // What was being typed belongs to the page that was.
             self.password_input.update(cx, |i, cx| i.set_text("", cx));
             self.remember = None;
@@ -346,19 +421,19 @@ impl Viewer {
     }
 
     fn effect(&mut self, e: &Value, window: &mut Window, cx: &mut Context<Self>) {
-        remoteman_engine::say(&format!("effect: {e}"));
+        self.platform.say(&format!("effect: {e}"));
+        if self.platform.effect(e, window) {
+            return;
+        }
         match e.s("do") {
             "minimise" => window.minimize_window(),
-            "maximise" => crate::system::toggle_maximised(self.hwnd),
+            "maximise" => window.zoom_window(),
             "close" | "quit" => {
-                self.close();
+                self.close(window);
                 window.remove_window();
                 cx.quit();
             }
             "title" => window.set_window_title(e.s("text")),
-            "size" => crate::system::resize_client(self.hwnd, e.n("width"), e.n("height")),
-            // Full screen is the engine's own window over the monitor (it hides this one, and
-            // shows it again), and its bar is the engine's.
             _ => {}
         }
     }
@@ -367,8 +442,8 @@ impl Viewer {
         if v.is_null() {
             return;
         }
-        if !remoteman_engine::command(v) {
-            remoteman_engine::say(&format!("the engine didn't take {v}"));
+        if !self.platform.command(v) {
+            self.platform.say(&format!("the engine didn't take {v}"));
         }
         self.refresh(window, cx);
         cx.notify();
@@ -430,8 +505,8 @@ impl Viewer {
         if name.is_empty() || self.name_for.is_empty() || known.as_deref() == Some(name.as_str()) {
             return;
         }
-        remoteman_engine::command(&cmd("rename", json!({"address": self.name_for, "name": name})));
-        self.pending.set(true);
+        self.platform.command(&cmd("rename", json!({"address": self.name_for, "name": name})));
+        self.pending.store(true, Ordering::Release);
     }
 
     pub fn remembering(&self) -> bool {
@@ -500,19 +575,25 @@ impl Render for Viewer {
             .on_key_down(cx.listener(Self::key));
         let kind = self.state.o("screen").s("kind").to_owned();
         if kind == "session" {
-            // The engine's pane is under it: GPUI's layer is composed over child windows, so it
-            // draws nothing here at all (any colour would lie over the picture).
             drive::text("session");
-            drive::end_frame();
-            return root;
+            match self.session_view {
+                // The session's layer, over the platform's picture.
+                Some(session) => root = root.child(session(self, window, cx)),
+                // The engine's pane is under it: GPUI's layer is composed over child windows, so
+                // it draws nothing here at all (any colour would lie over the picture).
+                None => {
+                    drive::end_frame();
+                    return root.into_any_element();
+                }
+            }
+        } else {
+            root = root.child(self.titlebar(window, cx));
+            let body: AnyElement = match &self.failed {
+                Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("remoteman can't start: {why}"), &p)).into_any_element(),
+                None => crate::pages::body(self, window, cx),
+            };
+            root = root.child(body);
         }
-        let title = remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &p);
-        root = root.child(title);
-        let body: AnyElement = match &self.failed {
-            Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("remoteman can't start: {why}"), &p)).into_any_element(),
-            None => crate::pages::body(self, window, cx),
-        };
-        root = root.child(body);
         if let Some(toast) = self.state.get("toast").and_then(Value::as_str).filter(|t| self.toast_closed.as_deref() != Some(*t)) {
             let toast = toast.to_owned();
             root = root.child(remoteman_ui::app_window::toast(&toast, &p, cx.listener(|v, _: &ClickEvent, _, cx| v.dismiss_toast(cx))));
@@ -521,6 +602,38 @@ impl Render for Viewer {
             root = root.child(dialog);
         }
         drive::end_frame();
-        root
+        self.frame(root, window)
+    }
+}
+
+impl Viewer {
+    #[cfg(windows)]
+    fn titlebar(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
+        remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &self.palette)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let layout = self.buttons.clone().unwrap_or_default();
+        let view = cx.entity().downgrade();
+        let on_close: remoteman_ui::app_window::OnClose = std::rc::Rc::new(move |window, cx| {
+            let _ = view.update(cx, |v, _| v.close(window));
+            window.remove_window();
+            cx.quit();
+        });
+        remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &layout, on_close, &self.palette)
+    }
+
+    #[cfg(windows)]
+    fn frame(&mut self, root: gpui::Stateful<gpui::Div>, _window: &mut Window) -> gpui::AnyElement {
+        root.into_any_element()
+    }
+
+    /// Linux: the frame the window draws itself (shadow, rounded corners, resizing edges), and
+    /// the blur under it.
+    #[cfg(target_os = "linux")]
+    fn frame(&mut self, root: gpui::Stateful<gpui::Div>, window: &mut Window) -> gpui::AnyElement {
+        let p = self.palette;
+        remoteman_ui::frame::framed(div().size_full().child(root), &p, window, &mut self.blur).into_any_element()
     }
 }

@@ -1,9 +1,10 @@
 #!/bin/sh
 # The viewer's AppImage starts here. The program finds the libraries packed with it by
-# itself (FFmpeg's, through its RUNPATH; GTK and libadwaita, where needed, through
-# usr/lib/gtk/fallback.sh); its icon is found through XDG_DATA_DIRS.
+# itself (FFmpeg's, through its RUNPATH; the others, where needed, through
+# usr/lib/fallback/fallback.sh); its icon is found through XDG_DATA_DIRS.
 here=$(dirname "$(readlink -f "$0")")
-# GTK 4 and libadwaita from inside the AppImage, where the computer lacks them.
-. "$here/usr/lib/gtk/fallback.sh"
+# Libraries from inside the AppImage, where the computer lacks them.
+packed="$here/usr/lib/fallback"
+. "$packed/fallback.sh"
 export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 exec "$here/usr/bin/remoteman" "$@"
