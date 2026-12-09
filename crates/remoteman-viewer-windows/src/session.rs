@@ -220,7 +220,9 @@ pub fn view(app: &App, ui: &mut Ui) {
             ui.ops.push(Op::Shadow { r, radius: 8.0, strength: theme::OVER.shadow });
             ui.fill(r, 8.0, theme::OVER_BAR);
             ui.stroke(r, 8.0, theme::OVER.line);
-            ui.region(id("bar"), r, Kind::Block, None, ON, "", false);
+            // In a window the bar is the window's only title bar: where nothing of it is, it
+            // moves the window (and twice maximises it), as the title bar does.
+            ui.region(id("bar"), r, if app.fullscreen { Kind::Block } else { Kind::Drag }, None, ON, "", false);
             lay(ui, list, r.x + 6.0, r.y, w - 12.0);
         }
     } else {

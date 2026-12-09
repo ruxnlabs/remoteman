@@ -129,6 +129,10 @@ impl Full {
     }
 }
 
+/// How far down from the pane's top edge (in the app's units) the app's window has the pointer,
+/// to size itself from there.
+const EDGE: f32 = 5.0;
+
 /// The class both windows are of.
 fn class() -> Result<windows::Win32::Foundation::HINSTANCE> {
     // SAFETY: a class whose name and procedure live as long as the process; registering it again
@@ -244,6 +248,28 @@ unsafe extern "system" fn hosting(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _i
                 }
                 WM_SETFOCUS if pane.shown.get() => {
                     let _ = SetFocus(Some(pane.hwnd()));
+                }
+                // The pane gives its top edge to this window (which sizes itself there, see the
+                // pane's WM_NCHITTEST), so the pane never hears the pointer reach the edge: this
+                // window tells the bar, which comes out (otherwise only a move that skipped the
+                // band brought it out, rarely).
+                WM_MOUSEMOVE | WM_NCMOUSEMOVE if pane.shown.get() => {
+                    let mut at = POINT { x: (l.0 & 0xFFFF) as i16 as i32, y: ((l.0 >> 16) & 0xFFFF) as i16 as i32 };
+                    if msg == WM_NCMOUSEMOVE {
+                        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(pane.hwnd(), &mut at);
+                    }
+                    if let Some(e) = engine() {
+                        if at.y < (EDGE * pane.scale()) as i32 && !e.app.try_borrow().is_ok_and(|a| a.captured) {
+                            let x = at.x as f32 / pane.scale();
+                            event(&e, |app| app.mouse_move(x, 0.0));
+                        }
+                    }
+                }
+                // Gone from the edge, and not into the pane (which says when it is left itself).
+                WM_MOUSELEAVE | WM_NCMOUSELEAVE if pane.shown.get() && pane.mouse.get() == (-1, -1) => {
+                    if let Some(e) = engine() {
+                        event(&e, |app| app.mouse_leave());
+                    }
                 }
                 _ => {}
             }
@@ -524,7 +550,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_NCHITTEST if full.child => {
                 let mut at = POINT { x: (l.0 & 0xFFFF) as i16 as i32, y: ((l.0 >> 16) & 0xFFFF) as i16 as i32 };
                 let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut at);
-                if !IsZoomed(full.root()).as_bool() && at.y < (5.0 * full.scale()) as i32 {
+                if !IsZoomed(full.root()).as_bool() && at.y < (EDGE * full.scale()) as i32 {
                     LRESULT(HTTRANSPARENT as isize)
                 } else {
                     LRESULT(HTCLIENT as isize)
