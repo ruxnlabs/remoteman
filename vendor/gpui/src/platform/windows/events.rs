@@ -973,7 +973,13 @@ impl WindowsWindowInner {
                 first_mouse: false,
             });
             let result = func(input);
-            let handled = !result.propagate || result.default_prevented;
+            // remoteman: on the caption and its buttons, a press that only had its default
+            // prevented still moves the window, or is the button's (minimised, maximised, closed
+            // when let go, below). A focusable element prevents the default of every press inside
+            // it (to take the focus once), so a window whose root tracks the focus could never be
+            // dragged by its title bar, nor its buttons pressed.
+            let caption = matches!(wparam.0 as u32, HTCAPTION | HTMINBUTTON | HTMAXBUTTON | HTCLOSE);
+            let handled = !result.propagate || (result.default_prevented && !caption);
             self.state.borrow_mut().callbacks.input = Some(func);
 
             if handled {
