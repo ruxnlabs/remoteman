@@ -121,6 +121,44 @@ pub enum AccentColor {
     Lavender,
 }
 
+/// remoteman: the looks an app's settings offer, as (key in its settings file, name), the first
+/// the default; `look_of` makes the theme's own values of three keys.
+pub const LOOK_THEMES: [(&str, &str); 3] = [("system", "Same as the desktop"), ("light", "Light"), ("dark", "Dark")];
+pub const LOOK_BACKDROPS: [(&str, &str); 3] = [("frosted-glass", "Frosted glass"), ("subtle", "Subtle"), ("solid", "Solid")];
+pub const LOOK_ACCENTS: [(&str, &str); 3] = [("blue", "Blue"), ("mauve", "Mauve"), ("lavender", "Lavender")];
+
+pub fn look_of(theme: &str, backdrop: &str, accent: &str) -> (ThemeFlavor, BackdropMode, AccentColor) {
+    let theme = match theme {
+        "light" => ThemeFlavor::Light,
+        "dark" => ThemeFlavor::Dark,
+        _ => ThemeFlavor::System,
+    };
+    let backdrop = match backdrop {
+        "subtle" => BackdropMode::Subtle,
+        "solid" => BackdropMode::Solid,
+        _ => BackdropMode::FrostedGlass,
+    };
+    let accent = match accent {
+        "mauve" => AccentColor::Mauve,
+        "lavender" => AccentColor::Lavender,
+        _ => AccentColor::Blue,
+    };
+    (theme, backdrop, accent)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl BackdropMode {
+    /// remoteman: as `window_background`, for a window that draws its own frame and shadow, or
+    /// has a surface under it: a solid one is still see-through to the compositor (outside the
+    /// frame, and where it paints nothing), only not blurred behind.
+    pub fn framed_window_background(self) -> WindowBackgroundAppearance {
+        match self {
+            Self::FrostedGlass | Self::Subtle => WindowBackgroundAppearance::Blurred,
+            Self::Solid => WindowBackgroundAppearance::Transparent,
+        }
+    }
+}
+
 impl AccentColor {
     /// Short human label shown in theme pickers.
     pub fn label(self) -> &'static str {

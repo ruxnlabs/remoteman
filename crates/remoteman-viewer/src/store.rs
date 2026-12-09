@@ -223,6 +223,28 @@ pub struct Settings {
     pub variable_refresh: bool,
     /// HDR pictures, when the computer offers them and the screen is in HDR.
     pub hdr: bool,
+    /// How the app's own window looks: light or dark, what is behind it, its accent colour.
+    pub look: Look,
+}
+
+/// The window's look, as the keys of `remoteman_ui`'s theme (`theme.rs`): kept as chosen, and
+/// made a palette by the window.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Look {
+    pub theme: usize,
+    pub backdrop: usize,
+    pub accent: usize,
+}
+
+impl Look {
+    /// Each choice's keys (in the settings file, and for the window) and names, the first the default.
+    pub const THEMES: [(&str, &str); 3] = remoteman_ui::theme::LOOK_THEMES;
+    pub const BACKDROPS: [(&str, &str); 3] = remoteman_ui::theme::LOOK_BACKDROPS;
+    pub const ACCENTS: [(&str, &str); 3] = remoteman_ui::theme::LOOK_ACCENTS;
+
+    fn at(list: &[(&str, &str)], key: &str) -> usize {
+        list.iter().position(|(k, _)| *k == key).unwrap_or(0)
+    }
 }
 
 pub struct Store {
@@ -264,6 +286,11 @@ impl Store {
             timing: crate::present::Timing::from_key(&get("picture-timing").unwrap_or_default()),
             variable_refresh: yes("variable-refresh", true),
             hdr: yes("hdr", true),
+            look: Look {
+                theme: Look::at(&Look::THEMES, &get("theme").unwrap_or_default()),
+                backdrop: Look::at(&Look::BACKDROPS, &get("backdrop").unwrap_or_default()),
+                accent: Look::at(&Look::ACCENTS, &get("accent").unwrap_or_default()),
+            },
             media: Media { sound: yes("sound", false), microphone: yes("microphone", false), camera: yes("camera", false), clipboard: yes("clipboard", false) },
             input: Input {
                 super_key: Stand::from_key(&get("super-key").unwrap_or_default()),
@@ -442,7 +469,7 @@ impl Store {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
         let out = format!(
-            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\nfolder={}\n",
+            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\ntheme={}\nbackdrop={}\naccent={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
             yes(s.figures),
@@ -462,6 +489,9 @@ impl Store {
             s.timing.key(),
             yes(s.variable_refresh),
             yes(s.hdr),
+            Look::THEMES[s.look.theme].0,
+            Look::BACKDROPS[s.look.backdrop].0,
+            Look::ACCENTS[s.look.accent].0,
             s.folder.replace(['\n', '\r'], " ")
         );
         let _ = std::fs::create_dir_all(&self.dir);

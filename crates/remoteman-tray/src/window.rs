@@ -33,7 +33,10 @@ const MIN_SIZE: (f32, f32) = (640.0, 480.0);
 
 pub struct HostWindow {
     ctrl: Controller,
+    /// The theme asked for at the start (`--theme`): it stands over the one chosen.
     theme: ThemeFlavor,
+    /// The look chosen on the About page (`system::look`).
+    look: [usize; 3],
     blur: BlurRequest,
     /// The desktop's titlebar button layout, once the Settings portal has said it.
     buttons: Option<ButtonLayout>,
@@ -49,11 +52,12 @@ pub fn run(ctrl: Controller, theme: ThemeFlavor) {
         remoteman_ui::text_input::bind_keys(cx);
         let size = gpui::size(px(SIZE.0), px(SIZE.1));
         let (display_id, bounds) = window_placement::centered_window_bounds(size, cx);
+        let look = system::look();
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
-                window_background: BackdropMode::FrostedGlass.window_background(),
+                window_background: look_of(look).1.framed_window_background(),
                 display_id,
                 window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
                 // The compositor draws no frame: the window draws its own.
@@ -66,7 +70,7 @@ pub fn run(ctrl: Controller, theme: ThemeFlavor) {
                 window.set_window_title(TITLE);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
-                    HostWindow { ctrl: ctrl.clone(), theme, blur: BlurRequest::default(), buttons: None, open_menu: None, seen: u64::MAX }
+                    HostWindow { ctrl: ctrl.clone(), theme, look, blur: BlurRequest::default(), buttons: None, open_menu: None, seen: u64::MAX }
                 });
                 follow_button_layout(&view, cx);
                 drive::attach(&view, window, cx);
@@ -239,8 +243,44 @@ impl HostWindow {
     }
 
     fn palette(&self, window: &Window) -> Palette {
-        Palette::build(self.theme, AccentColor::Blue, BackdropMode::FrostedGlass, &CustomThemeColors::default(), window.appearance())
+        let (theme, backdrop, accent) = look_of(self.look);
+        Palette::build(if self.theme == ThemeFlavor::System { theme } else { self.theme }, accent, backdrop, &CustomThemeColors::default(), window.appearance())
     }
+
+    /// A drop-down for one part of the window's look (`which`: theme, backdrop, accent).
+    fn look_dropdown(&self, which: usize, name: &str, options: &[(&str, &str)], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let options: Vec<String> = options.iter().map(|o| o.1.to_owned()).collect();
+        let id = format!("look-{which}");
+        let open = self.open_menu.as_deref() == Some(id.as_str());
+        let (view, key) = (cx.entity().downgrade(), id.clone());
+        let on_open = move |now: bool, window: &mut Window, cx: &mut gpui::App| {
+            let key = key.clone();
+            let _ = view.update(cx, |view, cx| {
+                view.open_menu = if now { Some(key) } else { None };
+                cx.notify();
+            });
+            window.refresh();
+        };
+        let view = cx.entity().downgrade();
+        let on_pick = move |i: usize, window: &mut Window, cx: &mut gpui::App| {
+            let _ = view.update(cx, |view, cx| {
+                view.look[which] = i;
+                if let Err(e) = system::set_look(view.look) {
+                    eprintln!("remoteman-tray: the look couldn't be kept: {e}");
+                }
+                window.set_background_appearance(look_of(view.look).1.framed_window_background());
+                cx.notify();
+            });
+            window.refresh();
+        };
+        ui::dropdown(&id, name, &options, self.look[which], true, open, p, on_open, on_pick)
+    }
+}
+
+/// The theme's values for a look as it is kept.
+fn look_of(look: [usize; 3]) -> (ThemeFlavor, BackdropMode, AccentColor) {
+    use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES, look_of};
+    look_of(LOOK_THEMES[look[0].min(2)].0, LOOK_BACKDROPS[look[1].min(2)].0, LOOK_ACCENTS[look[2].min(2)].0)
 }
 
 impl Render for HostWindow {
@@ -261,7 +301,7 @@ impl Render for HostWindow {
         let parts = match core.page {
             Page::Sharing => self.sharing(&core, &p, cx),
             Page::Devices => self.devices(&core, &p, cx),
-            Page::About => self.about(&core, &p),
+            Page::About => self.about(&core, &p, cx),
         };
         let page = div()
             .id("page")
@@ -463,7 +503,7 @@ impl HostWindow {
         c.done()
     }
 
-    fn about(&self, core: &Core, p: &Palette) -> Vec<AnyElement> {
+    fn about(&self, core: &Core, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut c = Cards::new("About", p);
         c.row(
             "remoteman host",
@@ -477,6 +517,13 @@ impl HostWindow {
             Some(State::Failed(why)) => sentence(why),
         };
         c.row("Host", Some(&host), None);
+        {
+            use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES};
+            c.heading("Appearance");
+            c.row("Theme", None, Some(self.look_dropdown(0, "Theme", &LOOK_THEMES, p, cx)));
+            c.row("Backdrop", Some("What shows behind the window: the desktop blurred, less of it, or nothing"), Some(self.look_dropdown(1, "Backdrop", &LOOK_BACKDROPS, p, cx)));
+            c.row("Accent colour", None, Some(self.look_dropdown(2, "Accent colour", &LOOK_ACCENTS, p, cx)));
+        }
         // The whole-computer host's updates where its daemon says how they stand; otherwise this
         // AppImage's own; with neither (not an AppImage), nothing.
         let Some(u) = &core.update else {

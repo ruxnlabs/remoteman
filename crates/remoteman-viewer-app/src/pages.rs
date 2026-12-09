@@ -384,6 +384,18 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     let set = |what: &str| cmd("set", json!({"what": what}));
     let head = div().flex().flex_col().gap(px(4.0)).child(page_title("Settings", &p)).child(caption("For every computer. One computer can differ: open its own settings from the list.", &p)).into_any_element();
     let updates = updates(cx, s.get("updates").filter(|u| u.is_object()), &p);
+    // The app's own look, where the engine keeps one.
+    let look = s.get("look").map(|_| {
+        section(
+            Some("Appearance"),
+            vec![
+                setting("Theme", "", Some(choice(v, cx, s.o("theme"), "Theme", "theme", None, true)), true, true, &p),
+                setting("Backdrop", "What shows behind the window: the desktop blurred, less of it, or nothing", Some(choice(v, cx, s.o("backdrop"), "Backdrop", "backdrop", None, true)), true, false, &p),
+                setting("Accent colour", "", Some(choice(v, cx, s.o("accent"), "Accent colour", "accent", None, true)), true, false, &p),
+            ],
+            &p,
+        )
+    });
     let mut page = vec![
         head,
         section(
@@ -449,6 +461,9 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             &p,
         ),
     ];
+    if let Some(look) = look {
+        page.insert(1, look);
+    }
     page.extend(updates);
     page.push(div().flex().child(button("about-link", "remoteman 0.1 · About", BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null))).into_any_element());
     page

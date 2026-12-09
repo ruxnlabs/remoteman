@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.19"
+version = "0.1.20"
 edition = "2024"
 license = "GPL-3.0-or-later"
 publish = false
@@ -17,3 +17,9 @@ debug = 1
 # Linux's name for it.
 [patch.crates-io]
 xattr = { path = "vendor/xattr" }
+# GPUI 0.2.2 (the newest published) with one change, in src/platform/linux/wayland/window.rs: a
+# window that resizes itself on Wayland says its frame as the answer to a configure does. 0.2.2
+# said it in device pixels, without the shadow's inset, and on a scaled screen KWin moved the
+# window up and left for it (the viewer's window, fitted to the picture). The copy is the crate
+# without its examples and tests.
+gpui = { path = "vendor/gpui" }
