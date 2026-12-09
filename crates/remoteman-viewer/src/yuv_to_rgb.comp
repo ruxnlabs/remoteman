@@ -1,0 +1,46 @@
+// NV12 or P010 (limited range, BT.709 or BT.2020) to RGB, 10 bits a channel (DRM XB30, Vulkan's
+// A2B10G10R10), for a compositor that won't take the YUV picture (Mutter on NVIDIA refuses P010,
+// and any LINEAR buffer). The target is an image in the GPU's own tiling. Built with:
+//     glslc -O --target-env=vulkan1.2 yuv_to_rgb.comp -o yuv_to_rgb.spv
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(std430, binding = 0) readonly buffer Source { uint src[]; };
+layout(binding = 1, rgb10_a2) uniform writeonly image2D dst;
+
+layout(push_constant) uniform Shape {
+    uint width;
+    uint height;
+    // The source's bytes per row, and where its chroma plane starts.
+    uint pitch;
+    uint luma;
+    // 2-byte samples (P010) or 1-byte (NV12).
+    uint wide;
+    uint bt2020;
+} p;
+
+// A sample at byte `at`, on the 8-bit scale (P010 keeps its 10 bits in the high bits).
+float sample_at(uint at) {
+    uint word = src[at >> 2];
+    if (p.wide != 0u) {
+        uint v = (word >> ((at & 2u) * 8u)) & 0xFFFFu;
+        return float(v >> 6) / 4.0;
+    }
+    return float((word >> ((at & 3u) * 8u)) & 0xFFu);
+}
+
+void main() {
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= p.width || g.y >= p.height) {
+        return;
+    }
+    uint bytes = p.wide != 0u ? 2u : 1u;
+    float y = (sample_at(g.y * p.pitch + g.x * bytes) - 16.0) / 219.0;
+    uint chroma = p.luma + (g.y / 2u) * p.pitch + (g.x / 2u) * 2u * bytes;
+    float cb = (sample_at(chroma) - 128.0) / 224.0;
+    float cr = (sample_at(chroma + bytes) - 128.0) / 224.0;
+    vec3 rgb = p.bt2020 != 0u
+        ? vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb)
+        : vec3(y + 1.5748 * cr, y - 0.1873 * cb - 0.4681 * cr, y + 1.8556 * cb);
+    imageStore(dst, ivec2(g), vec4(clamp(rgb, 0.0, 1.0), 1.0));
+}
