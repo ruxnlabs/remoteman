@@ -14,19 +14,29 @@
 //!
 //! The window's thread says what is going on through [`STATE`]: the session, where the picture
 //! is, whether the bar or a menu is in the way.
+//!
+//! Over the picture this pointer wears the computer's pointer, which the computer sends apart from
+//! the picture ([`remote_shape`]): it moves with the hand, not a picture's delay later. GPUI hides
+//! its own pointer there and sets it again when the pointer comes in or crosses into the picture,
+//! so this one is put on again a moment after any change, and now and then while it moves.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use remoteman_core::{Button, Client, Event};
+use remoteman_core::{Button, Client, CursorShape, Event};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
+use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_shm::{self, WlShm};
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
@@ -35,6 +45,8 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1};
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{self, ZwpRelativePointerV1};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::store::Input;
 
@@ -84,6 +96,55 @@ pub static FULLSCREEN_ASKED: AtomicBool = AtomicBool::new(false);
 pub static CAPTURED: AtomicBool = AtomicBool::new(false);
 pub static RELEASED: AtomicBool = AtomicBool::new(false);
 
+/// The computer's pointer, as it sends it apart from the picture.
+struct Remote {
+    /// Counts the shapes, so a new one is told from the one worn.
+    shape_count: u64,
+    /// `None` while the computer shows no pointer image.
+    shape: Option<CursorShape>,
+    /// The computer says its pointer is on the display shown.
+    visible: bool,
+    /// The display's width in its pixels, which the shape is in.
+    width: u32,
+}
+
+static REMOTE: Mutex<Remote> = Mutex::new(Remote { shape_count: 0, shape: None, visible: true, width: 0 });
+
+/// The computer's pointer looks like this now (from the session's thread).
+pub fn remote_shape(shape: &CursorShape) {
+    if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+        eprintln!("input: the computer's pointer is {}x{}, its point at {},{}", shape.width, shape.height, shape.hot_x, shape.hot_y);
+    }
+    {
+        let mut r = REMOTE.lock().unwrap();
+        r.shape_count += 1;
+        r.shape = (shape.width > 0 && shape.height > 0 && shape.rgba.len() >= (shape.width * shape.height * 4) as usize).then(|| shape.clone());
+    }
+    wake();
+}
+
+/// Whether the computer's pointer is on the display shown (it hides it while typing, in a video).
+pub fn remote_visible(visible: bool) {
+    let was = std::mem::replace(&mut REMOTE.lock().unwrap().visible, visible);
+    if was != visible {
+        wake();
+    }
+}
+
+/// The display shown is this many of its pixels wide (a new stream).
+pub fn remote_width(width: u32) {
+    REMOTE.lock().unwrap().width = width;
+    wake();
+}
+
+/// What this pointer wears over the picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Wear {
+    Nothing,
+    /// The computer's pointer: which shape, at what size in the window's logical pixels.
+    Shape { count: u64, width: i32, height: i32 },
+}
+
 /// The input thread's connection and queue, for [`wake`].
 static WAKE: Mutex<Option<(Connection, QueueHandle<Thread>)>> = Mutex::new(None);
 
@@ -119,6 +180,18 @@ struct Thread {
     over: bool,
     at: (f64, f64),
     pointer_serial: u32,
+    /// The pointer's last coming into a surface of this client's: a new pointer image needs it.
+    enter_serial: u32,
+    compositor: Option<WlCompositor>,
+    shm: Option<WlShm>,
+    viewporter: Option<WpViewporter>,
+    /// The surface the computer's pointer is drawn on, and the buffer it shows.
+    worn_surface: Option<(WlSurface, Option<WpViewport>)>,
+    worn_buffer: Option<(u64, WlBuffer)>,
+    /// The size the surface was last shown at, and its point.
+    worn_size: (i32, i32, i32, i32),
+    /// What was put on last, and when; `None` while GPUI has the pointer (off the picture).
+    worn: Option<(Wear, Instant)>,
     /// Usages the computer was told are down.
     held: HashSet<u16>,
     /// The chord that gives things back: Ctrl and Alt held, and whether anything else happened.
@@ -159,6 +232,14 @@ pub fn start(window: &gpui::Window) {
             constraints: globals.bind(&qh, 1..=1, ()).ok(),
             relative_manager: globals.bind(&qh, 1..=1, ()).ok(),
             inhibit_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            compositor: globals.bind(&qh, 1..=4, ()).ok(),
+            shm: globals.bind(&qh, 1..=1, ()).ok(),
+            viewporter: globals.bind(&qh, 1..=1, ()).ok(),
+            worn_surface: None,
+            worn_buffer: None,
+            worn_size: (0, 0, 0, 0),
+            worn: None,
+            enter_serial: 0,
             qh,
             seat,
             window,
@@ -251,7 +332,7 @@ impl Thread {
                 let relative = r.get_relative_pointer(p, &self.qh, ());
                 self.locked = Some((lock, relative));
                 // The other computer draws its pointer in the picture.
-                p.set_cursor(self.pointer_serial, None, 0, 0);
+                p.set_cursor(self.enter_serial, None, 0, 0);
             }
         } else if !hold && let Some((lock, relative)) = self.locked.take() {
             lock.destroy();
@@ -267,6 +348,93 @@ impl Thread {
         } else if !inhibit && let Some(i) = self.inhibitor.take() {
             i.destroy();
         }
+        self.wear();
+    }
+
+    /// Over the picture, wear the computer's pointer (or none, while it shows none); elsewhere
+    /// leave the pointer to GPUI.
+    fn wear(&mut self) {
+        let want = {
+            let s = STATE.lock().unwrap();
+            let apart = s.target.as_ref().is_some_and(|t| t.client.strong_count() > 0 && t.input.draw_pointer && !t.input.capture);
+            let (x, y) = self.at;
+            let on_picture = s.forwarding && !s.bar.is_some_and(|b| b.holds(x, y)) && s.picture.holds(x, y);
+            if !apart || !on_picture || !self.over || self.locked.is_some() {
+                None
+            } else {
+                let r = REMOTE.lock().unwrap();
+                Some(match &r.shape {
+                    Some(c) if r.visible && r.width > 0 && s.picture.width > 0.0 => {
+                        // The shape is in the computer's pixels; the picture shows them at this size.
+                        let k = s.picture.width / r.width as f32;
+                        Wear::Shape { count: r.shape_count, width: ((c.width as f32 * k).round() as i32).max(1), height: ((c.height as f32 * k).round() as i32).max(1) }
+                    }
+                    _ => Wear::Nothing,
+                })
+            }
+        };
+        let Some(want) = want else {
+            self.worn = None;
+            return;
+        };
+        let now = Instant::now();
+        let changed = self.worn.is_none_or(|(w, _)| w != want);
+        // GPUI puts its own (none) on a frame after the pointer comes in or crosses into the
+        // picture: put this one on again after it, and now and then while the pointer moves.
+        if !changed && self.worn.is_some_and(|(_, at)| now.duration_since(at) < Duration::from_millis(150)) {
+            return;
+        }
+        if changed && std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+            eprintln!("input: the pointer wears {want:?}");
+        }
+        self.put_on(want);
+        self.worn = Some((want, now));
+        if changed {
+            let _ = std::thread::Builder::new().name("pointer".into()).spawn(|| {
+                for wait in [60, 200] {
+                    std::thread::sleep(Duration::from_millis(wait));
+                    wake();
+                }
+            });
+        }
+    }
+
+    fn put_on(&mut self, wear: Wear) {
+        let Some(pointer) = self.pointer.clone() else { return };
+        let Wear::Shape { count, width, height } = wear else {
+            pointer.set_cursor(self.enter_serial, None, 0, 0);
+            return;
+        };
+        let (Some(compositor), Some(shm)) = (&self.compositor, &self.shm) else { return };
+        let Some(shape) = REMOTE.lock().unwrap().shape.clone() else { return };
+        let (surface, viewport) = self.worn_surface.get_or_insert_with(|| {
+            let surface = compositor.create_surface(&self.qh, ());
+            let viewport = self.viewporter.as_ref().map(|v| v.get_viewport(&surface, &self.qh, ()));
+            (surface, viewport)
+        });
+        // Without wp_viewporter the shape is shown at its own size.
+        let (width, height) = if viewport.is_some() { (width, height) } else { (shape.width as i32, shape.height as i32) };
+        let hot_x = (shape.hot_x as f32 * width as f32 / shape.width as f32).round() as i32;
+        let hot_y = (shape.hot_y as f32 * height as f32 / shape.height as f32).round() as i32;
+        let new_shape = self.worn_buffer.as_ref().is_none_or(|(c, _)| *c != count);
+        if new_shape || self.worn_size != (width, height, hot_x, hot_y) {
+            let mut old = None;
+            if new_shape {
+                let Some(buffer) = shm_buffer(shm, &self.qh, &shape) else { return };
+                surface.attach(Some(&buffer), 0, 0);
+                surface.damage_buffer(0, 0, shape.width as i32, shape.height as i32);
+                old = self.worn_buffer.replace((count, buffer));
+            }
+            if let Some(v) = viewport {
+                v.set_destination(width, height);
+            }
+            surface.commit();
+            if let Some((_, b)) = old {
+                b.destroy();
+            }
+            self.worn_size = (width, height, hot_x, hot_y);
+        }
+        pointer.set_cursor(self.enter_serial, Some(surface), hot_x, hot_y);
     }
 
     /// Ctrl+Alt with nothing else: give the pointer and the shortcuts back, or take them again.
@@ -353,10 +521,16 @@ impl Dispatch<WlPointer, ()> for Thread {
         match event {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 me.pointer_serial = serial;
+                me.enter_serial = serial;
+                // Whatever was worn is gone with the pointer's leaving: put it on again.
+                me.worn = None;
                 me.over = surface == me.window;
                 me.at = (surface_x, surface_y);
             }
-            wl_pointer::Event::Leave { .. } => me.over = false,
+            wl_pointer::Event::Leave { .. } => {
+                me.over = false;
+                me.worn = None;
+            }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 me.at = (surface_x, surface_y);
                 // A held pointer says how far it moved instead.
@@ -434,7 +608,36 @@ impl Dispatch<WlCallback, ()> for Thread {
 }
 
 delegate_noop!(Thread: ignore ZwpPointerConstraintsV1);
+delegate_noop!(Thread: ignore WlCompositor);
+delegate_noop!(Thread: ignore WlShm);
+delegate_noop!(Thread: ignore WlShmPool);
+delegate_noop!(Thread: ignore WlBuffer);
+delegate_noop!(Thread: ignore WlSurface);
+delegate_noop!(Thread: ignore WpViewporter);
+delegate_noop!(Thread: ignore WpViewport);
 delegate_noop!(Thread: ignore ZwpLockedPointerV1);
 delegate_noop!(Thread: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(Thread: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(Thread: ignore ZwpKeyboardShortcutsInhibitorV1);
+
+/// A buffer holding the computer's pointer: its RGBA (premultiplied) as the BGRA wl_shm takes.
+fn shm_buffer(shm: &WlShm, qh: &QueueHandle<Thread>, shape: &CursorShape) -> Option<WlBuffer> {
+    use std::io::Write;
+    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+    let (width, height) = (shape.width as i32, shape.height as i32);
+    let mut pixels = shape.rgba[..(width * height * 4) as usize].to_vec();
+    for p in pixels.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    // SAFETY: memfd_create with a NUL-ended name; the descriptor is owned from here.
+    let fd = unsafe { libc::memfd_create(c"remoteman-pointer".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    std::fs::File::from(fd.try_clone().ok()?).write_all(&pixels).ok()?;
+    let pool = shm.create_pool(fd.as_fd(), pixels.len() as i32, qh, ());
+    let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
+    pool.destroy();
+    Some(buffer)
+}

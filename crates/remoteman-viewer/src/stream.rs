@@ -120,6 +120,7 @@ struct Feed {
 impl Handler for Feed {
     fn stream(&mut self, info: &StreamInfo) {
         *self.shared.format.lock().unwrap() = Some((info.width, info.height, info.refresh));
+        crate::input::remote_width(info.width);
         // The pictures that follow are in this light.
         // (REMOTEMAN_TEST_PQ: an SDR stream taken as PQ, to try the HDR path without an HDR host.)
         let hdr = info.colour == "bt2020-pq" || std::env::var_os("REMOTEMAN_TEST_PQ").is_some();
@@ -156,10 +157,12 @@ impl Handler for Feed {
 
     fn cursor_shape(&mut self, shape: &CursorShape) {
         *self.shared.cursor.lock().unwrap() = Some(shape.clone());
+        crate::input::remote_shape(shape);
     }
 
     fn cursor_at(&mut self, x: f32, y: f32, visible: bool) {
         *self.shared.cursor_at.lock().unwrap() = Some((x, y, visible));
+        crate::input::remote_visible(visible);
     }
 
     fn blob(&mut self, event: &BlobEvent) {

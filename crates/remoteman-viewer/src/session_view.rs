@@ -8,7 +8,7 @@
 
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Styled, Window, div, px};
 use remoteman_ui::components::BtnKind;
-use remoteman_ui::app_window::{MenuItem, button, icon_button, menu};
+use remoteman_ui::app_window::{MenuItem, button, icon_button, menu, menu_button, moves_window};
 use remoteman_viewer_app::{J, Viewer, cmd};
 use serde_json::{Value, json};
 
@@ -78,8 +78,9 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
         // With the title bar, the picture is under it, not behind it.
         .top(px(if hover { 0.0 } else { BAR })),
     );
-    // The computer draws its pointer in the picture: this one would be a second.
-    if s.b("draws_pointer") || s.b("captured") {
+    // Over the picture the pointer is the computer's: worn by this one (`input`), or drawn in
+    // the picture.
+    {
         root = root.child(div().absolute().left_0().right_0().bottom_0().top(px(if hover { 0.0 } else { BAR })).cursor(gpui::CursorStyle::None));
     }
     if !s.b("shown") {
@@ -106,7 +107,8 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
         .bg(gpui::Rgba { a: 0.92, ..p.modal_bg })
         .border_b_1()
         .border_color(p.border_strong)
-        .child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(p.text).child(s.s("name").to_owned()));
+        // The name and the empty middle move the window, as a title bar would.
+        .child(moves_window(div().h_full().flex().items_center()).text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(p.text).child(s.s("name").to_owned()));
     if figures {
         let f = s.o("figures");
         let text = format!(
@@ -124,9 +126,30 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
             f.n("round_trip_ms"),
             f.n("lost")
         );
-        bar = bar.child(div().text_size(px(11.5)).text_color(p.subtext).child(text));
+        // As much of them as there is room for: the buttons come first.
+        bar = bar.child(moves_window(div().flex_1().min_w_0().h_full().flex().items_center()).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(p.subtext).child(text));
     }
-    bar = bar.child(div().flex_1());
+    bar = bar.child(moves_window(div().flex_1().h_full()));
+
+    // Where this display sits among the computer's: a change starts the session again.
+    let placement = s.s("placement").to_owned();
+    let mirror_can = v.state.o("features").b("mirror");
+    let places = [("extend", "Extra display", true), ("main", "Main display", true), ("only", "Only display", true), ("mirror", "Mirror its main monitor", mirror_can)];
+    let mut items = vec![MenuItem::note("Use this display as")];
+    for (key, label, can) in places {
+        items.push(MenuItem::new(label, Viewer::act(cx, "place", json!({"placement": key}))).checked(placement == key).enabled(can));
+    }
+    bar = bar.child(menu("session.display", "Display", menu_button("session-display", "Display", &p), items, v.is_open("session.display"), true, &p, Viewer::menu_open(cx, "session.display")));
+
+    // The picture's quality: sharp text needs a decoder for 4:4:4.
+    let quality = s.s("quality").to_owned();
+    let sharp_can = v.state.o("decodes").b("hevc444");
+    let items = vec![
+        MenuItem::note("Picture quality"),
+        MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "automatic"}))).checked(quality != "sharp"),
+        MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(sharp_can),
+    ];
+    bar = bar.child(menu("session.picture", "Picture", menu_button("session-picture", "Picture", &p), items, v.is_open("session.picture"), true, &p, Viewer::menu_open(cx, "session.picture")));
 
     // Sound, clipboard and the rest: ticks in one menu.
     let features = s.o("features");

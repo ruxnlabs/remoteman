@@ -269,6 +269,8 @@ pub struct Presenter {
     color_manager: Option<WpColorManagerV1>,
     color_surface: Option<WpColorManagementSurfaceV1>,
     light: Option<Light>,
+    /// The screen's headroom when the light was said: the brightest said follows it.
+    said_headroom: Option<f32>,
     _color_feedback: Option<WpColorManagementSurfaceFeedbackV1>,
     /// DMA-BUFs already made into buffers, by (device, inode).
     imported: HashMap<(u64, u64), Imported>,
@@ -385,6 +387,7 @@ impl Presenter {
             color_manager,
             color_surface,
             light: None,
+            said_headroom: None,
             _color_feedback: color_feedback,
             imported: HashMap::new(),
             refused: HashSet::new(),
@@ -481,10 +484,12 @@ impl Presenter {
     /// stream says (the compositor puts that on the screen's own SDR white, and fits the rest
     /// to what the screen can do), or nothing said, which is sRGB.
     fn say_light(&mut self, light: Option<Light>) {
-        if light == self.light {
+        let headroom = self.state.screen.and_then(|s| s.headroom());
+        if light == self.light && headroom == self.said_headroom {
             return;
         }
         self.light = light;
+        self.said_headroom = headroom;
         let Some(surface) = self.color_surface.as_ref() else { return };
         let Some(light) = light else {
             surface.unset_image_description();
@@ -502,7 +507,14 @@ impl Presenter {
         let creator = m.create_parametric_creator(&qh, ());
         creator.set_tf_named(TransferFunction::St2084Pq);
         creator.set_primaries_named(Primaries::Bt2020);
-        let (white, peak) = (light.white.clamp(1, 10_000), light.peak.clamp(1, 10_000));
+        let (white, mut peak) = (light.white.clamp(1, 10_000), light.peak.clamp(1, 10_000));
+        // A compositor tone-maps a picture brighter than its screen goes above SDR white, and
+        // KWin's curve takes the whole picture down with the highlights (SDR white comes out at
+        // two thirds or less). Said to go no brighter than the screen can, SDR white lands on
+        // the screen's own and only what is brighter than the screen goes is clipped.
+        if let Some(h) = headroom {
+            peak = peak.min(((white as f32 * h) as u32).max(white));
+        }
         if s.cm_features.contains(&(Feature::SetLuminances as u32)) {
             // 0.005 nits to PQ's 10000, SDR white where the stream has it.
             creator.set_luminances(50, 10_000, white);

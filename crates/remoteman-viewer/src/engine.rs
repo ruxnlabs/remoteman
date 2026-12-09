@@ -449,7 +449,9 @@ impl Engine {
             pair: purpose == Purpose::Pair || self.args.pair,
             display,
             decoders: self.decoders(quality),
-            cursor: self.store.settings.input.draw_pointer,
+            // Held in the window, the pointer has no place of its own to wear the computer's:
+            // the computer draws it into the picture.
+            cursor: self.store.settings.input.draw_pointer && !self.store.settings.input.capture,
             unlock: self.unlock.take(),
             attach_only: self.store.find(&target.address).is_some_and(|c| c.attach_only),
             folder: self.store.receive_folder(),
@@ -1318,14 +1320,14 @@ impl Engine {
             }
             "place" => {
                 let Some(p) = crate::PLACEMENTS.iter().find(|p| p.1 == v.s("placement")).map(|p| p.0) else { return false };
-                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let Some(a) = self.live.as_ref().filter(|l| l.placement != p).map(|l| l.target.address.clone()) else { return true };
                 self.said_placement = None;
                 self.store.update(&a, |c| c.placement = p);
                 self.reconnect();
             }
             "pick" => {
                 let q = if v.s("quality") == "sharp" { Quality::Sharp } else { Quality::Automatic };
-                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let Some(a) = self.live.as_ref().filter(|l| l.quality != q).map(|l| l.target.address.clone()) else { return true };
                 self.store.update(&a, |c| c.quality = q);
                 self.reconnect();
             }
