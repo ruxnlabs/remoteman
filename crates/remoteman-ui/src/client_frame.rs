@@ -106,14 +106,32 @@ pub fn framed_with(content: Div, p: &Palette, window: &mut Window, blur: &mut Bl
         inner = inner.rounded(radius).border_1().border_color(border);
     }
     if floating && shadow {
-        inner = inner.shadow(vec![gpui::BoxShadow {
+        outer = outer.relative().children(shadow_pieces(size, inset, radius));
+    }
+    outer.child(inner)
+}
+
+/// The window's shadow, only where it shows: around the frame. GPUI draws a shadow as a whole
+/// blurred rectangle whose inside the element is meant to cover, and a see-through window
+/// doesn't cover it: under all of the window it was black at 40%, which left a frosted
+/// backdrop letting half of what it should through. So the same shadow is drawn in pieces, each
+/// clipped to a side of the margin around the frame. (Not in the few pixels a round corner
+/// leaves bare: a piece there would darken the corner inside the frame too.)
+fn shadow_pieces(size: Size<Pixels>, inset: Pixels, radius: Pixels) -> Vec<Div> {
+    let (w, h) = (size.width, size.height);
+    let (iw, ih) = (w - inset - inset, h - inset - inset);
+    let piece = |x: Pixels, y: Pixels, pw: Pixels, ph: Pixels| {
+        div().absolute().left(x).top(y).w(pw).h(ph).overflow_hidden().child(div().absolute().left(inset - x).top(inset - y).w(iw).h(ih).rounded(radius).shadow(vec![gpui::BoxShadow {
             color: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 0.4 },
             blur_radius: inset / 2.0,
             spread_radius: px(0.0),
             offset: point(px(0.0), px(0.0)),
-        }]);
-    }
-    outer.child(inner)
+        }]))
+    };
+    // Each piece reaches a pixel into the frame, under its border: GPUI draws nothing of an
+    // element that lies wholly outside what it is clipped to, shadow and all.
+    let (one, deep) = (px(1.0), inset + px(1.0));
+    vec![piece(px(0.0), px(0.0), w, deep), piece(px(0.0), h - deep, w, deep), piece(px(0.0), deep, deep, ih - one - one), piece(w - deep, deep, deep, ih - one - one)]
 }
 
 /// An invisible layer over the whole window that shows the resize cursor along its edges.
