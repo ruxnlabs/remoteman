@@ -857,6 +857,7 @@ impl Engine {
         live.fitted = Some((pw, ph));
         let most = self.store.find(&live.target.address).map_or(0, |c| c.max_height);
         if most == WINDOW || window.is_maximized() || window.is_fullscreen() {
+            self.say(&format!("window: not fitted to the picture (follows the window: {}, maximized: {}, full screen: {})", most == WINDOW, window.is_maximized(), window.is_fullscreen()));
             return;
         }
         let bar = if self.store.settings.hover_bar { 0.0 } else { crate::session_view::BAR };
@@ -869,7 +870,9 @@ impl Engine {
                 w = (h - bar) * pw as f32 / ph as f32;
             }
         }
-        window.resize(gpui::size(gpui::px((w + frame.0).round()), gpui::px((h + frame.1).round())));
+        let to = ((w + frame.0).round(), (h + frame.1).round());
+        self.say(&format!("window: {:.0}x{:.0} for a picture of {pw}x{ph} (it was {:.0}x{:.0}, frame {:?})", to.0, to.1, self.window_size.0, self.window_size.1, frame));
+        window.resize(gpui::size(gpui::px(to.0), gpui::px(to.1)));
     }
 
     /// While connected with "The window's size": when the window has changed size and has
@@ -1574,7 +1577,7 @@ impl Engine {
             self.monitor.height = (f32::from(b.size.height) * scale).round() as u32;
             self.monitor.scale = scale;
             // The size as the picture's surface heard it, where it heard it (see `monitor_size`).
-            let at = ((f32::from(b.origin.x) * scale).round() as i32, (f32::from(b.origin.y) * scale).round() as i32);
+            let at = (f32::from(b.origin.x).round() as i32, f32::from(b.origin.y).round() as i32);
             if let Some((w, h)) = SCREEN.lock().unwrap().as_mut().and_then(|p| p.monitor_size(at)) {
                 (self.monitor.width, self.monitor.height) = (w, h);
             }

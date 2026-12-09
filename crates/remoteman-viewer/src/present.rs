@@ -163,6 +163,9 @@ struct State {
     /// Each output's refresh in mHz, and the one the picture is on.
     outputs: HashMap<ObjectId, Output>,
     entered: Option<ObjectId>,
+    /// Where the window is, in the compositor's (logical) space: for finding its output when
+    /// the one entered isn't one of ours (KWin names the output by GPUI's `wl_output`).
+    window_at: Option<(i32, i32)>,
     /// Coefficients and ranges the compositor takes (color-representation's list).
     coefficients: HashSet<(u32, u32)>,
     shown: Shown,
@@ -621,20 +624,21 @@ impl Presenter {
     /// The refresh rate of the display the picture is on, in Hz, as its mode says.
     pub fn refresh(&mut self) -> Option<u32> {
         self.catch_up();
-        let mhz = match &self.state.entered {
-            Some(id) => self.state.outputs.get(id).map(|o| o.refresh),
-            None => self.state.outputs.values().map(|o| o.refresh).max(),
-        }?;
+        let mhz = match self.state.here() {
+            Some(o) => o.refresh,
+            None => self.state.outputs.values().map(|o| o.refresh).max()?,
+        };
         (mhz > 0).then(|| (mhz + 500) / 1000)
     }
 
     /// The size in pixels of the monitor the picture is on, or (before it is on one) of the one
-    /// at `at` in the compositor's space, where the window is. (GPUI takes the last mode an
-    /// output lists for its size, which is not the current one where a compositor lists all.)
+    /// at `at` in the compositor's (logical) space, where the window is. (GPUI takes the last
+    /// mode an output lists for its size, which is not the current one where a compositor
+    /// lists all.)
     pub fn monitor_size(&mut self, at: (i32, i32)) -> Option<(u32, u32)> {
         self.catch_up();
-        let outputs = &self.state.outputs;
-        let output = self.state.entered.as_ref().and_then(|id| outputs.get(id)).or_else(|| outputs.values().find(|o| o.position == at))?;
+        self.state.window_at = Some(at);
+        let output = self.state.here()?;
         (output.size.0 > 0 && output.size.1 > 0).then_some(output.size)
     }
 
@@ -971,6 +975,18 @@ impl Dispatch<WlOutput, ()> for State {
             wl_output::Event::Geometry { x, y, .. } => entry.position = (x, y),
             _ => {}
         }
+    }
+}
+
+impl State {
+    /// The output the picture is on: the one entered, if it is one of ours, else the one where
+    /// the window is.
+    fn here(&self) -> Option<&Output> {
+        if let Some(o) = self.entered.as_ref().and_then(|id| self.outputs.get(id)) {
+            return Some(o);
+        }
+        let (x, y) = self.window_at?;
+        self.outputs.values().find(|o| (o.position.0 - x).abs() <= 1 && (o.position.1 - y).abs() <= 1)
     }
 }
 
