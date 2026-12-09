@@ -242,6 +242,10 @@ pub struct Engine {
     /// With "The window's size": the display last asked of the computer, and the size the
     /// picture's place had at the last look.
     asked: Option<(u32, u32)>,
+    /// For finding stalls: which stage of the picture's way has stopped, for how many seconds,
+    /// whether the log has said so, and the loss reports counted so far.
+    stall: (&'static str, u32, bool),
+    reports: u32,
     wanted: (u32, u32),
     /// The window's size in the app's units, and the picture's place in pixels.
     pub window_size: (f32, f32),
@@ -305,6 +309,8 @@ impl Engine {
             shown_second: 0,
             last_second: Instant::now(),
             asked: None,
+            stall: ("", 0, false),
+            reports: 0,
             screen_headroom: None,
             wanted: (0, 0),
             window_size: (1180.0, 760.0),
@@ -399,17 +405,13 @@ impl Engine {
         quality.order(&self.args.decoders)
     }
 
-    /// How many pixels the picture has to itself in the window, at this scale: all of it
-    /// below the bar, or all of it when the bar floats over the picture (full screen, or "Show
-    /// the bar on hover").
+    /// How many pixels the picture has to itself in the window, at this scale: all of it (the
+    /// session's pill floats over the picture).
     fn picture_pixels(&self, scale: f32) -> (u32, u32) {
         let (mut w, mut h) = self.window_size;
         if self.live.is_none() && !self.fullscreen && (w < 1280.0 || h < 800.0) {
             // Not connected yet: the size the window is about to have.
             (w, h) = (1280.0, 800.0);
-        }
-        if !self.fullscreen && !self.store.settings.hover_bar {
-            h -= crate::session_view::BAR;
         }
         let pixels = |points: f32| (((points.max(1.0) * scale).round() as u32) & !1).clamp(320, 8192);
         (pixels(w), pixels(h))
@@ -425,7 +427,8 @@ impl Engine {
         if let Some((sw, sh)) = self.args.size {
             (w, h) = (sw, sh);
         }
-        let most = address.and_then(|a| self.store.find(a).map(|c| c.max_height)).unwrap_or(0);
+        // (A computer not paired yet gets what a new one is given: the window's size.)
+        let most = address.and_then(|a| self.store.find(a).map(|c| c.max_height)).unwrap_or(WINDOW);
         let (mut w, mut h, scale) = store::fit_lines(w, h, self.args.scale.unwrap_or(m.scale), most);
         if most == WINDOW && self.args.size.is_none() && placement != Placement::Mirror {
             (w, h) = self.picture_pixels(scale);
@@ -812,6 +815,38 @@ impl Engine {
             let f = &self.figures;
             println!("{} | {} shown, {} decoded a second · {:.1} ms old · decode up to {:.1} ms | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, f.lost, f.replaced, f.round_trip_ms);
         }
+        // Where the picture stops, if it does: said once when a stage has given nothing for three
+        // seconds, and once when pictures are back. (A desktop where nothing moves sends nothing,
+        // which reads as "no frames from the computer".)
+        let (handed, fed, pictures) = (s.handed.swap(0, Ordering::Relaxed), s.fed.swap(0, Ordering::Relaxed), s.pictures.swap(0, Ordering::Relaxed));
+        let gap_ms = s.frame_gap_max.swap(0, Ordering::Relaxed) / 1000;
+        let reports = stats.keyframe_requests.saturating_sub(std::mem::replace(&mut self.reports, stats.keyframe_requests));
+        let stage = if handed == 0 && reports > 0 {
+            "frames arrive but lean on lost ones, and the computer hasn't sent a whole one"
+        } else if handed == 0 {
+            "no frames from the computer"
+        } else if fed == 0 {
+            "frames wait for the decoder, which is taking none"
+        } else if pictures == 0 {
+            "the decoder takes frames and gives no pictures"
+        } else if shown == 0 {
+            "pictures are decoded and the desktop shows none"
+        } else {
+            ""
+        };
+        let line = format!("{handed} frames, {fed} to the decoder, {pictures} pictures, {shown} shown in the last second; {reports} loss reports, {} lost in all, longest wait between frames {gap_ms} ms, round trip {:.1} ms", stats.lost, stats.round_trip_us as f64 / 1000.0);
+        if stage != self.stall.0 {
+            if self.stall.2 {
+                self.say(&format!("stall over after {} s ({}): {line}", self.stall.1, self.stall.0));
+            }
+            self.stall = (stage, 0, false);
+        } else if !stage.is_empty() {
+            self.stall.1 += 1;
+            if self.stall.1 == 3 {
+                self.stall.2 = true;
+                self.say(&format!("stall: {stage}: {line}"));
+            }
+        }
         self.follow_window();
         self.follow_hdr();
         self.changed = true;
@@ -860,14 +895,13 @@ impl Engine {
             self.say(&format!("window: not fitted to the picture (follows the window: {}, maximized: {}, full screen: {})", most == WINDOW, window.is_maximized(), window.is_fullscreen()));
             return;
         }
-        let bar = if self.store.settings.hover_bar { 0.0 } else { crate::session_view::BAR };
         let (mut w, _) = self.window_size;
-        let mut h = w * ph as f32 / pw as f32 + bar;
+        let mut h = w * ph as f32 / pw as f32;
         if let Some(d) = window.display(cx) {
             let room = f32::from(d.bounds().size.height) * 0.9 - frame.1;
             if h > room {
                 h = room;
-                w = (h - bar) * pw as f32 / ph as f32;
+                w = h * pw as f32 / ph as f32;
             }
         }
         let to = ((w + frame.0).round(), (h + frame.1).round());
@@ -971,7 +1005,7 @@ impl Engine {
         let c = self.store.find(a);
         let st = &self.store.settings;
         let (list, at): (Vec<(String, bool)>, usize) = match choice {
-            "controls" => (vec![("Title bar".into(), true), ("Show the bar on hover".into(), true)], st.hover_bar as usize),
+            "controls" => (vec![("Always show, as a pill over the picture".into(), true), ("Show when the pointer is at the top".into(), true)], st.hover_bar as usize),
             "default-quality" => (qualities, QUALITIES.iter().position(|q| q.0 == st.quality).unwrap_or(0)),
             "scroll" => (vec![("Same as this computer".into(), true), ("Reversed".into(), true)], st.input.scroll_reversed as usize),
             "windows-key" => (
