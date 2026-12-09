@@ -207,6 +207,7 @@ final class RefreshMeter {
         private var link: CADisplayLink?
         private var pendingPointer: (Float, Float)?
         private var modifiersDown: Set<UInt16> = []
+        var keyboardFocusChanged: ((Bool) -> Void)?
 
         /// Which of the session's displays this view shows and sends its pointer to: 0 the
         /// first, 1 the second (a window of its own; the computer draws its pointer into that picture).
@@ -237,7 +238,11 @@ final class RefreshMeter {
 
         private func updateCursor() {
             hostCursor = nil
-            if let known = session.hostCursor {
+            // The Mac host samples the system cursor. While it is outside the streamed
+            // display that shape belongs to another window (possibly this viewer itself).
+            if session.pointerHere, session.client?.host.os == "macos", session.hostCursorAt?.visible != true {
+                hostCursor = .arrow
+            } else if let known = session.hostCursor {
                 if let c = known, let r = renderer, let v = r.videoSize, v.width > 0 {
                     // The image is in the host display's pixels; draw it at the size it has there.
                     let k = r.videoRect(in: bounds.size).width / v.width
@@ -322,6 +327,7 @@ final class RefreshMeter {
                 updateCursor()
             }
             if capturing {
+                guard session.input != nil else { capture(false); return }
                 placeCapturedCursor()
                 rawMouse.aim(session.input)
             }
@@ -344,7 +350,10 @@ final class RefreshMeter {
             // Every move its own event while captured (for a trackpad, and a mouse that isn't
             // heard from directly).
             NSEvent.isMouseCoalescingEnabled = !on
-            if on { rawMouse.start(session.input) } else { rawMouse.stop() }
+            if on {
+                session.aim(index)
+                rawMouse.start(session.input)
+            } else { rawMouse.stop() }
             pendingPointer = nil
             if on, capturedCursor.superview == nil {
                 capturedCursor.imageScaling = .scaleAxesIndependently
@@ -357,7 +366,18 @@ final class RefreshMeter {
         /// The window is no longer the one typed into (⌘Tab to another app): what is held is let go
         /// on the computer too, or the ⌘ of ⌘Tab stays down there as Ctrl.
         @objc private func lostKey() {
-            letGoOfModifiers()
+            releaseInput()
+        }
+
+        func releaseInput() {
+            pendingPointer = nil
+            swallowedDown = false
+            if !pressedButtons.isEmpty, index == 0 || session.secondOn {
+                session.aim(index)
+                for button in pressedButtons { session.input?.button(button, down: false) }
+            }
+            pressedButtons.removeAll()
+            letGoOfKeys()
             capture(false)
         }
 
@@ -429,7 +449,12 @@ final class RefreshMeter {
             if now - pointerSentAt >= 0.001 { flushPointer() }
         }
 
+        private var pressedButtons: Set<UInt8> = []
+
         private func button(_ e: NSEvent, _ b: UInt8, down: Bool) {
+            guard session.input != nil else { return }
+            if down { pressedButtons.insert(b) }
+            else if pressedButtons.remove(b) == nil { return }
             moved(e)
             flushPointer()
             session.aim(index)
@@ -463,6 +488,7 @@ final class RefreshMeter {
         override func magnify(with e: NSEvent) {
             guard InputSettings.pinchZooms, let c = session.input, e.magnification != 0 else { return }
             flushPointer()
+            session.aim(index)
             c.key(usage: 0xE0, down: true)
             c.scroll(dx: 0, dy: Float(-e.magnification * 600))
             c.key(usage: 0xE0, down: false)
@@ -486,10 +512,25 @@ final class RefreshMeter {
 
         // MARK: Keys
 
+        // A menu or sheet may consume the press and return focus before release.
+        // Match ordinary releases to presses the picture actually forwarded.
+        private var pressedKeys: Set<UInt16> = []
+
         private func key(_ e: NSEvent, down: Bool) {
-            guard let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
+            guard session.input != nil, let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
+            if down {
+                if e.isARepeat, !pressedKeys.contains(usage) { return }
+                pressedKeys.insert(usage)
+            } else if pressedKeys.remove(usage) == nil { return }
             flushPointer()
+            session.aim(index)
             session.hardKey(usage, down: down)
+        }
+
+        private func letGoOfKeys() {
+            for usage in pressedKeys { session.hardKey(usage, down: false) }
+            pressedKeys.removeAll()
+            letGoOfModifiers()
         }
 
         /// A key held down repeats here, and the repeats are sent, as the Windows and Linux viewers
@@ -515,8 +556,9 @@ final class RefreshMeter {
         }
 
         override func flagsChanged(with e: NSEvent) {
-            guard let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
+            guard session.input != nil, let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
             flushPointer()
+            session.aim(index)
             if e.keyCode == 57 {  // caps lock reports a change of state, not a press
                 session.input?.key(usage: usage, down: true)
                 session.input?.key(usage: usage, down: false)
@@ -535,10 +577,16 @@ final class RefreshMeter {
             if capturing, down, held == [.control, .option] { capture(false) }
         }
 
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            if accepted { keyboardFocusChanged?(true) }
+            return accepted
+        }
+
         /// Let go of anything still held when the window loses the keyboard.
         override func resignFirstResponder() -> Bool {
-            letGoOfModifiers()
-            capture(false)
+            keyboardFocusChanged?(false)
+            releaseInput()
             return super.resignFirstResponder()
         }
     }

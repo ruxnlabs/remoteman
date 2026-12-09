@@ -198,6 +198,22 @@ pub unsafe extern "C" fn rm_knows_host(state_dir: *const c_char, host: *const c_
     crate::knows_host(std::path::Path::new(&state), &host) as i32
 }
 
+fn stored_pin(state: &str, host: &str) -> Option<String> {
+    let value = std::fs::read_to_string(crate::known_host(std::path::Path::new(state), host)).ok()?;
+    crate::parse_fingerprint(&value).ok()?;
+    Some(value.trim().to_ascii_lowercase())
+}
+
+/// # Safety
+/// Both strings must be valid; out must have room for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_host_pin(state_dir: *const c_char, host: *const c_char, out: *mut c_char, len: usize) -> i32 {
+    if out.is_null() || len < 65 { return 0; }
+    let Some(pin) = stored_pin(&unsafe { text(state_dir) }, &unsafe { text(host) }) else { return 0 };
+    report(out, len, &pin);
+    1
+}
+
 unsafe fn text(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
 }
@@ -240,9 +256,53 @@ pub unsafe extern "C" fn rm_client_connect(
     err: *mut c_char,
     err_len: usize,
 ) -> *mut Client {
+    unsafe { rm_client_connect_with_attempt(host, state_dir, name, pair, width, height, scale, refresh, decoders, options, callbacks, err, err_len, std::ptr::null()) }
+}
+
+pub struct ConnectAttempt(tokio::sync::watch::Sender<bool>);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rm_connect_attempt_new() -> *mut ConnectAttempt {
+    Box::into_raw(Box::new(ConnectAttempt(tokio::sync::watch::channel(false).0)))
+}
+
+/// # Safety
+/// The caller owns a live attempt. Cancellation may race connection setup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_connect_attempt_cancel(attempt: *const ConnectAttempt) {
+    unsafe { &*attempt }.0.send_replace(true);
+}
+
+/// # Safety
+/// Release once after the connect call and any cancellation have returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_connect_attempt_free(attempt: *mut ConnectAttempt) {
+    drop(unsafe { Box::from_raw(attempt) });
+}
+
+/// # Safety
+/// As rm_client_connect. A non-null attempt lives until this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_connect_with_attempt(
+    host: *const c_char,
+    state_dir: *const c_char,
+    name: *const c_char,
+    pair: i32,
+    width: u32,
+    height: u32,
+    scale: f32,
+    refresh: u32,
+    decoders: *const c_char,
+    options: *const c_char,
+    callbacks: RmCallbacks,
+    err: *mut c_char,
+    err_len: usize,
+    attempt: *const ConnectAttempt,
+) -> *mut Client {
     let (host, state, name, decoders, options) = unsafe { (text(host), text(state_dir), text(name), text(decoders), text(options)) };
     let mut placement = Placement::Extend;
     let mut unlock = None;
+    let mut unlock_pin = None;
     let mut attach_only = false;
     // `hdr=HEADROOM`: this screen can show HDR, that many times brighter than its SDR white.
     let mut headroom = 0.0f32;
@@ -258,6 +318,7 @@ pub unsafe extern "C" fn rm_client_connect(
             Some(("placement", "mirror")) => placement = Placement::Mirror,
             Some(("way-in", "attach")) => attach_only = true,
             Some(("way-in", "any")) => attach_only = false,
+            Some(("unlock-pin", pin)) => unlock_pin = Some(pin.to_ascii_lowercase()),
             // The host user's password, as hex of its UTF-8 bytes (it may hold any character).
             Some(("unlock-hex", hex)) => {
                 let bytes: Option<Vec<u8>> = (0..hex.len() / 2).map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
@@ -288,8 +349,24 @@ pub unsafe extern "C" fn rm_client_connect(
         });
     }
     HEADROOM.store(if headroom > 1.0 { headroom.to_bits() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    if let Some(pin) = &unlock_pin {
+        if stored_pin(&state, &host).as_ref() != Some(pin) {
+            report(err, err_len, "The paired host changed before unlock.");
+            return std::ptr::null_mut();
+        }
+    }
+    // Keep this exact certificate requirement through TLS, even if the pin file changes again.
+    let given = crate::Given { expect: unlock_pin, ..Default::default() };
     let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None };
-    match Client::connect(options, callbacks) {
+    let result = if let Some(attempt) = unsafe { attempt.as_ref() } {
+        let mut rx = attempt.0.subscribe();
+        Client::connect_until(options, given, callbacks, async {
+            let _ = rx.wait_for(|cancelled| *cancelled).await;
+        })
+    } else {
+        Client::connect_given(options, given, callbacks)
+    };
+    match result {
         Ok(c) => Box::into_raw(Box::new(c)),
         Err(e) => {
             report(err, err_len, &format!("{e:#}"));

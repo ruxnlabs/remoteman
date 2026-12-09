@@ -54,6 +54,7 @@ struct Second {
 }
 
 struct Live {
+    mixer: remoteman_core::host::OutputMixer,
     /// The client's second display, while it has one.
     second: Option<Second>,
     /// Which of its displays the client's pointer is on (0, or 1 for the second).
@@ -359,7 +360,7 @@ impl Agent {
                 tracing::warn!("couldn't make the display {:?}: {e:#}", screen.placement);
             }
         });
-        self.live = Some(Live { second: None, target: 0, desktop, pipeline, size: (screen.width, screen.height), pointed: None, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
+        self.live = Some(Live { mixer: Default::default(), second: None, target: 0, desktop, pipeline, size: (screen.width, screen.height), pointed: None, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
         // The clipboard belongs to the display's session, so a new display shares it anew.
         self.share_clipboard(self.clipboard_wanted);
         *self.allowed.link.lock().unwrap() = self.live.as_ref().map(|l| l.link.clone());
@@ -998,6 +999,11 @@ impl HostHandler for Agent {
             Message::Clipboard { on } => {
                 self.clipboard_wanted = *on;
                 self.share_clipboard(*on);
+            }
+            Message::OutputVolume { id, level, muted } => {
+                if let Some(live) = self.live.as_mut() {
+                    live.mixer.request(&live.link, *id, *level, *muted, crate::volume::output_volume);
+                }
             }
             Message::Sound { on } => {
                 self.send_sound(*on);

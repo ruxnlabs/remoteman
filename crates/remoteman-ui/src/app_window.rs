@@ -17,6 +17,7 @@ use gpui::{
 use crate::components::{BtnKind, DivWhenExt, clickable_btn, toggle_switch};
 use crate::drive;
 use crate::theme::Palette;
+#[cfg(any(windows, target_os = "linux"))]
 use crate::window_buttons::{WindowButton, window_buttons};
 
 pub const TITLEBAR_HEIGHT: f32 = 44.0;
@@ -73,6 +74,7 @@ pub fn titlebar(title: &str, maximized: bool, layout: &crate::window_buttons::Bu
 
 /// The titlebar's two halves, with the window's buttons on the left (before the title) and on the
 /// right, as given.
+#[cfg(any(windows, target_os = "linux"))]
 fn titlebar_parts(title: &str, left_buttons: Option<Div>, right_buttons: Option<Div>, p: &Palette) -> Div {
     drive::text(title);
     let drag = moves_window;

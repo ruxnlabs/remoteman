@@ -31,6 +31,15 @@ const CONTEXT: &str = "RemotemanTextInput";
 /// The field's keys, once for the app.
 pub fn bind_keys(cx: &mut App) {
     let c = Some(CONTEXT);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-a", SelectAll, c),
+        KeyBinding::new("cmd-v", Paste, c),
+        KeyBinding::new("cmd-c", Copy, c),
+        KeyBinding::new("cmd-x", Cut, c),
+        KeyBinding::new("cmd-left", Home, c),
+        KeyBinding::new("cmd-right", End, c),
+    ]);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("delete", Delete, c),

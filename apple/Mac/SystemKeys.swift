@@ -13,6 +13,8 @@ final class SystemKeys {
     var active: () -> Bool = { false }
     /// The session's computer has the PC keyboard: every key goes to it, not only these four.
     var everyKey: () -> Bool = { false }
+    /// Shortcuts owned by the viewer's own menus, including a layout-dependent ⌘,.
+    var staysLocal: (CGEvent) -> Bool = { _ in false }
     var send: (_ usage: UInt16, _ down: Bool) -> Void = { _, _ in }
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
@@ -26,10 +28,10 @@ final class SystemKeys {
     }
 
     /// Start or stop catching, as the setting and the permission stand.
-    func refresh() {
+    func refresh(eligible: Bool? = nil) {
         // Only while this app is in front: in the background the tap would only cost every
         // keystroke on this Mac a trip through this app's main thread.
-        let want = (Self.wanted || InputSettings.anyWindowsKeyboard) && NSApp.isActive && AXIsProcessTrusted()
+        let want = (eligible ?? (Self.wanted || InputSettings.anyWindowsKeyboard)) && NSApp.isActive && AXIsProcessTrusted()
         if want, tap == nil {
             let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
             let me = Unmanaged.passUnretained(self).toOpaque()
@@ -39,6 +41,7 @@ final class SystemKeys {
                     guard let me else { return Unmanaged.passUnretained(event) }
                     let keys = Unmanaged<SystemKeys>.fromOpaque(me).takeUnretainedValue()
                     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                        keys.releaseHeldKeys()
                         if let t = keys.tap { CGEvent.tapEnable(tap: t, enable: true) }
                         return Unmanaged.passUnretained(event)
                     }
@@ -49,13 +52,25 @@ final class SystemKeys {
             source = CFMachPortCreateRunLoopSource(nil, t, 0)
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             CGEvent.tapEnable(tap: t, enable: true)
-        } else if !want, let t = tap {
+        } else if !want { stop() }
+    }
+
+    func stop() {
+        if let t = tap {
             CGEvent.tapEnable(tap: t, enable: false)
             if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+            CFMachPortInvalidate(t)
             tap = nil
             source = nil
-            held = []
         }
+        releaseHeldKeys()
+    }
+
+    private func releaseHeldKeys() {
+        for code in held {
+            if let usage = hidUsage(forMacKeyCode: UInt16(code)) { send(usage, false) }
+        }
+        held.removeAll()
     }
 
     /// True if the key was sent to the computer and is not for this Mac.
@@ -69,6 +84,10 @@ final class SystemKeys {
         }
         // A menu of this app is open (the pill's Keys or Display): its keys are the menu's.
         guard active(), RunLoop.main.currentMode != .eventTracking else { return false }
+        // A press that began in a different responder or before the tap was installed
+        // must keep its matching release on that path.
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0, !held.contains(code) { return false }
+        if event.flags.contains(.maskCommand), staysLocal(event) { return false }
         if everyKey() {
             // ⌃⌘F (full screen) and ⌥⌘I (figures) stay this Mac's: the way out.
             let f = event.flags

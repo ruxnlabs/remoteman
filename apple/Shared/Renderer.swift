@@ -390,6 +390,9 @@ final class VideoRenderer {
             let size = frame == nil ? CGSize(width: 16, height: 16) : drawableSize
             if size.width >= 1, size.height >= 1, layer.drawableSize != size { layer.drawableSize = size }
         }
+        #if MAC_GPUI_REPLAY
+            let waiting = DispatchTime.now().uptimeNanoseconds
+        #endif
         guard let drawable = layer.nextDrawable(), let cb = queue.makeCommandBuffer() else {
             if !reportedNoDrawable { reportedNoDrawable = true; print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))") }
             return
@@ -398,8 +401,15 @@ final class VideoRenderer {
         if let fresh {
             // When the screen really showed it, against when it came.
             let came = fresh.receivedNs
+            #if MAC_GPUI_REPLAY
+                let number = fresh.number
+                ReplayTrace.shared.add("drawable", number, waiting, DispatchTime.now().uptimeNanoseconds)
+            #endif
             drawable.addPresentedHandler { [weak self] d in
                 guard d.presentedTime > 0, let self else { return }
+                #if MAC_GPUI_REPLAY
+                    ReplayTrace.shared.add("display", number, UInt64(d.presentedTime * 1e9), 0)
+                #endif
                 let ms = (d.presentedTime * 1e9 - Double(came)) / 1e6
                 self.lock.lock()
                 if self.onScreenLog.count < 200_000 { self.onScreenLog.append(ms) }
@@ -414,11 +424,17 @@ final class VideoRenderer {
         // back once this (black) frame is done.
         let cache = frame == nil ? self.cache : nil
         let came = fresh?.receivedNs
+        #if MAC_GPUI_REPLAY
+            let gpuFrame = fresh?.number
+        #endif
         cb.addCompletedHandler { [weak self] done in
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
             // When the GPU had finished drawing it, against when it came.
             if let came, let self, done.gpuEndTime > 0 {
+                #if MAC_GPUI_REPLAY
+                    if let n = gpuFrame { ReplayTrace.shared.add("gpu", n, UInt64(done.gpuEndTime * 1e9), 0) }
+                #endif
                 let ms = (done.gpuEndTime * 1e9 - Double(came)) / 1e6
                 self.lock.lock()
                 if self.gpuDoneLog.count < 200_000 { self.gpuDoneLog.append(ms) }
@@ -454,9 +470,12 @@ final class VideoRenderer {
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d), let cb = queue.makeCommandBuffer() else { return nil }
         let keep = encode(pb, into: target, format: .bgra8Unorm, commandBuffer: cb, zoomed: false)
-        cb.commit()
-        cb.waitUntilCompleted()
-        _ = keep
+        guard !keep.isEmpty else { return nil }
+        withExtendedLifetime(keep) {
+            cb.commit()
+            cb.waitUntilCompleted()
+        }
+        guard cb.status == .completed else { return nil }
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         target.getBytes(&bytes, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
         guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }

@@ -232,6 +232,16 @@ pub enum Message {
     Sound {
         on: bool,
     },
+    /// Read the current default output, optionally changing its master volume or mute first.
+    OutputVolume {
+        id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        level: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        muted: Option<bool>,
+    },
+    /// A snapshot read from the OS. An absent level means no usable default output.
+    OutputVolumeState { id: u32, level: Option<u16>, muted: bool },
     /// Host to client, in place of the hello for a moment: this device is new here, and the
     /// host's owner has this many seconds to confirm it. Both sides can show the same code
     /// meanwhile (docs/PROTOCOL.md, "Pairing"); the hello, or an error, follows.

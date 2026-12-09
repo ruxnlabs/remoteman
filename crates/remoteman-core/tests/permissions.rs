@@ -62,7 +62,7 @@ fn start(name: &str) -> Rig {
     let (messages_tx, messages) = mpsc::channel();
     let (notices_tx, notices) = mpsc::channel();
     let (links, _) = mpsc::channel();
-    let features = ["video", "input", "pen", "clipboard", "files", "sound", "mic", "camera"].iter().map(|f| f.to_string()).collect();
+    let features = ["video", "input", "pen", "clipboard", "files", "sound", "output_volume", "mic", "camera"].iter().map(|f| f.to_string()).collect();
     let host = Host::start(
         HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, messages: messages_tx, notices: notices_tx, links },
@@ -106,6 +106,11 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
     let fp = rig.host.devices()[0].fingerprint.clone();
     assert_eq!(rig.host.permissions(&fp), Permissions::default());
 
+    let mixer = Message::OutputVolume { id: 1, level: Some(31), muted: Some(true) };
+    assert!(has(&client.host_features, "output_volume"));
+    client.send_message(mixer.clone());
+    assert_eq!(rig.messages.recv_timeout(Duration::from_secs(5)).unwrap(), mixer);
+
     // Allowed: its input arrives.
     client.send(Event::PointerTo { x: 0.1, y: 0.1 });
     assert_eq!(rig.input.recv_timeout(Duration::from_secs(5)).unwrap(), Event::PointerTo { x: 0.1, y: 0.1 });
@@ -119,11 +124,13 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
         }
     };
     assert!(!has(&features, "input") && !has(&features, "pen") && !has(&features, "sound"));
+    assert!(!has(&features, "output_volume"));
     assert!(has(&features, "clipboard") && has(&features, "video"));
 
     // An old client sends it all anyway: none of it gets to the handler.
     client.send(Event::PointerTo { x: 0.9, y: 0.9 });
     client.send(Event::Pen { phase: remoteman_core::PenPhase::Down, buttons: 0, x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0 });
+    client.send_message(mixer.clone());
     client.send_message(Message::Sound { on: true });
     client.send_message(Message::Clipboard { on: true });
     assert!(rig.input.recv_timeout(Duration::from_millis(500)).is_err(), "input reached the handler of a view-only device");
@@ -133,6 +140,7 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
         seen.push(m);
     }
     assert!(seen.contains(&Message::Clipboard { on: true }), "{seen:?}");
+    assert!(!seen.contains(&mixer), "{seen:?}");
     assert!(!seen.contains(&Message::Sound { on: true }), "{seen:?}");
 
     // Persisted: the next hello lacks `input`, and so does a new client.

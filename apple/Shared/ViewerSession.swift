@@ -199,6 +199,8 @@ final class ViewerSession: ObservableObject {
     /// What the second display was last asked to be.
     private(set) var secondDisplay: Display?
     private var decoder2: VideoDecoder?
+    /// Connection allowed to install a second decoder. Read on the core thread under pipeLock.
+    private var secondGeneration: Int?
     private var aimed: UInt8 = 0
     /// Which display this device's own screen sends its pointer and touches to: 0 the picture
     /// it shows, 1 the second display (an iPad as the touch surface for its external monitor).
@@ -209,6 +211,7 @@ final class ViewerSession: ObservableObject {
         guard let client, has("displays") else { return }
         secondDisplay = d
         if let d {
+            pipeLock.withLock { secondGeneration = generation }
             client.secondDisplay(on: true, width: d.width, height: d.height, scale: d.scale, refresh: d.refresh, side: SecondSide.saved(for: target).rawValue)
             secondOn = true
         } else {
@@ -218,9 +221,11 @@ final class ViewerSession: ObservableObject {
     }
 
     private func endSecond() {
+        secondDisplay = nil
         secondOn = false
         touchDisplay = 0
         pipeLock.lock()
+        secondGeneration = nil
         let d = decoder2
         decoder2 = nil
         pipeLock.unlock()
@@ -235,15 +240,20 @@ final class ViewerSession: ObservableObject {
     /// Pointer and touch events after this are on that display (0 the first, 1 the second).
     /// Said to the computer only when it changes.
     func aim(_ index: UInt8) {
-        guard index != aimed, let c = input else { return }
+        guard index != aimed, index == 0 || secondOn, let c = input else { return }
         aimed = index
         c.pointerOn(index)
     }
 
-    private func stream2Started(_ info: StreamInfo) {
+    private func stream2Started(_ info: StreamInfo, generation gen: Int) {
+        pipeLock.lock()
+        guard secondGeneration == gen else { pipeLock.unlock(); return }
         DispatchQueue.main.async { [weak self] in
-            self?.renderer2?.headroom = { ViewerSession.headroomNow }
-            self?.renderer2?.setHDR(info.hdr)
+            guard let self, generation == gen, secondOn else { return }
+            renderer2?.headroom = { ViewerSession.headroomNow }
+            renderer2?.setHDR(info.hdr)
+            // Recreating the host monitor on resize resets its input target to the first display.
+            if aimed == 1 { input?.pointerOn(1) }
         }
         let d = VideoDecoder(
             info: info,
@@ -253,18 +263,17 @@ final class ViewerSession: ObservableObject {
             },
             // A picture that can't be decoded: ask for a whole one.
             onError: { [weak self] _ in self?.client?.send(["t": "display_keyframe", "index": 1]) })
-        pipeLock.lock()
         let old = decoder2
         decoder2 = d
         pipeLock.unlock()
         old?.invalidate()
     }
 
-    private func frame2(_ data: UnsafeRawBufferPointer, key: Bool, number: UInt32, captureUs: UInt64, ageUs: Int64) {
+    private func frame2(_ data: UnsafeRawBufferPointer, key: Bool, number: UInt32, captureUs: UInt64, ageUs: Int64, generation gen: Int) {
         pipeLock.lock()
         defer { pipeLock.unlock() }
         // A frame or two can still arrive just after the display was given back.
-        guard let decoder2 else { return }
+        guard secondGeneration == gen, let decoder2 else { return }
         do { try decoder2.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs) } catch {
             client?.send(["t": "display_keyframe", "index": 1])
         }
@@ -272,6 +281,7 @@ final class ViewerSession: ObservableObject {
     /// The display link's real rate, measured while the connect form is showing.
     let refreshMeter = RefreshMeter()
     private(set) var client: CoreClient?
+    private var connectionAttempt: CoreClient.Attempt?
     /// Asked from the picture itself (a three-finger tap, a keyboard shortcut): show or hide the
     /// session's controls, and leave the session. Set by the screen that has the controls.
     var toggleControls: (() -> Void)?
@@ -283,7 +293,7 @@ final class ViewerSession: ObservableObject {
     /// then goes as keys, so that Ctrl held and "c" typed is Ctrl-C rather than the letter c.
     var modifiersLatched = false
     /// Where input goes: the client, unless the session is view-only.
-    var input: CoreClient? { viewOnly ? nil : client }
+    var input: CoreClient? { !viewOnly && has("input") ? client : nil }
 
     /// A refusal as the computer worded it ("the host refused: not_paired: pairing was declined
     /// on the computer" is shown as "Pairing was declined on the computer").
@@ -358,9 +368,76 @@ final class ViewerSession: ObservableObject {
     /// What the connected host can do. Empty when not connected.
     @Published private(set) var features: Set<String> = []
     @Published private(set) var soundOn = false
+    @Published private(set) var playbackVolume: Float = 1
+    private var lastAudibleVolume: Float = 1
+    var audibleVolume: Float { soundOn ? playbackVolume : 0 }
+
+    struct OutputLevel: Equatable {
+        var percent: Int
+        var muted: Bool
+    }
+    @Published private(set) var hostOutput: OutputLevel?
+    private var volumeRequestID: UInt32 = 0
+    private var volumeRequestAt: TimeInterval?
+    private var queuedLevel: Int?
+    private var queuedMute: Bool?
+    private var lastVolumePoll = -Double.infinity
+
+    var usesLocalVolume: Bool { client?.host.os == "macos" && !has("output_volume") }
+    private var canRequestVolume: Bool { !viewOnly && has("input") && has("sound") && has("output_volume") }
+    var volumeAvailable: Bool { usesLocalVolume ? has("sound") : canRequestVolume && hostOutput != nil }
+    var volumeMuted: Bool { usesLocalVolume ? audibleVolume == 0 : hostOutput?.muted == true }
+    var volumeLevel: Float { usesLocalVolume ? audibleVolume : Float(hostOutput?.percent ?? 0) / 100 }
+    @Published private(set) var volumeMaximum: Float = 1
+
+    /// Keep a single mixer request on the wire. A moving slider only needs its latest target.
+    func refreshOutputVolume() {
+        guard canRequestVolume, let client else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let sent = volumeRequestAt {
+            guard now - sent >= 2 else { return }
+            resetOutputVolume()
+        }
+        let editing = queuedLevel != nil || queuedMute != nil
+        guard editing || now - lastVolumePoll >= 0.5 else { return }
+        volumeRequestID &+= 1
+        var request: [String: Any] = ["t": "output_volume", "id": volumeRequestID]
+        if let queuedLevel { request["level"] = queuedLevel }
+        if let queuedMute { request["muted"] = queuedMute }
+        queuedLevel = nil
+        queuedMute = nil
+        lastVolumePoll = now
+        if client.send(request) { volumeRequestAt = now }
+        else { resetOutputVolume() }
+    }
+
+    private func resetOutputVolume() {
+        volumeRequestAt = nil
+        queuedLevel = nil
+        queuedMute = nil
+        if hostOutput != nil { hostOutput = nil }
+    }
+
+    private func applyOutputVolume(id: UInt32, percent: Int?, muted: Bool) {
+        guard volumeRequestAt != nil, id == volumeRequestID, canRequestVolume else { return }
+        volumeRequestAt = nil
+        guard let percent else { resetOutputVolume(); return }
+        // Windows loopback is captured before the endpoint's mute/gain. PipeWire applies
+        // the sink volume in its graph. Don't attenuate Linux samples twice.
+        let streamGain: Float = client?.host.os == "windows" ? min(1, Float(percent) / 100) : 1
+        sound.setPlaybackGain(muted ? 0 : streamGain)
+        // Keep the thumb's scale stable throughout a drag from an amplified Linux output.
+        if percent > 100 && volumeMaximum == 1 { volumeMaximum = 1.5 }
+        let next = OutputLevel(percent: queuedLevel ?? percent, muted: queuedMute ?? muted)
+        if hostOutput != next { hostOutput = next }
+        if queuedLevel != nil || queuedMute != nil { refreshOutputVolume() }
+    }
+
     @Published private(set) var micOn = false
     @Published private(set) var clipboardOn = false
     @Published private(set) var cameraOn = false
+    private var micPermissionRequest: UUID?
+    private var cameraPermissionRequest: UUID?
     private var camera: CameraSender?
     /// Files on their way to or from the computer, newest last.
     @Published private(set) var transfers: [Transfer] = []
@@ -370,10 +447,15 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var streamHDR = false
     /// The ceiling this device asked for (0: the host chooses).
     @Published private(set) var bitrateLimit = 0
+    private var manualBitrate = false
+    private(set) var activeProfile: PictureProfile = .balanced
     /// Something for the user to read about a feature that didn't work.
+    static let viewOnlyNotice = "View only: this computer shows its screen but takes no input from this device."
     @Published var notice: String?
-    /// What the host was last asked for.
+    /// Full-size input, kept so a changed preference can be applied without resizing the window.
     private(set) var display: Display?
+    private var sentDisplay: Display?
+    private var sentHeadroom: Float?
     private(set) var placement = Placement.extend
     private var target = ""
     /// The connected computer's address as settings are kept under it.
@@ -436,9 +518,44 @@ final class ViewerSession: ObservableObject {
         if !on { soundSetup.async { [sound] in sound.stop() } }
     }
 
+    /// Use the host mixer when available. Mac hosts still use local playback gain.
+    func setPlaybackVolume(_ requested: Float) {
+        guard client != nil, has("sound"), requested.isFinite else { return }
+        if !usesLocalVolume {
+            guard volumeAvailable else { return }
+            let percent = Int((min(volumeMaximum, max(0, requested)) * 100).rounded())
+            guard percent != hostOutput?.percent else { return }
+            hostOutput?.percent = percent
+            queuedLevel = percent
+            refreshOutputVolume()
+            return
+        }
+        let level = min(1, max(0, requested))
+        if level != playbackVolume {
+            sound.setPlaybackGain(level)
+            playbackVolume = level
+        }
+        if level > 0 {
+            lastAudibleVolume = level
+            if !soundOn { setSound(true) }
+        }
+    }
+
+    func togglePlaybackMute() {
+        if usesLocalVolume {
+            setPlaybackVolume(audibleVolume == 0 ? lastAudibleVolume : 0)
+        } else if volumeAvailable {
+            let mute = !volumeMuted
+            hostOutput?.muted = mute
+            queuedMute = mute
+            refreshOutputVolume()
+        }
+    }
+
     /// This device's microphone as a microphone on the computer. Never switched on by itself.
     func setMic(_ on: Bool) {
-        guard let client, has("mic"), on != micOn else { return }
+        if !on { micPermissionRequest = nil }
+        guard let client, has("mic"), on != micOn, micPermissionRequest == nil else { return }
         remember("mic", on)
         if !on {
             micOn = false
@@ -448,8 +565,12 @@ final class ViewerSession: ObservableObject {
             client.send(["t": "mic", "on": false])
             return
         }
-        MicSender.allowed { [weak self] ok in
-            guard let self, let client = self.client, !self.micOn else { return }
+        let request = UUID()
+        micPermissionRequest = request
+        MicSender.allowed { [weak self, weak client] ok in
+            guard let self, self.micPermissionRequest == request else { return }
+            self.micPermissionRequest = nil
+            guard let client, client === self.client, self.has("mic"), !self.micOn else { return }
             guard ok else {
                 self.notice = "remoteman isn't allowed to use the microphone. Allow it in Settings, under Privacy & Security."
                 return
@@ -469,7 +590,8 @@ final class ViewerSession: ObservableObject {
 
     /// This device's camera as a camera on the computer. Never switched on by itself.
     func setCamera(_ on: Bool) {
-        guard let client, has("camera"), on != cameraOn else { return }
+        if !on { cameraPermissionRequest = nil }
+        guard let client, has("camera"), on != cameraOn, cameraPermissionRequest == nil else { return }
         remember("camera", on)
         if !on {
             cameraOn = false
@@ -478,8 +600,12 @@ final class ViewerSession: ObservableObject {
             client.send(["t": "camera", "on": false])
             return
         }
-        CameraSender.allowed { [weak self] ok in
-            guard let self, let client = self.client, !self.cameraOn else { return }
+        let request = UUID()
+        cameraPermissionRequest = request
+        CameraSender.allowed { [weak self, weak client] ok in
+            guard let self, self.cameraPermissionRequest == request else { return }
+            self.cameraPermissionRequest = nil
+            guard let client, client === self.client, self.has("camera"), !self.cameraOn else { return }
             guard ok else {
                 self.notice = "remoteman isn't allowed to use the camera. Allow it in Settings, under Privacy & Security."
                 return
@@ -525,18 +651,39 @@ final class ViewerSession: ObservableObject {
         #endif
     }
 
-    func send(file url: URL) {
-        guard has("files") else { return }
-        sharing?.send(file: url)
+    func send(file url: URL, cancellation: FileSendCancellation? = nil, finishedWriting: (() -> Void)? = nil) {
+        guard has("files"), let sharing else {
+            if let finishedWriting { DispatchQueue.main.async(execute: finishedWriting) }
+            return
+        }
+        sharing.send(file: url, cancellation: cancellation, finishedWriting: finishedWriting)
     }
 
     func clearFinishedTransfers() { transfers.removeAll { $0.state != .moving } }
 
     /// The most the picture may use, in bits a second; 0 gives the choice back to the host.
     func setBitrateLimit(_ bits: Int) {
-        guard let client, has("configure") else { return }
+        guard sendBitrateLimit(bits) else { return }
+        manualBitrate = true
+    }
+
+    @discardableResult private func sendBitrateLimit(_ bits: Int) -> Bool {
+        guard let client, has("configure"), client.send(["t": "configure", "bitrate": bits]) else { return false }
         bitrateLimit = bits
-        client.send(["t": "configure", "bitrate": bits])
+        return true
+    }
+
+    private func applyPreferredBitrate(for d: Display) {
+        guard !manualBitrate, has("configure") else { return }
+        let chosen = BitrateCap.saved(for: target) * 1_000_000
+        var bits = chosen > 0 ? chosen : activeProfile.ceiling(width: d.width, height: d.height, refresh: d.refresh)
+        #if os(iOS)
+            if Self.onMobileData, ViewerPrefs.saveData, bits == 0 || bits > ViewerPrefs.mobileLimit {
+                bits = ViewerPrefs.mobileLimit
+                notice = "On mobile data: the picture is kept to \(bits / 1_000_000) Mb/s."
+            }
+        #endif
+        if bits != bitrateLimit { sendBitrateLimit(bits) }
     }
 
     /// Ask for another size, scale, refresh rate or placement without leaving. False if this
@@ -547,21 +694,35 @@ final class ViewerSession: ObservableObject {
         let d = new ?? display
         let p = newPlacement ?? placement
         guard let d else { return false }
-        if d == display, p == placement { return true }
-        display = d
-        placement = p
-        let ask = Self.asked(d, for: target)
-        var display: [String: Any] = ["width": ask.width, "height": ask.height, "scale": Double(ask.scale), "refresh": ask.refresh, "placement": p.rawValue]
-        if let h = Self.hdrAsk {
-            display["hdr"] = true
-            display["headroom"] = Double(h)
+        let ask = Self.asked(d, for: target, profile: activeProfile)
+        let headroom = Self.hdrAsk
+        if ask != sentDisplay || headroom != sentHeadroom || p != placement {
+            var message: [String: Any] = ["width": ask.width, "height": ask.height, "scale": Double(ask.scale), "refresh": ask.refresh, "placement": p.rawValue]
+            if let headroom {
+                message["hdr"] = true
+                message["headroom"] = Double(headroom)
+            }
+            guard client.send(["t": "configure", "display": message]) else { return false }
+            sentDisplay = ask
+            sentHeadroom = headroom
+            placement = p
         }
-        return client.send(["t": "configure", "display": display])
+        display = d
+        applyPreferredBitrate(for: ask)
+        return true
     }
 
     /// One of the host's feature messages (core thread).
     private func message(_ m: [String: Any], sharing: Sharing, generation gen: Int) {
         switch m["t"] as? String {
+        case "output_volume_state":
+            guard let id = (m["id"] as? NSNumber)?.uint32Value else { return }
+            let level = (m["level"] as? NSNumber)?.intValue
+            let muted = m["muted"] as? Bool ?? false
+            DispatchQueue.main.async { [self] in
+                guard generation == gen else { return }
+                applyOutputVolume(id: id, percent: level, muted: muted)
+            }
         case "sound_format":
             let channels = (m["channels"] as? NSNumber)?.intValue ?? 2
             let frameUs = (m["frame_us"] as? NSNumber)?.intValue ?? 10000
@@ -575,7 +736,13 @@ final class ViewerSession: ObservableObject {
             // Before an HDR stream: where SDR white sits in it (nits).
             let white = (m["sdr_white"] as? NSNumber)?.floatValue ?? 203
             let second = (m["index"] as? NSNumber)?.intValue == 1
-            DispatchQueue.main.async { (second ? self.renderer2 : self.renderer)?.sdrWhite = white > 0 ? white : 203 }
+            DispatchQueue.main.async { [self] in
+                guard generation == gen else { return }
+                switch state {
+                case .failed, .idle: return
+                default: (second ? renderer2 : renderer)?.sdrWhite = white > 0 ? white : 203
+                }
+            }
         case "status":
             if let b = (m["bitrate"] as? NSNumber)?.intValue {
                 DispatchQueue.main.async { if self.generation == gen { self.hostBitrate = b } }
@@ -586,17 +753,24 @@ final class ViewerSession: ObservableObject {
             let list = Set((m["features"] as? [String]) ?? [])
             DispatchQueue.main.async { [self] in
                 guard generation == gen, client != nil else { return }
+                let canConfigure = has("configure")
                 features = list
+                if !canRequestVolume && !usesLocalVolume { resetOutputVolume() }
+                if !canConfigure, let sentDisplay { applyPreferredBitrate(for: sentDisplay) }
+                if list.contains("input"), notice == Self.viewOnlyNotice { notice = nil }
+                if secondOn, !has("displays") { endSecond() }
                 if soundOn, !has("sound") {
                     soundOn = false
                     soundSetup.async { [sound] in sound.stop() }
                 }
-                if micOn, !has("mic") {
+                if !has("mic") {
+                    micPermissionRequest = nil
                     micOn = false
                     mic?.stop()
                     mic = nil
                 }
-                if cameraOn, !has("camera") {
+                if !has("camera") {
+                    cameraPermissionRequest = nil
                     cameraOn = false
                     camera?.stop()
                     camera = nil
@@ -631,6 +805,8 @@ final class ViewerSession: ObservableObject {
     }
 
     private let pipeLock = NSLock()
+    // Checked under pipeLock when installing or using the primary decoder.
+    private var primaryGeneration: Int?
     private var decoder: VideoDecoder?
     private var info: StreamInfo?
     private var playing = false
@@ -653,20 +829,24 @@ final class ViewerSession: ObservableObject {
 
     /// The same, in the order `profile` wants them.
     static func decoderList(for profile: PictureProfile) -> String {
+        profile.order(hardwareDecoders).joined(separator: ",")
+    }
+
+    static var hardwareDecoders: [String] {
         #if os(macOS)
             VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
         #endif
         var list: [String] = []
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) { list.append("av1") }
         if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { list += ["hevc444", "hevc"] }
-        return profile.order(list).joined(separator: ",")
+        return list
     }
 
     /// What is asked of a computer for this screen: the size chosen for it, and no faster than
     /// its picture profile wants.
-    static func asked(_ display: Display, for target: String) -> Display {
+    static func asked(_ display: Display, for target: String, profile: PictureProfile) -> Display {
         var d = PictureSize.saved(for: target).fit(display)
-        if let cap = ViewerPrefs.profile(for: target).refreshCap { d.refresh = min(d.refresh, cap) }
+        if let cap = profile.refreshCap { d.refresh = min(d.refresh, cap) }
         return d
     }
 
@@ -700,30 +880,40 @@ final class ViewerSession: ObservableObject {
 
     func connect(
         host: String, pair: Bool, name: String, display: Display, decoders: String? = nil,
-        placement: Placement = .extend, unlock: String? = nil, attachOnly: Bool = false
+        placement: Placement = .extend, unlock: String? = nil, unlockPin: String? = nil, attachOnly: Bool = false,
+        pictureProfile: PictureProfile? = nil
     ) {
         guard !isActive || retrying else { return }
         if !retrying { loginRetries = 0 }
         retrying = false
+        // A pinned unlock belongs to this user action. A host that is still logging in
+        // is polled again without retaining or replaying the submitted password.
+        let retryUnlock = unlockPin == nil ? unlock : nil
         again = { [weak self] in
             self?.connect(
-                host: host, pair: pair, name: name, display: display, decoders: decoders, placement: placement, unlock: unlock,
-                attachOnly: attachOnly)
+                host: host, pair: pair, name: name, display: display, decoders: decoders, placement: placement, unlock: retryUnlock,
+                unlockPin: unlockPin, attachOnly: attachOnly, pictureProfile: pictureProfile)
         }
         lockedAsk = nil
         let target = host.contains(":") ? host : host + ":7791"
         state = .connecting(target)
         generation += 1
         let gen = generation
+        pipeLock.withLock { primaryGeneration = gen }
         self.target = target
         stage = 0
         closeCode = -1
         self.display = display
         self.placement = placement
         // `self.display` stays this screen's own; what is asked for may be smaller, or slower.
-        let display = Self.asked(display, for: target)
+        let profile = pictureProfile ?? ViewerPrefs.profile(for: target)
+        activeProfile = profile
+        manualBitrate = false
+        let display = Self.asked(display, for: target, profile: profile)
+        sentDisplay = display
+        let headroom = Self.hdrAsk
+        sentHeadroom = headroom
         // Unless given (a test), in the order this computer's picture profile wants them.
-        let profile = ViewerPrefs.profile(for: target)
         let decoders = decoders ?? Self.decoderList(for: profile)
         let config = CoreClient.Config(
             host: target, stateDir: Self.stateDir, name: name, pair: pair, width: display.width,
@@ -734,14 +924,17 @@ final class ViewerSession: ObservableObject {
                 // (a computer that lists "way_in"; others take no notice).
                 attachOnly ? "way-in=attach" : nil,
                 // This screen can show HDR, so many times brighter than its SDR white.
-                Self.hdrAsk.map { String(format: "hdr=%.2f", $0) },
+                headroom.map { String(format: "hdr=%.2f", $0) },
                 // The locked computer's password, as hex (the options are split on ";" and "=").
                 unlock.map { "unlock-hex=" + $0.utf8.map { String(format: "%02x", $0) }.joined() },
+                unlockPin.map { "unlock-pin=" + $0 },
             ].compactMap { $0 }.joined(separator: ";"))
+        let attempt = CoreClient.Attempt()
+        connectionAttempt = attempt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             do {
                 var shared: Sharing?
-                let client = try CoreClient.connect(config) { c in
+                let client = try CoreClient.connect(config, attempt: attempt) { c in
                     let sharing = Sharing(client: c)
                     shared = sharing
                     c.onStage = { [weak self] stage in
@@ -772,12 +965,12 @@ final class ViewerSession: ObservableObject {
                         sharing.blob(what: what, id: id, kind: kind, header: header, data: data, complete: complete)
                     }
                     c.onStream = { [weak self] info in
-                        self?.streamStarted(info)
+                        self?.streamStarted(info, generation: gen)
                         DispatchQueue.main.async { if let self, self.generation == gen { self.letIn?() } }
                     }
-                    c.onStream2 = { [weak self] info in self?.stream2Started(info) }
+                    c.onStream2 = { [weak self] info in self?.stream2Started(info, generation: gen) }
                     c.onFrame2 = { [weak self] data, flags, number, captureUs, ageUs in
-                        self?.frame2(data, key: flags & 1 != 0, number: number, captureUs: captureUs, ageUs: ageUs)
+                        self?.frame2(data, key: flags & 1 != 0, number: number, captureUs: captureUs, ageUs: ageUs, generation: gen)
                     }
                     c.onFrame = { [weak self] data, flags, number, captureUs, ageUs in
                         // The host's clock against this one, from a frame whose age the core knows.
@@ -788,7 +981,7 @@ final class ViewerSession: ObservableObject {
                         }
                         self?.frame(
                             data, key: flags & 1 != 0, recovery: flags & 2 != 0, number: number, captureUs: captureUs,
-                            ageUs: ageUs)
+                            ageUs: ageUs, generation: gen)
                     }
                     // Without this the host draws its cursor into the picture.
                     let here = InputSettings.localPointer
@@ -805,7 +998,9 @@ final class ViewerSession: ObservableObject {
                     c.onCursorAt = { [weak self] x, y, visible in
                         DispatchQueue.main.async {
                             guard let self, self.generation == gen else { return }
+                            let changedDisplay = self.hostCursorAt?.visible != visible
                             self.hostCursorAt = (x, y, visible)
+                            if changedDisplay, self.client?.host.os == "macos" { self.cursorShapeChanged?() }
                             self.cursorMoved?(x, y, visible)
                         }
                     }
@@ -835,7 +1030,7 @@ final class ViewerSession: ObservableObject {
                         }
                     }
                     // A computer that lets this device watch only: say so once, since nothing it does will reach it.
-                    if !features.contains("input") { self.notice = "View only: this computer shows its screen but takes no input from this device." }
+                    if !features.contains("input") { self.notice = Self.viewOnlyNotice }
                     self.sharing = shared
                     shared?.transferChanged = { [weak self] t in
                         guard let self, self.generation == gen else { return }
@@ -860,17 +1055,7 @@ final class ViewerSession: ObservableObject {
                         if self.remembered("mic"), AVCaptureDevice.authorizationStatus(for: .audio) == .authorized { self.setMic(true) }
                         if self.remembered("camera"), AVCaptureDevice.authorizationStatus(for: .video) == .authorized { self.setCamera(true) }
                     }
-                    // The ceiling chosen for this computer, else its picture profile's; on mobile
-                    // data the saving one, if lower.
-                    let chosen = BitrateCap.saved(for: self.target) * 1_000_000
-                    let cap = chosen > 0 ? chosen : profile.ceiling(width: display.width, height: display.height, refresh: display.refresh)
-                    if cap > 0, self.bitrateLimit == 0, self.has("configure") { self.setBitrateLimit(cap) }
-                    #if os(iOS)
-                        if Self.onMobileData, ViewerPrefs.saveData, self.bitrateLimit == 0 || self.bitrateLimit > ViewerPrefs.mobileLimit, self.has("configure") {
-                            self.setBitrateLimit(ViewerPrefs.mobileLimit)
-                            self.notice = "On mobile data: the picture is kept to \(ViewerPrefs.mobileLimit / 1_000_000) Mb/s."
-                        }
-                    #endif
+                    self.applyPreferredBitrate(for: self.sentDisplay ?? display)
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -905,13 +1090,14 @@ final class ViewerSession: ObservableObject {
         }
         generation += 1
         let gen = generation
+        pipeLock.withLock { primaryGeneration = gen }
         playing = true
         state = .streaming(url.lastPathComponent)
         startStats()
         Thread.detachNewThread { [weak self] in
             let interval = 1.0 / Double(max(rec.info.refresh, 1))
             while let self, self.playing, self.generation == gen {
-                self.streamStarted(rec.info)
+                self.streamStarted(rec.info, generation: gen)
                 let start = DispatchTime.now().uptimeNanoseconds
                 for (i, f) in rec.frames.enumerated() {
                     guard self.playing, self.generation == gen else { return }
@@ -921,7 +1107,7 @@ final class ViewerSession: ObservableObject {
                     rec.data.withUnsafeBytes { raw in
                         self.frame(
                             UnsafeRawBufferPointer(rebasing: raw[f.range]), key: f.key, number: f.number,
-                            captureUs: f.captureUs, ageUs: -1)
+                            captureUs: f.captureUs, ageUs: -1, generation: gen)
                     }
                 }
             }
@@ -934,6 +1120,8 @@ final class ViewerSession: ObservableObject {
     }
 
     func disconnect() {
+        connectionAttempt?.cancel()
+        connectionAttempt = nil
         generation += 1
         secondFactor = nil
         playing = false
@@ -980,6 +1168,8 @@ final class ViewerSession: ObservableObject {
     }
 
     private func teardown() {
+        micPermissionRequest = nil
+        cameraPermissionRequest = nil
         gamepads?.stop()
         gamepads = nil
         pairingCode = nil
@@ -989,12 +1179,14 @@ final class ViewerSession: ObservableObject {
         timer = nil
         pipeLock.lock()
         let d = decoder
+        primaryGeneration = nil
         decoder = nil
         info = nil
         pipeLock.unlock()
         d?.invalidate()
         renderer?.clear()
         pipeLock.lock()
+        secondGeneration = nil
         let d2 = decoder2
         decoder2 = nil
         pipeLock.unlock()
@@ -1012,6 +1204,13 @@ final class ViewerSession: ObservableObject {
         sharing?.stop()
         sharing = nil
         features = []
+        resetOutputVolume()
+        lastVolumePoll = -Double.infinity
+        volumeMaximum = 1
+        sound.setPlaybackGain(1)
+        playbackVolume = 1
+        lastAudibleVolume = 1
+        notice = nil
         soundOn = false
         micOn = false
         clipboardOn = false
@@ -1025,11 +1224,12 @@ final class ViewerSession: ObservableObject {
 
     // MARK: Pipeline (core or playback thread)
 
-    private func streamStarted(_ info: StreamInfo) {
+    private func streamStarted(_ info: StreamInfo, generation gen: Int) {
         DispatchQueue.main.async { [weak self] in
-            self?.renderer?.headroom = { ViewerSession.headroomNow }
-            self?.renderer?.setHDR(info.hdr)
-            self?.streamHDR = info.hdr
+            guard let self, self.generation == gen, self.isActive else { return }
+            self.renderer?.headroom = { ViewerSession.headroomNow }
+            self.renderer?.setHDR(info.hdr)
+            self.streamHDR = info.hdr
         }
         let d = VideoDecoder(
             info: info,
@@ -1047,6 +1247,7 @@ final class ViewerSession: ObservableObject {
             },
             onError: { [weak self] e in self?.note(error: e) })
         pipeLock.lock()
+        guard primaryGeneration == gen else { pipeLock.unlock(); return }
         let old = decoder
         decoder = d
         self.info = info
@@ -1055,7 +1256,7 @@ final class ViewerSession: ObservableObject {
     }
 
     private func frame(
-        _ data: UnsafeRawBufferPointer, key: Bool, recovery: Bool = false, number: UInt32, captureUs: UInt64, ageUs: Int64
+        _ data: UnsafeRawBufferPointer, key: Bool, recovery: Bool = false, number: UInt32, captureUs: UInt64, ageUs: Int64, generation gen: Int
     ) {
         statsLock.lock()
         received += 1
@@ -1077,7 +1278,7 @@ final class ViewerSession: ObservableObject {
         statsLock.unlock()
         pipeLock.lock()
         defer { pipeLock.unlock() }
-        guard let decoder else { return }
+        guard primaryGeneration == gen, let decoder else { return }
         do {
             try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs)
         } catch {

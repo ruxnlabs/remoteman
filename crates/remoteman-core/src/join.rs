@@ -278,7 +278,7 @@ impl Drop for Leave {
 /// What a joiner is offered: the lead's host features without what stays the lead's, and
 /// without input unless the host lets joiners control and the device may.
 pub(crate) fn features(mut features: Vec<String>, control: bool) -> Vec<String> {
-    features.retain(|f| !matches!(f.as_str(), "clipboard" | "files" | "mic" | "camera" | "configure" | "placement" | "displays" | "mirror"));
+    features.retain(|f| !matches!(f.as_str(), "output_volume" | "clipboard" | "files" | "mic" | "camera" | "configure" | "placement" | "displays" | "mirror"));
     if !(control && features.iter().any(|f| f == "input")) {
         features.retain(|f| !matches!(f.as_str(), "input" | "pen" | "gamepad"));
     }

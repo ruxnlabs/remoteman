@@ -3,7 +3,7 @@
 //! Guesthouse's (`shared/ui/src/theme.rs` in that repository), token for token, so remoteman's
 //! windows look like Guesthouse's. A change to the tokens there belongs here too.
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use gpui::{Rgba, WindowAppearance, WindowBackgroundAppearance, rgba};
 use serde::{Deserialize, Serialize};
 
@@ -92,7 +92,7 @@ pub fn parse_hex_rgb(input: &str) -> Option<u32> {
     u32::from_str_radix(trimmed, 16).ok()
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |shift: u32| -> u32 {
@@ -103,7 +103,7 @@ fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
     (mix(16) << 16) | (mix(8) << 8) | mix(0)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 fn luma(rgb: u32) -> f32 {
     let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
     let g = ((rgb >> 8) & 0xff) as f32 / 255.0;
@@ -194,7 +194,7 @@ impl BackdropMode {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl BackdropMode {
     /// Maps the backdrop choice to GPUI's native window background mode.
     pub fn window_background(self) -> WindowBackgroundAppearance {
@@ -206,7 +206,7 @@ impl BackdropMode {
 }
 
 /// Resolves `ThemeFlavor::System` into `Dark` or `Light` using OS appearance.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn resolve_flavor(flavor: ThemeFlavor, os: WindowAppearance) -> ThemeFlavor {
     match flavor {
         ThemeFlavor::System => match os {
@@ -218,7 +218,7 @@ pub fn resolve_flavor(flavor: ThemeFlavor, os: WindowAppearance) -> ThemeFlavor 
 }
 
 /// Concrete RGBA colors computed from the active flavor, accent, backdrop, and optional custom colors.
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
@@ -249,7 +249,7 @@ pub struct Palette {
     pub well_bg: Rgba,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct FlavorTokens {
     is_dark: bool,
     mantle: u32,
@@ -269,7 +269,7 @@ struct FlavorTokens {
     on_accent: u32,
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const DARK: FlavorTokens = FlavorTokens {
     is_dark: true,
     mantle: 0x050507,
@@ -289,7 +289,7 @@ const DARK: FlavorTokens = FlavorTokens {
     on_accent: 0x050507,
 };
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 const LIGHT: FlavorTokens = FlavorTokens {
     is_dark: false,
     mantle: 0xe6e9ef,
@@ -310,13 +310,13 @@ const LIGHT: FlavorTokens = FlavorTokens {
 };
 
 /// Converts 24-bit RGB + 0..1 alpha into a GPUI [`Rgba`].
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub fn with_alpha(rgb: u32, alpha: f32) -> Rgba {
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
     rgba((rgb << 8) | a)
 }
 
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl Palette {
     /// Builds a resolved palette for the selected flavor, accent, backdrop, custom colors, and OS appearance.
     pub fn build(
@@ -462,7 +462,7 @@ fn resolve_monospace() -> String {
 
 #[cfg(not(target_os = "linux"))]
 fn resolve_monospace() -> String {
-    "Consolas".to_owned()
+    if cfg!(target_os = "macos") { "Menlo" } else { "Consolas" }.to_owned()
 }
 
 #[cfg(test)]
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(parse_hex_rgb("#123"), None);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn system_flavor_follows_os_appearance() {
         assert_eq!(resolve_flavor(ThemeFlavor::System, WindowAppearance::Light), ThemeFlavor::Light);
@@ -493,7 +493,7 @@ mod tests {
         assert_eq!(resolve_flavor(ThemeFlavor::Custom, WindowAppearance::Light), ThemeFlavor::Custom);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn frosted_dark_maintains_legible_opacity() {
         let custom = CustomThemeColors::default();
@@ -519,7 +519,7 @@ mod tests {
         assert_eq!(solid.main_bg.a, 1.0);
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn custom_theme_parses_hex_and_infers_dark_or_light() {
         assert_eq!(parse_hex_rgb("#89b4fa"), Some(0x89b4fa));

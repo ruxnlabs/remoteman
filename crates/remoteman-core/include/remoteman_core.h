@@ -86,6 +86,8 @@ typedef struct rm_callbacks {
 int32_t rm_forget_host(const char *state_dir, const char *host);
 // Whether this device has paired with `host`: 1 or 0.
 int32_t rm_knows_host(const char *state_dir, const char *host);
+// Copy the confirmed 64-character certificate fingerprint and terminating NUL. 0 if unavailable.
+int32_t rm_host_pin(const char *state_dir, const char *host, char *out, size_t len);
 
 // Connect to `host` ("name:port") and say hello. Blocks until the host answers, so call it off
 // the main thread. `state_dir` holds this device's identity and the hosts it knows; `name` is
@@ -103,6 +105,17 @@ rm_client *rm_client_connect(const char *host, const char *state_dir, const char
                              uint32_t width, uint32_t height, float scale, uint32_t refresh,
                              const char *decoders, const char *options, rm_callbacks callbacks,
                              char *err, size_t err_len);
+
+// A single connection attempt. Cancel from the UI thread to stop waiting for the
+// handshake or pairing confirmation. Keep it alive until connect returns.
+typedef struct rm_connect_attempt rm_connect_attempt;
+rm_connect_attempt *rm_connect_attempt_new(void);
+void rm_connect_attempt_cancel(const rm_connect_attempt *attempt);
+void rm_connect_attempt_free(rm_connect_attempt *attempt);
+rm_client *rm_client_connect_with_attempt(const char *host, const char *state_dir, const char *name, int32_t pair,
+                             uint32_t width, uint32_t height, float scale, uint32_t refresh,
+                             const char *decoders, const char *options, rm_callbacks callbacks,
+                             char *err, size_t err_len, const rm_connect_attempt *attempt);
 
 // "name\tos\tfingerprint" of the host, copied into `out`.
 void rm_client_host(const rm_client *client, char *out, size_t len);

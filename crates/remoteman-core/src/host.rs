@@ -194,6 +194,36 @@ pub struct LinkEnd {
     pub cursor: tokio::sync::mpsc::UnboundedReceiver<CursorMsg>,
 }
 
+/// Serializes desktop mixer operations away from the session's input and video callbacks.
+/// A viewer waits for the readback before sending another edit. Never queue a drag's history.
+#[derive(Default)]
+pub struct OutputMixer {
+    requests: Option<mpsc::SyncSender<(u32, Option<u16>, Option<bool>)>>,
+}
+
+impl OutputMixer {
+    pub fn request(&mut self, link: &Link, id: u32, level: Option<u16>, muted: Option<bool>,
+                   mix: fn(Option<u16>, Option<bool>) -> Result<(u16, bool)>) {
+        if self.requests.is_none() {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let client = link.clone();
+            if std::thread::Builder::new().name("output-mixer".into()).spawn(move || {
+                while let Ok((id, level, muted)) = rx.recv() {
+                    let state = mix(level, muted).ok();
+                    client.send_message(Message::OutputVolumeState {
+                        id, level: state.map(|s| s.0), muted: state.is_some_and(|s| s.1),
+                    });
+                }
+            }).is_ok() {
+                self.requests = Some(tx);
+            }
+        }
+        if !self.requests.as_ref().is_some_and(|tx| tx.try_send((id, level, muted)).is_ok()) {
+            link.send_message(Message::OutputVolumeState { id, level: None, muted: false });
+        }
+    }
+}
+
 /// The way to one connected client. Cheap to clone; usable from any thread.
 #[derive(Clone)]
 pub struct Link {
@@ -349,6 +379,7 @@ impl Gate {
 /// to start is what is refused; saying it stopped always goes through.
 fn message_allowed(m: &Message, p: &Permissions) -> bool {
     match m {
+        Message::OutputVolume { .. } => p.input && p.sound,
         Message::Sound { on } => !on || p.sound,
         Message::Mic { on, .. } => !on || p.mic,
         Message::Camera { on, .. } => !on || p.camera,
@@ -1393,7 +1424,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     }
                 }
                 Message::Ping { id, client_us } => write_message(&mut *send.lock().await, &Message::Pong { id, client_us, host_us: clock.elapsed().as_micros() as u64 }).await?,
-                m @ (Message::Sound { .. } | Message::Mic { .. } | Message::Camera { .. } | Message::Configure { .. } | Message::Clipboard { .. } | Message::FileResult { .. } | Message::Display { .. } | Message::DisplayKeyframe { .. }) => {
+                m @ (Message::OutputVolume { .. } | Message::Sound { .. } | Message::Mic { .. } | Message::Camera { .. } | Message::Configure { .. } | Message::Clipboard { .. } | Message::FileResult { .. } | Message::Display { .. } | Message::DisplayKeyframe { .. }) => {
                     // What the device isn't allowed is dropped here, whatever it was told.
                     if message_allowed(&m, &gate.get()) {
                         let _ = calls.send(Call::Message(m));

@@ -305,8 +305,18 @@ impl Client {
     /// As [`Client::connect`], with this device's identity or the host's fingerprint (or both)
     /// given for this connection rather than taken from `options.state` ([`Given`]).
     pub fn connect_given(options: Options, given: Given, handler: impl Handler) -> Result<Self> {
+        Self::connect_until(options, given, handler, std::future::pending())
+    }
+
+    fn connect_until(options: Options, given: Given, handler: impl Handler, cancelled: impl std::future::Future<Output = ()>) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("remoteman").enable_all().build()?;
-        let mut this = runtime.block_on(Self::start(options, given, Box::new(handler)))?;
+        let mut this = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = cancelled => anyhow::bail!("connection cancelled"),
+                result = Self::start(options, given, Box::new(handler)) => result,
+            }
+        })?;
         this.runtime = Some(runtime);
         Ok(this)
     }
@@ -332,9 +342,13 @@ impl Client {
             // Given: that host and no other, whatever is kept for the address or `pair` says.
             (Some(fp), _) => Expect::Fingerprint(fp.clone()),
             (None, Ok(fp)) => Expect::Fingerprint(fp.trim().to_owned()),
-            (None, Err(_)) if o.pair => Expect::Anyone,
+            (None, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            // A pairing hello can go to an unpinned host. An unlock hello may only
+            // follow verification against an explicitly supplied or stored fingerprint.
+            (None, Err(_)) if o.pair && o.unlock.as_deref().unwrap_or("").is_empty() => Expect::Anyone,
             (None, Err(_)) => bail!("{} isn't paired yet", o.host),
         };
+        let pairing = matches!(expect, Expect::Anyone);
         let o_drop = o.test_drop_one_in.filter(|n| *n > 1);
         let o_delay = o.test_delay_lost_ms.filter(|ms| *ms > 0);
         handler.stage(Stage::Handshake);
@@ -353,20 +367,6 @@ impl Client {
             Some(fp) if format!("{e:#}").contains("isn't the host that was paired") => anyhow::anyhow!("{} isn't the host that was expected: its certificate's fingerprint isn't {fp}", o.host),
             _ => e,
         })?;
-        // A host given by its fingerprint is nothing this device paired with: nothing is kept.
-        let new_here = expected.is_none() && !known.exists();
-        if new_here {
-            std::fs::create_dir_all(known.parent().unwrap())?;
-            std::fs::write(&known, &fingerprint)?;
-        }
-        // A host that turns a new device down is not kept: the next try starts from nothing.
-        let forget = |e: anyhow::Error| {
-            if new_here {
-                let _ = std::fs::remove_file(&known);
-            }
-            e
-        };
-
         let clock = Instant::now();
         let now_us = move || clock.elapsed().as_micros() as u64;
         handler.stage(Stage::Hello);
@@ -375,12 +375,27 @@ impl Client {
         let (host_name, host_os, host_features, host_second_factor) = loop {
             match read_message(&mut recv).await?.context("the host closed the connection")? {
                 Message::HostHello { name, os, features, second_factor, .. } => break (name, os, features, second_factor.is_some()),
-                Message::Error { code, message } => return Err(forget(anyhow::anyhow!("the host refused: {code}: {message}"))),
+                Message::Error { code, message } => bail!("the host refused: {code}: {message}"),
                 // New here, and the host's owner is being asked: show the code and wait.
                 Message::Pairing { seconds } => handler.pairing(&remoteman_transport::pair_code(&fingerprint, &identity.fingerprint), seconds),
                 _ => {}
             }
         };
+        // The host sends its hello after accepting this device. A cancelled pairing
+        // leaves no pin, and concurrent confirmations cannot replace an existing one.
+        if pairing {
+            use std::io::Write;
+            let dir = known.parent().unwrap();
+            std::fs::create_dir_all(dir)?;
+            let mut pin = tempfile::NamedTempFile::new_in(dir)?;
+            pin.write_all(fingerprint.as_bytes())?;
+            if let Err(e) = pin.persist_noclobber(&known) {
+                if e.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(e.error.into());
+                }
+                anyhow::ensure!(std::fs::read_to_string(&known)?.trim() == fingerprint, "{} isn't the host that was paired", o.host);
+            }
+        }
         handler.stage(Stage::Display);
 
         // A host that asks for a code from an authenticator app sends nothing more until it has one
@@ -442,7 +457,7 @@ impl Client {
                     Message::Error { code, message } => {
                         let _ = failed.send(format!("{code}: {message}"));
                     }
-                    m @ (Message::SoundFormat { .. } | Message::CameraKeyframe | Message::Status { .. } | Message::FileResult { .. } | Message::Features { .. } | Message::Display { .. }) => {
+                    m @ (Message::OutputVolumeState { .. } | Message::SoundFormat { .. } | Message::CameraKeyframe | Message::Status { .. } | Message::FileResult { .. } | Message::Features { .. } | Message::Display { .. }) => {
                         let _ = epoch_tx.send(FromHost::Message(m));
                     }
                     _ => {}

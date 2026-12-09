@@ -151,7 +151,11 @@ final class VideoDecoder {
                 onError("decode of frame \(number) failed: \(status)")
                 return
             }
-            let took = Double(DispatchTime.now().uptimeNanoseconds - started) / 1e9
+            let decoded = DispatchTime.now().uptimeNanoseconds
+            #if MAC_GPUI_REPLAY
+                ReplayTrace.shared.add("decoded", number, decoded, receivedNs)
+            #endif
+            let took = Double(decoded - started) / 1e9
             onFrame(
                 DecodedFrame(
                     pixelBuffer: image, number: number, captureUs: captureUs, decodeSeconds: took, ageUs: ageUs,

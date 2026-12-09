@@ -2,6 +2,7 @@
 // The keys themselves are the core's business (it keeps them beside this file); this is only
 // what the interface shows and remembers about each computer.
 import Foundation
+import RemotemanCore
 import SwiftUI
 
 struct SavedComputer: Codable, Identifiable, Equatable {
@@ -67,10 +68,12 @@ struct SavedComputer: Codable, Identifiable, Equatable {
     /// The symbol for the kind of computer, as far as its system tells.
     var symbol: String { os.lowercased().contains("mac") ? "macmini" : "desktopcomputer" }
 
-    var osLabel: String {
+    var osLabel: String { Self.osLabel(for: os) }
+
+    static func osLabel(for os: String) -> String {
         switch os.lowercased() {
         case "": return ""
-        case "macos": return "macOS"
+        case "macos", "mac", "darwin": return "macOS"
         case "linux": return "Linux"
         case "windows": return "Windows"
         default: return os
@@ -92,17 +95,24 @@ extension ViewerSession.Placement {
 
 final class ComputerStore: ObservableObject {
     @Published private(set) var computers: [SavedComputer] = []
+    private(set) var storageError: String?
     private let url: URL?
 
     /// The list on disk. A first run takes over the address the old connect form remembered.
     init() {
         let file = URL(fileURLWithPath: ViewerSession.stateDir).appendingPathComponent("computers.json")
         url = file
-        if let data = try? Data(contentsOf: file) {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            computers = (try? decoder.decode([SavedComputer].self, from: data)) ?? []
-        } else if let old = UserDefaults.standard.string(forKey: "host")?.trimmingCharacters(in: .whitespaces), !old.isEmpty {
+        if FileManager.default.fileExists(atPath: file.path) {
+            do {
+                let data = try Data(contentsOf: file)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                computers = try decoder.decode([SavedComputer].self, from: data)
+                // Keep generated IDs stable across a reload of a legacy list.
+                if let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                   rows.contains(where: { $0["id"] == nil }) { save() }
+            } catch { storageError = "Rechnerliste konnte nicht gelesen werden. " + error.localizedDescription }
+        } else if ViewerSession.stateOverride == nil, let old = UserDefaults.standard.string(forKey: "host")?.trimmingCharacters(in: .whitespaces), !old.isEmpty {
             var c = SavedComputer(name: old.split(separator: ":").first.map(String.init) ?? old, address: old)
             c.place = .saved(for: old)
             computers = [c]
@@ -119,57 +129,119 @@ final class ComputerStore: ObservableObject {
     subscript(id: SavedComputer.ID?) -> SavedComputer? { computers.first { $0.id == id } }
 
     func add(_ c: SavedComputer) {
-        computers.append(c)
-        save()
+        replace(computers + [c])
     }
 
     func update(_ id: SavedComputer.ID, _ change: (inout SavedComputer) -> Void) {
         guard let i = computers.firstIndex(where: { $0.id == id }) else { return }
-        change(&computers[i])
-        save()
+        var updated = computers
+        change(&updated[i])
+        replace(updated)
+    }
+
+    func replace(_ updated: [SavedComputer]) {
+        if updated != computers, save(updated) { computers = updated }
     }
 
     // MARK: The last picture of each computer
 
-    private static func thumbnailURL(_ id: SavedComputer.ID) -> URL? {
-        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
-        let dir = base.appendingPathComponent("remoteman/thumbnails", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent(id.uuidString + ".jpg")
+    func thumbnailURL(_ id: SavedComputer.ID) -> URL? {
+        url?.deletingLastPathComponent().appendingPathComponent("thumbnails", isDirectory: true)
+            .appendingPathComponent(id.uuidString + ".jpg")
     }
 
-    func thumbnail(_ id: SavedComputer.ID) -> NSImage? { Self.thumbnailURL(id).flatMap { NSImage(contentsOf: $0) } }
+    func thumbnail(_ id: SavedComputer.ID) -> NSImage? { thumbnailURL(id).flatMap { NSImage(contentsOf: $0) } }
 
-    func saveThumbnail(_ image: CGImage, for id: SavedComputer.ID) {
-        guard let url = Self.thumbnailURL(id) else { return }
+    @discardableResult
+    func saveThumbnail(_ image: CGImage, for id: SavedComputer.ID) -> Bool {
+        guard self[id] != nil, let url = thumbnailURL(id) else { return false }
         // Small: it is shown at 336 points across.
         let k = min(1, 1008 / CGFloat(image.width))
-        let w = Int(CGFloat(image.width) * k), h = Int(CGFloat(image.height) * k)
+        let w = max(1, Int(CGFloat(image.width) * k)), h = max(1, Int(CGFloat(image.height) * k))
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
-        else { return }
+        else { return false }
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        guard let small = ctx.makeImage() else { return }
-        let data = NSBitmapImageRep(cgImage: small).representation(using: .jpeg, properties: [.compressionFactor: 0.8])
-        try? data?.write(to: url)
+        guard let small = ctx.makeImage(),
+              let data = NSBitmapImageRep(cgImage: small).representation(using: .jpeg, properties: [.compressionFactor: 0.8]) else { return false }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: .atomic)
+        } catch { return false }
         objectWillChange.send()
+        return true
+    }
+
+    func updateAddress(_ id: SavedComputer.ID, _ change: (inout SavedComputer) -> Void) {
+        guard self[id] != nil else { return }
+        withThumbnailRemoved(id) {
+            update(id, change)
+            return storageError == nil
+        }
+    }
+
+    // The address and the preview use separate files. Remove the preview before saving the
+    // address, and put it back if the change leaves the original computer in the list.
+    private func withThumbnailRemoved(_ id: SavedComputer.ID, change: () -> Bool) {
+        guard let url = thumbnailURL(id) else { _ = change(); return }
+        let backup: Data?
+        do {
+            backup = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            backup = nil
+        } catch {
+            storageError = "Das alte Vorschaubild konnte nicht gelesen werden. " + error.localizedDescription
+            return
+        }
+        if backup != nil {
+            do { try FileManager.default.removeItem(at: url) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile { }
+            catch {
+                storageError = "Das alte Vorschaubild konnte nicht entfernt werden. " + error.localizedDescription
+                return
+            }
+        }
+        guard !change(), let backup else { return }
+        do { try backup.write(to: url, options: .atomic) }
+        catch {
+            storageError = [storageError, "Das Vorschaubild konnte nicht wiederhergestellt werden. " + error.localizedDescription]
+                .compactMap { $0 }.joined(separator: " ")
+        }
     }
 
     func remove(_ id: SavedComputer.ID) {
-        if let url = Self.thumbnailURL(id) { try? FileManager.default.removeItem(at: url) }
-        let address = self[id]?.address
-        computers.removeAll { $0.id == id }
-        if let address, !computers.contains(where: { $0.address == address }) { ViewerSession.forget(host: address) }
-        save()
+        guard let computer = self[id] else { return }
+        let remaining = computers.filter { $0.id != id }
+        withThumbnailRemoved(id) {
+            guard save(remaining) else { return false }
+            if let url {
+                let key = ViewerSession.key(for: computer.address)
+                let stillUsed = remaining.contains { ViewerSession.key(for: $0.address).caseInsensitiveCompare(key) == .orderedSame }
+                if !stillUsed, rm_forget_host(url.deletingLastPathComponent().path, key) < 0, save(computers) {
+                    storageError = "Der Rechnerschlüssel konnte nicht entfernt werden."
+                    return false
+                }
+            }
+            computers = remaining
+            return true
+        }
     }
 
-    private func save() {
-        guard let url else { return }
+    @discardableResult
+    private func save(_ updated: [SavedComputer]? = nil) -> Bool {
+        guard storageError == nil else { return false }
+        guard let url else { return true }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(computers) { try? data.write(to: url, options: .atomic) }
+        do {
+            try encoder.encode(updated ?? computers).write(to: url, options: .atomic)
+            return true
+        } catch {
+            storageError = "Rechnerliste konnte nicht gespeichert werden. " + error.localizedDescription
+            return false
+        }
     }
 }
 

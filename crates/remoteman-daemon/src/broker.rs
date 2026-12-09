@@ -510,6 +510,21 @@ impl HostHandler for Broker {
     }
 
     fn message(&mut self, message: &Message) {
+        // A mixer write belongs only to the current desktop. Never replay it after login or
+        // send a new protocol variant over IPC to an older agent.
+        if let Message::OutputVolume { id, .. } = message {
+            let st = self.0.state.lock().unwrap();
+            let writer = st.current.and_then(|id| st.agents.get(&id))
+                .filter(|a| a.features.iter().any(|f| f == "output_volume")).map(|a| a.writer.clone());
+            let link = st.link.clone();
+            drop(st);
+            if let Some(writer) = writer {
+                tell(&writer, ToAgent::Message(message.clone()));
+            } else if let Some(link) = link {
+                link.send_message(Message::OutputVolumeState { id: *id, level: None, muted: false });
+            }
+            return;
+        }
         {
             let mut st = self.0.state.lock().unwrap();
             // What the client wants holds across a move to another agent: remember it, and

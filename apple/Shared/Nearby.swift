@@ -10,6 +10,10 @@ import Network
 import dnssd
 
 final class Nearby: ObservableObject {
+    enum SearchState: String {
+        case idle, starting, searching, denied, unavailable
+    }
+
     struct Found: Identifiable, Equatable {
         var id: String { name }
         var name: String
@@ -25,9 +29,10 @@ final class Nearby: ObservableObject {
     static let type = "_remoteman._udp"
 
     @Published private(set) var found: [Found] = []
-    @Published private(set) var looking = false
+    @Published private(set) var searchState = SearchState.idle
+    var looking: Bool { searchState == .searching }
     /// Set when the system refused (Local Network switched off for the app in Settings).
-    @Published private(set) var refused = false
+    var refused: Bool { searchState == .denied }
 
     private var browser: NWBrowser?
     private var resolving: [String: Resolving] = [:]
@@ -40,29 +45,31 @@ final class Nearby: ObservableObject {
     }
 
     /// Start looking. Call only because the person asked, or when `wanted` is already true.
-    func look() {
+    func look(remember: Bool = true) {
         guard browser == nil else { return }
-        Self.wanted = true
+        if remember { Self.wanted = true }
+        searchState = .starting
         let params = NWParameters()
         params.includePeerToPeer = false
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.type, domain: nil), using: params)
-        b.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    self.looking = true
-                    self.refused = false
-                case .waiting(let e), .failed(let e):
-                    // -65570: the app isn't allowed on the local network.
-                    if case .dns(let code) = e, code == -65570 { self.refused = true }
-                    self.looking = false
-                default: break
-                }
+        b.stateUpdateHandler = { [weak self, weak b] state in
+            guard let self, let b, self.browser === b else { return }
+            switch state {
+            case .ready:
+                self.searchState = .searching
+                self.took(b.browseResults)
+            case .waiting(let error):
+                self.searchUnavailable(error)
+            case .failed(let error):
+                self.browser = nil
+                b.cancel()
+                self.searchUnavailable(error)
+            default: break
             }
         }
-        b.browseResultsChangedHandler = { [weak self] results, _ in
-            DispatchQueue.main.async { self?.took(results) }
+        b.browseResultsChangedHandler = { [weak self, weak b] results, _ in
+            guard let self, let b, self.browser === b, self.looking else { return }
+            self.took(results)
         }
         browser = b
         b.start(queue: .main)
@@ -71,17 +78,30 @@ final class Nearby: ObservableObject {
     func stop() {
         browser?.cancel()
         browser = nil
+        clearResults()
+        searchState = .idle
+    }
+
+    private func searchUnavailable(_ error: NWError) {
+        if case .dns(let code) = error, code == kDNSServiceErr_PolicyDenied {
+            searchState = .denied
+        } else {
+            searchState = .unavailable
+        }
+        clearResults()
+    }
+
+    private func clearResults() {
         resolving.values.forEach { $0.cancel() }
         resolving = [:]
         addresses = [:]
         found = []
-        looking = false
     }
 
     /// The computer with this key, if it is seen now. `fingerprint` is the whole one.
     func seen(fingerprint: String?) -> Found? {
         guard let f = fingerprint?.lowercased(), f.count >= 16 else { return nil }
-        return found.first { !$0.fp.isEmpty && f.hasPrefix($0.fp) }
+        return found.first { $0.fp.count == 16 && f.hasPrefix($0.fp) }
     }
 
     private func took(_ results: Set<NWBrowser.Result>) {
@@ -94,18 +114,17 @@ final class Nearby: ObservableObject {
                 f.os = txt["os"] ?? ""
                 f.macs = (txt["mac"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty }
             }
+            f.address = addresses[name]
             // The same computer on two interfaces is one computer.
             if let i = list.firstIndex(where: { $0.name == name }) {
                 if list[i].fp.isEmpty { list[i] = f }
                 continue
             }
-            f.address = addresses[name]
             list.append(f)
             if addresses[name] == nil, resolving[name] == nil { resolve(name, r.endpoint) }
         }
-        for name in resolving.keys where !list.contains(where: { $0.name == name }) {
-            resolving[name]?.cancel()
-            resolving[name] = nil
+        for name in Array(resolving.keys) where !list.contains(where: { $0.name == name }) {
+            resolving.removeValue(forKey: name)?.cancel()
         }
         addresses = addresses.filter { a in list.contains { $0.name == a.key } }
         found = list.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -113,34 +132,40 @@ final class Nearby: ObservableObject {
 
     /// The service's host name and port, as DNS-SD resolves it ("blackbox.local:7791").
     private func resolve(_ name: String, _ endpoint: NWEndpoint) {
-        guard case .service(let service, let type, let domain, _) = endpoint else { return }
+        guard case .service(let service, let type, let domain, let interface) = endpoint else { return }
         let box = ResolveBox(name: name, owner: self)
         var ref: DNSServiceRef?
         let context = Unmanaged.passRetained(box)
         let err = DNSServiceResolve(
-            &ref, 0, 0, service, type, domain,
+            &ref, 0, UInt32(interface?.index ?? 0), service, type, domain,
             { _, _, _, error, _, target, port, _, _, context in
                 guard let context else { return }
                 let box = Unmanaged<ResolveBox>.fromOpaque(context).takeUnretainedValue()
-                guard error == kDNSServiceErr_NoError, let target else { return }
-                var host = String(cString: target)
-                if host.hasSuffix(".") { host.removeLast() }
-                let address = "\(host):\(UInt16(bigEndian: port))"
-                DispatchQueue.main.async { box.owner?.resolved(box.name, address) }
+                let address = (error == kDNSServiceErr_NoError ? target : nil).map {
+                    var host = String(cString: $0)
+                    if host.hasSuffix(".") { host.removeLast() }
+                    return "\(host):\(UInt16(bigEndian: port))"
+                }
+                DispatchQueue.main.async { box.owner?.resolved(box, address) }
             }, context.toOpaque())
         guard err == kDNSServiceErr_NoError, let ref else {
             context.release()
             return
         }
-        DNSServiceSetDispatchQueue(ref, .main)
+        guard DNSServiceSetDispatchQueue(ref, .main) == kDNSServiceErr_NoError else {
+            DNSServiceRefDeallocate(ref)
+            context.release()
+            return
+        }
         resolving[name] = Resolving(ref: ref, box: context)
     }
 
-    private func resolved(_ name: String, _ address: String) {
+    private func resolved(_ box: ResolveBox, _ address: String?) {
+        let name = box.name
+        guard resolving[name]?.box.takeUnretainedValue() === box else { return }
+        resolving.removeValue(forKey: name)?.cancel()
         addresses[name] = address
         if let i = found.firstIndex(where: { $0.name == name }) { found[i].address = address }
-        resolving[name]?.cancel()
-        resolving[name] = nil
     }
 }
 

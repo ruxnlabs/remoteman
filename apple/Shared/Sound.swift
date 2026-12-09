@@ -48,6 +48,15 @@ final class SoundPlayer {
     private let lock = NSLock()
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
+    private var playbackGain: Float = 1
+
+    func setPlaybackGain(_ gain: Float) {
+        lock.lock()
+        playbackGain = gain
+        node?.volume = gain
+        lock.unlock()
+    }
+
     private var decoder: AVAudioConverter?
     private var opus: AVAudioFormat?
     private var pcm: AVAudioFormat?
@@ -111,6 +120,7 @@ final class SoundPlayer {
         }
         lock.lock()
         self.engine = engine
+        node?.volume = playbackGain
         self.node = node
         self.decoder = decoder
         self.opus = opus
