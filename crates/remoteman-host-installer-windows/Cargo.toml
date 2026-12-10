@@ -29,7 +29,8 @@ name = "remoteman-viewer-setup"
 path = "src/viewer.rs"
 
 [target.'cfg(windows)'.dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false }
 remoteman-ui = { path = "../remoteman-ui" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",

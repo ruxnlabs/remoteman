@@ -78,9 +78,9 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         .absolute()
         .inset_0(),
     );
-    // Over the picture the pointer is the computer's: worn by this one (`input`), or drawn in
-    // the picture.
-    root = root.child(div().absolute().inset_0().cursor(gpui::CursorStyle::None));
+    // Over the picture the pointer is the computer's: worn by this one, or drawn in the picture
+    // and this one's hidden. `input` puts it on, again after GPUI puts on its own (GPUI 0.3 has no
+    // hidden style to ask for), and only on Wayland: on X11 GPUI's arrow stays.
     if !s.b("shown") {
         // Nothing shown yet: say so, in the middle of the dark window.
         root = root.bg(gpui::rgb(0x101010)).child(

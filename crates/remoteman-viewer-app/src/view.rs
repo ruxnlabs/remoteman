@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Application, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
 };
 use remoteman_ui::text_input::{self, TextInput};
@@ -177,7 +177,7 @@ pub struct Viewer {
 }
 
 pub fn run(options: Options, platform: Box<dyn Platform>) {
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         text_input::bind_keys(cx);
         let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
         let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
@@ -241,15 +241,16 @@ pub fn run(options: Options, platform: Box<dyn Platform>) {
                 view
             },
         );
-        match opened {
+        cx.spawn(async move |cx| match opened.await {
             Ok(window) => {
                 let _ = window.update(cx, |v, window, cx| v.attach(window, cx));
             }
             Err(e) => {
                 eprintln!("remoteman: the window can't be opened: {e}");
-                cx.quit();
+                cx.update(|cx| cx.quit());
             }
-        }
+        })
+        .detach();
     });
 }
 

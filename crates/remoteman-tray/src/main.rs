@@ -83,7 +83,7 @@ fn main() {
         }
     };
 
-    // GPUI panics where it can't draw a window: say why instead, and go on with the icon.
+    // Where GPUI can't draw a window, say why before it starts, and go on with the icon.
     let can_draw = match remoteman_ui::check_window() {
         Ok(()) => true,
         Err(e) => {
