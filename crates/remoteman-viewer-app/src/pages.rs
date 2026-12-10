@@ -46,9 +46,6 @@ pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, foreg
         let mut items = vec![nav_item("computers", label("Computers", "Computer"), !on_settings, &p, to_computers).into_any_element()];
         items.push(nav_item("settings", label("Settings", "Einstellungen"), on_settings, &p, Viewer::act(cx, "settings", Value::Null)).into_any_element());
         items.push(div().flex_1().into_any_element());
-        if cfg!(target_os = "macos") {
-            items.push(button("check-update", label("Check for updates", "Nach Updates suchen"), BtnKind::Ghost, true, &p, Viewer::act(cx, "check-update", Value::Null)));
-        }
         items.push(button("about", label("About remoteman", "Über remoteman"), BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null)));
         sidebar(items, &p)
     });
