@@ -7,7 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 remoteman-ui = { path = "../remoteman-ui" }
 remoteman-viewer-app = { path = "../remoteman-viewer-app", optional = true }
 raw-window-handle = "0.6"

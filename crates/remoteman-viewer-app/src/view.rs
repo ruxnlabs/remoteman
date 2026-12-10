@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Application, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
 };
 use remoteman_ui::text_input::{self, TextInput};
@@ -217,27 +217,33 @@ pub struct Viewer {
 }
 
 pub fn run(options: Options, mut platform: Box<dyn Platform>) {
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         text_input::bind_keys(cx);
         platform.init(cx);
-        if let Err(e) = open_viewer_window(options, platform, cx, |v, window, cx| {
+        let opened = open_viewer_window(options, platform, cx, |v, window, cx| {
             v.close(window);
             cx.quit();
             true
-        }) {
-            eprintln!("remoteman: the window can't be opened: {e}");
-            cx.quit();
-        }
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                eprintln!("remoteman: the window can't be opened: {e}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }
 
-/// Creates a viewer with its own navigation, engine polling and close behavior.
+/// Creates a viewer with its own navigation, engine polling and close behavior. The window opens
+/// after this returns (GPUI 0.3 opens windows as a task): the task ends with it open and attached,
+/// or with why it didn't open.
 pub fn open_viewer_window(
     options: Options,
     platform: Box<dyn Platform>,
     cx: &mut App,
     on_close: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
-) -> Result<gpui::WindowHandle<Viewer>, String> {
+) -> gpui::Task<Result<gpui::WindowHandle<Viewer>, String>> {
     let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
     let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
     let app_id = options.app_id;
@@ -299,9 +305,11 @@ pub fn open_viewer_window(
             view
         },
     );
-    let window = opened.map_err(|error| error.to_string())?;
-    window.update(cx, |v, window, cx| v.attach(window, cx)).map_err(|error| error.to_string())?;
-    Ok(window)
+    cx.spawn(async move |cx| {
+        let window = opened.await.map_err(|error| error.to_string())?;
+        window.update(cx, |v, window, cx| v.attach(window, cx)).map_err(|error| error.to_string())?;
+        Ok(window)
+    })
 }
 
 /// The titlebar's buttons follow the desktop's layout, from the Settings portal, and its changes.
@@ -407,7 +415,7 @@ impl Viewer {
             _ => {}
         }
         #[cfg(target_os = "macos")]
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.tell_dark(window, cx);
         self.refresh(window, cx);
     }
@@ -504,10 +512,10 @@ impl Viewer {
                 self.address_input.update(cx, |i, cx| i.set_text(&short, cx));
                 #[cfg(target_os = "macos")]
                 match now.as_str() {
-                    "pair" => self.pair_input.read(cx).focus_handle(cx).focus(window),
-                    "address" => self.address_input.read(cx).focus_handle(cx).focus(window),
-                    "second-factor" => self.password_input.read(cx).focus_handle(cx).focus(window),
-                    _ => self.focus.focus(window),
+                    "pair" => self.pair_input.read(cx).focus_handle(cx).focus(window, cx),
+                    "address" => self.address_input.read(cx).focus_handle(cx).focus(window, cx),
+                    "second-factor" => self.password_input.read(cx).focus_handle(cx).focus(window, cx),
+                    _ => self.focus.focus(window, cx),
                 }
             }
             // A code that was wrong, or a dialog that is over: the field starts empty.
@@ -539,7 +547,7 @@ impl Viewer {
                 cx.quit();
             }
             "title" => window.set_window_title(e.s("text")),
-            "focus-launcher" => self.focus.focus(window),
+            "focus-launcher" => self.focus.focus(window, cx),
             _ => {}
         }
     }
@@ -653,7 +661,7 @@ impl Viewer {
             "tab" if self.state.o("dialog").s("kind") == "pair" => {
                 let address = self.pair_input.read(cx).focus_handle(cx);
                 let name = self.pair_name_input.read(cx).focus_handle(cx);
-                if address.is_focused(window) { name.focus(window); } else { address.focus(window); }
+                if address.is_focused(window) { name.focus(window, cx); } else { address.focus(window, cx); }
             }
             "enter" if self.state.o("screen").o("problem").s("kind") == "locked" => self.unlock(window, cx),
             "up" | "down" | "enter" if cfg!(target_os = "macos") && self.open_menu.is_none()

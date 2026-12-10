@@ -43,10 +43,10 @@ impl NearbyWindow {
         owner: &Window,
         owner_view: *mut c_void,
         cx: &mut App,
-    ) -> Result<WindowHandle<Self>, String> {
+    ) -> gpui::Task<Result<WindowHandle<Self>, String>> {
         let display_id = owner.display(cx).map(|d| d.id());
         let bounds = Bounds::centered(display_id, size(px(440.), px(300.)), cx);
-        cx.open_window(
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id,
@@ -59,7 +59,7 @@ impl NearbyWindow {
                 is_minimizable: false,
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 if let Ok(handle) = window.window_handle()
                     && let RawWindowHandle::AppKit(raw) = handle.as_raw()
                 {
@@ -67,7 +67,7 @@ impl NearbyWindow {
                 }
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
-                    focus.focus(window);
+                    focus.focus(window, cx);
                     let message = machines_command(&cmd("discover", Value::Null)).err();
                     cx.on_release(|_, _| {
                         let _ = machines_command(&cmd("stop-discovery", Value::Null));
@@ -81,8 +81,10 @@ impl NearbyWindow {
                     }
                 })
             },
-        )
-        .map_err(|e| localized_format!("Could not open the discovery window. {e}", "Das Suchfenster konnte nicht geöffnet werden. {e}"))
+        );
+        cx.spawn(async move |_| {
+            opened.await.map_err(|e| localized_format!("Could not open the discovery window. {e}", "Das Suchfenster konnte nicht geöffnet werden. {e}"))
+        })
     }
 
     pub(super) fn sync(&mut self, machines: &Value, cx: &mut Context<Self>) {

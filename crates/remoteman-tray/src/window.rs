@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, Application, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
+    AnyElement, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
     WindowDecorations, WindowOptions, div, px,
 };
 use remoteman_ui::app_window as ui;
@@ -48,7 +48,7 @@ pub struct HostWindow {
 
 /// Opens the window and runs until it closes (or the app ends).
 pub fn run(ctrl: Controller, theme: ThemeFlavor) {
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         remoteman_ui::text_input::bind_keys(cx);
         let size = gpui::size(px(SIZE.0), px(SIZE.1));
         let (display_id, bounds) = window_placement::centered_window_bounds(size, cx);
@@ -108,14 +108,20 @@ pub fn run(ctrl: Controller, theme: ThemeFlavor) {
                 view
             },
         );
-        match opened {
-            Ok(_) => system::say(format_args!("window: open")),
-            Err(e) => {
-                system::say_err(format_args!("remoteman-tray: the window couldn't open ({e})"));
-                cx.quit();
-            }
-        }
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let opened = opened.await;
+            cx.update(|cx| {
+                match opened {
+                    Ok(_) => system::say(format_args!("window: open")),
+                    Err(e) => {
+                        system::say_err(format_args!("remoteman-tray: the window couldn't open ({e})"));
+                        cx.quit();
+                    }
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
 }
 

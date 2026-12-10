@@ -156,7 +156,7 @@ impl Settings {
     ) {
         if !self.focus.contains_focused(window, cx) {
             self.return_focus = window.focused(cx);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         if let Destination::Computer(id) = destination {
             self.tab = Tab::Computers;
@@ -168,7 +168,7 @@ impl Settings {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(focus) = self.return_focus.take() {
-            focus.focus(window);
+            focus.focus(window, cx);
         }
         let _ = self.viewer.update(cx, |viewer, cx| {
             viewer.command(&cmd("close-settings", Value::Null), window, cx);

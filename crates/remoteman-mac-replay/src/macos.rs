@@ -1,6 +1,6 @@
 use clap::Parser;
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, FontWeight, KeyBinding, Rgba, TitlebarOptions,
+    App, Bounds, Context, FocusHandle, FontWeight, KeyBinding, Rgba, TitlebarOptions,
     Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div, prelude::*, px,
     size,
 };
@@ -147,13 +147,13 @@ impl Render for ReplayWindow {
 
 pub fn run() {
     let opts = Options::parse();
-    Application::new().run(move |cx: &mut App| {
+    gpui_platform::application().run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-b", ToggleBar, None),
             KeyBinding::new("space", TogglePlayback, None),
             KeyBinding::new("cmd-w", CloseWindow, None),
         ]);
-        cx.on_window_closed(|cx| {
+        cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit()
             }
@@ -168,7 +168,7 @@ pub fn run() {
             ),
             cx,
         );
-        cx.open_window(
+        let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
@@ -226,7 +226,7 @@ pub fn run() {
                     })
                     .detach();
                     let focus = cx.focus_handle();
-                    focus.focus(window);
+                    focus.focus(window, cx);
                     ReplayWindow {
                         name: opts
                             .clip
@@ -242,7 +242,10 @@ pub fn run() {
                     }
                 })
             },
-        )
-        .expect("open GPUI replay window");
+        );
+        cx.spawn(async move |_| {
+            opened.await.expect("open GPUI replay window");
+        })
+        .detach();
     });
 }

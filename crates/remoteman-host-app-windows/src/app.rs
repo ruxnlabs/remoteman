@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Application, ClickEvent, Context, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
+    AppContext, ClickEvent, Context, Entity, TitlebarOptions, Window, WindowBounds, WindowOptions, px,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_ui::text_input::{self, TextInput};
@@ -152,7 +152,7 @@ pub struct HostApp {
 
 /// Runs the app until Quit.
 pub fn run(start: Start) {
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         text_input::bind_keys(cx);
         let (events, inbox) = mpsc::channel::<Event>();
         let size = gpui::size(px(SIZE.0), px(SIZE.1));
@@ -214,22 +214,25 @@ pub fn run(start: Start) {
                 view
             },
         );
-        match opened {
-            Ok(window) => {
-                let _ = window.update(cx, |app, window, cx| {
-                    app.hwnd = hwnd_of(window);
-                    if !background {
-                        app.show(None, window, cx);
-                    }
-                });
+        cx.spawn(async move |cx| {
+            match opened.await {
+                Ok(window) => {
+                    let _ = window.update(cx, |app, window, cx| {
+                        app.hwnd = hwnd_of(window);
+                        if !background {
+                            app.show(None, window, cx);
+                        }
+                    });
+                }
+                Err(e) => {
+                    crate::log::say(&format!("the window couldn't open: {e}"));
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
             }
-            Err(e) => {
-                crate::log::say(&format!("the window couldn't open: {e}"));
-                cx.quit();
-                return;
-            }
-        }
-        crate::log::say(&format!("started{}", if background { " in the background" } else { "" }));
+            crate::log::say(&format!("started{}", if background { " in the background" } else { "" }));
+        })
+        .detach();
     });
 }
 

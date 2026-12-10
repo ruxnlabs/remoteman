@@ -179,6 +179,9 @@ struct SessionWindows {
 }
 
 struct Launcher(gpui::WindowHandle<Viewer>);
+
+/// Where the discovery window's opening leaves its outcome.
+type NearbyOpening = Rc<RefCell<Option<Result<gpui::WindowHandle<nearby::NearbyWindow>, String>>>>;
 impl gpui::Global for Launcher {}
 
 pub(super) fn launcher(cx: &App) -> Option<gpui::WindowHandle<Viewer>> {
@@ -211,6 +214,9 @@ struct Mac {
     revision: (u64, u64),
     open_nearby_requested: bool,
     nearby_window: Option<gpui::WindowHandle<nearby::NearbyWindow>>,
+    /// The discovery window while it opens (GPUI opens windows as a task): its outcome, for the
+    /// next tick to take.
+    nearby_opening: Option<NearbyOpening>,
     settings_page: SettingsPage,
     settings_view: Option<Entity<settings::Settings>>,
     effects: Vec<Value>,
@@ -237,6 +243,7 @@ impl Mac {
             revision: (0, 0),
             open_nearby_requested: false,
             nearby_window: None,
+            nearby_opening: None,
             settings_page: SettingsPage::Closed,
             settings_view: None,
             effects: vec![],
@@ -689,6 +696,7 @@ fn install_menus(cx: &mut App) {
         Menu {
             name: "Remoteman Viewer".into(),
             items: app_menu,
+            disabled: false,
         },
         Menu {
             name: label("Edit", "Bearbeiten").into(),
@@ -702,6 +710,7 @@ fn install_menus(cx: &mut App) {
                     gpui::OsAction::SelectAll,
                 ),
             ],
+            disabled: false,
         },
     ]);
 }
@@ -865,14 +874,20 @@ impl Platform for Mac {
                 session.window_computer = Some(id.clone());
                 session.sessions = Rc::clone(&self.sessions);
                 session.request = Some(request);
-                if let Err(message) = remoteman_viewer_app::open_viewer_window(shared, Box::new(session), cx, |v, w, _| {
+                let opening = remoteman_viewer_app::open_viewer_window(shared, Box::new(session), cx, |v, w, _| {
                     v.close(w);
                     true
-                }) {
-                    self.sessions.borrow_mut().views.remove(&id);
-                    self.toast = Some(localized_format!("Could not open the session window. {message}", "Das Sitzungsfenster konnte nicht geöffnet werden. {message}"));
-                    changed = true;
-                }
+                });
+                // The window opens after this tick: a failure is a notice the next tick shows.
+                let sessions = Rc::clone(&self.sessions);
+                cx.spawn(async move |_| {
+                    if let Err(message) = opening.await {
+                        let mut sessions = sessions.borrow_mut();
+                        sessions.views.remove(&id);
+                        sessions.notices.push_back(localized_format!("Could not open the session window. {message}", "Das Sitzungsfenster konnte nicht geöffnet werden. {message}"));
+                    }
+                })
+                .detach();
             }
             if let Some(message) = self.sessions.borrow_mut().notices.pop_front() {
                 self.toast = Some(message);
@@ -883,16 +898,26 @@ impl Platform for Mac {
         if self.nearby_window.is_some_and(|window| window.read(cx).is_err()) {
             self.nearby_window = None;
         }
+        if let Some(outcome) = self.nearby_opening.as_ref().and_then(|slot| slot.borrow_mut().take()) {
+            self.nearby_opening = None;
+            match outcome {
+                Ok(window) => self.nearby_window = Some(window),
+                Err(message) => {
+                    drop(owner.prompt(gpui::PromptLevel::Warning, &message, None, &["OK"], cx));
+                }
+            }
+        }
         if std::mem::take(&mut self.open_nearby_requested) {
             if let Some(window) = self.nearby_window {
                 let _ = window.update(cx, |_, window, _| window.activate_window());
-            } else {
-                match nearby::NearbyWindow::open(owner, self.view, cx) {
-                    Ok(window) => self.nearby_window = Some(window),
-                    Err(message) => {
-                        drop(owner.prompt(gpui::PromptLevel::Warning, &message, None, &["OK"], cx));
-                    }
-                }
+            } else if self.nearby_opening.is_none() {
+                let opening = nearby::NearbyWindow::open(owner, self.view, cx);
+                let slot = Rc::new(RefCell::new(None));
+                self.nearby_opening = Some(Rc::clone(&slot));
+                cx.spawn(async move |_| {
+                    *slot.borrow_mut() = Some(opening.await);
+                })
+                .detach();
             }
         }
         changed |= self.poll_wake(Instant::now());
@@ -957,23 +982,28 @@ fn window_options(options: &Options) -> remoteman_viewer_app::Options {
 
 pub fn run() {
     let options = Options::parse();
-    let app = gpui::Application::new();
+    let app = gpui_platform::application();
     app.on_reopen(|_| unsafe { rm_show_launcher() });
     app.run(move |cx| {
         text_input::bind_keys(cx);
         let shared = window_options(&options);
         let mut mac = Mac::new(options);
         mac.init(cx);
-        match remoteman_viewer_app::open_viewer_window(shared, Box::new(mac), cx, |_, _, _| {
+        let opening = remoteman_viewer_app::open_viewer_window(shared, Box::new(mac), cx, |_, _, _| {
             unsafe { rm_hide_launcher() };
             false
-        }) {
-            Ok(window) => cx.set_global(Launcher(window)),
-            Err(error) => {
-                eprintln!("Das Viewer-Fenster konnte nicht geöffnet werden. {error}");
-                cx.quit();
-            }
-        }
+        });
+        cx.spawn(async move |cx| {
+            let opened = opening.await;
+            cx.update(|cx| match opened {
+                Ok(window) => cx.set_global(Launcher(window)),
+                Err(error) => {
+                    eprintln!("Das Viewer-Fenster konnte nicht geöffnet werden. {error}");
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     });
 }
 
