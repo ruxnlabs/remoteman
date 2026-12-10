@@ -239,6 +239,12 @@ impl Render for HostWindow {
     }
 }
 
+/// What the state is called and a line or two more: the window's status row, and the first lines
+/// of the menu-bar menu.
+pub fn status() -> (String, Vec<String>) {
+    host_of(&mac::read()).status.unwrap_or_default()
+}
+
 /// What the window shows of the host, in the words every host's window uses.
 fn host_of(mac: &Mac) -> Host {
     let mut h = Host::asking("Mac", mac.name.clone());
@@ -253,6 +259,7 @@ fn host_of(mac: &Mac) -> Host {
         (None, false) => Reach::Paused,
     };
     h.status = Some(match (&mac.client, mac.sharing) {
+        (_, false) if let Some(why) = &mac.start_error => ("Sharing couldn't start".into(), vec![shared::sentence(why)]),
         (Some(c), _) => {
             let mut lines = vec![format!("Connected for {}", length(c.seconds)), format!("{}, {} × {} at {} Hz", PLACES[c.placement.min(2)], c.width, c.height, c.refresh)];
             lines.push(if mac.megabits_now > 0 { format!("HEVC 10-bit, {} Mb/s", mac.megabits_now) } else { "HEVC 10-bit".into() });
