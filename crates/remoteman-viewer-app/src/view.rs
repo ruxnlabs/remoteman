@@ -51,6 +51,9 @@ pub trait Platform: 'static {
     fn start(&mut self, notify: Notify) -> Result<(), String>;
     /// The whole state, if there is one to read.
     fn state(&mut self) -> Option<Value>;
+    /// Whether this window is the launcher, which draws its own titlebar; a Mac's session window
+    /// keeps the system's.
+    fn launcher(&self) -> bool { true }
     /// Current discovery status for the persistent macOS sidebar, including during settings.
     #[cfg(target_os = "macos")]
     fn discovery(&self) -> Option<&str> { None }
@@ -158,7 +161,8 @@ pub fn pc(words: &str) -> String {
         return words.to_owned();
     }
     let words = words.replace("this PC", "this device").replace("This PC", "This device").replace("Windows key", "Super key");
-    words.replace("Pair a Linux PC, a Mac or another Windows PC", "Pair a Windows PC, a Mac or another Linux computer")
+    let others = if cfg!(target_os = "macos") { "Pair a Windows PC, a Linux PC or another Mac" } else { "Pair a Windows PC, a Mac or another Linux computer" };
+    words.replace("Pair a Linux PC, a Mac or another Windows PC", others)
 }
 
 /// An engine command: `{"do": what, ...more}`.
@@ -173,8 +177,6 @@ pub struct Viewer {
     pub failed: Option<String>,
     pub state: Value,
     pub(crate) selected: String,
-    #[cfg(target_os = "macos")]
-    pub(crate) sidebar_collapsed: bool,
     pub platform: Box<dyn Platform>,
     flavor: ThemeFlavor,
     /// The theme the app was started with (`--theme`): it stands over the one in the settings.
@@ -248,10 +250,16 @@ pub fn open_viewer_window(
     let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
     let app_id = options.app_id;
     let tick = platform.tick_interval();
+    let own_titlebar = !cfg!(target_os = "macos") || platform.launcher();
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions { title: Some("remoteman".into()), appears_transparent: !cfg!(target_os = "macos"), traffic_light_position: None }),
+            // A Mac's window buttons sit in the shared titlebar, over the sidebar.
+            titlebar: Some(TitlebarOptions {
+                title: Some("remoteman".into()),
+                appears_transparent: own_titlebar,
+                traffic_light_position: (cfg!(target_os = "macos") && own_titlebar).then(|| gpui::point(px(16.0), px(15.0))),
+            }),
             window_background: LAUNCHER_BACKDROP.window_background(),
             display_id,
             show: cfg!(not(windows)),
@@ -374,8 +382,6 @@ impl Viewer {
             failed,
             state: Value::Null,
             selected: String::new(),
-            #[cfg(target_os = "macos")]
-            sidebar_collapsed: false,
             platform,
             flavor: options.theme,
             asked: options.theme,
@@ -427,7 +433,8 @@ impl Viewer {
     fn take_look(&mut self, state: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let Some(look) = state.o("settings").get("look").filter(|l| l.is_object()) else { return };
         let (flavor, backdrop, accent) = remoteman_ui::theme::look_of(look.s("theme"), look.s("backdrop"), look.s("accent"));
-        let backdrop = if cfg!(target_os = "macos") { LAUNCHER_BACKDROP } else { backdrop };
+        // A Mac's session window stays opaque: the picture is all it shows.
+        let backdrop = if cfg!(target_os = "macos") && state.b("sessionWindow") { BackdropMode::Solid } else { backdrop };
         let flavor = if self.asked == ThemeFlavor::System { flavor } else { self.asked };
         if (flavor, accent, backdrop) == (self.flavor, self.accent, self.backdrop) {
             return;
@@ -435,6 +442,10 @@ impl Viewer {
         #[cfg(not(target_os = "macos"))]
         if backdrop != self.backdrop {
             window.set_background_appearance(backdrop.framed_window_background());
+        }
+        #[cfg(target_os = "macos")]
+        if backdrop != self.backdrop {
+            window.set_background_appearance(backdrop.window_background());
         }
         (self.flavor, self.accent, self.backdrop) = (flavor, accent, backdrop);
         self.palette = Palette::build(flavor, accent, backdrop, &Default::default(), window.appearance());
@@ -714,6 +725,8 @@ impl Render for Viewer {
             .font_family(".SystemUIFont")
             .text_color(p.text);
         if let Some(page) = self.platform.foreground_page(window, cx) {
+            #[cfg(target_os = "macos")]
+            { root = root.child(self.titlebar(window, cx)); }
             root = root.child(crate::pages::body(self, window, cx, Some(page)));
             drive::end_frame();
             return self.frame(root, window);
@@ -735,6 +748,9 @@ impl Render for Viewer {
         } else {
             #[cfg(not(target_os = "macos"))]
             { root = root.child(self.titlebar(window, cx)); }
+            // A Mac's session window, while it connects, is the page alone under the system's bar.
+            #[cfg(target_os = "macos")]
+            if !self.state.b("sessionWindow") { root = root.child(self.titlebar(window, cx)); }
             let body: AnyElement = match &self.failed {
                 Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("{} {why}", label("remoteman can't start:", "Remoteman kann nicht gestartet werden:")), &p)).into_any_element(),
                 None => crate::pages::body(self, window, cx, None),
@@ -754,6 +770,11 @@ impl Render for Viewer {
 }
 
 impl Viewer {
+    #[cfg(target_os = "macos")]
+    fn titlebar(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
+        remoteman_ui::app_window::titlebar("remoteman", &self.palette)
+    }
+
     #[cfg(windows)]
     fn titlebar(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
         remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &self.palette)

@@ -5,8 +5,6 @@
 mod dialogs;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod pages;
-#[cfg(target_os = "macos")]
-mod sidebar;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod view;
 

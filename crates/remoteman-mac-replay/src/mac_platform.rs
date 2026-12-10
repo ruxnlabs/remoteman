@@ -19,8 +19,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[path = "nearby.rs"]
-mod nearby;
 #[path = "mac_preferences.rs"]
 pub(super) mod preferences;
 
@@ -37,7 +35,6 @@ struct Options {
 #[link(name = "RemotemanLive")]
 unsafe extern "C" {
     fn rm_release_check();
-    fn rm_attach_nearby_window(owner: *mut c_void, child: *mut c_void);
     fn rm_library_init(state: *const c_char);
     fn rm_machines_read() -> *mut c_char;
     fn rm_machines_revision() -> u64;
@@ -181,7 +178,6 @@ struct SessionWindows {
 struct Launcher(gpui::WindowHandle<Viewer>);
 
 /// Where the discovery window's opening leaves its outcome.
-type NearbyOpening = Rc<RefCell<Option<Result<gpui::WindowHandle<nearby::NearbyWindow>, String>>>>;
 impl gpui::Global for Launcher {}
 
 pub(super) fn launcher(cx: &App) -> Option<gpui::WindowHandle<Viewer>> {
@@ -212,11 +208,8 @@ struct Mac {
     waking: Option<PendingWake>,
     toast: Option<String>,
     revision: (u64, u64),
-    open_nearby_requested: bool,
-    nearby_window: Option<gpui::WindowHandle<nearby::NearbyWindow>>,
     /// The discovery window while it opens (GPUI opens windows as a task): its outcome, for the
     /// next tick to take.
-    nearby_opening: Option<NearbyOpening>,
     settings_page: SettingsPage,
     settings_view: Option<Entity<settings::Settings>>,
     effects: Vec<Value>,
@@ -241,9 +234,6 @@ impl Mac {
             waking: None,
             toast: None,
             revision: (0, 0),
-            open_nearby_requested: false,
-            nearby_window: None,
-            nearby_opening: None,
             settings_page: SettingsPage::Closed,
             settings_view: None,
             effects: vec![],
@@ -322,12 +312,12 @@ impl Mac {
 
     fn start_session(&mut self, computer: Value, start: SessionStart) -> Result<(), String> {
         self.logout();
-        let id = CString::new(computer.s("id")).map_err(|_| label("Invalid VM ID.", "Ungültige VM-Kennung."))?;
+        let id = CString::new(computer.s("id")).map_err(|_| label("Invalid computer ID.", "Ungültige Computerkennung."))?;
         self.show_connecting(&computer, "");
         let mirror_address = (start == SessionStart::MirrorRetry)
             .then(|| CString::new(computer.s("address")))
             .transpose()
-            .map_err(|_| label("Invalid VM address.", "Ungültige VM-Adresse."))?;
+            .map_err(|_| label("Invalid computer address.", "Ungültige Computeradresse."))?;
         let error = unsafe {
             rm_live_start(self.view, id.as_ptr(), mirror_address.as_ref().map_or(ptr::null(), |s| s.as_ptr()))
         };
@@ -370,7 +360,7 @@ impl Mac {
             .iter()
             .find(|c| c.s("id") == target.id && c.s("address") == target.address)
             .cloned()
-            .ok_or(label("The VM was removed or its address changed while waking it.", "Die VM wurde während des Aufweckens entfernt oder ihre Adresse wurde geändert."))?;
+            .ok_or(label("The computer was removed or its address changed while waking it.", "Der Computer wurde während des Aufweckens entfernt oder seine Adresse wurde geändert."))?;
         self.start_session(computer, SessionStart::Launcher)
     }
 
@@ -535,7 +525,7 @@ impl Mac {
         let address = v.s("address");
         let host = || {
             self.computer(address)
-                .ok_or_else(|| label("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste.").to_owned())
+                .ok_or_else(|| label("This computer is no longer in the list.", "Dieser Computer ist nicht mehr in der Liste.").to_owned())
         };
         match v.s("do") {
             "dark" => {}
@@ -543,9 +533,17 @@ impl Mac {
             "computers" => {
                 self.show_computers();
             }
-            "open-nearby" => self.open_nearby_requested = true,
             "back" | "cancel-connect" | "disconnect" => {
                 self.return_to_launcher(v.s("do") == "cancel-connect")?
+            }
+            // Settings for every computer: the page the Windows and Linux viewers show, in the
+            // launcher beside its sidebar. The Mac's own page keeps the settings that page has no
+            // row for ("mac-settings"), and a computer's own.
+            "settings" if address.is_empty() => {
+                self.close_settings();
+                self.screen = json!({"kind":"settings"});
+                self.dialog = Value::Null;
+                unsafe { rm_open_settings_window() };
             }
             "settings" | "mac-settings" => {
                 self.settings_page = SettingsPage::Open(if address.is_empty() {
@@ -585,7 +583,7 @@ impl Mac {
                     .iter()
                     .find(|c| c.s("id") == target)
                     .cloned()
-                    .ok_or(label("Could not find the saved VM.", "Die gespeicherte VM wurde nicht gefunden."))?;
+                    .ok_or(label("Could not find the saved computer.", "Der gespeicherte Computer wurde nicht gefunden."))?;
                 self.dialog = Value::Null;
                 self.request_session(c, SessionStart::Launcher)?;
             }
@@ -686,7 +684,6 @@ pub(super) fn sync_language(cx: &mut App) {
 
 fn install_menus(cx: &mut App) {
     let app_menu = vec![
-        MenuItem::action(label("Nearby VMs…", "VMs in der Nähe …"), nearby::OpenNearby),
         MenuItem::action(label("Settings…", "Einstellungen …"), settings::OpenSettings),
         MenuItem::action(label("Check for Updates…", "Nach Updates suchen …"), CheckUpdates),
         MenuItem::separator(),
@@ -724,9 +721,9 @@ impl Platform for Mac {
             .map(|p| CString::new(p.as_os_str().as_encoded_bytes()).expect("state path"));
         unsafe { rm_library_init(state.as_ref().map_or(ptr::null(), |s| s.as_ptr())) }
         settings::init(cx);
-        nearby::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_app_quit(|_| {
+            let _ = machines_command(&cmd("stop-discovery", Value::Null));
             unsafe { rm_live_end_all() };
             async {}
         })
@@ -759,6 +756,11 @@ impl Platform for Mac {
             return Ok(());
         }
         unsafe { rm_launcher_window(self.view) };
+        // Computers on this network show on the launcher's page, as on Windows and Linux, for
+        // as long as the app runs.
+        if let Err(why) = machines_command(&cmd("discover", Value::Null)) {
+            self.toast = Some(why);
+        }
         if let Some(name) = self.options.computer.take() {
             let mut rows = self
                 .machines
@@ -769,7 +771,7 @@ impl Platform for Mac {
                 self.request_session(c.clone(), SessionStart::CommandLine)?;
             } else {
                 self.toast = Some(localized_format!(
-                    "There is no unique VM named “{name}”. Choose a VM from the list.", "„{name}“ ist nicht eindeutig in der VM-Liste. Bitte wähle eine VM aus."
+                    "There is no unique computer named “{name}”. Choose a computer from the list.", "„{name}“ ist nicht eindeutig in der Computerliste. Bitte wähle einen Computer aus."
                 ));
             }
         }
@@ -812,6 +814,9 @@ impl Platform for Mac {
         state["effects"] = json!(std::mem::take(&mut self.effects));
         preferences::fill(&mut state, &self.prefs);
         Some(state)
+    }
+    fn launcher(&self) -> bool {
+        self.window_computer.is_none()
     }
     fn discovery(&self) -> Option<&str> {
         self.machines.get("discovery").and_then(Value::as_str)
@@ -895,31 +900,6 @@ impl Platform for Mac {
             }
         }
         self.thumbnails.evict(cx);
-        if self.nearby_window.is_some_and(|window| window.read(cx).is_err()) {
-            self.nearby_window = None;
-        }
-        if let Some(outcome) = self.nearby_opening.as_ref().and_then(|slot| slot.borrow_mut().take()) {
-            self.nearby_opening = None;
-            match outcome {
-                Ok(window) => self.nearby_window = Some(window),
-                Err(message) => {
-                    drop(owner.prompt(gpui::PromptLevel::Warning, &message, None, &["OK"], cx));
-                }
-            }
-        }
-        if std::mem::take(&mut self.open_nearby_requested) {
-            if let Some(window) = self.nearby_window {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
-            } else if self.nearby_opening.is_none() {
-                let opening = nearby::NearbyWindow::open(owner, self.view, cx);
-                let slot = Rc::new(RefCell::new(None));
-                self.nearby_opening = Some(Rc::clone(&slot));
-                cx.spawn(async move |_| {
-                    *slot.borrow_mut() = Some(opening.await);
-                })
-                .detach();
-            }
-        }
         changed |= self.poll_wake(Instant::now());
         changed |= self.poll_session();
         // Another VM or the launcher can still be key when the first frame arrives.
@@ -934,16 +914,13 @@ impl Platform for Mac {
         if self.window_computer.is_none() && self.revision.1 != unsafe { rm_settings_revision() } {
             sync_language(cx);
         }
-        if (self.active.is_none() || self.nearby_window.is_some())
+        if self.active.is_none()
             && self.revision != unsafe { (rm_machines_revision(), rm_settings_revision()) }
         {
             if let Err(e) = self.load() {
                 self.toast = Some(e);
             }
             changed = true;
-        }
-        if let Some(window) = self.nearby_window {
-            let _ = window.update(cx, |view, _, cx| view.sync(&self.machines, cx));
         }
         changed
     }
@@ -1090,8 +1067,8 @@ mod tests {
         ));
         assert_eq!(mac.dialog.s("kind"), "pair");
         assert_eq!(mac.dialog.s("problem"), if unsafe { rm_viewer_uses_german() } {
-            "Diese Adresse gehört bereits zu einer gespeicherten VM."
-        } else { "A saved VM already uses this address." });
+            "Diese Adresse gehört bereits zu einem gespeicherten Computer."
+        } else { "A saved computer already uses this address." });
         assert_eq!(mac.machines.a("computers"), &[saved.clone()]);
 
         // The native library selects this same record when pairing is started later. The
@@ -1153,10 +1130,8 @@ mod tests {
         mac.machines = json!({"computers":[active,other]});
         mac.perform(&cmd("connect", json!({"address":"werkstatt.test"}))).unwrap();
         mac.perform(&cmd("settings", Value::Null)).unwrap();
-        mac.perform(&cmd("open-nearby", Value::Null)).unwrap();
         mac.perform(&cmd("computers", Value::Null)).unwrap();
         assert_eq!(mac.screen.s("kind"), "computers");
-        assert!(mac.open_nearby_requested);
         assert!(matches!(mac.settings_page, SettingsPage::Closed));
         mac.perform(&cmd("connect", json!({"address":"buero.test"}))).unwrap();
         mac.perform(&cmd("wake", json!({"address":"werkstatt.test"}))).unwrap();

@@ -13,6 +13,24 @@ struct Choice {
 
 const GLOBAL: &[Choice] = &[
     Choice {
+        name: "theme",
+        key: "look.theme",
+        field: "theme",
+        entries: &[("system", "System", "System"), ("light", "Light", "Hell"), ("dark", "Dark", "Dunkel")],
+    },
+    Choice {
+        name: "backdrop",
+        key: "look.backdrop",
+        field: "backdrop",
+        entries: &[("frosted", "Frosted glass", "Milchglas"), ("subtle", "Subtle", "Dezent"), ("solid", "Solid", "Deckend")],
+    },
+    Choice {
+        name: "accent",
+        key: "look.accent",
+        field: "accent",
+        entries: &[("blue", "Blue", "Blau"), ("mauve", "Mauve", "Mauve"), ("lavender", "Lavender", "Lavendel")],
+    },
+    Choice {
         name: "mac-command",
         key: "input.commandSends",
         field: "mac_command",
@@ -191,6 +209,8 @@ pub(super) fn fill(state: &mut Value, prefs: &Value) {
     for (_, field, key) in FLAGS {
         s[*field] = (values.s(key) == "true").into();
     }
+    // The launcher reads its look from here, as from the Windows and Linux engines.
+    s["look"] = json!({"theme": values.s("look.theme"), "backdrop": values.s("look.backdrop"), "accent": values.s("look.accent")});
     let address = state.o("screen").s("address").to_owned();
     for c in state["computers"].as_array_mut().into_iter().flatten() {
         let h = host(prefs, c.s("id"));
@@ -242,7 +262,7 @@ pub(super) fn write(v: &Value, machines: &Value, prefs: &Value) -> Result<(), St
                 .a("computers")
                 .iter()
                 .find(|c| c.s("address") == address)
-                .ok_or(label("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste."))?
+                .ok_or(label("This computer is no longer in the list.", "Dieser Computer ist nicht mehr in der Liste."))?
                 .s("id"),
         )
     };

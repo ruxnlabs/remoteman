@@ -72,9 +72,21 @@ pub fn titlebar(title: &str, maximized: bool, layout: &crate::window_buttons::Bu
     titlebar_parts(title, side(&layout.left), side(&layout.right), p)
 }
 
+/// The width macOS's own window buttons take at the titlebar's left, where the launcher places them.
+#[cfg(target_os = "macos")]
+pub const TRAFFIC_LIGHTS_WIDTH: f32 = 78.0;
+
+/// The titlebar on a Mac: as on Windows and Linux, with the system's own window buttons over the
+/// sidebar's half (the window asks for them inside the bar, `TitlebarOptions`) and none on the
+/// right. GPUI's `WindowControlArea` is Windows' hit test and does nothing here, so the bar starts
+/// the window's move itself, and a double click zooms it as a Mac titlebar does.
+#[cfg(target_os = "macos")]
+pub fn titlebar(title: &str, p: &Palette) -> Div {
+    titlebar_parts(title, Some(div().w(px(TRAFFIC_LIGHTS_WIDTH)).h_full().flex_shrink_0()), None, p)
+}
+
 /// The titlebar's two halves, with the window's buttons on the left (before the title) and on the
 /// right, as given.
-#[cfg(any(windows, target_os = "linux"))]
 fn titlebar_parts(title: &str, left_buttons: Option<Div>, right_buttons: Option<Div>, p: &Palette) -> Div {
     drive::text(title);
     let drag = moves_window;
@@ -603,6 +615,10 @@ pub fn moves_window(d: Div) -> Div {
     let d = d.window_control_area(WindowControlArea::Drag);
     #[cfg(target_os = "linux")]
     let d = crate::client_frame::drag_to_move(d);
+    #[cfg(target_os = "macos")]
+    let d = d.on_mouse_down(MouseButton::Left, |e, window, _| {
+        if e.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+    });
     d
 }
 
