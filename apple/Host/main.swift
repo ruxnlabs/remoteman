@@ -8,6 +8,7 @@
 // System Settings. `pkill -TERM remoteman-host` (or Ctrl-C when run from a shell) leaves cleanly.
 import AppKit
 import Foundation
+import RemotemanCore
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -25,7 +26,7 @@ var testPanel = false
 var testPanelDelay = 2.0
 var testUnlock = false
 var installMicrophone = false
-var showSettings = false
+var showSettings: String?
 var installLogin: Bool?
 var args = Array(CommandLine.arguments.dropFirst())
 while !args.isEmpty {
@@ -47,8 +48,10 @@ while !args.isEmpty {
         continue
     }
     if a == "--settings" {
-        // Open the Settings window at once (the app is otherwise only a menu-bar icon).
-        showSettings = yes()
+        // Open the window at once (the app is otherwise only a menu-bar icon): yes, or the page
+        // to open it at (sharing, devices, about).
+        let v = value()
+        showSettings = ["yes", "1", "true"].contains(v) ? "" : (["sharing", "devices", "about"].contains(v) ? v : nil)
         continue
     }
     if a == "--probe-display" {
@@ -152,14 +155,11 @@ if options.loginWindow {
     hostLog("host: Screen Recording permission: \(CGPreflightScreenCaptureAccess() ? "granted" : "not granted"), Accessibility permission: \(AXIsProcessTrusted() ? "granted" : "not granted")")
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-
-// Sharing starts in applicationDidFinishLaunching (HostController.launch).
+// Sharing starts once the app has launched (HostAppDelegate.launched, HostController.launch).
+// Nothing before rm_host_window_run below may make the NSApplication: GPUI makes it, its own.
 let controller = HostController(options: options, unattended: unattended)
 let delegate = HostAppDelegate(controller: controller)
-app.delegate = delegate
-if showSettings { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { delegate.showSettings() } }
+if let page = showSettings { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { HostWindow.show(page.isEmpty ? nil : page) } }
 if testPanel { DispatchQueue.main.asyncAfter(deadline: .now() + testPanelDelay) { delegate.testPanel() } }
 if probeDisplay { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { DisplayProbe.run() } }
 if testUnlock {
@@ -205,4 +205,6 @@ for sig in [SIGINT, SIGTERM] {
     signals.append(s)
 }
 
-app.run()
+// GPUI runs the app, for the host's window (crates/remoteman-host-mac, HostWindow.swift): an
+// accessory app, with no Dock icon. It returns when the app quits.
+rm_host_window_run({ _ in delegate.launched() }, nil)

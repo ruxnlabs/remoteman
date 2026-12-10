@@ -29,12 +29,23 @@ targetTemplates:
       - Mac/Kit.swift
       - Support/Assets.xcassets
     dependencies:
-      - framework: build/RemotemanCore.xcframework
+      # The Rust core with the host's window in it (crates/remoteman-host-mac), made by
+      # `./build-core.sh host`, and what the window's GPUI needs.
+      - framework: build/RemotemanHostCore.xcframework
         embed: false
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: ScreenCaptureKit.framework
       - sdk: VideoToolbox.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreText.framework
+      - sdk: CoreVideo.framework
+      - sdk: IOSurface.framework
+      - sdk: Carbon.framework
+      - sdk: IOKit.framework
+      - sdk: UserNotifications.framework
     # remoteman's microphone driver is built by its own script and carried inside the app;
     # the owner installs it from Settings.
     preBuildScripts:

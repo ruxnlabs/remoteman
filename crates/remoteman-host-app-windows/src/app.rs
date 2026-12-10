@@ -16,7 +16,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_ui::text_input::{self, TextInput};
-use remoteman_host_ui::{Do, Look, look_of};
+use remoteman_host_ui::{Do, Look, Permit, look_of};
 use remoteman_ui::{CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
@@ -312,6 +312,13 @@ impl HostApp {
             Do::LockOnLeave(on) => AppMessage::LockOnLeave(on),
             Do::Speakers(on) => AppMessage::Speakers(on),
             Do::Notify(on) => AppMessage::Notify(on),
+            Do::Permit(fingerprint, permit, on) => {
+                let on = if on { "on" } else { "off" };
+                AppMessage::Tell(match permit {
+                    Permit::ViewOnly => format!("device {fingerprint} view-only {on}"),
+                    other => format!("device {fingerprint} allow {} {on}", other.word()),
+                })
+            }
         };
         self.update(message, window, cx);
     }

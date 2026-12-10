@@ -15,7 +15,7 @@ use remoteman_ui::components::{BtnKind, copy_line};
 use remoteman_ui::{Palette, drive, text_input};
 
 use crate::app::{AppMessage, HostApp};
-use crate::host::{Device, Status, Unreached};
+use crate::host::{Status, Unreached};
 
 const ABOUT: &str = "This app shows and changes what the host on this PC does. The host (remoteman-host.exe) runs on its own: closing this window, or quitting, leaves it sharing as it is.";
 
@@ -99,7 +99,7 @@ impl HostApp {
         h.devices = Some(
             s.devices
                 .iter()
-                .map(|d| shared::Device { name: d.name.clone(), fingerprint: d.fingerprint.clone(), connected: d.connected, joined: d.joined, view_only: !d.permissions.input })
+                .map(|d| shared::Device { name: d.name.clone(), fingerprint: d.fingerprint.clone(), connected: d.connected, joined: d.joined, view_only: !d.permissions.input, permissions: Some(perms(&d.permissions)) })
                 .collect(),
         );
         h.clipboard = Some(s.clipboard);
@@ -142,10 +142,6 @@ impl HostApp {
         let mut picture = Card::new(Some("Picture"));
         picture.row("Encoder", Some("On the graphics card: AV1 10-bit and HEVC 10-bit; HEVC 4:4:4 and HDR where the card's NVENC has them"), Some(shared::value("Automatic", p)));
         extras.sharing = vec![getting_in, picture];
-
-        if let Some(s) = s {
-            extras.device = s.devices.iter().map(|d| (d.fingerprint.clone(), permissions(d, p, cx))).collect();
-        }
 
         let mut security = Card::new(Some("Security"));
         let on = s.is_some_and(|s| s.second_factor.is_some());
@@ -202,36 +198,7 @@ impl HostApp {
     }
 }
 
-/// What one device may do: a switch for each, under its row. A change is told to the host in its
-/// words (`device FINGERPRINT view-only on`, `device FINGERPRINT allow files off`).
-fn permissions(d: &Device, p: &Palette, cx: &mut Context<HostApp>) -> AnyElement {
-    let perms = d.permissions;
-    let fp = &d.fingerprint;
-    let line = |id: &str, label: &str, on: bool, words: String, cx: &mut Context<HostApp>| -> AnyElement {
-        let app = cx.entity().downgrade();
-        let toggled = move |now: bool, window: &mut Window, cx: &mut gpui::App| {
-            let words = format!("{words} {}", if now { "on" } else { "off" });
-            let _ = app.update(cx, |app, cx| app.update(AppMessage::Tell(words), window, cx));
-        };
-        let name = format!("{} for {}", label.split(" (").next().unwrap_or(label), d.name);
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(16.0))
-            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.text).child(label.to_string()))
-            .child(ui::switch(&format!("{id}-{fp}"), &name, on, true, p, toggled))
-            .into_any_element()
-    };
-    // "View only" is the opposite of the device's right to control this PC.
-    let lines = vec![
-        line("view-only", "View only (it sees the screen but can't control this PC)", !perms.input, format!("device {fp} view-only"), cx),
-        line("clipboard", "Clipboard", perms.clipboard, format!("device {fp} allow clipboard"), cx),
-        line("files", "Files", perms.files, format!("device {fp} allow files"), cx),
-        line("sound", "Sound", perms.sound, format!("device {fp} allow sound"), cx),
-        line("mic", "Microphone", perms.mic, format!("device {fp} allow mic"), cx),
-        line("camera", "Camera", perms.camera, format!("device {fp} allow camera"), cx),
-    ];
-    ui::inset(lines, p)
+/// A device's permissions as the shared window shows them.
+fn perms(p: &crate::host::Permissions) -> shared::Permissions {
+    shared::Permissions { input: p.input, clipboard: p.clipboard, files: p.files, sound: p.sound, mic: p.mic, camera: p.camera }
 }

@@ -66,6 +66,46 @@ pub struct Device {
     pub joined: bool,
     /// It may see but not control this computer.
     pub view_only: bool,
+    /// What it may do, where the host lets each device be set apart: switches under its row.
+    pub permissions: Option<Permissions>,
+}
+
+/// What one paired device may do on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Permissions {
+    /// Control it; off, the device only watches ("View only").
+    pub input: bool,
+    pub clipboard: bool,
+    pub files: bool,
+    pub sound: bool,
+    pub mic: bool,
+    pub camera: bool,
+}
+
+/// One of a device's permissions, as `Do::Permit` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Permit {
+    /// "View only": on takes away `input`.
+    ViewOnly,
+    Clipboard,
+    Files,
+    Sound,
+    Mic,
+    Camera,
+}
+
+impl Permit {
+    /// The word the hosts use for it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Permit::ViewOnly => "view-only",
+            Permit::Clipboard => "clipboard",
+            Permit::Files => "files",
+            Permit::Sound => "sound",
+            Permit::Mic => "mic",
+            Permit::Camera => "camera",
+        }
+    }
 }
 
 /// The host's updates, as a host that looks for them says.
@@ -210,6 +250,8 @@ pub enum Do {
     LockOnLeave(bool),
     Speakers(bool),
     Notify(bool),
+    /// One of a paired device's permissions (by its fingerprint) switched.
+    Permit(String, Permit, bool),
 }
 
 /// Where what the owner does goes: the app's own handler.
