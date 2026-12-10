@@ -22,6 +22,8 @@ gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "0.3.0", default-features = false }
 raw-window-handle = "0.6"
 remoteman-ui = { path = "../remoteman-ui" }
+# The window, the same as on Linux and macOS.
+remoteman-host-ui = { path = "../remoteman-host-ui" }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

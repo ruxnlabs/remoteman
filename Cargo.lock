@@ -4993,6 +4993,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "raw-window-handle",
+ "remoteman-host-ui",
  "remoteman-ui",
  "serde_json",
  "windows 0.62.2",
@@ -5012,6 +5013,15 @@ dependencies = [
  "sha2 0.11.1",
  "windows 0.62.2",
  "winresource",
+]
+
+[[package]]
+name = "remoteman-host-ui"
+version = "0.1.22"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "remoteman-ui",
 ]
 
 [[package]]
@@ -5093,6 +5103,7 @@ dependencies = [
  "gpui_platform",
  "ksni",
  "libc",
+ "remoteman-host-ui",
  "remoteman-ui",
  "remoteman-update",
  "serde_json",
