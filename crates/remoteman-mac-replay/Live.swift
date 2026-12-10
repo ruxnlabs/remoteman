@@ -84,18 +84,6 @@ private func json<T: Encodable>(_ value: T) -> UnsafeMutablePointer<CChar>? {
     return strdup(String(decoding: data, as: UTF8.self))
 }
 
-@_cdecl("rm_attach_nearby_window")
-public func attachNearbyWindow(_ ownerView: UnsafeRawPointer, _ childView: UnsafeRawPointer) {
-    guard let owner = view(ownerView).window, let child = view(childView).window else { return }
-    child.tabbingMode = .disallowed
-    child.collectionBehavior = [.fullScreenAuxiliary]
-    child.standardWindowButton(.zoomButton)?.isEnabled = false
-    var frame = child.frame
-    frame.origin = NSPoint(x: owner.frame.midX - frame.width / 2, y: owner.frame.midY - frame.height / 2)
-    child.setFrame(child.constrainFrameRect(frame, to: owner.screen), display: false)
-    owner.addChildWindow(child, ordered: .above)
-}
-
 @_cdecl("rm_library_init")
 public func libraryInit(_ state: UnsafePointer<CChar>?) {
     if let state { ViewerSession.stateOverride = String(cString: state) }

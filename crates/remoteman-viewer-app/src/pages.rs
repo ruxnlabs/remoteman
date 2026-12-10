@@ -44,9 +44,6 @@ pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, foreg
             _ => v.command(&cmd("back", Value::Null), window, cx),
         });
         let mut items = vec![nav_item("computers", label("Computers", "Computer"), !on_settings, &p, to_computers).into_any_element()];
-        if cfg!(target_os = "macos") {
-            items.push(nav_item("nearby", label("Nearby", "In der Nähe"), false, &p, Viewer::act(cx, "open-nearby", Value::Null)).into_any_element());
-        }
         items.push(nav_item("settings", label("Settings", "Einstellungen"), on_settings, &p, Viewer::act(cx, "settings", Value::Null)).into_any_element());
         items.push(div().flex_1().into_any_element());
         if cfg!(target_os = "macos") {
@@ -146,22 +143,30 @@ fn computers(v: &mut Viewer, cx: &mut Context<Viewer>) -> AnyElement {
         .child(pair());
     let cards: Vec<AnyElement> = list.iter().enumerate().map(|(i, c)| card(v, cx, i, c)).collect();
     let grid = div().grid().grid_cols(3).gap(px(12.0)).children(cards);
-    let mut contents = vec![head.into_any_element(),
-        div().flex().flex_col().gap(px(8.0)).child(heading(label("Paired computers", "Gekoppelte Computer"), &p)).child(grid).into_any_element()];
-    #[cfg(not(target_os = "macos"))]
+    let mut contents = vec![head.into_any_element()];
+    // Only computers on the network and none paired: no empty heading above them.
+    if !list.is_empty() {
+        contents.push(div().flex().flex_col().gap(px(8.0)).child(heading(label("Paired computers", "Gekoppelte Computer"), &p)).child(grid).into_any_element());
+    }
     {
         let mut nearby = Vec::new();
         for (i, near) in found.iter().enumerate() {
             let name = near.s("name");
-            let about = [near.s("os_name"), "on this network", "not paired"].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
-            let pair = button_named(&format!("pair-{i}"), "Pair…", &localized_format!("Pair {name}", "{name} koppeln"), BtnKind::Secondary, true, &p,
+            let about = [near.s("os_name"), label("on this network", "in diesem Netzwerk"), label("not paired", "nicht gekoppelt")].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+            let pair = button_named(&format!("pair-{i}"), label("Pair…", "Koppeln …"), &localized_format!("Pair {name}", "{name} koppeln"), BtnKind::Secondary, true, &p,
                 Viewer::act(cx, "pair", json!({"address": near.s("address")})));
             nearby.push(row(name, Some(&about), Some(pair), i == 0, &p));
         }
         if nearby.is_empty() {
-            nearby.push(div().py(px(12.0)).child(caption("None found. A computer shows here while its remoteman host is on and it is on this network.", &p)).into_any_element());
+            // A Mac says why it can't look (the Local Network permission), where it can't.
+            let none = match v.state.s("discovery") {
+                "denied" => label("Allow Remoteman Viewer to find computers on this network: System Settings → Privacy & Security → Local Network.", "Erlaube Remoteman Viewer in den Systemeinstellungen unter „Datenschutz & Sicherheit“ → „Lokales Netzwerk“ den Zugriff."),
+                "unavailable" => label("Looking for computers on this network isn't available right now.", "Die Netzwerksuche ist derzeit nicht verfügbar."),
+                _ => label("None found. A computer shows here while its remoteman host is on and it is on this network.", "Keine gefunden. Ein Computer erscheint hier, solange sein remoteman-Host läuft und er in diesem Netzwerk ist."),
+            };
+            nearby.push(div().py(px(12.0)).child(caption(none, &p)).into_any_element());
         }
-        contents.push(section(Some("Nearby"), nearby, &p));
+        contents.push(section(Some(label("Nearby", "In der Nähe")), nearby, &p));
     }
     contents.push(caption(label("A computer that is not listed can be paired by its address.", "Weitere Computer lassen sich über ihre Adresse koppeln."), &p));
     scroll(contents, &p)
