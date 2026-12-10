@@ -5,7 +5,7 @@ use gpui::{
     prelude::*,
 };
 use remoteman_ui::{
-    AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor,
+    BackdropMode, CustomThemeColors, Palette,
     components::{BtnKind, card, card_header, clickable_btn, setting_row, stepper, toggle_switch},
 };
 use remoteman_viewer_app::{Viewer, cmd, label};
@@ -110,6 +110,17 @@ pub(super) const COMPUTER_PROFILES: &[ChoiceEntry] = &[
     ("games", "Games", "Spiele"),
 ];
 pub(super) const GLOBAL_PROFILES: &[ChoiceEntry] = COMPUTER_PROFILES.split_at(1).1;
+
+/// The theme and accent chosen for the launcher (Settings → Appearance), for a window of the app's
+/// own that has no backdrop behind it.
+pub(super) fn solid_palette(window: &Window) -> Palette {
+    let snapshot: Snapshot = take(unsafe { rm_settings_read() })
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default();
+    let value = |key: &str| snapshot.values.get(key).map_or("", String::as_str);
+    let (flavor, _, accent) = remoteman_ui::theme::look_of(value("look.theme"), value("look.backdrop"), value("look.accent"));
+    Palette::build(flavor, accent, BackdropMode::Solid, &CustomThemeColors::default(), window.appearance())
+}
 
 pub(super) fn store(computer: Option<&str>, key: &str, value: &str) -> Option<String> {
     let key = CString::new(key).expect("preference name");
@@ -292,7 +303,7 @@ impl Settings {
                     .child(self.flag(
                         "gpui.previewOnDisconnect",
                         label("Save a preview on disconnect", "Vorschaubild beim Trennen speichern"),
-                        label("Show the last video frame on the VM card.", "Verwendet das letzte Videobild als Vorschau auf der VM-Karte."),
+                        label("Show the last video frame on the computer's card.", "Verwendet das letzte Videobild als Vorschau auf der Computerkarte."),
                         p,
                         cx,
                     ))
@@ -318,7 +329,7 @@ impl Settings {
                     .child(self.flag(
                         "picture.hdr",
                         label("Request HDR", "HDR anfordern"),
-                        label("For VMs and displays that support HDR.", "Für VMs und Bildschirme, die HDR unterstützen."),
+                        label("For computers and displays that support HDR.", "Für Computer und Bildschirme, die HDR unterstützen."),
                         p,
                         cx,
                     )),
@@ -376,8 +387,8 @@ impl Settings {
                     ))
                     .child(self.flag(
                         "input.systemShortcuts",
-                        label("Send system shortcuts to the VM", "Systemkurzbefehle an die VM senden"),
-                        label("In full screen, send ⌘Tab, ⌘Space, ⌘Q and ⌘` to the VM. Requires macOS Accessibility permission.", "Im Vollbild gehen ⌘Tab, ⌘Leertaste, ⌘Q und ⌘` an die VM. Erfordert die macOS-Freigabe für Bedienungshilfen."),
+                        label("Send system shortcuts to the computer", "Systemkurzbefehle an den Computer senden"),
+                        label("In full screen, send ⌘Tab, ⌘Space, ⌘Q and ⌘` to the computer. Requires macOS Accessibility permission.", "Im Vollbild gehen ⌘Tab, ⌘Leertaste, ⌘Q und ⌘` an den Computer. Erfordert die macOS-Freigabe für Bedienungshilfen."),
                         p,
                         cx,
                     ))
@@ -422,7 +433,7 @@ impl Settings {
                     .child(self.flag(
                         "input.pinchZooms",
                         label("Pinch to zoom", "Mit zwei Fingern zoomen"),
-                        label("Send the zoom gesture to the VM.", "Sendet die Zoomgeste an die VM."),
+                        label("Send the zoom gesture to the computer.", "Sendet die Zoomgeste an den Computer."),
                         p,
                         cx,
                     )),
@@ -440,14 +451,14 @@ impl Settings {
                     .child(self.flag(
                         "sound.default",
                         label("Play sound on this Mac", "Ton am Mac wiedergeben"),
-                        label("Default for VMs without a sound preference.", "Standard für VMs ohne eigene Tonauswahl."),
+                        label("Default for computers without a sound preference.", "Standard für Computer ohne eigene Tonauswahl."),
                         p,
                         cx,
                     ))
                     .child(self.flag(
                         "clipboard.default",
                         label("Share the clipboard", "Zwischenablage teilen"),
-                        label("Default for VMs without a clipboard preference.", "Standard für VMs ohne eigene Auswahl zur Zwischenablage."),
+                        label("Default for computers without a clipboard preference.", "Standard für Computer ohne eigene Auswahl zur Zwischenablage."),
                         p,
                         cx,
                     ))
@@ -470,7 +481,7 @@ impl Settings {
                     .child(self.flag(
                         "security.requireAuth",
                         label("Authenticate locally before connecting", "Vor dem Verbinden lokal authentifizieren"),
-                        label("Use Touch ID or the Mac password. Can be changed for each VM.", "Verwendet Touch ID oder das Mac-Passwort. Pro VM anpassbar."),
+                        label("Use Touch ID or the Mac password. Can be changed for each computer.", "Verwendet Touch ID oder das Mac-Passwort. Pro Computer anpassbar."),
                         p,
                         cx,
                     )),
@@ -504,7 +515,7 @@ impl Settings {
             .gap_2()
             .py_2()
             .child(if computer.is_some() {
-                label("Picture profile for this VM", "Bildprofil dieser VM")
+                label("Picture profile for this computer", "Bildprofil dieses Computers")
             } else {
                 label("Default picture profile", "Standard-Bildprofil")
             })
@@ -578,8 +589,8 @@ impl Settings {
             .find(|c| Some(&c.id) == self.computer.as_ref())
         else {
             return card(p)
-                .child(card_header(label("Saved VMs", "Gespeicherte VMs"), None, p))
-                .child(label("Add VMs from the Virtual Machines page.", "VMs lassen sich in der Übersicht „Virtuelle Maschinen“ hinzufügen."));
+                .child(card_header(label("Saved computers", "Gespeicherte Computer"), None, p))
+                .child(label("Add computers from the Computers page.", "Computer lassen sich in der Übersicht „Computer“ hinzufügen."));
         };
         let mut displays = vec![("", label("Current window", "Aktuelles Fenster"))];
         displays.extend(
@@ -610,7 +621,7 @@ impl Settings {
             .gap_4()
             .child(
                 card(p)
-                    .child(card_header(label("Saved VMs", "Gespeicherte VMs"), None, p))
+                    .child(card_header(label("Saved computers", "Gespeicherte Computer"), None, p))
                     .child(list),
             )
             .child(
@@ -683,7 +694,7 @@ impl Settings {
                     ))
                     .child(setting_row(
                         label("Share the clipboard", "Zwischenablage teilen"),
-                        label("When the session starts, if the VM allows it.", "Beim Sitzungsstart, sofern die VM dies erlaubt."),
+                        label("When the session starts, if the computer allows it.", "Beim Sitzungsstart, sofern der Computer dies erlaubt."),
                         host_flag("clipboard", c.clipboard, true),
                         p,
                     )),
@@ -694,19 +705,18 @@ impl Settings {
 impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.revision != unsafe { rm_settings_revision() } { self.reload(); }
-        let p = Palette::build(
-            ThemeFlavor::System,
-            AccentColor::Blue,
-            BackdropMode::Solid,
-            &CustomThemeColors::default(),
-            window.appearance(),
-        );
+        // The page sits in the launcher, beside its sidebar: it takes the launcher's look.
+        let p = self
+            .viewer
+            .upgrade()
+            .map(|v| v.read(cx).palette)
+            .unwrap_or_else(|| solid_palette(window));
         let mut tabs = div().flex().flex_wrap().gap_2();
         for (tab, label) in [
             (Tab::Session, label("Session & video", "Sitzung & Bild")),
             (Tab::Input, label("Input", "Eingabe")),
             (Tab::Sharing, label("Sharing", "Freigaben")),
-            (Tab::Computers, label("Virtual Machines", "Virtuelle Maschinen")),
+            (Tab::Computers, label("Computers", "Computer")),
         ] {
             tabs = tabs.child(clickable_btn(
                 label,
@@ -763,7 +773,7 @@ impl Render for Settings {
                                 div()
                                     .text_xl()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(label("Settings", "Einstellungen")),
+                                    .child(label("Mac settings", "Mac-Einstellungen")),
                             ),
                     )
                     .child(tabs),

@@ -196,7 +196,7 @@ func saveMachineThumbnail(_ image: CGImage, for computer: SavedComputer) -> Stri
     let store = ComputerStore()
     if let error = store.storageError { return error }
     guard store[computer.id]?.address == computer.address else {
-        return viewerText("The VM was removed or its address changed.", "Die VM wurde entfernt oder ihre Adresse wurde geändert.")
+        return viewerText("The computer was removed or its address changed.", "Der Computer wurde entfernt oder seine Adresse wurde geändert.")
     }
     return store.saveThumbnail(image, for: computer.id) ? nil : viewerText("Could not save the preview.", "Vorschaubild konnte nicht gespeichert werden.")
 }
@@ -308,17 +308,17 @@ private final class MachineLibrary {
             if command.action != "add-nearby" { pairTarget = nil }
             guard let target = command.address.flatMap(MachineAddress.init) else { return viewerText("Enter a valid hostname or address.", "Bitte gib einen gültigen Hostnamen oder eine gültige Adresse ein.") }
             if let saved = store.computers.first(where: { MachineAddress.key($0.address) == target.key }) {
-                guard connect else { return viewerText("A saved VM already uses this address.", "Diese Adresse gehört bereits zu einer gespeicherten VM.") }
+                guard connect else { return viewerText("A saved computer already uses this address.", "Diese Adresse gehört bereits zu einem gespeicherten Computer.") }
                 pairTarget = saved.id
                 return nil
             }
             let advertised = nearby.found.first { $0.address.map(MachineAddress.key) == target.key }
             if command.action == "add-nearby" {
                 guard let advertised, advertised.name == command.name else {
-                    return viewerText("This VM is no longer available on the local network.", "Diese VM ist im lokalen Netzwerk nicht mehr verfügbar.")
+                    return viewerText("This computer is no longer available on the local network.", "Dieser Computer ist im lokalen Netzwerk nicht mehr verfügbar.")
                 }
                 if advertised.fp.count == 16, store.computers.contains(where: { $0.fingerprint.lowercased().hasPrefix(advertised.fp) }) {
-                    return viewerText("This VM has already been saved.", "Diese VM ist bereits gespeichert.")
+                    return viewerText("This computer has already been saved.", "Dieser Computer ist bereits gespeichert.")
                 }
             }
             let typed = command.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -334,18 +334,18 @@ private final class MachineLibrary {
         let selected = command.id ?? command.address.flatMap { address in
             store.computers.first { MachineAddress.key($0.address) == MachineAddress.key(address) }?.id
         }
-        guard let id = selected, let host = store[id] else { return viewerText("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste.") }
+        guard let id = selected, let host = store[id] else { return viewerText("This computer is no longer in the list.", "Dieser Computer ist nicht mehr in der Liste.") }
         switch command.action {
         case "rename":
             guard let name = command.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
-                return viewerText("Enter a name for the VM.", "Bitte gib einen Namen für die VM ein.")
+                return viewerText("Enter a name for the computer.", "Bitte gib einen Namen für den Computer ein.")
             }
             store.update(id) { $0.name = name }
         case "address-go":
             guard let address = command.address.flatMap(MachineAddress.init) else { return viewerText("Enter a valid hostname or address.", "Bitte gib einen gültigen Hostnamen oder eine gültige Adresse ein.") }
             guard address.key != MachineAddress.key(host.address) else { return nil }
             guard !store.computers.contains(where: { $0.id != id && MachineAddress.key($0.address) == address.key }) else {
-                return viewerText("Another VM already uses this address.", "Eine andere VM verwendet diese Adresse bereits.")
+                return viewerText("Another computer already uses this address.", "Ein anderer Computer verwendet diese Adresse bereits.")
             }
             guard HostUnlockVault.current.forget(id) else { return viewerText("Could not remove the saved unlock password.", "Gespeichertes Entsperrkennwort konnte nicht entfernt werden.") }
             store.updateAddress(id) { saved in
@@ -368,7 +368,7 @@ private final class MachineLibrary {
             }
         case "wake":
             if let attempted = command.address, attempted != host.address {
-                return viewerText("The VM address has changed. Try again.", "Die Adresse der VM wurde geändert. Bitte versuche es erneut.")
+                return viewerText("The computer address has changed. Try again.", "Die Adresse des Computers wurde geändert. Bitte versuche es erneut.")
             }
             let macs = validMACs(host.macs)
             guard !macs.isEmpty else { return viewerText("The MAC address of the network adapter is still unknown.", "Die Netzwerkadresse der Netzwerkkarte ist noch nicht bekannt.") }
@@ -381,7 +381,7 @@ private final class MachineLibrary {
             if command.reach == "unreachable" { unreachable[id] = address }
             else { unreachable.removeValue(forKey: id) }
         default:
-            return viewerText("This action is unavailable for this VM.", "Diese Aktion ist für die VM nicht verfügbar.")
+            return viewerText("This action is unavailable for this computer.", "Diese Aktion ist für den Computer nicht verfügbar.")
         }
         return store.storageError
     }
@@ -403,7 +403,7 @@ public func machinesRead() -> UnsafeMutablePointer<CChar>? {
 public func machinesCommand(_ raw: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
     guard let text = String(validatingUTF8: raw),
           let command = try? JSONDecoder().decode(MachineCommand.self, from: Data(text.utf8)) else {
-        return strdup(viewerText("Invalid action for this VM.", "Ungültige Aktion für diese VM."))
+        return strdup(viewerText("Invalid action for this computer.", "Ungültige Aktion für diesen Computer."))
     }
     return machines.command(command).flatMap { strdup($0) }
 }

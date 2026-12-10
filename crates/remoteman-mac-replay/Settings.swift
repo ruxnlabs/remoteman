@@ -144,6 +144,10 @@ private let preferences: [String: Preference] = [
     ViewerPrefs.clipboardDefaultKey: .flag(false),
     ViewerPrefs.rememberMediaKey: .flag(false),
     ViewerPrefs.requireAuthKey: .flag(false),
+    // The launcher's look, as the Windows and Linux viewers keep it.
+    "look.theme": .choice("system", ["system", "light", "dark"]),
+    "look.backdrop": .choice("frosted", ["frosted", "subtle", "solid"]),
+    "look.accent": .choice("blue", ["blue", "mauve", "lavender"]),
 ]
 
 func gpuiSlideInControls() -> Bool {
@@ -314,7 +318,7 @@ public func settingsComputerWrite(_ rawID: UnsafePointer<CChar>, _ rawKey: Unsaf
     let library = ComputerStore()
     if let error = library.storageError { return strdup(error) }
     guard let id = UUID(uuidString: String(cString: rawID)), let host = library[id] else {
-        return strdup(viewerText("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste."))
+        return strdup(viewerText("This computer is no longer in the list.", "Dieser Computer ist nicht mehr in der Liste."))
     }
     let value = String(cString: rawValue)
     let key = String(cString: rawKey)
@@ -345,7 +349,7 @@ public func settingsComputerWrite(_ rawID: UnsafePointer<CChar>, _ rawKey: Unsaf
             library.update(id) { $0.wayIn = value == "true" ? "attach" : "" }
         case "wake" where !host.macs.isEmpty && Bool(value) != nil:
             library.update(id) { $0.wake = value == "true" }
-        default: return strdup(viewerText("This setting is unavailable for this VM.", "Diese Einstellung ist für die VM nicht verfügbar."))
+        default: return strdup(viewerText("This setting is unavailable for this computer.", "Diese Einstellung ist für den Computer nicht verfügbar."))
         }
     } catch { return strdup(error.localizedDescription) }
     settingsRevision &+= 1

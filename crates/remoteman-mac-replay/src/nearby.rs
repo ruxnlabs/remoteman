@@ -7,7 +7,6 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_ui::components::{BtnKind, clickable_btn};
-use remoteman_ui::{AccentColor, BackdropMode, Palette, ThemeFlavor};
 use remoteman_viewer_app::{J, cmd, label, localized_format};
 use serde_json::{Value, json};
 use std::ffi::c_void;
@@ -51,7 +50,7 @@ impl NearbyWindow {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 display_id,
                 titlebar: Some(TitlebarOptions {
-                    title: Some(label("Nearby VMs", "VMs in der Nähe").into()),
+                    title: Some(label("Nearby computers", "Computer in der Nähe").into()),
                     appears_transparent: false,
                     ..Default::default()
                 }),
@@ -112,14 +111,8 @@ impl NearbyWindow {
 
 impl Render for NearbyWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::build(
-            ThemeFlavor::System,
-            AccentColor::Blue,
-            BackdropMode::Solid,
-            &Default::default(),
-            window.appearance(),
-        );
-        let title = label("Nearby VMs", "VMs in der Nähe");
+        let p = crate::settings::solid_palette(window);
+        let title = label("Nearby computers", "Computer in der Nähe");
         if window.window_title() != title { window.set_window_title(title); }
         let status = match self.status.as_str() {
             "denied" => {
@@ -127,7 +120,7 @@ impl Render for NearbyWindow {
             }
             "unavailable" => label("Network discovery is currently unavailable.", "Die Netzwerksuche ist derzeit nicht verfügbar."),
             "searching" if self.results.is_empty() => {
-                label("Searching. No other VMs found yet.", "Suche läuft. Bisher wurden keine weiteren VMs gefunden.")
+                label("Searching. No other computers found yet.", "Suche läuft. Bisher wurden keine weiteren Computer gefunden.")
             }
             "searching" => label("Searching the local network…", "Suche im lokalen Netzwerk läuft …"),
             _ => label("Starting network discovery…", "Netzwerksuche wird gestartet …"),

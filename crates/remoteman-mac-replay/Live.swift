@@ -133,24 +133,24 @@ private func sessionDiagnostic(_ reason: String) -> String {
             detail = String(detail[..<code.lowerBound])
         }
         let translated = sessionDiagnostic(detail)
-        return translated == detail ? "Die VM hat die Verbindung beendet: " + detail : translated
+        return translated == detail ? "Der Computer hat die Verbindung beendet: " + detail : translated
     }
     switch lower {
     case "that password is not right.": return "Das Kennwort ist falsch."
     case "too many wrong codes. try again in 10 minutes.": return "Zu viele falsche Codes. Versuche es in 10 Minuten erneut."
     case "this computer asks for a code from an authenticator app; update remoteman":
-        return "Für diese VM ist ein Code aus einer Authenticator-App erforderlich. Aktualisiere remoteman."
-    case "pairing was declined on the computer": return "Die Kopplung wurde auf der VM abgelehnt."
-    case "nobody is signed in on this pc to accept the device": return "Auf der VM ist niemand angemeldet, um die Kopplung zu bestätigen."
-    case "nobody confirmed the pairing on the computer in time": return "Die Kopplung wurde auf der VM nicht rechtzeitig bestätigt."
+        return "Für diesen Computer ist ein Code aus einer Authenticator-App erforderlich. Aktualisiere remoteman."
+    case "pairing was declined on the computer": return "Die Kopplung wurde auf dem Computer abgelehnt."
+    case "nobody is signed in on this pc to accept the device": return "Auf dem Computer ist niemand angemeldet, um die Kopplung zu bestätigen."
+    case "nobody confirmed the pairing on the computer in time": return "Die Kopplung wurde auf dem Computer nicht rechtzeitig bestätigt."
     case "the device went away before the pairing was confirmed": return "Die Verbindung wurde vor der Kopplungsbestätigung getrennt."
-    case "the host closed the connection", "the host stopped", "bye", "done": return "Die VM hat die Verbindung beendet."
+    case "the host closed the connection", "the host stopped", "bye", "done": return "Der Computer hat die Verbindung beendet."
     case "another device took over": return "Ein anderes Gerät hat die Sitzung übernommen."
     case "connection cancelled": return "Verbindung abgebrochen."
     case "this computer is locked, and it is set not to be unlocked by devices":
-        return "Die VM ist gesperrt und erlaubt kein Entsperren durch andere Geräte."
+        return "Der Computer ist gesperrt und erlaubt kein Entsperren durch andere Geräte."
     case "this host sends hevc 4:2:0 and the client doesn't decode it":
-        return "Die VM sendet HEVC 4:2:0. Dieser Viewer kann das Format nicht decodieren."
+        return "Der Computer sendet HEVC 4:2:0. Dieser Viewer kann das Format nicht decodieren."
     case "this macos has no virtual displays": return "Diese macOS-Version unterstützt keine virtuellen Bildschirme."
     case "the mac host needs screen recording permission (system settings, privacy & security)":
         return "Erlaube dem Mac-Host die Bildschirmaufnahme in den Systemeinstellungen unter Datenschutz & Sicherheit."
@@ -162,12 +162,12 @@ private func sessionDiagnostic(_ reason: String) -> String {
         if let start = reason.range(of: prefix), let end = reason.range(of: " on it", options: .backwards),
            start.upperBound < end.lowerBound {
             let user = reason[start.upperBound..<end.lowerBound]
-            return pin ? "Die VM ist gesperrt. Gib das Kennwort oder die PIN von \(user) ein." : "Die VM ist gesperrt. Gib das Kennwort von \(user) ein."
+            return pin ? "Der Computer ist gesperrt. Gib das Kennwort oder die PIN von \(user) ein." : "Der Computer ist gesperrt. Gib das Kennwort von \(user) ein."
         }
     }
     if lower.contains("the driver's frame channel didn't appear in ") {
         let phrases = [
-            ("this computer's displays were asleep (no input for ", "Die Bildschirme der VM waren im Ruhezustand (keine Eingabe seit "),
+            ("this computer's displays were asleep (no input for ", "Die Bildschirme des Computers waren im Ruhezustand (keine Eingabe seit "),
             (" min) and didn't wake to draw the picture: ", " min) und wurden nicht für die Bildausgabe aktiviert: "),
             ("the driver's frame channel didn't appear in ", "Der Bildkanal des Treibers war nach "),
             (" s: no frame was shown on its monitor", " s noch nicht verfügbar. Auf dem Monitor wurde kein Bild angezeigt."),
@@ -176,13 +176,13 @@ private func sessionDiagnostic(_ reason: String) -> String {
         ]
         return phrases.reduce(reason) { text, pair in text.replacingOccurrences(of: pair.0, with: pair.1, options: .caseInsensitive) }
     }
-    if lower.hasSuffix(" isn't paired yet") || lower.contains("this device isn't paired") { return "Dieses Gerät ist noch nicht mit der VM gekoppelt." }
-    if lower.contains("isn't the host that was paired") { return "Die Identität der VM stimmt nicht mit der gekoppelten VM überein." }
-    if lower.hasPrefix("look up ") || lower.contains("no such host") { return "Die Adresse der VM konnte nicht aufgelöst werden." }
-    if lower.contains("timed out") { return "Zeitüberschreitung beim Warten auf die VM." }
+    if lower.hasSuffix(" isn't paired yet") || lower.contains("this device isn't paired") { return "Dieses Gerät ist noch nicht mit dem Computer gekoppelt." }
+    if lower.contains("isn't the host that was paired") { return "Die Identität des Computers stimmt nicht mit dem gekoppelten Computer überein." }
+    if lower.hasPrefix("look up ") || lower.contains("no such host") { return "Die Adresse des Computers konnte nicht aufgelöst werden." }
+    if lower.contains("timed out") { return "Zeitüberschreitung beim Warten auf den Computer." }
     if lower.contains("network is unreachable") { return "Das Netzwerk ist nicht erreichbar." }
-    if lower.contains("no route to host") { return "Es gibt keine Netzwerkroute zur VM." }
-    if lower.contains("connection refused") { return "Die VM hat die Verbindung abgelehnt." }
+    if lower.contains("no route to host") { return "Es gibt keine Netzwerkroute zum Computer." }
+    if lower.contains("connection refused") { return "Der Computer hat die Verbindung abgelehnt." }
     return reason
 }
 
@@ -599,7 +599,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         guard !order.isEmpty else { failure = ViewerText("No compatible hardware decoder is available.", "Kein geeigneter Hardwaredecoder verfügbar."); return }
         let c = ComputerStore()[computer.id] ?? computer
         guard c.address == computer.address else {
-            failure = ViewerText("The VM address has changed. Select the VM again.", "Die VM-Adresse wurde geändert. Bitte wähle die VM erneut aus.")
+            failure = ViewerText("The computer address has changed. Select the computer again.", "Die Computeradresse wurde geändert. Bitte wähle den Computer erneut aus.")
             return
         }
         let currentKey = HostUnlockKey.confirmed(computer)
@@ -607,7 +607,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             guard let unlockKey, unlockKey == currentKey,
                   ViewerSession.key(for: c.address) == unlockKey.endpoint else {
                 session.letIn = nil
-                failure = ViewerText("The VM identity has changed. Reconnect to verify it.", "Die VM-Zuordnung hat sich geändert. Bitte erneut verbinden.")
+                failure = ViewerText("The computer identity has changed. Reconnect to verify it.", "Die Computerzuordnung hat sich geändert. Bitte erneut verbinden.")
                 return
             }
         }
@@ -709,7 +709,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         guard let details = session.lockedAsk, prompt == nil, unlockAuthorization == nil, !ended,
               let window = picture.window, window.attachedSheet == nil else { return }
         guard let key = unlockPeer, key == HostUnlockKey.confirmed(computer) else {
-            failure = ViewerText("Reconnect to verify the VM’s identity before unlocking it.", "Bestätige die Identität der VM erneut, bevor du sie entsperrst. Bitte neu verbinden.")
+            failure = ViewerText("Reconnect to verify the computer’s identity before unlocking it.", "Bestätige die Identität des Computers erneut, bevor du ihn entsperrst. Bitte neu verbinden.")
             return
         }
         let vault = HostUnlockVault.current
@@ -732,9 +732,9 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         let useSaved = hasSaved ? a.addButton(withTitle: "") : nil
         let removeSaved = hasSaved ? a.addButton(withTitle: "") : nil
         refreshPrompt = {
-            a.messageText = viewerText("Unlock VM", "VM entsperren")
+            a.messageText = viewerText("Unlock computer", "Computer entsperren")
             a.informativeText = [message?.localized, sessionDiagnostic(details)].compactMap { $0 }.joined(separator: "\n\n")
-            field.placeholderString = viewerText("VM password", "Kennwort der VM")
+            field.placeholderString = viewerText("Computer password", "Kennwort des Computers")
             keep.title = viewerText("Save in Keychain after unlocking", "Nach erfolgreichem Entsperren im Schlüsselbund sichern")
             unlock.title = viewerText("Unlock", "Entsperren")
             cancel.title = viewerText("Cancel", "Abbrechen")
@@ -843,7 +843,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         case .idle: return SessionStatus(phase: "connecting", message: viewerText("Authenticating locally…", "Lokale Anmeldung …"))
         case .connecting:
             if let code = session.pairingCode {
-                return SessionStatus(phase: "connecting", message: viewerText("Confirm pairing on the VM.", "Kopplung auf der VM bestätigen."), pairingCode: code)
+                return SessionStatus(phase: "connecting", message: viewerText("Confirm pairing on the computer.", "Kopplung auf dem Computer bestätigen."), pairingCode: code)
             }
             let stages = [
                 viewerText("Resolving address…", "Adresse wird aufgelöst …"),
@@ -851,7 +851,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 viewerText("Negotiating session…", "Sitzung wird ausgehandelt …"),
                 viewerText("Preparing display…", "Bildschirm wird vorbereitet …"),
             ]
-            return SessionStatus(phase: "connecting", message: session.loggingIn ? viewerText("Signing in to the VM…", "Anmeldung auf der VM läuft …") : stages[min(max(session.stage, 0), 3)])
+            return SessionStatus(phase: "connecting", message: session.loggingIn ? viewerText("Signing in to the computer…", "Anmeldung auf dem Computer läuft …") : stages[min(max(session.stage, 0), 3)])
         case .failed(let reason):
             if let locked = session.lockedAsk {
                 return SessionStatus(phase: "failed", message: sessionDiagnostic(locked), problem: "native-unlock")
@@ -1358,13 +1358,13 @@ public func liveStart(_ raw: UnsafeRawPointer, _ selected: UnsafePointer<CChar>,
     let store = ComputerStore()
     if let error = store.storageError { return strdup(error) }
     guard let id = UUID(uuidString: String(cString: selected)), let c = store[id] else {
-        return strdup(viewerText("The selected VM is no longer available.", "Die ausgewählte VM ist nicht mehr verfügbar."))
+        return strdup(viewerText("The selected computer is no longer available.", "Der ausgewählte Computer ist nicht mehr verfügbar."))
     }
     guard !sessions.windows.values.contains(where: { $0.computer.id == id }) else {
-        return strdup(viewerText("A session is already open for this VM.", "Für diese VM ist bereits eine Sitzung geöffnet."))
+        return strdup(viewerText("A session is already open for this computer.", "Für diesen Computer ist bereits eine Sitzung geöffnet."))
     }
     if let mirrorAddress, c.address != String(cString: mirrorAddress) {
-        return strdup(viewerText("The VM address has changed. Select the VM again.", "Die VM-Adresse wurde geändert. Bitte wähle die VM erneut aus."))
+        return strdup(viewerText("The computer address has changed. Select the computer again.", "Die Computeradresse wurde geändert. Bitte wähle den Computer erneut aus."))
     }
     do {
         sessions.windows[raw] = try LiveWindow(view: view(raw), computer: c, mirrorOnce: mirrorAddress != nil)

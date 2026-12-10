@@ -74,7 +74,7 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
         "pair" => {
             let waiting = d.s("waiting").to_owned();
             let mut body: Vec<AnyElement> = vec![
-                words(label("Put the other computer in pairing mode, then enter its address here.", "Zum sofortigen Koppeln muss die Kopplung auf der VM aktiviert sein."), &p),
+                words(label("Put the other computer in pairing mode, then enter its address here.", "Zum sofortigen Koppeln muss die Kopplung auf dem Computer aktiviert sein."), &p),
                 text_input::field(&v.pair_input, label("Address", "Adresse"), &p, cx).into_any_element(),
                 caption(label("A name or an IP address. Add a colon and the port if it is not 7791.", "Hostname oder IP-Adresse. Gib einen vom Standardport 7791 abweichenden Port nach einem Doppelpunkt an."), &p),
             ];
@@ -93,7 +93,7 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
                     })));
             }
             buttons.push(go(label("Pair", "Koppeln"), BtnKind::Primary, waiting.is_empty(), cx));
-            frame(if cfg!(target_os = "macos") { label("Pair a VM", "VM koppeln") } else { "Pair a computer" }, body, buttons, &p)
+            frame(if cfg!(target_os = "macos") { label("Pair a computer", "Computer koppeln") } else { "Pair a computer" }, body, buttons, &p)
         }
         "code" => {
             let code = d.s("code");
@@ -140,7 +140,7 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
             body.extend(problem(&d, &p));
             frame(label("Edit address", "Adresse bearbeiten"), body, vec![close(label("Cancel", "Abbrechen"), cx), go(label("Save", "Speichern"), BtnKind::Primary, true, cx)], &p)
         }
-        "about" => frame("remoteman", vec![words(&localized_format!("Version {}\nSee and use another computer's screen from this one.", "Version {}\nDen Bildschirm einer VM auf diesem Gerät anzeigen und steuern.", d.s("version")), &p)], vec![close(label("Close", "Schließen"), cx)], &p),
+        "about" => frame("remoteman", vec![words(&localized_format!("Version {}\nSee and use another computer's screen from this one.", "Version {}\nDen Bildschirm eines Computers auf diesem Gerät anzeigen und steuern.", d.s("version")), &p)], vec![close(label("Close", "Schließen"), cx)], &p),
         _ => return None,
     })
 }
