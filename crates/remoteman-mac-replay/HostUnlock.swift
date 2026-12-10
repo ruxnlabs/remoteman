@@ -57,7 +57,9 @@ final class HostUnlockVault {
             guard let session else { return }
             session.letIn = nil
             guard stillRequested() else { return }
-            if !self.save(password, for: key) { session.notice = "Kennwort konnte nicht im Schlüsselbund gesichert werden." }
+            if !self.save(password, for: key) {
+                session.showNotice(ViewerText("The password could not be saved in Keychain.", "Kennwort konnte nicht im Schlüsselbund gesichert werden."))
+            }
         }
     }
 
@@ -68,7 +70,7 @@ final class HostUnlockVault {
         let update = SecItemUpdate(q as CFDictionary, [kSecValueData: data] as CFDictionary)
         if update != errSecItemNotFound { return update == errSecSuccess }
         q[kSecValueData] = data
-        q[kSecAttrLabel] = "Remoteman Viewer · Host entsperren"
+        q[kSecAttrLabel] = viewerText("Remoteman Viewer · Unlock host", "Remoteman Viewer · Host entsperren")
         return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
     }
 
@@ -82,7 +84,7 @@ final class HostUnlockVault {
     func unlock(_ key: HostUnlockKey, computer: String, context: LAContext,
                 stillRequested: @escaping () -> Bool, then: @escaping (String?) -> Void) {
         guard stillRequested(), context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return then(nil) }
-        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Das gespeicherte Kennwort für \(computer) verwenden") { ok, _ in
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: viewerText("Use the saved password for \(computer)", "Das gespeicherte Kennwort für \(computer) verwenden")) { ok, _ in
             DispatchQueue.main.async {
                 guard ok, stillRequested() else { return then(nil) }
                 if self.isolated { return then(self.testItems[key]) }

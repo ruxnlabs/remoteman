@@ -3,20 +3,24 @@
 use crate::settings;
 use clap::Parser;
 use gpui::{
-    AnyElement, App, Bounds, Context, DisplayId, Image, ImageFormat, KeyBinding, Menu,
+    AnyElement, App, Bounds, Context, DisplayId, Entity, Image, ImageFormat, KeyBinding, Menu,
     MenuItem, Pixels, Window, actions, div, prelude::*, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_ui::{ThemeFlavor, text_input};
-use remoteman_viewer_app::{J, Notify, Platform, Viewer, cmd};
+use remoteman_viewer_app::{J, Notify, Platform, Viewer, cmd, label, localized_format};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use std::ptr;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "nearby.rs"]
+mod nearby;
 #[path = "mac_preferences.rs"]
 pub(super) mod preferences;
 
@@ -32,19 +36,30 @@ struct Options {
 
 #[link(name = "RemotemanLive")]
 unsafe extern "C" {
-    fn rm_release_feed_enabled() -> bool;
     fn rm_release_check();
+    fn rm_attach_nearby_window(owner: *mut c_void, child: *mut c_void);
     fn rm_library_init(state: *const c_char);
     fn rm_machines_read() -> *mut c_char;
     fn rm_machines_revision() -> u64;
     fn rm_machines_command(command: *const c_char) -> *mut c_char;
+    fn rm_viewer_uses_german() -> bool;
     fn rm_settings_revision() -> u64;
     fn rm_settings_read() -> *mut c_char;
-    fn rm_live_start(view: *mut c_void, id: *const c_char) -> *mut c_char;
-    fn rm_live_status() -> *mut c_char;
-    fn rm_live_second_factor(code: *const c_char, remember: bool);
-    fn rm_live_unlock_prompt();
-    fn rm_live_end();
+    fn rm_live_start(view: *mut c_void, id: *const c_char, mirror_address: *const c_char) -> *mut c_char;
+    fn rm_live_can_retry_mirror(view: *mut c_void) -> bool;
+    fn rm_live_status(view: *mut c_void) -> *mut c_char;
+    fn rm_live_second_factor(view: *mut c_void, code: *const c_char, remember: bool);
+    fn rm_live_unlock_prompt(view: *mut c_void);
+    fn rm_launcher_window(view: *mut c_void);
+    fn rm_session_window(view: *mut c_void, name: *const c_char);
+    fn rm_show_session(view: *mut c_void);
+    fn rm_remove_session_window(view: *mut c_void);
+    fn rm_open_settings_window();
+    fn rm_back_from_settings();
+    pub(super) fn rm_show_launcher();
+    fn rm_hide_launcher();
+    fn rm_live_end(view: *mut c_void);
+    fn rm_live_end_all();
     fn free(p: *mut c_void);
 }
 
@@ -62,7 +77,7 @@ pub(super) fn take(raw: *mut c_char) -> Option<String> {
 fn read(raw: *mut c_char) -> Result<Value, String> {
     take(raw)
         .and_then(|s| serde_json::from_str(&s).ok())
-        .ok_or_else(|| "Die Daten des Viewers konnten nicht gelesen werden.".to_owned())
+        .ok_or_else(|| label("Could not read the viewer data.", "Die Daten des Viewers konnten nicht gelesen werden.").to_owned())
 }
 
 fn machines_command(command: &Value) -> Result<(), String> {
@@ -140,8 +155,47 @@ impl Thumbnails {
     }
 }
 
+#[derive(PartialEq)]
+enum SessionStart {
+    Launcher,
+    CommandLine,
+    MirrorRetry,
+    Wake,
+}
+
+struct SessionRequest {
+    computer: Value,
+    start: SessionStart,
+}
+
+#[derive(Default)]
+struct SessionWindows {
+    // Reserve the computer ID before opening its GPUI window. A null handle
+    // represents a queued request that has not attached its AppKit view yet.
+    views: HashMap<String, *mut c_void>,
+    pending: VecDeque<SessionRequest>,
+    notices: VecDeque<String>,
+}
+
+struct Launcher(gpui::WindowHandle<Viewer>);
+impl gpui::Global for Launcher {}
+
+pub(super) fn launcher(cx: &App) -> Option<gpui::WindowHandle<Viewer>> {
+    cx.try_global::<Launcher>().map(|launcher| launcher.0)
+}
+
+enum SettingsPage {
+    Closed,
+    Open(settings::Destination),
+    Notice(&'static str, &'static str),
+    Visible,
+}
+
 struct Mac {
     options: Options,
+    sessions: Rc<RefCell<SessionWindows>>,
+    window_computer: Option<String>,
+    request: Option<SessionRequest>,
     view: *mut c_void,
     machines: Value,
     thumbnails: Thumbnails,
@@ -153,7 +207,10 @@ struct Mac {
     waking: Option<PendingWake>,
     toast: Option<String>,
     revision: (u64, u64),
-    settings_requested: Option<settings::Destination>,
+    open_nearby_requested: bool,
+    nearby_window: Option<gpui::WindowHandle<nearby::NearbyWindow>>,
+    settings_page: SettingsPage,
+    settings_view: Option<Entity<settings::Settings>>,
     effects: Vec<Value>,
 }
 
@@ -161,6 +218,9 @@ impl Mac {
     fn new(options: Options) -> Self {
         Self {
             options,
+            sessions: Default::default(),
+            window_computer: None,
+            request: None,
             view: ptr::null_mut(),
             machines: json!({}),
             thumbnails: Thumbnails::default(),
@@ -172,7 +232,10 @@ impl Mac {
             waking: None,
             toast: None,
             revision: (0, 0),
-            settings_requested: None,
+            open_nearby_requested: false,
+            nearby_window: None,
+            settings_page: SettingsPage::Closed,
+            settings_view: None,
             effects: vec![],
         }
     }
@@ -181,7 +244,7 @@ impl Mac {
         let revision = unsafe { (rm_machines_revision(), rm_settings_revision()) };
         let machines = read(unsafe { rm_machines_read() })?;
         self.prefs = read(unsafe { rm_settings_read() })?;
-        self.thumbnails.update(&machines);
+        if self.window_computer.is_none() { self.thumbnails.update(&machines); }
         self.machines = machines;
         self.revision = revision;
         Ok(())
@@ -199,7 +262,7 @@ impl Mac {
         self.waking = None;
         self.confirm_first_pairing = false;
         if self.active.take().is_some() {
-            unsafe { rm_live_end() }
+            unsafe { rm_live_end(self.view) }
         }
         self.screen = json!({"kind":"computers"});
         self.dialog = Value::Null;
@@ -207,16 +270,62 @@ impl Mac {
             .push(cmd("title", json!({"text":"Remoteman Viewer"})));
     }
 
-    fn start_session(&mut self, computer: Value, from_launcher: bool) -> Result<(), String> {
+    fn request_session(&mut self, computer: Value, start: SessionStart) -> Result<(), String> {
+        let id = computer.s("id");
+        if self.window_computer.as_deref() == Some(id) {
+            return if start == SessionStart::Wake {
+                self.wait_for_wake(&computer, Instant::now());
+                Ok(())
+            } else {
+                self.start_session(computer, start)
+            };
+        }
+        let mut sessions = self.sessions.borrow_mut();
+        if let Some(&view) = sessions.views.get(id) {
+            if view.is_null() {
+                // Open the most recently selected pending window last so it receives focus.
+                if let Some(index) = sessions.pending.iter().position(|r| r.computer.s("id") == id)
+                    && let Some(request) = sessions.pending.remove(index)
+                {
+                    sessions.pending.push_back(request);
+                }
+            } else {
+                drop(sessions);
+                unsafe { rm_show_session(view) };
+            }
+            return Ok(());
+        }
+        sessions.views.insert(id.to_owned(), ptr::null_mut());
+        sessions.pending.push_back(SessionRequest { computer, start });
+        Ok(())
+    }
+
+    fn set_session_name(&mut self, computer: &Value) {
+        let name = computer.s("name");
+        self.effects.push(cmd("title", json!({"text":format!("{name} · Remoteman Viewer")})));
+        if !self.view.is_null() {
+            let name = CString::new(name.replace('\0', "�")).expect("sanitized menu title");
+            unsafe { rm_session_window(self.view, name.as_ptr()) };
+        }
+    }
+
+    fn start_session(&mut self, computer: Value, start: SessionStart) -> Result<(), String> {
         self.logout();
-        let id = CString::new(computer.s("id")).map_err(|_| "Ungültige Rechnerkennung.")?;
+        let id = CString::new(computer.s("id")).map_err(|_| label("Invalid VM ID.", "Ungültige VM-Kennung."))?;
         self.show_connecting(&computer, "");
-        if let Some(message) = take(unsafe { rm_live_start(self.view, id.as_ptr()) }) {
+        let mirror_address = (start == SessionStart::MirrorRetry)
+            .then(|| CString::new(computer.s("address")))
+            .transpose()
+            .map_err(|_| label("Invalid VM address.", "Ungültige VM-Adresse."))?;
+        let error = unsafe {
+            rm_live_start(self.view, id.as_ptr(), mirror_address.as_ref().map_or(ptr::null(), |s| s.as_ptr()))
+        };
+        if let Some(message) = take(error) {
             self.screen["kind"] = "problem".into();
             self.screen["problem"] = json!({"kind":"ended","said":message});
         } else {
             self.confirm_first_pairing =
-                from_launcher && computer.b("pairing") && computer.s("paired").is_empty();
+                start != SessionStart::CommandLine && computer.b("pairing") && computer.s("paired").is_empty();
             self.active = Some(computer);
         }
         Ok(())
@@ -225,10 +334,7 @@ impl Mac {
     fn show_connecting(&mut self, computer: &Value, message: &str) {
         self.toast = None;
         let name = computer.s("name");
-        self.effects.push(cmd(
-            "title",
-            json!({"text":format!("{name} · Remoteman Viewer")}),
-        ));
+        self.set_session_name(computer);
         self.screen = json!({"kind":"connecting","address":computer["address"],"name":name,"message":message});
     }
 
@@ -236,7 +342,7 @@ impl Mac {
         self.logout();
         self.show_connecting(
             computer,
-            "Wecksignal gesendet. Der Verbindungsversuch startet in 10 Sekunden.",
+            label("Wake signal sent. Connecting in 10 seconds.", "Wecksignal gesendet. Der Verbindungsversuch startet in 10 Sekunden."),
         );
         self.waking = Some(PendingWake {
             id: computer.s("id").to_owned(),
@@ -253,8 +359,8 @@ impl Mac {
             .iter()
             .find(|c| c.s("id") == target.id && c.s("address") == target.address)
             .cloned()
-            .ok_or("Der Rechner wurde während des Aufweckens entfernt oder seine Adresse wurde geändert.")?;
-        self.start_session(computer, true)
+            .ok_or(label("The VM was removed or its address changed while waking it.", "Die VM wurde während des Aufweckens entfernt oder ihre Adresse wurde geändert."))?;
+        self.start_session(computer, SessionStart::Launcher)
     }
 
     fn poll_wake(&mut self, now: Instant) -> bool {
@@ -289,8 +395,8 @@ impl Mac {
                 && !saved.s("paired").is_empty()
                 && saved.s("key") == fingerprint
         }) {
-            self.toast = Some(format!(
-                "„{}“ gekoppelt · Fingerabdruck {fingerprint}",
+            self.toast = Some(localized_format!(
+                "Paired with “{}” · Fingerprint {fingerprint}", "„{}“ gekoppelt · Fingerabdruck {fingerprint}",
                 record.s("name")
             ));
         }
@@ -299,7 +405,7 @@ impl Mac {
     fn return_to_launcher(&mut self, cancelled: bool) -> Result<(), String> {
         let completed =
             if !cancelled && self.confirm_first_pairing && self.screen.s("kind") == "session" {
-                read(unsafe { rm_live_status() })
+                read(unsafe { rm_live_status(self.view) })
                     .ok()
                     .and_then(|status| self.completed_pairing(&status))
             } else {
@@ -320,7 +426,7 @@ impl Mac {
         if matches!(self.dialog.s("kind"), "about" | "address" | "forget") {
             return false;
         }
-        let Ok(s) = read(unsafe { rm_live_status() }) else {
+        let Ok(s) = read(unsafe { rm_live_status(self.view) }) else {
             return false;
         };
         if s.b("disconnectRequested") {
@@ -330,13 +436,23 @@ impl Mac {
             return true;
         }
         let mut screen = json!({"name":c["name"],"address":c["address"],"message":s["message"]});
+        screen["canRetryMirror"] = s["canRetryMirror"].clone();
         let mut dialog = Value::Null;
+        let mut renamed = None;
+        if let Some(name) = s["name"]
+            .as_str()
+            .filter(|name| !name.is_empty() && *name != c.s("name"))
+        {
+            c["name"] = name.into();
+            screen["name"] = name.into();
+            renamed = Some(c.clone());
+        }
         match s.s("phase") {
             "connecting" => {
                 screen["kind"] = "connecting".into();
                 if let Some(left) = s["secondFactor"].as_i64() {
                     let problem = if left >= 0 {
-                        format!("Code ungültig. Verbleibende Versuche: {left}.")
+                        localized_format!("Invalid code. Attempts remaining: {left}.", "Code ungültig. Verbleibende Versuche: {left}.")
                     } else {
                         String::new()
                     };
@@ -351,17 +467,6 @@ impl Mac {
             }
             "streaming" => {
                 screen["kind"] = "session".into();
-                if let Some(name) = s["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty() && *name != c.s("name"))
-                {
-                    c["name"] = name.into();
-                    screen["name"] = name.into();
-                    self.effects.push(cmd(
-                        "title",
-                        json!({"text":format!("{name} · Remoteman Viewer")}),
-                    ));
-                }
                 if self.screen.s("kind") != "session"
                     && self.prefs.o("values").s("gpui.startFullscreen") == "true"
                 {
@@ -391,6 +496,7 @@ impl Mac {
                 self.toast = Some(message);
             }
         }
+        if let Some(c) = renamed { self.set_session_name(&c); }
         if self.screen == screen && self.dialog == dialog {
             return false;
         }
@@ -399,32 +505,59 @@ impl Mac {
         true
     }
 
+    fn close_settings(&mut self) {
+        self.settings_page = SettingsPage::Closed;
+    }
+
+    fn session_finished(&self) -> bool {
+        self.window_computer.is_some() && self.screen.s("kind") == "computers" && self.dialog.is_null()
+    }
+
+    fn show_computers(&mut self) {
+        self.close_settings();
+        self.screen = json!({"kind":"computers"});
+        self.dialog = Value::Null;
+        self.effects.push(cmd("focus-launcher", Value::Null));
+    }
+
     fn perform(&mut self, v: &Value) -> Result<(), String> {
         let address = v.s("address");
         let host = || {
             self.computer(address)
-                .ok_or_else(|| "Dieser Rechner ist nicht mehr in der Liste.".to_owned())
+                .ok_or_else(|| label("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste.").to_owned())
         };
         match v.s("do") {
             "dark" => {}
-            "discover" | "stop-discovery" => {
-                machines_command(v)?;
-                self.load()?;
+            "check-update" => unsafe { rm_release_check() },
+            "computers" => {
+                self.show_computers();
             }
+            "open-nearby" => self.open_nearby_requested = true,
             "back" | "cancel-connect" | "disconnect" => {
                 self.return_to_launcher(v.s("do") == "cancel-connect")?
             }
             "settings" | "mac-settings" => {
-                self.settings_requested = Some(if address.is_empty() {
+                self.settings_page = SettingsPage::Open(if address.is_empty() {
                     settings::Destination::Current
                 } else {
                     settings::Destination::Computer(host()?.s("id").to_owned())
                 });
+                unsafe { rm_open_settings_window() };
+            }
+            "close-settings" => {
+                self.close_settings();
+                unsafe { rm_back_from_settings() };
             }
             "computer" => {
                 let c = host()?;
                 self.load()?;
                 self.screen = json!({"kind":"computer","address":c["address"]});
+            }
+            "about" if !matches!(self.settings_page, SettingsPage::Closed) => {
+                self.settings_page = SettingsPage::Notice(
+                    label("About Remoteman Viewer", "Über Remoteman Viewer"),
+                    concat!("Version ", env!("CARGO_PKG_VERSION")),
+                );
             }
             "about" => self.dialog = json!({"kind":"about","version":env!("CARGO_PKG_VERSION")}),
             "pair" => {
@@ -441,22 +574,35 @@ impl Mac {
                     .iter()
                     .find(|c| c.s("id") == target)
                     .cloned()
-                    .ok_or("Der gespeicherte Rechner wurde nicht gefunden.")?;
-                self.start_session(c, true)?;
+                    .ok_or(label("Could not find the saved VM.", "Die gespeicherte VM wurde nicht gefunden."))?;
+                self.dialog = Value::Null;
+                self.request_session(c, SessionStart::Launcher)?;
             }
             "pair-save" => {
                 machines_command(v)?;
                 self.load()?;
                 self.dialog = Value::Null;
             }
-            "connect" => self.start_session(host()?, true)?,
+            "retry-mirror" => {
+                if let Some(active) = self.active.clone()
+                    && active.s("address") == address
+                    && self.screen.b("canRetryMirror")
+                    && unsafe { rm_live_can_retry_mirror(self.view) }
+                {
+                    self.start_session(active, SessionStart::MirrorRetry)?;
+                }
+            }
+            "connect" => self.request_session(host()?, SessionStart::Launcher)?,
             "wake" | "wake-only" => {
                 let c = host()?;
+                if v.s("do") == "wake" && self.window_computer.is_none() && self.sessions.borrow().views.contains_key(c.s("id")) {
+                    return self.request_session(c, SessionStart::Wake);
+                }
                 machines_command(&cmd("wake", json!({"id":c["id"],"address":c["address"]})))?;
                 if v.s("do") == "wake" {
-                    self.wait_for_wake(&c, Instant::now());
+                    self.request_session(c, SessionStart::Wake)?;
                 } else {
-                    self.toast = Some(format!("Wecksignal an {} gesendet.", c.s("name")));
+                    self.toast = Some(localized_format!("Wake signal sent to {}.", "Wecksignal an {} gesendet.", c.s("name")));
                 }
             }
             "edit-address" | "forget" => {
@@ -501,21 +647,59 @@ impl Mac {
                 let code = v.s("code");
                 if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
                     self.dialog["invalid"] = true.into();
-                    return Err("Bitte sechs Ziffern eingeben.".into());
+                    return Err(label("Enter six digits.", "Bitte sechs Ziffern eingeben.").into());
                 }
                 let code = CString::new(code).unwrap();
-                unsafe { rm_live_second_factor(code.as_ptr(), v.b("remember")) };
+                unsafe { rm_live_second_factor(self.view, code.as_ptr(), v.b("remember")) };
                 self.dialog = Value::Null;
             }
-            "native-unlock" => unsafe { rm_live_unlock_prompt() },
+            "native-unlock" => unsafe { rm_live_unlock_prompt(self.view) },
             "choose" | "set" | "toggle" | "start-fullscreen" => {
                 preferences::write(v, &self.machines, &self.prefs)?;
                 self.load()?;
             }
-            _ => return Err(format!("Unbekannte Aktion: {}", v.s("do"))),
+            _ => return Err(localized_format!("Unknown action: {}", "Unbekannte Aktion: {}", v.s("do"))),
         }
         Ok(())
     }
+}
+
+pub(super) fn sync_language(cx: &mut App) {
+    let german = unsafe { rm_viewer_uses_german() };
+    if german != remoteman_viewer_app::uses_german() {
+        remoteman_viewer_app::set_german(german);
+        install_menus(cx);
+        cx.refresh_windows();
+    }
+}
+
+fn install_menus(cx: &mut App) {
+    let app_menu = vec![
+        MenuItem::action(label("Nearby VMs…", "VMs in der Nähe …"), nearby::OpenNearby),
+        MenuItem::action(label("Settings…", "Einstellungen …"), settings::OpenSettings),
+        MenuItem::action(label("Check for Updates…", "Nach Updates suchen …"), CheckUpdates),
+        MenuItem::separator(),
+        MenuItem::action(label("Quit Remoteman Viewer", "Remoteman Viewer beenden"), Quit),
+    ];
+    cx.set_menus(vec![
+        Menu {
+            name: "Remoteman Viewer".into(),
+            items: app_menu,
+        },
+        Menu {
+            name: label("Edit", "Bearbeiten").into(),
+            items: vec![
+                MenuItem::os_action(label("Cut", "Ausschneiden"), text_input::Cut, gpui::OsAction::Cut),
+                MenuItem::os_action(label("Copy", "Kopieren"), text_input::Copy, gpui::OsAction::Copy),
+                MenuItem::os_action(label("Paste", "Einsetzen"), text_input::Paste, gpui::OsAction::Paste),
+                MenuItem::os_action(
+                    label("Select All", "Alles auswählen"),
+                    text_input::SelectAll,
+                    gpui::OsAction::SelectAll,
+                ),
+            ],
+        },
+    ]);
 }
 
 impl Platform for Mac {
@@ -527,42 +711,17 @@ impl Platform for Mac {
             .map(|p| CString::new(p.as_os_str().as_encoded_bytes()).expect("state path"));
         unsafe { rm_library_init(state.as_ref().map_or(ptr::null(), |s| s.as_ptr())) }
         settings::init(cx);
+        nearby::init(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_app_quit(|_| {
-            unsafe { rm_live_end() };
+            unsafe { rm_live_end_all() };
             async {}
         })
         .detach();
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        let mut app_menu = vec![MenuItem::action(
-            "Einstellungen …",
-            settings::OpenSettings,
-        )];
-        if unsafe { rm_release_feed_enabled() } {
-            cx.on_action(|_: &CheckUpdates, _| unsafe { rm_release_check() });
-            app_menu.push(MenuItem::action("Nach Updates suchen …", CheckUpdates));
-        }
-        app_menu.push(MenuItem::separator());
-        app_menu.push(MenuItem::action("Remoteman Viewer beenden", Quit));
-        cx.set_menus(vec![
-            Menu {
-                name: "Remoteman Viewer".into(),
-                items: app_menu,
-            },
-            Menu {
-                name: "Bearbeiten".into(),
-                items: vec![
-                    MenuItem::os_action("Ausschneiden", text_input::Cut, gpui::OsAction::Cut),
-                    MenuItem::os_action("Kopieren", text_input::Copy, gpui::OsAction::Copy),
-                    MenuItem::os_action("Einsetzen", text_input::Paste, gpui::OsAction::Paste),
-                    MenuItem::os_action(
-                        "Alles auswählen",
-                        text_input::SelectAll,
-                        gpui::OsAction::SelectAll,
-                    ),
-                ],
-            },
-        ]);
+        cx.on_action(|_: &CheckUpdates, _| unsafe { rm_release_check() });
+        remoteman_viewer_app::set_german(unsafe { rm_viewer_uses_german() });
+        install_menus(cx);
         cx.activate(true);
     }
 
@@ -572,9 +731,21 @@ impl Platform for Mac {
     fn shown(&mut self, w: &mut Window) -> Result<(), String> {
         let handle = w.window_handle().map_err(|e| e.to_string())?;
         let RawWindowHandle::AppKit(raw) = handle.as_raw() else {
-            return Err("AppKit-Fenster fehlt.".into());
+            return Err(label("AppKit window unavailable.", "AppKit-Fenster fehlt.").into());
         };
         self.view = raw.ns_view.as_ptr();
+        if let Some(id) = &self.window_computer {
+            self.sessions.borrow_mut().views.insert(id.clone(), self.view);
+            if let Some(request) = self.request.take()
+                && let Err(message) = self.request_session(request.computer.clone(), request.start)
+            {
+                self.show_connecting(&request.computer, "");
+                self.screen["kind"] = "problem".into();
+                self.screen["problem"] = json!({"kind":"ended","said":message});
+            }
+            return Ok(());
+        }
+        unsafe { rm_launcher_window(self.view) };
         if let Some(name) = self.options.computer.take() {
             let mut rows = self
                 .machines
@@ -582,10 +753,10 @@ impl Platform for Mac {
                 .iter()
                 .filter(|c| c.s("name") == name);
             if let (Some(c), None) = (rows.next(), rows.next()) {
-                self.start_session(c.clone(), false)?;
+                self.request_session(c.clone(), SessionStart::CommandLine)?;
             } else {
-                self.toast = Some(format!(
-                    "„{name}“ ist nicht eindeutig in der Rechnerliste. Bitte einen Rechner auswählen."
+                self.toast = Some(localized_format!(
+                    "There is no unique VM named “{name}”. Choose a VM from the list.", "„{name}“ ist nicht eindeutig in der VM-Liste. Bitte wähle eine VM aus."
                 ));
             }
         }
@@ -606,6 +777,10 @@ impl Platform for Mac {
         ))
     }
     fn state(&mut self) -> Option<Value> {
+        // The launcher settings view owns navigation while it is visible.
+        if !matches!(self.settings_page, SettingsPage::Closed) || self.session_finished() {
+            return None;
+        }
         if self.screen.s("kind") == "session" {
             return Some(
                 json!({"screen":self.screen, "effects":std::mem::take(&mut self.effects)}),
@@ -618,11 +793,36 @@ impl Platform for Mac {
             .or_else(|| self.prefs.get("error").and_then(Value::as_str))
             .or_else(|| Some(self.machines.s("notice")).filter(|t| !t.is_empty()));
         state["toast"] = json!(notice);
+        state["sessionWindow"] = self.window_computer.is_some().into();
         state["screen"] = self.screen.clone();
         state["dialog"] = self.dialog.clone();
         state["effects"] = json!(std::mem::take(&mut self.effects));
         preferences::fill(&mut state, &self.prefs);
         Some(state)
+    }
+    fn discovery(&self) -> Option<&str> {
+        self.machines.get("discovery").and_then(Value::as_str)
+    }
+    fn foreground_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Viewer>,
+    ) -> Option<AnyElement> {
+        if matches!(self.settings_page, SettingsPage::Closed) {
+            return None;
+        }
+        let viewer = cx.entity().downgrade();
+        let page = self
+            .settings_view
+            .get_or_insert_with(|| cx.new(|cx| settings::Settings::new(viewer, window, cx)));
+        match std::mem::replace(&mut self.settings_page, SettingsPage::Visible) {
+            SettingsPage::Open(destination) => page.update(cx, |s, cx| s.show(destination, window, cx)),
+            SettingsPage::Notice(title, detail) => {
+                drop(window.prompt(gpui::PromptLevel::Info, title, Some(detail), &["OK"], cx));
+            }
+            _ => {}
+        }
+        Some(page.clone().into_any_element())
     }
     fn thumbnail(&self, id: &str) -> Option<Arc<Image>> {
         self.thumbnails
@@ -644,29 +844,75 @@ impl Platform for Mac {
         Duration::from_millis(250)
     }
 
-    fn tick(&mut self, _: &mut Window, cx: &mut App) -> bool {
+    fn tick(&mut self, owner: &mut Window, cx: &mut App) -> bool {
+        if self.session_finished() {
+            self.close(owner);
+            owner.remove_window();
+            return false;
+        }
+        let mut changed = false;
+        if self.window_computer.is_none() {
+            let pending = std::mem::take(&mut self.sessions.borrow_mut().pending);
+            for request in pending {
+                let id = request.computer.s("id").to_owned();
+                let options = Options { computer: None, state: self.options.state.clone() };
+                let shared = window_options(&options);
+                let mut session = Mac::new(options);
+                session.window_computer = Some(id.clone());
+                session.sessions = Rc::clone(&self.sessions);
+                session.request = Some(request);
+                if let Err(message) = remoteman_viewer_app::open_viewer_window(shared, Box::new(session), cx, |v, w, _| {
+                    v.close(w);
+                    true
+                }) {
+                    self.sessions.borrow_mut().views.remove(&id);
+                    self.toast = Some(localized_format!("Could not open the session window. {message}", "Das Sitzungsfenster konnte nicht geöffnet werden. {message}"));
+                    changed = true;
+                }
+            }
+            if let Some(message) = self.sessions.borrow_mut().notices.pop_front() {
+                self.toast = Some(message);
+                changed = true;
+            }
+        }
         self.thumbnails.evict(cx);
-        if let Some(destination) = self.settings_requested.take() {
-            cx.defer(move |cx| settings::open(destination, cx));
+        if self.nearby_window.is_some_and(|window| window.read(cx).is_err()) {
+            self.nearby_window = None;
         }
-        if self.poll_wake(Instant::now()) {
-            return true;
+        if std::mem::take(&mut self.open_nearby_requested) {
+            if let Some(window) = self.nearby_window {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            } else {
+                match nearby::NearbyWindow::open(owner, self.view, cx) {
+                    Ok(window) => self.nearby_window = Some(window),
+                    Err(message) => {
+                        drop(owner.prompt(gpui::PromptLevel::Warning, &message, None, &["OK"], cx));
+                    }
+                }
+            }
         }
-        let session_changed = self.poll_session();
-        if self.active.is_none()
+        changed |= self.poll_wake(Instant::now());
+        changed |= self.poll_session();
+        if self.window_computer.is_none() && self.revision.1 != unsafe { rm_settings_revision() } {
+            sync_language(cx);
+        }
+        if (self.active.is_none() || self.nearby_window.is_some())
             && self.revision != unsafe { (rm_machines_revision(), rm_settings_revision()) }
         {
             if let Err(e) = self.load() {
                 self.toast = Some(e);
             }
-            return true;
+            changed = true;
         }
-        session_changed
+        if let Some(window) = self.nearby_window {
+            let _ = window.update(cx, |view, _, cx| view.sync(&self.machines, cx));
+        }
+        changed
     }
     fn effect(&mut self, e: &Value, window: &mut Window) -> bool {
         match e.s("do") {
             "start-fullscreen" => {
-                if !window.is_fullscreen() {
+                if window.is_window_active() && !window.is_fullscreen() {
                     window.toggle_fullscreen()
                 }
                 true
@@ -675,7 +921,14 @@ impl Platform for Mac {
         }
     }
     fn close(&mut self, _: &Window) -> i32 {
-        self.logout();
+        if let Some(id) = self.window_computer.take() {
+            if let Err(error) = self.return_to_launcher(false) { self.toast = Some(error); }
+            let mut sessions = self.sessions.borrow_mut();
+            sessions.views.remove(&id);
+            if let Some(message) = self.toast.take() { sessions.notices.push_back(message); }
+            drop(sessions);
+            if !self.view.is_null() { unsafe { rm_remove_session_window(self.view) }; }
+        }
         0
     }
     fn as_any(&mut self) -> &mut dyn std::any::Any {
@@ -689,17 +942,37 @@ fn session(_: &mut Viewer, _: &mut Window, _: &mut Context<Viewer>) -> AnyElemen
     div().into_any_element()
 }
 
-pub fn run() {
-    let options = Options::parse();
-    let shared = remoteman_viewer_app::Options {
+fn window_options(options: &Options) -> remoteman_viewer_app::Options {
+    remoteman_viewer_app::Options {
         theme: ThemeFlavor::System,
         window: None,
         engine: vec![],
         state: options.state.clone().unwrap_or_default(),
         app_id: None,
         session: Some(session),
-    };
-    remoteman_viewer_app::run(shared, Box::new(Mac::new(options)));
+    }
+}
+
+pub fn run() {
+    let options = Options::parse();
+    let app = gpui::Application::new();
+    app.on_reopen(|_| unsafe { rm_show_launcher() });
+    app.run(move |cx| {
+        text_input::bind_keys(cx);
+        let shared = window_options(&options);
+        let mut mac = Mac::new(options);
+        mac.init(cx);
+        match remoteman_viewer_app::open_viewer_window(shared, Box::new(mac), cx, |_, _, _| {
+            unsafe { rm_hide_launcher() };
+            false
+        }) {
+            Ok(window) => cx.set_global(Launcher(window)),
+            Err(error) => {
+                eprintln!("Das Viewer-Fenster konnte nicht geöffnet werden. {error}");
+                cx.quit();
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -740,7 +1013,7 @@ mod tests {
         mac.announce_pairing(&original, &key);
         assert_eq!(
             mac.toast.as_deref(),
-            Some("„Werkstatt“ gekoppelt · Fingerabdruck 1234 5678 90AB CDEF")
+            Some(label("Paired with “Werkstatt” · Fingerprint 1234 5678 90AB CDEF", "„Werkstatt“ gekoppelt · Fingerabdruck 1234 5678 90AB CDEF"))
         );
 
         mac.confirm_first_pairing = false;
@@ -761,7 +1034,9 @@ mod tests {
         mac.perform(&cmd("pair", Value::Null)).unwrap();
         mac.command(&cmd("pair-save", json!({"address":"127.0.0.1:0"})));
         assert_eq!(mac.dialog.s("kind"), "pair");
-        assert!(mac.dialog.s("problem").contains("gültige Adresse"));
+        assert_eq!(mac.dialog.s("problem"), if unsafe { rm_viewer_uses_german() } {
+            "Bitte gib einen gültigen Hostnamen oder eine gültige Adresse ein."
+        } else { "Enter a valid hostname or address." });
 
         mac.perform(&cmd(
             "pair-save",
@@ -782,7 +1057,9 @@ mod tests {
             json!({"address":"FIXTURE.example:7791", "name":"Duplikat"}),
         ));
         assert_eq!(mac.dialog.s("kind"), "pair");
-        assert!(mac.dialog.s("problem").contains("bereits"));
+        assert_eq!(mac.dialog.s("problem"), if unsafe { rm_viewer_uses_german() } {
+            "Diese Adresse gehört bereits zu einer gespeicherten VM."
+        } else { "A saved VM already uses this address." });
         assert_eq!(mac.machines.a("computers"), &[saved.clone()]);
 
         // The native library selects this same record when pairing is started later. The
@@ -834,6 +1111,28 @@ mod tests {
         thumbnails.update(&json!({"computers":[]}));
         assert!(thumbnails.current.is_empty());
         assert_eq!(thumbnails.retired[1].id(), replacement);
+    }
+
+    #[test]
+    fn concurrent_connections_reserve_one_window_per_computer() {
+        let mut mac = Mac::new(Options { computer: None, state: None });
+        let active = json!({"id":"a","name":"Werkstatt","address":"werkstatt.test"});
+        let other = json!({"id":"b","name":"Büro","address":"buero.test"});
+        mac.machines = json!({"computers":[active,other]});
+        mac.perform(&cmd("connect", json!({"address":"werkstatt.test"}))).unwrap();
+        mac.perform(&cmd("settings", Value::Null)).unwrap();
+        mac.perform(&cmd("open-nearby", Value::Null)).unwrap();
+        mac.perform(&cmd("computers", Value::Null)).unwrap();
+        assert_eq!(mac.screen.s("kind"), "computers");
+        assert!(mac.open_nearby_requested);
+        assert!(matches!(mac.settings_page, SettingsPage::Closed));
+        mac.perform(&cmd("connect", json!({"address":"buero.test"}))).unwrap();
+        mac.perform(&cmd("wake", json!({"address":"werkstatt.test"}))).unwrap();
+        let sessions = mac.sessions.borrow();
+        assert_eq!(sessions.views.len(), 2);
+        assert_eq!(sessions.pending.len(), 2);
+        assert_eq!(sessions.pending[0].computer, other);
+        assert_eq!(sessions.pending[1].computer, active);
     }
 
     #[test]

@@ -4,8 +4,79 @@ import Combine
 import LocalAuthentication
 import SwiftUI
 
-private var store: ComputerStore!
-private var live: LiveWindow?
+// The GPUI host view is the instance key across the FFI for its window's lifetime.
+// All registration, key-window transitions and teardown happen on the AppKit thread.
+private final class LiveSessions: NSObject {
+    static let shared = LiveSessions()
+    var windows: [UnsafeRawPointer: LiveWindow] = [:]
+    private weak var owner: LiveWindow?
+    private weak var keyDisplay: NSWindow?
+    private var resigning = false
+
+    override init() {
+        super.init()
+        let center = NotificationCenter.default
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didEndSheetNotification,
+                     NSApplication.didBecomeActiveNotification] {
+            center.addObserver(self, selector: #selector(gained(_:)), name: name, object: nil)
+        }
+        for name in [NSWindow.didResignKeyNotification, NSWindow.willBeginSheetNotification,
+                     NSWindow.willMiniaturizeNotification, NSWindow.willCloseNotification,
+                     NSApplication.willResignActiveNotification] {
+            center.addObserver(self, selector: #selector(lost(_:)), name: name, object: nil)
+        }
+    }
+
+    func session(for window: NSWindow) -> LiveWindow? {
+        windows.values.first { $0.hostView?.window === window || $0.secondDisplay?.window === window }
+    }
+
+    func updateFocus(_ window: NSWindow?) {
+        guard !resigning, NSApp.isActive, let window, window.isKeyWindow,
+              !window.isMiniaturized, window.attachedSheet == nil,
+              let next = session(for: window), !next.ended else {
+            revokeFocus()
+            return
+        }
+        if owner !== next {
+            revokeFocus()
+            owner = next
+            keyDisplay = window
+            next.focusChanged(true)
+        } else {
+            keyDisplay = window
+        }
+    }
+
+    private func revokeFocus() {
+        let previous = owner
+        owner = nil
+        keyDisplay = nil
+        previous?.focusChanged(false)
+    }
+
+    @objc private func gained(_ note: Notification) {
+        if note.name == NSApplication.didBecomeActiveNotification { resigning = false }
+        updateFocus(note.name == NSWindow.didBecomeKeyNotification ? note.object as? NSWindow : NSApp.keyWindow)
+    }
+
+    @objc private func lost(_ note: Notification) {
+        if note.name == NSApplication.willResignActiveNotification {
+            resigning = true
+            revokeFocus()
+        } else if let window = note.object as? NSWindow, window === keyDisplay {
+            revokeFocus()
+        }
+    }
+
+    func end(_ handle: UnsafeRawPointer) {
+        guard let live = windows.removeValue(forKey: handle) else { return }
+        if live === owner { revokeFocus() }
+        live.end()
+    }
+}
+
+func isLiveSessionWindow(_ window: NSWindow) -> Bool { LiveSessions.shared.session(for: window) != nil }
 
 private func view(_ raw: UnsafeRawPointer) -> NSView { Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue() }
 private func json<T: Encodable>(_ value: T) -> UnsafeMutablePointer<CChar>? {
@@ -13,12 +84,23 @@ private func json<T: Encodable>(_ value: T) -> UnsafeMutablePointer<CChar>? {
     return strdup(String(decoding: data, as: UTF8.self))
 }
 
+@_cdecl("rm_attach_nearby_window")
+public func attachNearbyWindow(_ ownerView: UnsafeRawPointer, _ childView: UnsafeRawPointer) {
+    guard let owner = view(ownerView).window, let child = view(childView).window else { return }
+    child.tabbingMode = .disallowed
+    child.collectionBehavior = [.fullScreenAuxiliary]
+    child.standardWindowButton(.zoomButton)?.isEnabled = false
+    var frame = child.frame
+    frame.origin = NSPoint(x: owner.frame.midX - frame.width / 2, y: owner.frame.midY - frame.height / 2)
+    child.setFrame(child.constrainFrameRect(frame, to: owner.screen), display: false)
+    owner.addChildWindow(child, ordered: .above)
+}
+
 @_cdecl("rm_library_init")
 public func libraryInit(_ state: UnsafePointer<CChar>?) {
     if let state { ViewerSession.stateOverride = String(cString: state) }
     else { UserDefaults.standard.addSuite(named: "com.xnixy.remoteman.viewer") }
     settingsInit()
-    store = ComputerStore()
 }
 
 @_cdecl("rm_prefer_420")
@@ -37,6 +119,71 @@ private struct SessionStatus: Encodable {
     var problem: String? = nil
     var pairedFingerprint: String? = nil
     var disconnectRequested: Bool = false
+    var canRetryMirror: Bool = false
+}
+
+// The host and the transport also send free-form diagnostics. Localize recognized messages
+// at the UI boundary so identity, retry and pairing decisions still see the original reason.
+private func sessionDiagnostic(_ reason: String) -> String {
+    guard viewerUsesGerman() else { return reason }
+    let lower = reason.lowercased()
+    if let peer = reason.range(of: "closed by peer: ", options: .backwards) {
+        var detail = String(reason[peer.upperBound...])
+        if detail.hasSuffix(")"), let code = detail.range(of: " (code ", options: .backwards) {
+            detail = String(detail[..<code.lowerBound])
+        }
+        let translated = sessionDiagnostic(detail)
+        return translated == detail ? "Die VM hat die Verbindung beendet: " + detail : translated
+    }
+    switch lower {
+    case "that password is not right.": return "Das Kennwort ist falsch."
+    case "too many wrong codes. try again in 10 minutes.": return "Zu viele falsche Codes. Versuche es in 10 Minuten erneut."
+    case "this computer asks for a code from an authenticator app; update remoteman":
+        return "Für diese VM ist ein Code aus einer Authenticator-App erforderlich. Aktualisiere remoteman."
+    case "pairing was declined on the computer": return "Die Kopplung wurde auf der VM abgelehnt."
+    case "nobody is signed in on this pc to accept the device": return "Auf der VM ist niemand angemeldet, um die Kopplung zu bestätigen."
+    case "nobody confirmed the pairing on the computer in time": return "Die Kopplung wurde auf der VM nicht rechtzeitig bestätigt."
+    case "the device went away before the pairing was confirmed": return "Die Verbindung wurde vor der Kopplungsbestätigung getrennt."
+    case "the host closed the connection", "the host stopped", "bye", "done": return "Die VM hat die Verbindung beendet."
+    case "another device took over": return "Ein anderes Gerät hat die Sitzung übernommen."
+    case "connection cancelled": return "Verbindung abgebrochen."
+    case "this computer is locked, and it is set not to be unlocked by devices":
+        return "Die VM ist gesperrt und erlaubt kein Entsperren durch andere Geräte."
+    case "this host sends hevc 4:2:0 and the client doesn't decode it":
+        return "Die VM sendet HEVC 4:2:0. Dieser Viewer kann das Format nicht decodieren."
+    case "this macos has no virtual displays": return "Diese macOS-Version unterstützt keine virtuellen Bildschirme."
+    case "the mac host needs screen recording permission (system settings, privacy & security)":
+        return "Erlaube dem Mac-Host die Bildschirmaufnahme in den Systemeinstellungen unter Datenschutz & Sicherheit."
+    default: break
+    }
+    if lower.hasPrefix("this computer is locked. enter the password") || lower.hasPrefix("this computer was locked. enter the password") {
+        let pin = reason.contains("password or PIN")
+        let prefix = pin ? "password or PIN of " : "password of "
+        if let start = reason.range(of: prefix), let end = reason.range(of: " on it", options: .backwards),
+           start.upperBound < end.lowerBound {
+            let user = reason[start.upperBound..<end.lowerBound]
+            return pin ? "Die VM ist gesperrt. Gib das Kennwort oder die PIN von \(user) ein." : "Die VM ist gesperrt. Gib das Kennwort von \(user) ein."
+        }
+    }
+    if lower.contains("the driver's frame channel didn't appear in ") {
+        let phrases = [
+            ("this computer's displays were asleep (no input for ", "Die Bildschirme der VM waren im Ruhezustand (keine Eingabe seit "),
+            (" min) and didn't wake to draw the picture: ", " min) und wurden nicht für die Bildausgabe aktiviert: "),
+            ("the driver's frame channel didn't appear in ", "Der Bildkanal des Treibers war nach "),
+            (" s: no frame was shown on its monitor", " s noch nicht verfügbar. Auf dem Monitor wurde kein Bild angezeigt."),
+            (" (is the monitor part of the desktop, and is this process in the desktop's session?)",
+             " Gehört der Monitor zum Desktop und läuft dieser Prozess in der Desktopsitzung?"),
+        ]
+        return phrases.reduce(reason) { text, pair in text.replacingOccurrences(of: pair.0, with: pair.1, options: .caseInsensitive) }
+    }
+    if lower.hasSuffix(" isn't paired yet") || lower.contains("this device isn't paired") { return "Dieses Gerät ist noch nicht mit der VM gekoppelt." }
+    if lower.contains("isn't the host that was paired") { return "Die Identität der VM stimmt nicht mit der gekoppelten VM überein." }
+    if lower.hasPrefix("look up ") || lower.contains("no such host") { return "Die Adresse der VM konnte nicht aufgelöst werden." }
+    if lower.contains("timed out") { return "Zeitüberschreitung beim Warten auf die VM." }
+    if lower.contains("network is unreachable") { return "Das Netzwerk ist nicht erreichbar." }
+    if lower.contains("no route to host") { return "Es gibt keine Netzwerkroute zur VM." }
+    if lower.contains("connection refused") { return "Die VM hat die Verbindung abgelehnt." }
+    return reason
 }
 
 private final class FiguresLabel: NSTextField {
@@ -58,6 +205,14 @@ private final class SessionMenuItem: NSMenuItem {
 }
 
 private extension NSMenu {
+    func updateTitles(from other: NSMenu) {
+        guard items.count == other.items.count else { cancelTracking(); return }
+        for (item, replacement) in zip(items, other.items) {
+            item.title = replacement.title
+            if let submenu = replacement.submenu { item.submenu?.updateTitles(from: submenu) }
+        }
+    }
+
     func choices(_ title: String, enabled: Bool) -> NSMenu {
         let item = addItem(withTitle: title, action: nil, keyEquivalent: "")
         let menu = NSMenu()
@@ -73,28 +228,41 @@ private struct LiveCapsule: View {
     let name: String
     let caption: String
     let fullScreen: Bool
+    let german = viewerUsesGerman()
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            bar(compact: false)
+            bar(compact: true)
+            ScrollView(.horizontal) {
+                bar(compact: true).fixedSize()
+            }
+            .frame(height: 48)
+        }
+        .id(german)
+    }
+
+    private func bar(compact: Bool) -> some View {
         SessionCapsule(window: owner?.picture.window, fullScreen: fullScreen, name: name,
-                       caption: caption, nameWidth: 140) {
-            menu("Anzeige", "display", 0)
-            menu("Bild", "circle.lefthalf.filled", 1)
-            menu("Eingabe", "keyboard", 2)
+                       caption: caption, nameWidth: compact ? 80 : 140, fillWidth: true, localize: { viewerText($0, $1) }) {
+            menu(viewerText("Display", "Anzeige"), "display", 0, compact: compact)
+            menu(viewerText("Picture", "Bild"), "circle.lefthalf.filled", 1, compact: compact)
+            menu(viewerText("Input", "Eingabe"), "keyboard", 2, compact: compact)
             if let session = owner?.session {
                 CapsuleMicrophone(session: session)
+                CapsuleCamera(session: session)
                 CapsuleSoundButton(session: session) { [weak owner] anchor in owner?.showVolume(under: anchor) }
             }
-            menu("Teilen", "square.and.arrow.up", 3)
+            menu(viewerText("Share", "Teilen"), "square.and.arrow.up", 3, compact: compact)
             BarDivider()
-            ControlButton(symbol: "power", name: "Trennen", kind: .capsule) { _ in
+            ControlButton(symbol: "power", name: viewerText("Disconnect", "Trennen"), kind: .capsule) { _ in
                 owner?.disconnectRequested = true
             }
         }
-        .fixedSize()
     }
 
-    private func menu(_ label: String, _ symbol: String, _ category: Int32) -> some View {
-        ControlButton(symbol: symbol, name: label, word: label, kind: .capsule) { anchor in
+    private func menu(_ label: String, _ symbol: String, _ category: Int32, compact: Bool) -> some View {
+        ControlButton(symbol: symbol, name: label, word: compact ? nil : label, kind: .capsule) { anchor in
             // Leave the button handler before entering AppKit's nested menu loop.
             RunLoop.main.perform(inModes: [.default]) { [weak owner, weak anchor] in
                 guard let anchor else { return }
@@ -109,11 +277,24 @@ private struct CapsuleMicrophone: View {
 
     var body: some View {
         let enabled = session.has("mic")
-        let label = enabled ? (session.micOn ? "Mikrofon ausschalten" : "Mikrofon einschalten")
-                            : "Mikrofon vom Host nicht freigegeben"
+        let label = enabled ? (session.micOn ? viewerText("Turn off microphone", "Mikrofon ausschalten") : viewerText("Turn on microphone", "Mikrofon einschalten"))
+                            : viewerText("The host does not allow microphone sharing", "Mikrofon vom Host nicht freigegeben")
         ControlButton(symbol: session.micOn ? "mic.fill" : "mic.slash", name: label, kind: .capsule,
                       on: session.micOn, enabled: enabled, unavailableHint: label) { _ in session.setMic(!session.micOn) }
-            .accessibilityValue(session.micOn ? "Ein" : "Aus")
+            .accessibilityValue(session.micOn ? viewerText("On", "Ein") : viewerText("Off", "Aus"))
+    }
+}
+
+private struct CapsuleCamera: View {
+    @ObservedObject var session: ViewerSession
+
+    var body: some View {
+        let enabled = session.has("camera")
+        let label = enabled ? (session.cameraOn ? viewerText("Turn off camera", "Kamera ausschalten") : viewerText("Turn on camera", "Kamera einschalten"))
+                            : viewerText("The host does not allow camera sharing", "Kamera vom Host nicht freigegeben")
+        ControlButton(symbol: session.cameraOn ? "video.fill" : "video.slash", name: label, kind: .capsule,
+                      on: session.cameraOn, enabled: enabled, unavailableHint: label) { _ in session.setCamera(!session.cameraOn) }
+            .accessibilityValue(session.cameraOn ? viewerText("On", "Ein") : viewerText("Off", "Aus"))
     }
 }
 
@@ -124,8 +305,8 @@ private struct CapsuleSoundButton: View {
     var body: some View {
         let volume = session.volumeMuted ? 0 : session.volumeLevel
         let symbol = volume == 0 ? "speaker.slash" : volume < 0.34 ? "speaker.wave.1" : volume < 0.67 ? "speaker.wave.2" : "speaker.wave.3"
-        ControlButton(symbol: symbol, name: session.usesLocalVolume ? "Wiedergabelautstärke" : "Systemlautstärke", kind: .capsule, enabled: session.volumeAvailable,
-                      unavailableHint: session.has("output_volume") ? "Systemlautstärke zurzeit nicht verfügbar." : "Die Systemlautstärke benötigt einen aktualisierten Host mit Ton- und Eingabefreigabe.") { anchor in
+        ControlButton(symbol: symbol, name: session.usesLocalVolume ? viewerText("Playback volume", "Wiedergabelautstärke") : viewerText("System volume", "Systemlautstärke"), kind: .capsule, enabled: session.volumeAvailable,
+                      unavailableHint: session.has("output_volume") ? viewerText("System volume is currently unavailable.", "Systemlautstärke zurzeit nicht verfügbar.") : viewerText("System volume requires an updated host with sound and input permissions.", "Die Systemlautstärke benötigt einen aktualisierten Host mit Ton- und Eingabefreigabe.")) { anchor in
             if let anchor { open(anchor) }
         }
         .accessibilityValue(Text(volume, format: .percent.precision(.fractionLength(0))))
@@ -134,11 +315,12 @@ private struct CapsuleSoundButton: View {
 
 private struct SessionVolumeControls: View {
     @ObservedObject var session: ViewerSession
+    let german = viewerUsesGerman()
 
     var body: some View {
         HStack(spacing: 8) {
             Button(action: session.togglePlaybackMute) {
-                Label(session.volumeMuted ? "Ton einschalten" : "Stummschalten",
+                Label(session.volumeMuted ? viewerText("Unmute", "Ton einschalten") : viewerText("Mute", "Stummschalten"),
                       systemImage: session.volumeMuted ? "speaker.wave.2.fill" : "speaker.slash.fill")
                     .labelStyle(.iconOnly)
                     .frame(width: 26, height: 26)
@@ -147,12 +329,13 @@ private struct SessionVolumeControls: View {
             .buttonStyle(.plain)
             Slider(value: Binding(get: { min(session.volumeMaximum, session.volumeLevel) }, set: session.setPlaybackVolume), in: 0...session.volumeMaximum)
                 .frame(width: 108)
-                .accessibilityLabel(session.usesLocalVolume ? "Wiedergabelautstärke" : "Systemlautstärke")
+                .accessibilityLabel(session.usesLocalVolume ? viewerText("Playback volume", "Wiedergabelautstärke") : viewerText("System volume", "Systemlautstärke"))
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .fixedSize()
         .disabled(!session.volumeAvailable)
+        .id(german)
     }
 }
 
@@ -205,7 +388,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     let picture: ViewerView
     let keyboard: SessionKeyboard
     let computer: SavedComputer
-    private var displayName: String { store[computer.id]?.name ?? computer.name }
+    private(set) var displayName: String
+    private var libraryRevision: UInt64?
     var profile: MacPictureProfile
     var profileRevision: UInt64
     let clip = VideoClip()
@@ -230,7 +414,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     private var volumePopover: NSPopover?
     var localShortcutCodes: Set<UInt16> = []
     weak var hostView: NSView?
-    var failure: String?
+    var failure: ViewerText?
+    private var waitingForPictureSince: TimeInterval?
     var started: Date?
     var stateObserver: AnyCancellable?
     private var pairingObserver: AnyCancellable?
@@ -241,15 +426,18 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     var pendingSize: ViewerSession.Display?
     var pendingSince = Date()
     var prompt: NSAlert?
+    private var refreshPrompt: (() -> Void)?
+    private var refreshMenu: (() -> Void)?
     private var unlockAuthorization: LAContext?
     private var unlockPeer: HostUnlockKey?
     var ended = false
 
-    init(view: NSView, computer: SavedComputer) throws {
+    init(view: NSView, computer: SavedComputer, mirrorOnce: Bool) throws {
         guard let parent = view.superview, let window = view.window, let renderer = session.renderer else {
-            throw BitstreamError("GPUI-Fenster oder Metal-Gerät nicht verfügbar.")
+            throw BitstreamError(viewerText("The viewer window or Metal device is unavailable.", "GPUI-Fenster oder Metal-Gerät nicht verfügbar."))
         }
         self.computer = computer
+        displayName = computer.name
         profile = computerProfile(computer) ?? globalPictureProfile()
         profileRevision = readSettingsRevision()
         hostView = view
@@ -257,6 +445,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         picture = ViewerView(session: session)
         keyboard = SessionKeyboard(session)
         super.init()
+        session.setInteractionActive(false)
         keyboard.attach(picture)
         clip.files = fileQueue
         clip.translatesAutoresizingMaskIntoConstraints = false
@@ -282,11 +471,13 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         session.showStats = UserDefaults.standard.bool(forKey: "showFiguresAtStart")
         capsule.safeAreaRegions = []
         capsule.translatesAutoresizingMaskIntoConstraints = false
+        capsule.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         capsule.isHidden = true
         clip.addSubview(capsule, positioned: .above, relativeTo: nil)
         capsuleTop = capsule.topAnchor.constraint(equalTo: clip.topAnchor, constant: 10)
         NSLayoutConstraint.activate([
             capsuleTop, capsule.centerXAnchor.constraint(equalTo: clip.centerXAnchor),
+            capsule.widthAnchor.constraint(lessThanOrEqualTo: clip.widthAnchor, constant: -16),
             clip.topAnchor.constraint(equalTo: parent.topAnchor),
             picture.topAnchor.constraint(equalTo: clip.topAnchor),
             clip.bottomAnchor.constraint(equalTo: parent.bottomAnchor),
@@ -306,6 +497,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                                       owner: self, userInfo: nil)
         view.addTrackingArea(tracking)
         edgeTracking = tracking
+        NotificationCenter.default.addObserver(self, selector: #selector(languageChanged), name: .viewerLanguageDidChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(windowResigned(_:)),
                                                name: NSWindow.didResignKeyNotification, object: window)
         for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
@@ -334,11 +526,11 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.ended else { return }
             if computer.auth == "always" || (computer.auth.isEmpty && ViewerPrefs.requireAuth) {
-                Gate.pass(for: computer.name) { [weak self] ok in
+                Gate.pass(for: computer.name, reason: viewerText("Connect to \(computer.name)", "Mit \(computer.name) verbinden")) { [weak self] ok in
                     guard let self, !self.ended else { return }
-                    if ok { self.connect() } else { self.failure = "Lokale Anmeldung abgebrochen." }
+                    if ok { self.connect(placement: mirrorOnce ? .mirror : nil) } else { self.failure = ViewerText("Local authentication was canceled.", "Lokale Anmeldung abgebrochen.") }
                 }
-            } else { self.connect() }
+            } else { self.connect(placement: mirrorOnce ? .mirror : nil) }
         }
     }
 
@@ -361,12 +553,12 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     }
 
     func applyDisplay(_ d: ViewerSession.Display) {
-        let failure = "Die Anzeigeänderung konnte nicht gesendet werden."
+        let failure = ViewerText("The display change could not be sent.", "Die Anzeigeänderung konnte nicht gesendet werden.")
         guard session.reconfigure(display: d) else {
-            session.notice = failure
+            session.showNotice(failure)
             return
         }
-        if session.notice == failure { session.notice = nil }
+        if session.displayedNotice == failure.localized { session.notice = nil }
         appliedPictureSize = pictureSize
     }
 
@@ -392,20 +584,24 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         }
     }
 
-    func connect(password: String? = nil, unlockKey: HostUnlockKey? = nil, wake: Bool = true) {
+    func connect(password: String? = nil, unlockKey: HostUnlockKey? = nil, placement: ViewerSession.Placement? = nil, wake: Bool = true) {
         guard !ended else { return }
         if password == nil { session.letIn = nil }
         profile = computerProfile(computer) ?? globalPictureProfile()
         profileRevision = readSettingsRevision()
         let order = profile.decoders(ViewerSession.hardwareDecoders)
-        guard !order.isEmpty else { failure = "Kein geeigneter Hardwaredecoder verfügbar."; return }
-        let c = store[computer.id] ?? computer
+        guard !order.isEmpty else { failure = ViewerText("No compatible hardware decoder is available.", "Kein geeigneter Hardwaredecoder verfügbar."); return }
+        let c = ComputerStore()[computer.id] ?? computer
+        guard c.address == computer.address else {
+            failure = ViewerText("The VM address has changed. Select the VM again.", "Die VM-Adresse wurde geändert. Bitte wähle die VM erneut aus.")
+            return
+        }
         let currentKey = HostUnlockKey.confirmed(computer)
         if password != nil {
             guard let unlockKey, unlockKey == currentKey,
                   ViewerSession.key(for: c.address) == unlockKey.endpoint else {
                 session.letIn = nil
-                failure = "Die Rechnerzuordnung hat sich geändert. Bitte erneut verbinden."
+                failure = ViewerText("The VM identity has changed. Reconnect to verify it.", "Die VM-Zuordnung hat sich geändert. Bitte erneut verbinden.")
                 return
             }
         }
@@ -416,7 +612,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         appliedPictureSize = pictureSize
         sawPairingChallenge = false
         session.connect(host: c.address, pair: c.pairOnConnect, name: DeviceDisplay.name, display: display,
-                        decoders: order.joined(separator: ","), placement: c.place, unlock: password,
+                        decoders: order.joined(separator: ","), placement: placement ?? c.place, unlock: password,
                         unlockPin: unlockPeer?.fingerprint, attachOnly: c.wayIn == "attach",
                         pictureProfile: profile.policy)
     }
@@ -425,10 +621,11 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     func reconnectForProfileChange() -> Bool {
         profileRevision = readSettingsRevision()
         guard (computerProfile(computer) ?? globalPictureProfile()) != profile else { return false }
+        let placement = session.placement
         finishDuration()
         hidePicture()
         session.disconnect()
-        connect(wake: false)
+        connect(placement: placement, wake: false)
         return true
     }
 
@@ -436,7 +633,6 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         let fresh = ComputerStore()
         guard fresh.storageError == nil, fresh[computer.id]?.address == computer.address else { return }
         fresh.update(computer.id, change)
-        store = fresh
     }
 
     func needsPairing(_ reason: String) -> Bool {
@@ -447,6 +643,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         guard !ended else { return }
         switch state {
         case .connecting:
+            waitingForPictureSince = nil
             if !clip.isHidden { hidePicture() }
         case .streaming:
             guard started == nil else { return }
@@ -485,11 +682,15 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     }
 
     func hidePicture() {
-        keyboard.suspend()
         secondDisplay?.close()
+        filePanel?.cancel(nil)
+        hidePrimaryPicture()
+    }
+
+    private func hidePrimaryPicture() {
+        keyboard.suspend()
         activeMenu?.cancelTracking()
         volumePopover?.close()
-        filePanel?.cancel(nil)
         if !clip.isHidden { hostView?.window?.makeFirstResponder(hostView); clip.isHidden = true }
         resetHover()
         restorePresentation()
@@ -498,52 +699,62 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         controlsFocused = false
     }
 
-    func askUnlock(message: String? = nil) {
+    func askUnlock(message: ViewerText? = nil) {
         guard let details = session.lockedAsk, prompt == nil, unlockAuthorization == nil, !ended,
               let window = picture.window, window.attachedSheet == nil else { return }
         guard let key = unlockPeer, key == HostUnlockKey.confirmed(computer) else {
-            failure = "Die Rechneridentität muss vor dem Entsperren erneut bestätigt werden. Bitte neu verbinden."
+            failure = ViewerText("Reconnect to verify the VM’s identity before unlocking it.", "Bestätige die Identität der VM erneut, bevor du sie entsperrst. Bitte neu verbinden.")
             return
         }
         let vault = HostUnlockVault.current
         let a = NSAlert()
         prompt = a
-        a.messageText = "Rechner entsperren"
-        a.informativeText = [message, details].compactMap { $0 }.joined(separator: "\n\n")
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 285, height: 24))
-        field.placeholderString = "Kennwort des Rechners"
-        let keep = NSButton(checkboxWithTitle: "Nach erfolgreichem Entsperren im Schlüsselbund sichern", target: nil, action: nil)
+        let keep = NSButton(checkboxWithTitle: "", target: nil, action: nil)
         keep.state = .off
         keep.isEnabled = LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
         let stack = NSStackView(views: [field, keep])
         stack.orientation = .vertical
         stack.alignment = .leading
         field.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        stack.frame.size = stack.fittingSize
         a.accessoryView = stack
         a.window.initialFirstResponder = field
-        a.addButton(withTitle: "Entsperren")
-        a.addButton(withTitle: "Abbrechen").keyEquivalent = "\u{1b}"
-        if vault.has(key) {
-            a.addButton(withTitle: "Gespeichertes Kennwort verwenden")
-            a.addButton(withTitle: "Gespeichertes Kennwort entfernen")
+        let unlock = a.addButton(withTitle: "")
+        let cancel = a.addButton(withTitle: "")
+        cancel.keyEquivalent = "\u{1b}"
+        let hasSaved = vault.has(key)
+        let useSaved = hasSaved ? a.addButton(withTitle: "") : nil
+        let removeSaved = hasSaved ? a.addButton(withTitle: "") : nil
+        refreshPrompt = {
+            a.messageText = viewerText("Unlock VM", "VM entsperren")
+            a.informativeText = [message?.localized, sessionDiagnostic(details)].compactMap { $0 }.joined(separator: "\n\n")
+            field.placeholderString = viewerText("VM password", "Kennwort der VM")
+            keep.title = viewerText("Save in Keychain after unlocking", "Nach erfolgreichem Entsperren im Schlüsselbund sichern")
+            unlock.title = viewerText("Unlock", "Entsperren")
+            cancel.title = viewerText("Cancel", "Abbrechen")
+            useSaved?.title = viewerText("Use saved password", "Gespeichertes Kennwort verwenden")
+            removeSaved?.title = viewerText("Remove saved password", "Gespeichertes Kennwort entfernen")
+            stack.frame.size = stack.fittingSize
+            a.layout()
         }
+        refreshPrompt?()
         a.beginSheetModal(for: window) { [weak self] answer in
             defer { field.stringValue = "" }
             guard let self, !self.ended, self.prompt === a else { return }
             self.prompt = nil
+            self.refreshPrompt = nil
             guard self.session.lockedAsk == details, HostUnlockKey.confirmed(self.computer) == key else { return }
             switch answer {
             case .alertFirstButtonReturn:
                 let password = field.stringValue
-                guard !password.isEmpty else { return self.askUnlock(message: "Bitte das Kennwort eingeben.") }
+                guard !password.isEmpty else { return self.askUnlock(message: ViewerText("Enter the password.", "Bitte das Kennwort eingeben.")) }
                 if keep.state == .on {
                     vault.rememberAfterUnlock(password, key: key, session: self.session) { [weak self] in
                         guard let self else { return false }
                         return !self.ended && HostUnlockKey.confirmed(self.computer) == key
                     }
                 }
-                self.connect(password: password, unlockKey: key)
+                self.connect(password: password, unlockKey: key, placement: self.session.placement)
             case .alertThirdButtonReturn:
                 let context = LAContext()
                 self.unlockAuthorization = context
@@ -554,12 +765,13 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 }) { [weak self] password in
                     guard let self, self.unlockAuthorization === context else { return }
                     self.unlockAuthorization = nil
-                    if let password { self.connect(password: password, unlockKey: key) }
-                    else { self.askUnlock(message: "Gespeichertes Kennwort wurde nicht verwendet.") }
+                    if let password { self.connect(password: password, unlockKey: key, placement: self.session.placement) }
+                    else { self.askUnlock(message: ViewerText("The saved password was not used.", "Gespeichertes Kennwort wurde nicht verwendet.")) }
                 }
             case NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1):
                 let cleared = vault.forget(key.id)
-                self.askUnlock(message: cleared ? "Gespeichertes Kennwort entfernt." : "Kennwort konnte nicht entfernt werden.")
+                self.askUnlock(message: cleared ? ViewerText("Saved password removed.", "Gespeichertes Kennwort entfernt.")
+                    : ViewerText("The password could not be removed.", "Kennwort konnte nicht entfernt werden."))
             default: break
             }
         }
@@ -581,37 +793,62 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         switch transfer.state {
         case .moving:
             if transfer.awaitingReceipt {
-                text = "Warte auf Empfangsbestätigung · " + transfer.name
+                text = viewerText("Waiting for receipt · ", "Warte auf Empfangsbestätigung · ") + transfer.name
             } else {
                 let percent = transfer.size > 0 ? " · \(Int(min(100.0, 100.0 * Double(transfer.moved) / Double(transfer.size)))) %" : ""
-                text = (transfer.incoming ? "Empfange " : "Sende ") + transfer.name + percent
+                text = (transfer.incoming ? viewerText("Receiving ", "Empfange ") : viewerText("Sending ", "Sende ")) + transfer.name + percent
             }
         case .done(let place):
-            text = transfer.incoming ? "Gespeichert: " + place : "Übertragen: " + transfer.name
+            text = transfer.incoming ? viewerText("Saved: ", "Gespeichert: ") + place : viewerText("Sent: ", "Übertragen: ") + transfer.name
         case .failed(let reason):
-            text = transfer.name + " · " + reason
+            text = transfer.name + " · " + transfer.failureMessage(reason)
         }
-        transferLabel.stringValue = fileQueue.waitingCount > 0 ? text + " · \(fileQueue.waitingCount) wartend" : text
+        transferLabel.stringValue = fileQueue.waitingCount > 0 ? text + viewerText(" · \(fileQueue.waitingCount) queued", " · \(fileQueue.waitingCount) wartend") : text
         transferLabel.isHidden = false
     }
 
+    var canRetryMirror: Bool {
+        guard !ended, failure == nil, session.secondFactor == nil else { return false }
+        switch session.state {
+        case .failed:
+            return session.mirrorAvailableAfterDisplayFailure
+        case .streaming:
+            guard session.placement != .mirror, session.has("mirror"), session.has("placement"),
+                  session.renderer?.videoSize == nil, let waitingForPictureSince else { return false }
+            return ProcessInfo.processInfo.systemUptime - waitingForPictureSince >= 12
+        default:
+            return false
+        }
+    }
+
     func status() -> SessionStatus {
-        if let failure { return SessionStatus(phase: "failed", message: failure) }
+        let revision = machinesRevision()
+        if libraryRevision != revision {
+            libraryRevision = revision
+            if let saved = ComputerStore()[computer.id], saved.address == computer.address { displayName = saved.name }
+        }
+        if let failure { return SessionStatus(phase: "failed", message: failure.localized) }
         if let ask = session.secondFactor {
+            waitingForPictureSince = nil
             hidePicture()
-            return SessionStatus(phase: "connecting", message: "Authentifizierungscode erforderlich", secondFactor: ask.left)
+            return SessionStatus(phase: "connecting", message: viewerText("Authentication code required", "Authentifizierungscode erforderlich"), secondFactor: ask.left)
         }
         switch session.state {
-        case .idle: return SessionStatus(phase: "connecting", message: "Lokale Anmeldung …")
+        case .idle: return SessionStatus(phase: "connecting", message: viewerText("Authenticating locally…", "Lokale Anmeldung …"))
         case .connecting:
             if let code = session.pairingCode {
-                return SessionStatus(phase: "connecting", message: "Kopplung am entfernten Rechner bestätigen.", pairingCode: code)
+                return SessionStatus(phase: "connecting", message: viewerText("Confirm pairing on the VM.", "Kopplung auf der VM bestätigen."), pairingCode: code)
             }
-            let stages = ["Adresse wird aufgelöst …", "Identität wird geprüft …", "Sitzung wird ausgehandelt …", "Bildschirm wird vorbereitet …"]
-            return SessionStatus(phase: "connecting", message: session.loggingIn ? "Anmeldung am Rechner läuft …" : stages[min(max(session.stage, 0), 3)])
+            let stages = [
+                viewerText("Resolving address…", "Adresse wird aufgelöst …"),
+                viewerText("Checking identity…", "Identität wird geprüft …"),
+                viewerText("Negotiating session…", "Sitzung wird ausgehandelt …"),
+                viewerText("Preparing display…", "Bildschirm wird vorbereitet …"),
+            ]
+            return SessionStatus(phase: "connecting", message: session.loggingIn ? viewerText("Signing in to the VM…", "Anmeldung auf der VM läuft …") : stages[min(max(session.stage, 0), 3)])
         case .failed(let reason):
             if let locked = session.lockedAsk {
-                return SessionStatus(phase: "failed", message: locked, problem: "native-unlock")
+                return SessionStatus(phase: "failed", message: sessionDiagnostic(locked), problem: "native-unlock")
             }
             let problem: String?
             if needsPairing(reason) {
@@ -627,11 +864,17 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             } else {
                 problem = nil
             }
-            return SessionStatus(phase: "failed", message: reason, problem: problem)
+            return SessionStatus(phase: "failed", message: sessionDiagnostic(reason), problem: problem, canRetryMirror: canRetryMirror)
         case .streaming:
             if profileRevision != readSettingsRevision(), reconnectForProfileChange() {
-                return SessionStatus(phase: "connecting", message: "Bildprofil wird ausgehandelt …")
+                return SessionStatus(phase: "connecting", message: viewerText("Negotiating picture profile…", "Bildprofil wird ausgehandelt …"))
             }
+            if session.renderer?.videoSize == nil {
+                if waitingForPictureSince == nil { waitingForPictureSince = ProcessInfo.processInfo.systemUptime }
+                return SessionStatus(phase: "connecting", message: viewerText("Waiting for the first frame from \(displayName)…", "Warte auf das erste Bild von \(displayName) …"),
+                                     canRetryMirror: canRetryMirror)
+            }
+            waitingForPictureSince = nil
             if clip.isHidden, let window = picture.window {
                 chrome = SessionChrome(window)
                 clip.isHidden = false
@@ -654,23 +897,23 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 if s.roundTripMs.isFinite { numbers.append(String(format: "RTT %.1f ms", s.roundTripMs)) }
                 if s.decodeMedianMs.isFinite { numbers.append(String(format: "Decoder %.1f ms", s.decodeMedianMs)) }
                 if s.megabitsPerSecond.isFinite { numbers.append(String(format: "%.1f Mbit/s", s.megabitsPerSecond)) }
-                numbers.append("Verluste " + String(s.lost))
+                numbers.append(viewerText("Lost ", "Verluste ") + String(s.lost))
                 figures.stringValue = numbers.joined(separator: "  ·  ")
             }
             var parts = [s.size, s.codec, s.chroma].filter { !$0.isEmpty }
             if session.streamHDR { parts.append("HDR") }
             parts.append("\(Int(s.shownFps.rounded())) fps")
-            if !session.has("input") || session.viewOnly { parts.append("Nur ansehen") }
-            if let notice = session.notice, notice != ViewerSession.viewOnlyNotice { parts.append(notice) }
+            if !session.has("input") || session.viewOnly { parts.append(viewerText("View only", "Nur ansehen")) }
+            if let notice = session.displayedNotice, !ViewerSession.isViewOnlyNotice(notice) { parts.append(notice) }
             let detail = parts.joined(separator: " · ")
-            let caption = [s.size, (!session.has("input") || session.viewOnly) ? "Nur ansehen" : "\(Int(s.shownFps.rounded())) fps"]
+            let caption = [s.size, (!session.has("input") || session.viewOnly) ? viewerText("View only", "Nur ansehen") : "\(Int(s.shownFps.rounded())) fps"]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             if capsule.toolTip != detail { capsule.toolTip = detail }
             let fullScreen = picture.window?.styleMask.contains(.fullScreen) == true
             if capsule.rootView.caption != caption || capsule.rootView.fullScreen != fullScreen || capsule.rootView.name != displayName {
                 capsule.rootView = LiveCapsule(owner: self, name: displayName, caption: caption, fullScreen: fullScreen)
             }
-            return SessionStatus(phase: "streaming", message: detail, name: displayName,
+            return SessionStatus(phase: "streaming", message: detail,
                                  pairedFingerprint: pairedFingerprint, disconnectRequested: disconnectRequested)
         }
     }
@@ -679,9 +922,20 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         session.letIn = nil
         unlockAuthorization?.invalidate()
         unlockAuthorization = nil
+        refreshPrompt = nil
         guard let a = prompt else { return }
         prompt = nil
         picture.window?.endSheet(a.window, returnCode: .abort)
+    }
+
+    func focusChanged(_ active: Bool) {
+        if !active {
+            keyboard.suspend()
+            localShortcutCodes.removeAll()
+            restorePresentation()
+        }
+        session.setInteractionActive(active)
+        if active { syncPresentation() }
     }
 
     func end() {
@@ -716,7 +970,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     }
 
     private func syncPresentation() {
-        guard let window = picture.window, !clip.isHidden, !leavingFullScreen else { return }
+        guard session.interactionActive, let window = picture.window, !clip.isHidden, !leavingFullScreen else { return }
         if window.styleMask.contains(.fullScreen) && (window.isKeyWindow || volumePopover?.contentViewController?.view.window?.isKeyWindow == true) {
             let options: NSApplication.PresentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
             guard NSApp.presentationOptions != options else { return }
@@ -765,18 +1019,31 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         if activeMenu == nil && volumePopover == nil { resetHover() }
     }
 
-    private func inRevealArea(_ point: NSPoint, keeping: Bool) -> Bool {
-        let p = clip.convert(point, from: nil)
-        let fromTop = clip.bounds.maxY - p.y
-        guard abs(p.x - clip.bounds.midX) <= capsule.bounds.width / 2 + (keeping ? 40 : 16),
-              fromTop <= (keeping ? 96 : 72) else { return false }
-        if clip.bounds.contains(p) { return true }
-        // A notched display can leave a strip between the fullscreen window and
-        // the physical top edge. Keep the same hover target across that strip.
-        guard fromTop <= 0, let window = clip.window, window.styleMask.contains(.fullScreen),
-              let screen = window.screen else { return false }
-        let screenPoint = window.convertPoint(toScreen: point)
-        return screenPoint.y <= screen.frame.maxY && screenPoint.y >= screen.frame.minY
+    private func inRevealArea(_ point: NSPoint, in window: NSWindow, keeping: Bool) -> Bool {
+        let frame = window.frame
+        let cursor = window.convertPoint(toScreen: point)
+        let left = frame.minX + frame.width / 3
+        let right = frame.maxX - frame.width / 3
+        let fullScreen = window.styleMask.contains(.fullScreen)
+        let screenTop = fullScreen ? window.screen?.frame.maxY : nil
+
+        if keeping {
+            let controls = window.convertToScreen(capsule.convert(capsule.bounds, to: nil))
+            let padding: CGFloat = 12
+            // The approach spans the reveal strip and the entire capsule, even when either is wider.
+            return cursor.x >= max(frame.minX, min(left, controls.minX - padding))
+                && cursor.x <= min(frame.maxX, max(right, controls.maxX + padding))
+                && cursor.y >= max(frame.minY, controls.minY - padding)
+                && cursor.y <= max(frame.maxY, screenTop ?? frame.maxY)
+        }
+
+        guard (left...right).contains(cursor.x) else { return false }
+        func atTop(_ edge: CGFloat) -> Bool { (edge - 4...edge).contains(cursor.y) }
+        if atTop(frame.maxY) { return true }
+        guard fullScreen else { return false }
+        // Fullscreen content can start below a notch. Both edges can receive the pointer.
+        let drawableTop = window.convertToScreen(clip.convert(clip.bounds, to: nil)).maxY
+        return atTop(drawableTop) || screenTop.map(atTop) == true
     }
 
     private func updateHover(at point: NSPoint) {
@@ -785,7 +1052,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         let pinned = !window.styleMask.contains(.fullScreen) && !gpuiSlideInControls()
         if available && pinned {
             setControls(true)
-        } else if !available || !inRevealArea(point, keeping: controlsVisible) {
+        } else if !available || !inRevealArea(point, in: window, keeping: controlsVisible) {
             dwell?.invalidate()
             dwell = nil
             setControls(false)
@@ -794,7 +1061,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 guard let self else { return }
                 self.dwell = nil
                 guard !self.clip.isHidden, window.isKeyWindow, window.attachedSheet == nil, !self.picture.capturing,
-                      NSEvent.pressedMouseButtons == 0, self.inRevealArea(window.mouseLocationOutsideOfEventStream, keeping: false) else { return }
+                      NSEvent.pressedMouseButtons == 0,
+                      self.inRevealArea(window.mouseLocationOutsideOfEventStream, in: window, keeping: false) else { return }
                 self.setControls(true)
                 self.updateHover(at: window.mouseLocationOutsideOfEventStream)
             }
@@ -813,8 +1081,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             popover.close()
             return nil
         }
-        guard let window = picture.window, let source = e.window,
-              source === window || source === secondDisplay?.window, !ended, !clip.isHidden,
+        guard session.interactionActive, let window = picture.window, let source = e.window, source.isKeyWindow,
+              (source === window && !clip.isHidden) || source === secondDisplay?.window, !ended,
               source.attachedSheet == nil, activeMenu == nil, volumePopover == nil else { return e }
         if e.type == .keyDown || e.type == .keyUp {
             guard keyboard.allowsLocalShortcutRouting else { return e }
@@ -868,9 +1136,40 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         else { resetHover() }
     }
 
+    @objc private func languageChanged() {
+        let old = capsule.rootView
+        capsule.rootView = LiveCapsule(owner: self, name: displayName, caption: old.caption, fullScreen: old.fullScreen)
+        refreshMenu?()
+        refreshPrompt?()
+        secondDisplay?.updateTitle(name: displayName)
+        if let filePanel { localizeFilePanel(filePanel) }
+        if let controller = volumePopover?.contentViewController as? NSHostingController<SessionVolumeControls> {
+            controller.rootView = SessionVolumeControls(session: session)
+        }
+        _ = status()
+    }
+
+    private func localizeFilePanel(_ panel: NSOpenPanel) {
+        panel.prompt = viewerText("Send", "Senden")
+        panel.message = viewerText("Send files to \(displayName)", "Dateien an \(displayName) senden")
+    }
+
     fileprivate func options(_ category: Int32, under anchor: NSView) {
         guard !ended, let window = picture.window, anchor.window === window, !clip.isHidden, window.attachedSheet == nil,
               case .streaming = session.state else { return }
+        guard let menu = makeMenu(category, window: window) else { return }
+        refreshMenu = { [weak self, weak menu, weak window] in
+            guard let self, let menu, let window, let fresh = self.makeMenu(category, window: window) else { return }
+            menu.updateTitles(from: fresh)
+        }
+        activeMenu = menu
+        let y = anchor.isFlipped ? anchor.bounds.maxY + 10 : anchor.bounds.minY - 10
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchor)
+        refreshMenu = nil
+        activeMenu = nil
+    }
+
+    private func makeMenu(_ category: Int32, window: NSWindow) -> NSMenu? {
         let menu = NSMenu()
         menu.autoenablesItems = false
         func item(_ title: String, enabled: Bool = true, checked: Bool? = nil, _ action: @escaping () -> Void) {
@@ -880,8 +1179,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         case 0:
             let current = session.placement
             let placements: [(ViewerSession.Placement, String)] = [
-                (.extend, "Zusatzbildschirm"), (.main, "Hauptbildschirm"),
-                (.only, "Einziger Bildschirm"), (.mirror, "Hauptmonitor spiegeln"),
+                (.extend, viewerText("Additional display", "Zusatzbildschirm")), (.main, viewerText("Main display", "Hauptbildschirm")),
+                (.only, viewerText("Only display", "Einziger Bildschirm")), (.mirror, viewerText("Mirror the main monitor", "Hauptmonitor spiegeln")),
             ]
             for (p, label) in placements {
                 let feature = p == .mirror ? "mirror" : "placement"
@@ -891,7 +1190,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 }
             }
             menu.addItem(.separator())
-            item(secondDisplay == nil ? "Zweiten Bildschirm öffnen" : "Zweiten Bildschirm schließen",
+            item(secondDisplay == nil ? viewerText("Open second display", "Zweiten Bildschirm öffnen") : viewerText("Close second display", "Zweiten Bildschirm schließen"),
                  enabled: session.has("displays") && session.renderer2 != nil, checked: secondDisplay != nil) { [self] in
                 if let secondDisplay { secondDisplay.close(); return }
                 guard !ended, let second = SecondDisplay(session: session, primary: window, name: displayName, didClose: { [weak self] in
@@ -902,25 +1201,26 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 second.show()
             }
             menu.addItem(.separator())
-            item("Fenster an Videobild anpassen", enabled: !window.styleMask.contains(.fullScreen) && session.renderer?.videoSize != nil) { [self] in
+            item(viewerText("Fit window to video", "Fenster an Videobild anpassen"), enabled: !window.styleMask.contains(.fullScreen) && session.renderer?.videoSize != nil) { [self] in
                 fitWindowToPicture()
             }
-            item(window.styleMask.contains(.fullScreen) ? "Vollbild verlassen" : "Vollbild öffnen") {
+            item(window.styleMask.contains(.fullScreen) ? viewerText("Exit full screen", "Vollbild verlassen") : viewerText("Enter full screen", "Vollbild öffnen")) {
                 window.toggleFullScreen(nil)
             }
             menu.addItem(.separator())
-            item("Vorschaubild speichern", enabled: session.renderer?.videoSize != nil) { [self] in
+            item(viewerText("Save preview image", "Vorschaubild speichern"), enabled: session.renderer?.videoSize != nil) { [self] in
                 guard !ended, case .streaming = session.state, let image = session.renderer?.snapshot() else {
-                    session.notice = "Es ist noch kein Bild für die Vorschau verfügbar."
+                    session.showNotice(ViewerText("No frame is available for the preview yet.", "Es ist noch kein Bild für die Vorschau verfügbar."))
                     return
                 }
-                session.notice = saveMachineThumbnail(image, for: computer) ?? "Vorschaubild gespeichert."
+                if let error = saveMachineThumbnail(image, for: computer) { session.notice = error }
+                else { session.showNotice(ViewerText("Preview image saved.", "Vorschaubild gespeichert.")) }
             }
         case 1:
-            menu.addItem(.sectionHeader(title: "Bildprofil · Wechsel verbindet neu"))
+            menu.addItem(.sectionHeader(title: viewerText("Picture profile · changing reconnects", "Bildprofil · Wechsel verbindet neu")))
             let own = computerProfile(computer)
             for choice in [nil] + MacPictureProfile.allCases.map(Optional.some) {
-                let label = choice?.title ?? "Globale Vorgabe · " + globalPictureProfile().title
+                let label = choice?.title ?? viewerText("Global default · ", "Globale Vorgabe · ") + globalPictureProfile().title
                 item(label, checked: own == choice) { [self] in
                     guard own != choice,
                           applyPictureSetting(settingsComputerWrite(computer.id.uuidString, "quality", choice?.rawValue ?? "default")) else { return }
@@ -928,10 +1228,10 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 }
             }
             menu.addItem(.separator())
-            let sizes = menu.choices("Auflösung", enabled: canSizeDisplay)
+            let sizes = menu.choices(viewerText("Resolution", "Auflösung"), enabled: canSizeDisplay)
             let choices: [(ViewerSession.PictureSize, String)] = [
-                (.window, "Fenstergröße laufend übernehmen"), (.own, "Fenstergröße einmal übernehmen"),
-                (.lines1440, "Bis zu 1440 Pixel (kurze Seite)"), (.lines1080, "Bis zu 1080 Pixel (kurze Seite)"),
+                (.window, viewerText("Follow window size", "Fenstergröße laufend übernehmen")), (.own, viewerText("Use window size once", "Fenstergröße einmal übernehmen")),
+                (.lines1440, viewerText("Up to 1440 pixels (short edge)", "Bis zu 1440 Pixel (kurze Seite)")), (.lines1080, viewerText("Up to 1080 pixels (short edge)", "Bis zu 1080 Pixel (kurze Seite)")),
             ]
             for (size, label) in choices {
                 sizes.addItem(SessionMenuItem(label, checked: pictureSize == size) { [self] in
@@ -942,8 +1242,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             let native = panelDisplay.refresh
             let cap = profile.policy.refreshCap ?? native
             let full = min(native, cap)
-            let refresh = menu.choices("Bildwiederholrate", enabled: canSizeDisplay && full > 60)
-            for (useFull, label) in [(true, "Bildschirmrate · bis zu \(full) Hz"), (false, "Auf 60 Hz begrenzen")] {
+            let refresh = menu.choices(viewerText("Refresh rate", "Bildwiederholrate"), enabled: canSizeDisplay && full > 60)
+            for (useFull, label) in [(true, viewerText("Display refresh rate · up to \(full) Hz", "Bildschirmrate · bis zu \(full) Hz")), (false, viewerText("Limit to 60 Hz", "Auf 60 Hz begrenzen"))] {
                 refresh.addItem(SessionMenuItem(label, checked: useFull == (ViewerPrefs.fullRefresh || full <= 60)) { [self] in
                     guard canSizeDisplay, applyPictureSetting(settingsWrite(ViewerPrefs.fullRefreshKey, String(useFull))) else { return }
                     let current = display
@@ -954,61 +1254,58 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 })
             }
             let canHDR = ViewerSession.screenHeadroom > 1.05 && session.has("hdr") && canSizeDisplay
-            item("HDR anfordern", enabled: canHDR, checked: ViewerPrefs.hdr && canHDR) { [self] in
+            item(viewerText("Request HDR", "HDR anfordern"), enabled: canHDR, checked: ViewerPrefs.hdr && canHDR) { [self] in
                 guard session.has("hdr"), canSizeDisplay, applyPictureSetting(settingsWrite(ViewerPrefs.hdrKey, String(!ViewerPrefs.hdr))) else { return }
                 applyDisplay(session.display ?? display)
             }
-            let rates = menu.choices("Bitratenlimit", enabled: session.has("configure"))
+            let rates = menu.choices(viewerText("Bitrate limit", "Bitratenlimit"), enabled: session.has("configure"))
             let limits = Set(ViewerSession.BitrateCap.choices.map { $0 * 1_000_000 } + [session.bitrateLimit])
             for bits in limits.sorted() {
-                let label = bits == 0 ? "Automatisch" : String(format: "%g Mbit/s", Double(bits) / 1_000_000)
+                let label = bits == 0 ? viewerText("Automatic", "Automatisch") : String(format: "%g Mbit/s", Double(bits) / 1_000_000)
                 rates.addItem(SessionMenuItem(label,
                                               checked: bits == session.bitrateLimit) { [self] in session.setBitrateLimit(bits) })
             }
-            item("Verbindungsstatistik", checked: session.showStats) { [self] in session.showStats.toggle() }
+            item(viewerText("Connection statistics", "Verbindungsstatistik"), checked: session.showStats) { [self] in session.showStats.toggle() }
         case 2:
             let input = session.has("input")
             let mac = session.client?.host.os == "macos"
-            item("Nur ansehen", enabled: input, checked: session.viewOnly) { [self] in session.viewOnly.toggle() }
-            if !mac { item("PC-Tastaturbelegung", enabled: input, checked: session.pcKeyboard) { [self] in session.pcKeyboard.toggle() } }
-            item("Maus einfangen (⌃⌥ zum Freigeben)", enabled: input && !session.viewOnly, checked: InputSettings.captured) { [self] in
+            item(viewerText("View only", "Nur ansehen"), enabled: input, checked: session.viewOnly) { [self] in session.viewOnly.toggle() }
+            if !mac { item(viewerText("PC keyboard layout", "PC-Tastaturbelegung"), enabled: input, checked: session.pcKeyboard) { [self] in session.pcKeyboard.toggle() } }
+            item(viewerText("Capture mouse (⌃⌥ to release)", "Maus einfangen (⌃⌥ zum Freigeben)"), enabled: input && !session.viewOnly, checked: InputSettings.captured) { [self] in
                 if let error = settingsWrite(InputSettings.capturedKey, String(!InputSettings.captured)) {
                     session.notice = String(cString: error)
                     free(error)
                 }
             }
             menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: "Tastenkombination senden"))
+            menu.addItem(.sectionHeader(title: viewerText("Send keyboard shortcut", "Tastenkombination senden")))
             let chords: [(String, [UInt16])] = mac
-                ? [("App wechseln · ⌘Tab", [0xE3, 0x2B]), ("Spotlight · ⌘Leertaste", [0xE3, 0x2C]),
-                   ("Aktive App beenden · ⌘Q", [0xE3, 0x14]),
-                   ("Sofort beenden … · ⌥⌘Esc", [0xE2, 0xE3, 0x29]),
-                   ("Sperren · ⌃⌘Q", [0xE0, 0xE3, 0x14])]
-                : [("Strg–Alt–Entf", [0xE0, 0xE2, 0x4C]), ("Super / Windows", [0xE3]),
-                   ("Fenster wechseln · Alt–Tab", [0xE2, 0x2B]),
-                   ("Fenster schließen · Alt–F4", [0xE2, 0x3D]),
-                   ("Bildschirm sperren · Super–L", [0xE3, 0x0F]), ("Bildschirmfoto · Druck", [0x46])]
+                ? [(viewerText("Switch apps · ⌘Tab", "App wechseln · ⌘Tab"), [0xE3, 0x2B]), (viewerText("Spotlight · ⌘Space", "Spotlight · ⌘Leertaste"), [0xE3, 0x2C]),
+                   (viewerText("Quit active app · ⌘Q", "Aktive App beenden · ⌘Q"), [0xE3, 0x14]),
+                   (viewerText("Force Quit… · ⌥⌘Esc", "Sofort beenden … · ⌥⌘Esc"), [0xE2, 0xE3, 0x29]),
+                   (viewerText("Lock · ⌃⌘Q", "Sperren · ⌃⌘Q"), [0xE0, 0xE3, 0x14])]
+                : [(viewerText("Ctrl–Alt–Delete", "Strg–Alt–Entf"), [0xE0, 0xE2, 0x4C]), ("Super / Windows", [0xE3]),
+                   (viewerText("Switch windows · Alt–Tab", "Fenster wechseln · Alt–Tab"), [0xE2, 0x2B]),
+                   (viewerText("Close window · Alt–F4", "Fenster schließen · Alt–F4"), [0xE2, 0x3D]),
+                   (viewerText("Lock screen · Super–L", "Bildschirm sperren · Super–L"), [0xE3, 0x0F]), (viewerText("Screenshot · Print Screen", "Bildschirmfoto · Druck"), [0x46])]
             for (label, chord) in chords {
                 item(label, enabled: input && !session.viewOnly) { [self] in session.chord(chord) }
             }
         case 3:
-            item("Ton übertragen", enabled: session.has("sound"), checked: session.soundOn) { [self] in session.setSound(!session.soundOn) }
-            item("Mikrofon teilen", enabled: session.has("mic"), checked: session.micOn) { [self] in session.setMic(!session.micOn) }
-            item("Kamera teilen", enabled: session.has("camera"), checked: session.cameraOn) { [self] in session.setCamera(!session.cameraOn) }
-            item("Zwischenablage teilen", enabled: session.has("clipboard"), checked: session.clipboardOn) { [self] in session.setClipboard(!session.clipboardOn) }
-            item("Dateien senden …", enabled: fileQueue.allowed) { [self] in file() }
+            item(viewerText("Stream audio", "Ton übertragen"), enabled: session.has("sound"), checked: session.soundOn) { [self] in session.setSound(!session.soundOn) }
+            item(viewerText("Share microphone", "Mikrofon teilen"), enabled: session.has("mic"), checked: session.micOn) { [self] in session.setMic(!session.micOn) }
+            item(viewerText("Share camera", "Kamera teilen"), enabled: session.has("camera"), checked: session.cameraOn) { [self] in session.setCamera(!session.cameraOn) }
+            item(viewerText("Share clipboard", "Zwischenablage teilen"), enabled: session.has("clipboard"), checked: session.clipboardOn) { [self] in session.setClipboard(!session.clipboardOn) }
+            item(viewerText("Send files…", "Dateien senden …"), enabled: fileQueue.allowed) { [self] in file() }
             if let current = fileQueue.current, current.canCancel {
-                item("Laufenden Versand abbrechen") { current.cancel() }
+                item(viewerText("Cancel current transfer", "Laufenden Versand abbrechen")) { current.cancel() }
             }
             if fileQueue.waitingCount > 0 {
-                item("Wartende Dateien verwerfen (\(fileQueue.waitingCount))") { [self] in fileQueue.discardWaiting() }
+                item(viewerText("Discard queued files (\(fileQueue.waitingCount))", "Wartende Dateien verwerfen (\(fileQueue.waitingCount))")) { [self] in fileQueue.discardWaiting() }
             }
-        default: return
+        default: return nil
         }
-        activeMenu = menu
-        let y = anchor.isFlipped ? anchor.bounds.maxY + 10 : anchor.bounds.minY - 10
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: y), in: anchor)
-        activeMenu = nil
+        return menu
     }
 
     func fitWindowToPicture() {
@@ -1030,44 +1327,70 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         filePanel = panel
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.prompt = "Senden"
-        panel.message = "Dateien an \(displayName) senden"
+        localizeFilePanel(panel)
         panel.beginSheetModal(for: window) { [weak self] answer in
             guard let self, !self.ended else { return }
             self.filePanel = nil
             guard answer == .OK, self.fileQueue.allowed else { return }
-            if !self.fileQueue.enqueue(panel.urls) { self.session.notice = "Bitte reguläre Dateien auswählen." }
+            if !self.fileQueue.enqueue(panel.urls) {
+                self.session.showNotice(ViewerText("Select regular files.", "Bitte reguläre Dateien auswählen."))
+            }
         }
     }
 }
 
 @_cdecl("rm_live_start")
-public func liveStart(_ raw: UnsafeRawPointer, _ selected: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
-    guard live == nil else { return strdup("Eine Sitzung ist bereits geöffnet.") }
-    store = ComputerStore()
+public func liveStart(_ raw: UnsafeRawPointer, _ selected: UnsafePointer<CChar>, _ mirrorAddress: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    let sessions = LiveSessions.shared
+    guard sessions.windows[raw] == nil else { return strdup(viewerText("This window already has a session.", "Dieses Fenster hat bereits eine Sitzung.")) }
+    let store = ComputerStore()
     if let error = store.storageError { return strdup(error) }
     guard let id = UUID(uuidString: String(cString: selected)), let c = store[id] else {
-        return strdup("Der ausgewählte Rechner ist nicht mehr verfügbar.")
+        return strdup(viewerText("The selected VM is no longer available.", "Die ausgewählte VM ist nicht mehr verfügbar."))
+    }
+    guard !sessions.windows.values.contains(where: { $0.computer.id == id }) else {
+        return strdup(viewerText("A session is already open for this VM.", "Für diese VM ist bereits eine Sitzung geöffnet."))
+    }
+    if let mirrorAddress, c.address != String(cString: mirrorAddress) {
+        return strdup(viewerText("The VM address has changed. Select the VM again.", "Die VM-Adresse wurde geändert. Bitte wähle die VM erneut aus."))
     }
     do {
-        live = try LiveWindow(view: view(raw), computer: c)
+        sessions.windows[raw] = try LiveWindow(view: view(raw), computer: c, mirrorOnce: mirrorAddress != nil)
+        sessions.updateFocus(NSApp.keyWindow)
         return nil
     } catch { return strdup(String(describing: error)) }
 }
 
+@_cdecl("rm_live_can_retry_mirror")
+public func liveCanRetryMirror(_ handle: UnsafeRawPointer) -> Bool {
+    LiveSessions.shared.windows[handle]?.canRetryMirror == true
+}
+
 @_cdecl("rm_live_status")
-public func liveStatus() -> UnsafeMutablePointer<CChar>? { live.flatMap { json($0.status()) } }
+public func liveStatus(_ handle: UnsafeRawPointer) -> UnsafeMutablePointer<CChar>? {
+    guard let live = LiveSessions.shared.windows[handle] else { return nil }
+    var status = live.status()
+    status.name = live.displayName
+    return json(status)
+}
 
 @_cdecl("rm_live_second_factor")
-public func liveSecondFactor(_ raw: UnsafePointer<CChar>, _ remember: Bool) {
-    guard let live, live.session.secondFactor != nil else { return }
+public func liveSecondFactor(_ handle: UnsafeRawPointer, _ raw: UnsafePointer<CChar>, _ remember: Bool) {
+    guard let live = LiveSessions.shared.windows[handle], live.session.secondFactor != nil else { return }
     live.session.answerSecondFactor(code: String(cString: raw), remember: remember)
 }
 
 @_cdecl("rm_live_unlock_prompt")
-public func liveUnlockPrompt() {
+public func liveUnlockPrompt(_ handle: UnsafeRawPointer) {
+    let live = LiveSessions.shared.windows[handle]
     DispatchQueue.main.async { [weak live] in live?.askUnlock() }
 }
 
 @_cdecl("rm_live_end")
-public func liveEnd() { live?.end(); live = nil }
+public func liveEnd(_ handle: UnsafeRawPointer) { LiveSessions.shared.end(handle) }
+
+@_cdecl("rm_live_end_all")
+public func liveEndAll() {
+    let sessions = LiveSessions.shared
+    for handle in Array(sessions.windows.keys) { sessions.end(handle) }
+}

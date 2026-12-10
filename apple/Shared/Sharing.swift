@@ -139,6 +139,31 @@ struct Transfer: Identifiable, Equatable {
     var moved = 0
     var awaitingReceipt = false
     var state = State.moving
+
+    func failureMessage(_ reason: String) -> String {
+        #if REMOTEMAN_GPUI
+            guard viewerUsesGerman() else { return reason }
+            let saveFailure = "This device couldn't save it: "
+            if incoming, reason.hasPrefix(saveFailure) {
+                return "Dieses Gerät konnte die Datei nicht speichern. \(reason.dropFirst(saveFailure.count))"
+            }
+            switch reason {
+            case "The computer gave the file up.": return "Die VM hat die Dateiübertragung abgebrochen."
+            case "The connection ended before it was all sent.": return "Die Verbindung wurde vor Abschluss der Dateiübertragung getrennt."
+            case "The file couldn't be read.", CocoaError(.fileReadCorruptFile).localizedDescription: return "Die Datei konnte nicht gelesen werden."
+            case CocoaError(.userCancelled).localizedDescription: return "Dateiübertragung abgebrochen."
+            case "The computer didn't take it.", "this computer doesn't take files from this device", "This Mac doesn't take files.":
+                return "Die VM nimmt keine Dateien von diesem Gerät an."
+            case "nobody is signed in on this computer to take the file": return "Auf der VM ist niemand angemeldet, der die Datei empfangen kann."
+            case "too many files of that name": return "Auf der VM gibt es zu viele Dateien mit diesem Namen."
+            case "it was longer than it said": return "Die Datei war größer als angekündigt."
+            case "it didn't arrive whole": return "Die Datei ist unvollständig angekommen."
+            default: return "Dateiübertragung fehlgeschlagen. \(reason)"
+            }
+        #else
+            return reason
+        #endif
+    }
 }
 
 /// Clipboard and files for one connection. Made on the main thread; `blob` and `fileResult`

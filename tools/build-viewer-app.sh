@@ -107,6 +107,11 @@ version=${package_id##*#}
 plutil -replace CFBundleShortVersionString -string "${version##*@}" "$plist"
 install_name_tool -rpath "$swift_out" '@executable_path/../Frameworks' "$executable"
 
+for localization in crates/remoteman-mac-replay/Resources/*.lproj; do
+    mkdir -p "$contents/Resources/${localization##*/}"
+    install -m 644 "$localization/InfoPlist.strings" "$contents/Resources/${localization##*/}/InfoPlist.strings"
+done
+
 icons=apple/Support/Assets.xcassets/AppIcon.appiconset
 if [ -d "$icons" ]; then
     iconset="$stage/AppIcon.iconset"

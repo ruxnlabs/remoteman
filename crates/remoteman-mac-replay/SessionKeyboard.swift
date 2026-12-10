@@ -40,8 +40,8 @@ final class SessionKeyboard: NSObject {
         nc.addObserver(self, selector: #selector(menuOpened(_:)), name: NSMenu.didBeginTrackingNotification, object: nil)
         nc.addObserver(self, selector: #selector(menuClosed(_:)), name: NSMenu.didEndTrackingNotification, object: nil)
         // Published sends before assignment, so releases still use the previous input permission.
-        Publishers.CombineLatest(session.$features, session.$viewOnly)
-            .map { $0.contains("input") && !$1 }.removeDuplicates()
+        Publishers.CombineLatest3(session.$features, session.$viewOnly, session.$interactionActive)
+            .map { $0.contains("input") && !$1 && $2 }.removeDuplicates()
             .sink { [weak self] allowed in
                 if allowed { self?.refreshSoon() } else { self?.releaseFocusedInput() }
             }.store(in: &subscriptions)

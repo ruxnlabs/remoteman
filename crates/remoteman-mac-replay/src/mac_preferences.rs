@@ -1,14 +1,14 @@
 // Adapt the shared launcher's choice indices to the values consumed by the Mac
 // session and by the existing Mac-specific preference window.
 use crate::settings;
-use remoteman_viewer_app::J;
+use remoteman_viewer_app::{J, label};
 use serde_json::{Value, json};
 
 struct Choice {
     name: &'static str,
     key: &'static str,
     field: &'static str,
-    entries: &'static [(&'static str, &'static str)],
+    entries: &'static [settings::ChoiceEntry],
 }
 
 const GLOBAL: &[Choice] = &[
@@ -16,21 +16,21 @@ const GLOBAL: &[Choice] = &[
         name: "mac-command",
         key: "input.commandSends",
         field: "mac_command",
-        entries: &[("super", "Super / Windows"), ("ctrl", "Strg")],
+        entries: &[("super", "Super / Windows", "Super / Windows"), ("ctrl", "Ctrl", "Strg")],
     },
     Choice {
         name: "mac-control",
         key: "input.controlSends",
         field: "mac_control",
-        entries: &[("ctrl", "Strg"), ("super", "Super / Windows")],
+        entries: &[("ctrl", "Ctrl", "Strg"), ("super", "Super / Windows", "Super / Windows")],
     },
     Choice {
         name: "controls",
         key: "windowControls",
         field: "controls",
         entries: &[
-            ("slideIn", "Am oberen Bildrand"),
-            ("titleBar", "Immer sichtbar"),
+            ("slideIn", "At the top edge", "Am oberen Bildrand"),
+            ("titleBar", "Always visible", "Immer sichtbar"),
         ],
     },
     Choice {
@@ -43,13 +43,13 @@ const GLOBAL: &[Choice] = &[
         name: "pointer",
         key: "input.pointerCaptured",
         field: "pointer",
-        entries: &[("false", "Freier Zeiger"), ("true", "Eingefangener Zeiger")],
+        entries: &[("false", "Free pointer", "Freier Zeiger"), ("true", "Captured pointer", "Eingefangener Zeiger")],
     },
     Choice {
         name: "scroll",
         key: "input.naturalScroll",
         field: "scroll",
-        entries: &[("true", "Wie auf dem Mac"), ("false", "Umgekehrt")],
+        entries: &[("true", "Same as this Mac", "Wie auf dem Mac"), ("false", "Reversed", "Umgekehrt")],
     },
 ];
 
@@ -59,27 +59,27 @@ const COMPUTER: &[Choice] = &[
         key: "placement",
         field: "placement",
         entries: &[
-            ("extend", "Zusatzbildschirm"),
-            ("main", "Hauptbildschirm"),
-            ("only", "Einziger Bildschirm"),
-            ("mirror", "Hauptmonitor spiegeln"),
+            ("extend", "Additional display", "Zusatzbildschirm"),
+            ("main", "Main display", "Hauptbildschirm"),
+            ("only", "Only display", "Einziger Bildschirm"),
+            ("mirror", "Mirror main display", "Hauptmonitor spiegeln"),
         ],
     },
     Choice {
         name: "way-in",
         key: "attach",
         field: "way_in",
-        entries: &[("false", "Automatisch"), ("true", "Nur laufende Sitzung")],
+        entries: &[("false", "Automatic", "Automatisch"), ("true", "Existing session only", "Nur laufende Sitzung")],
     },
     Choice {
         name: "size",
         key: "size",
         field: "size",
         entries: &[
-            ("0", "Fenstergröße bei Verbindung"),
-            ("-1", "Fenstergröße folgen"),
-            ("1440", "Bis 1440 Zeilen"),
-            ("1080", "Bis 1080 Zeilen"),
+            ("0", "Window size when connecting", "Fenstergröße bei Verbindung"),
+            ("-1", "Follow window size", "Fenstergröße folgen"),
+            ("1440", "Up to 1440 lines", "Bis 1440 Zeilen"),
+            ("1080", "Up to 1080 lines", "Bis 1080 Zeilen"),
         ],
     },
     Choice {
@@ -87,10 +87,10 @@ const COMPUTER: &[Choice] = &[
         key: "side",
         field: "side",
         entries: &[
-            ("0", "Rechts"),
-            ("1", "Links"),
-            ("2", "Oben"),
-            ("3", "Unten"),
+            ("0", "Right", "Rechts"),
+            ("1", "Left", "Links"),
+            ("2", "Above", "Oben"),
+            ("3", "Below", "Unten"),
         ],
     },
     Choice {
@@ -104,18 +104,18 @@ const COMPUTER: &[Choice] = &[
         key: "bitrate",
         field: "bitrate",
         entries: &[
-            ("0", "Automatisch"),
-            ("20", "20 Mbit/s"),
-            ("50", "50 Mbit/s"),
-            ("100", "100 Mbit/s"),
-            ("150", "150 Mbit/s"),
-            ("300", "300 Mbit/s"),
-            ("500", "500 Mbit/s"),
+            ("0", "Automatic", "Automatisch"),
+            ("20", "20 Mbit/s", "20 Mbit/s"),
+            ("50", "50 Mbit/s", "50 Mbit/s"),
+            ("100", "100 Mbit/s", "100 Mbit/s"),
+            ("150", "150 Mbit/s", "150 Mbit/s"),
+            ("300", "300 Mbit/s", "300 Mbit/s"),
+            ("500", "500 Mbit/s", "500 Mbit/s"),
         ],
     },
 ];
 
-pub(crate) fn computer_choices(key: &str) -> &'static [(&'static str, &'static str)] {
+pub(crate) fn computer_choices(key: &str) -> &'static [settings::ChoiceEntry] {
     COMPUTER.iter().find(|choice| choice.key == key).expect("known computer setting").entries
 }
 
@@ -129,8 +129,8 @@ const FLAGS: &[(&str, &str, &str)] = &[
 ];
 
 fn options(choices: &Choice, value: &str) -> Value {
-    json!({"at":choices.entries.iter().position(|(key,_)| *key == value).unwrap_or(0),
-        "items":choices.entries.iter().map(|(_,label)| json!({"text":label})).collect::<Vec<_>>()})
+    json!({"at":choices.entries.iter().position(|(key,_,_)| *key == value).unwrap_or(0),
+        "items":choices.entries.iter().map(|(_,en,de)| json!({"text":label(en, de)})).collect::<Vec<_>>()})
 }
 
 #[cfg(test)]
@@ -152,7 +152,7 @@ mod tests {
             ] {
                 let i = menu["at"].as_u64().unwrap() as usize;
                 assert_eq!(choice.entries[i].0, value);
-                assert_eq!(menu["items"][i]["text"], choice.entries[i].1);
+                assert_eq!(menu["items"][i]["text"], label(choice.entries[i].1, choice.entries[i].2));
             }
         }
         assert_eq!(host.entries[0].0, "default");
@@ -221,7 +221,7 @@ pub(super) fn fill(state: &mut Value, prefs: &Value) {
         let display = h.s("screen");
         let choices = screens(prefs, display);
         computer["mac_screen"] = json!({"at":choices.iter().position(|s| s == display),
-            "items":choices.iter().map(|s| json!({"text": if s.is_empty() {"Aktuelles Fenster"} else { s.as_str() }})).collect::<Vec<_>>()});
+            "items":choices.iter().map(|s| json!({"text": if s.is_empty() {label("Current window", "Aktuelles Fenster")} else { s.as_str() }})).collect::<Vec<_>>()});
     }
     state["features"] = json!({"refresh_choice":true,"hdr":true,"pointer_capture":true,
         "scroll_direction":true,"sound":true,"clipboard":true,"files":true,"way_in":true,
@@ -232,7 +232,7 @@ pub(super) fn fill(state: &mut Value, prefs: &Value) {
 }
 
 pub(super) fn write(v: &Value, machines: &Value, prefs: &Value) -> Result<(), String> {
-    let invalid = || "Diese Einstellung ist nicht verfügbar.".to_owned();
+    let invalid = || label("This setting is unavailable.", "Diese Einstellung ist nicht verfügbar.").to_owned();
     let address = v.s("address");
     let id = if address.is_empty() {
         None
@@ -242,7 +242,7 @@ pub(super) fn write(v: &Value, machines: &Value, prefs: &Value) -> Result<(), St
                 .a("computers")
                 .iter()
                 .find(|c| c.s("address") == address)
-                .ok_or("Dieser Rechner ist nicht mehr in der Liste.")?
+                .ok_or(label("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste."))?
                 .s("id"),
         )
     };

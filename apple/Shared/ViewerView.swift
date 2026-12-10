@@ -105,12 +105,14 @@ final class RefreshMeter {
         private var lastNs: UInt64 = 0
         private var connected: NSObjectProtocol?
         private var on = false
+        private var captureID: UUID?
 
         /// Main thread. `client` again whenever it may have changed (a session started anew).
         func start(_ client: CoreClient?) {
             aim(client)
             guard !on else { return }
             on = true
+            lock.withLock { captureID = UUID() }
             GCMouse.mice().forEach(attach)
             connected = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] n in
                 if let m = n.object as? GCMouse, self?.on == true { self?.attach(m) }
@@ -129,10 +131,13 @@ final class RefreshMeter {
             if let c = connected { NotificationCenter.default.removeObserver(c) }
             connected = nil
             GCMouse.mice().forEach { $0.mouseInput?.mouseMovedHandler = nil }
-            aim(nil)
-            lock.lock()
-            sum = (0, 0)
-            lock.unlock()
+            lock.withLock {
+                captureID = nil
+                client = nil
+                lastNs = 0
+                sum = (0, 0)
+                due = false
+            }
         }
 
         /// Whether a mouse is saying its own movement just now: AppKit's events for the same
@@ -159,6 +164,7 @@ final class RefreshMeter {
         }
 
         private func attach(_ mouse: GCMouse) {
+            guard let captureID = lock.withLock({ self.captureID }) else { return }
             mouse.handlerQueue = queue
             mouse.mouseInput?.mouseMovedHandler = { [weak self] _, dx, dy in
                 guard let self, dx != 0 || dy != 0 else { return }
@@ -167,6 +173,7 @@ final class RefreshMeter {
                 Self.counts.said += 1
                 Self.countLock.unlock()
                 self.lock.lock()
+                guard self.captureID == captureID else { self.lock.unlock(); return }
                 self.lastNs = now
                 // Up is positive here; down is on the computer.
                 self.sum.0 += dx
@@ -178,27 +185,27 @@ final class RefreshMeter {
                 if schedule { self.due = true }
                 self.lock.unlock()
                 if wait == 0 {
-                    self.flush()
+                    self.flush(captureID: captureID)
                 } else if schedule {
-                    self.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(wait))) { [weak self] in self?.flush() }
+                    self.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(wait))) { [weak self] in self?.flush(captureID: captureID) }
                 }
             }
         }
 
         /// Send what has added up. Also before a click or a key, so that it lands after the move.
-        func flush() {
+        func flush(captureID expected: UUID? = nil) {
             lock.lock()
+            defer { lock.unlock() }
+            guard let captureID, expected == nil || captureID == expected else { return }
             let (dx, dy) = sum
             sum = (0, 0)
             due = false
-            let c = client
-            if dx != 0 || dy != 0 { sentNs = DispatchTime.now().uptimeNanoseconds }
-            lock.unlock()
             guard dx != 0 || dy != 0 else { return }
+            sentNs = DispatchTime.now().uptimeNanoseconds
             Self.countLock.lock()
             Self.counts.sent += 1
             Self.countLock.unlock()
-            c?.pointerBy(dx: dx, dy: dy)
+            client?.pointerBy(dx: dx, dy: dy)
         }
     }
 
@@ -218,6 +225,7 @@ final class RefreshMeter {
             self.session = session
             self.index = index
             super.init(frame: .zero)
+            session.inputViews.add(self)
             guard index == 0 else {
                 wantsLayer = true
                 layerContentsRedrawPolicy = .never
@@ -276,7 +284,7 @@ final class RefreshMeter {
             link = nil
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
             guard let window else {
-                capture(false)
+                releaseInput()
                 return
             }
             NotificationCenter.default.addObserver(self, selector: #selector(lostKey), name: NSWindow.didResignKeyNotification, object: window)
@@ -430,7 +438,7 @@ final class RefreshMeter {
         /// and is sent ahead of any click or key. (Held for the refresh, a move waited up to 7 ms
         /// on a 144 Hz screen before it left.)
         private func moved(_ e: NSEvent) {
-            guard let r = renderer else { return }
+            guard session.input != nil, let r = renderer else { return }
             let p = convert(e.locationInWindow, from: nil)
             let rect = r.videoRect(in: bounds.size)
             guard rect.width > 0, rect.height > 0 else { return }

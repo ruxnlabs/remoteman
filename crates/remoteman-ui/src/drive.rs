@@ -63,6 +63,31 @@ pub fn on() -> bool {
     file().is_some()
 }
 
+#[cfg(target_os = "macos")]
+thread_local! {
+    static RECORD_FRAME: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static FRAME_WINDOW: std::cell::Cell<Option<gpui::WindowId>> = const { std::cell::Cell::new(None) };
+}
+
+fn recording() -> bool {
+    #[cfg(target_os = "macos")]
+    if !RECORD_FRAME.get() { return false; }
+    on()
+}
+
+/// The macOS viewer can have a launcher and a session. Only the key window publishes
+/// its controls to the process-wide test script.
+#[cfg(target_os = "macos")]
+pub fn begin_window_frame(window: &Window) {
+    if !on() { return; }
+    let active = window.is_window_active();
+    RECORD_FRAME.set(active);
+    if active {
+        FRAME_WINDOW.set(Some(window.window_handle().window_id()));
+        begin_frame();
+    }
+}
+
 /// A frame begins: what the last one showed is forgotten.
 pub fn begin_frame() {
     if on() {
@@ -76,6 +101,8 @@ pub fn begin_frame() {
 
 /// The frame is drawn: what it shows goes to `FILE.state`, if it changed.
 pub fn end_frame() {
+    #[cfg(target_os = "macos")]
+    if !RECORD_FRAME.get() { return; }
     let Some(file) = file() else { return };
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
@@ -95,14 +122,14 @@ pub fn end_frame() {
 
 /// Some text on the window.
 pub fn text(text: &str) {
-    if on() && !text.is_empty() {
+    if recording() && !text.is_empty() {
         FRAME.with(|f| f.borrow_mut().lines.push(format!("text: {text}")));
     }
 }
 
 /// A control on the window, and what pressing it does (`None`: it can't be pressed now).
 pub fn control(label: &str, press: Option<Press>) {
-    if on() {
+    if recording() {
         FRAME.with(|f| {
             let mut f = f.borrow_mut();
             f.lines.push(if press.is_some() { format!("button: {label}") } else { format!("button (off): {label}") });
@@ -114,7 +141,7 @@ pub fn control(label: &str, press: Option<Press>) {
 /// A switch on the window: whether it is on, and what pressing it does (`None`: it can't be
 /// changed now).
 pub fn switch(label: &str, is_on: bool, press: Option<Press>) {
-    if on() {
+    if recording() {
         let state = if is_on { "on" } else { "off" };
         FRAME.with(|f| {
             let mut f = f.borrow_mut();
@@ -126,7 +153,7 @@ pub fn switch(label: &str, is_on: bool, press: Option<Press>) {
 
 /// A text field on the window holding `text`, and how a script sets what is in it.
 pub fn field(label: &str, text: &str, set: impl Fn(&str, &mut Window, &mut App) + 'static) {
-    if on() {
+    if recording() {
         FRAME.with(|f| {
             let mut f = f.borrow_mut();
             f.lines.push(format!("field: {label} = {text}"));
@@ -145,8 +172,16 @@ pub fn attach<V: 'static>(view: &Entity<V>, window: &mut Window, cx: &mut App) {
             // one each time it is wanted) must not do again what an earlier one did.
             static READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             loop {
-                let mut read = READ.load(std::sync::atomic::Ordering::Relaxed);
                 cx.background_executor().timer(Duration::from_millis(100)).await;
+                #[cfg(target_os = "macos")]
+                if let Some(target) = FRAME_WINDOW.get() {
+                    match cx.update(|window, _| window.is_window_active() && window.window_handle().window_id() == target) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(_) => return,
+                    }
+                }
+                let mut read = READ.load(std::sync::atomic::Ordering::Relaxed);
                 let Ok(all) = std::fs::read_to_string(&file) else { continue };
                 if all.len() < read {
                     read = 0;

@@ -617,6 +617,12 @@ fn arrange_settled(wants: &[ccd::Want]) -> Result<()> {
     Ok(())
 }
 
+/// The output assigned to the client and the driver channel that was requested for it.
+struct GivenMonitor {
+    device: String,
+    index: u32,
+}
+
 /// The driver and its monitor.
 pub struct Screen {
     driver: Arc<Driver>,
@@ -630,8 +636,8 @@ pub struct Screen {
     device: String,
     /// The mode was switched for a client and is to be put back.
     switched: bool,
-    /// The device has a monitor of its own (the driver's monitor 1): its output now.
-    own: Option<String>,
+    /// The device's virtual monitor, while assigned. A PC can use the driver's monitor 0 or 1.
+    own: Option<GivenMonitor>,
     /// What the first monitor was before a device's monitor took its place as the main
     /// display or the only one: put back when the device leaves.
     first_was: Option<Mode>,
@@ -665,10 +671,14 @@ fn watch_between_devices(layout: std::path::PathBuf, busy: Arc<std::sync::atomic
         let mut rest_until: Option<Instant> = None;
         loop {
             std::thread::sleep(Duration::from_secs(3));
-            if busy.load(std::sync::atomic::Ordering::Relaxed) || rest_until.is_some_and(|t| Instant::now() < t) {
+            if rest_until.is_some_and(|t| Instant::now() < t) {
                 continue;
             }
             let Ok(_alone) = ARRANGING.try_lock() else { continue };
+            // A device can finish arranging its display between this tick and acquiring the lock.
+            if busy.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
             crate::desk::follow();
             let Ok(shown) = ccd::shown() else { continue };
             if !shown.iter().any(ccd::Shown::driver) {
@@ -803,12 +813,12 @@ impl Screen {
 
     /// The output the client is shown: its own monitor's if it has one.
     pub fn device(&self) -> &str {
-        self.own.as_deref().unwrap_or(&self.device)
+        self.own.as_ref().map_or(self.device.as_str(), |own| own.device.as_str())
     }
 
     /// The driver's number for the monitor the client is shown.
     pub fn monitor(&self) -> u32 {
-        self.own.as_deref().and_then(driver_index).unwrap_or(self.own.is_some() as u32)
+        self.own.as_ref().map_or(0, |own| driver_index(&own.device).unwrap_or(own.index))
     }
 
     /// The mode and place on the desktop, now, of the monitor the client is shown.
@@ -957,7 +967,7 @@ impl Screen {
         }
         let mut second = driver_output(other).context("the display driver has no monitor left for a second display")?;
         if !modes(&second.device).contains(&want) {
-            let offered = modes(self.own.as_deref().unwrap_or(&self.device));
+            let offered = modes(self.device());
             if let Err(e) = self.add_mode(want, &offered) {
                 tracing::warn!("couldn't add {}x{} at {} Hz to the driver's modes: {e:#}", want.width, want.height, want.refresh);
             }
@@ -971,7 +981,7 @@ impl Screen {
                 self.device = first.device;
             }
             if let Some(own) = driver_output(own_index) {
-                self.own = Some(own.device);
+                self.own = Some(GivenMonitor { device: own.device, index: own_index });
             }
         }
         let offered = modes(&second.device);
@@ -984,7 +994,7 @@ impl Screen {
             return self.give_second_pc(&second.device, other, mode, side);
         }
         // Everything on the desktop now, and the device's own monitor among it.
-        let (_, own) = current(self.own.as_deref().unwrap_or(&self.device))?;
+        let (_, own) = current(self.device())?;
         let all: Vec<Area> = outputs().iter().filter(|o| o.device != second.device).filter_map(|o| current(&o.device).ok().map(|c| c.1)).collect();
         let edge = |pick: fn(&Area) -> i32, most: bool| all.iter().map(pick).reduce(|a, b| if most { a.max(b) } else { a.min(b) }).unwrap_or(0);
         let (x, y) = match side {
@@ -1012,14 +1022,14 @@ impl Screen {
         use remoteman_core::Side;
         let _alone = arranging();
         crate::desk::follow();
-        let own_device = self.own.clone().context("a second display goes beside a monitor of the device's own, which it hasn't got")?;
+        let own_device = &self.own.as_ref().context("a second display goes beside a monitor of the device's own, which it hasn't got")?.device;
         let shown = ccd::shown()?;
         let mut wants: Vec<ccd::Want> = shown
             .iter()
-            .filter(|s| !s.driver() || s.device.eq_ignore_ascii_case(&own_device))
+            .filter(|s| !s.driver() || s.device.eq_ignore_ascii_case(own_device))
             .map(|s| ccd::Want { device: s.device.clone(), monitor: s.monitor.clone(), width: s.width, height: s.height, refresh: 0, left: s.left, top: s.top })
             .collect();
-        let own = wants.iter().find(|w| w.device.eq_ignore_ascii_case(&own_device)).cloned().context("the device's own monitor isn't on the desktop")?;
+        let own = wants.iter().find(|w| w.device.eq_ignore_ascii_case(own_device)).cloned().context("the device's own monitor isn't on the desktop")?;
         let edge = |pick: fn(&ccd::Want) -> i32, most: bool| wants.iter().map(pick).reduce(|a, b| if most { a.max(b) } else { a.min(b) }).unwrap_or(0);
         let (x, y) = match side {
             Side::Right => (edge(|w| w.left + w.width as i32, true), own.top),
@@ -1135,7 +1145,7 @@ impl Screen {
             (_, None) => stage(&own.device, Some((mode, 0, 0, true)))?,
         }
         apply()?;
-        self.own = Some(own.device.clone());
+        self.own = Some(GivenMonitor { device: own.device.clone(), index: 1 });
         let (now, area) = current(&own.device)?;
         tracing::info!(?want, ?now, ?place, output = %own.device, left = area.left, top = area.top, "the device has a monitor of its own");
         Ok(Some(now))
@@ -1211,7 +1221,7 @@ impl Screen {
             arrange_settled(&arrangement(Place::Beside))?;
         }
         arrange_settled(&arrangement(place))?;
-        self.own = Some(own.device.clone());
+        self.own = Some(GivenMonitor { device: own.device.clone(), index });
         let (now, area) = current(&own.device)?;
         tracing::info!(?want, ?now, ?place, output = %own.device, left = area.left, top = area.top, "the device has a monitor of its own");
         // As an extra display it starts empty: none of the owner's windows on it. (As the main or
@@ -1227,7 +1237,7 @@ impl Screen {
         if self.pc {
             // Whatever is on the device's displays goes to the main screen before they leave
             // (Windows may leave it off-screen otherwise).
-            for device in [self.second.take(), self.own.take()].into_iter().flatten() {
+            for device in [self.second.take(), self.own.take().map(|own| own.device)].into_iter().flatten() {
                 if let Ok((_, area)) = current(&device) {
                     let moved = sweep(area);
                     if moved > 0 {
@@ -1256,7 +1266,7 @@ impl Screen {
             Some(was) => stage(&first, Some((was, 0, 0, true))),
             None => Ok(()),
         }
-        .and_then(|()| stage(&own, None))
+        .and_then(|()| stage(&own.device, None))
         .and_then(|()| apply());
         match staged {
             Ok(()) => tracing::info!("the device's monitor is off the desktop again"),
@@ -1313,7 +1323,7 @@ impl Screen {
     fn add_mode(&mut self, want: Mode, offered: &[Mode]) -> Result<()> {
         // (The first monitor's mode, or the device's own monitor's while the first is off; with
         // neither on the desktop, the one the list starts with now.)
-        let now = current(&self.device).or_else(|e| self.own.as_deref().map_or(Err(e), current)).map(|c| c.0).ok().or_else(|| offered.first().copied()).unwrap_or(want);
+        let now = current(&self.device).or_else(|e| self.own.as_ref().map_or(Err(e), |own| current(&own.device))).map(|c| c.0).ok().or_else(|| offered.first().copied()).unwrap_or(want);
         let mut list: Vec<(u32, u32, u32)> = std::iter::once(&now).chain(offered.iter().filter(|m| **m != now)).map(|m| (m.width, m.height, m.refresh)).collect();
         // The driver keeps the first and the newest 95; drop from the middle ourselves so that
         // what is sent is what it keeps.
@@ -1402,5 +1412,22 @@ pub fn channel(driver: &Driver, monitor: u32) -> Result<Option<Channel>> {
 impl Drop for Screen {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GivenMonitor, Screen};
+
+    #[test]
+    fn unpublished_output_uses_the_assigned_monitor_channel() {
+        let mut screen = Screen::mirror_only();
+        // Windows does not publish an active GDI index for this output.
+        for index in [0, 1] {
+            screen.own = Some(GivenMonitor { device: "test-unpublished-output".into(), index });
+            assert_eq!(screen.monitor(), index);
+        }
+        screen.own = None;
+        assert_eq!(screen.monitor(), 0);
     }
 }

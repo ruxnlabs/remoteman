@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "Share your camera when enabled for the remote session.";
+"NSLocalNetworkUsageDescription" = "Find and connect to Remoteman computers on the local network.";
+"NSMicrophoneUsageDescription" = "Share your microphone when enabled for the remote session.";

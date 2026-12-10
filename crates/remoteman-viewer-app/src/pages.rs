@@ -5,16 +5,18 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement, ObjectFit, ParentElement, Rgba, SharedString, StatefulInteractiveElement,
-    Styled, StyledImage, Window, div, img, px, rgba,
+    Styled, StyledImage, Window, div, img, prelude::FluentBuilder, px, rgba,
 };
-use remoteman_ui::app_window::{self, MenuItem, button, button_named, caption, dropdown, icon_button, menu, nav_item, page_title, row, section, switch, words};
+use remoteman_ui::app_window::{MenuItem, button, button_named, caption, dropdown, icon_button, menu, page_title, row, section, switch, words};
+#[cfg(not(target_os = "macos"))]
+use remoteman_ui::app_window::{nav_item, sidebar};
 use remoteman_ui::components::{BtnKind, pill_badge};
 use remoteman_ui::{Palette, drive, text_input};
 use serde_json::{Value, json};
 
 use crate::view::{J, Viewer, cmd, pc};
 
-// The Mac bundle has a German interface. Keep the platform copy with the shared control.
+use crate::localized_format;
 use crate::view::label;
 
 /// The thumbnail's colour for a computer's system.
@@ -28,34 +30,47 @@ fn thumb(os: &str) -> Rgba {
 }
 
 /// The window under the titlebar: the sidebar and the page.
-pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> AnyElement {
+pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, foreground: Option<AnyElement>) -> AnyElement {
     let p = v.palette;
     let kind = v.state.o("screen").s("kind").to_owned();
-    let on_settings = kind == "settings";
-    let to_computers = {
-        let kind = kind.clone();
-        cx.listener(move |v, _: &ClickEvent, window, cx| match kind.as_str() {
+    let on_settings = kind == "settings" || foreground.is_some();
+    #[cfg(target_os = "macos")]
+    let side = (!v.state.b("sessionWindow")).then(|| crate::sidebar::launcher(v, on_settings, cx));
+    #[cfg(not(target_os = "macos"))]
+    let side = {
+        let to_computers = cx.listener(|v, _: &ClickEvent, window, cx| match v.state.o("screen").s("kind") {
             "" | "computers" => {}
             "connecting" => v.command(&cmd("cancel-connect", Value::Null), window, cx),
             _ => v.command(&cmd("back", Value::Null), window, cx),
-        })
+        });
+        sidebar(
+            vec![
+                nav_item("computers", "Computers", !on_settings, &p, to_computers).into_any_element(),
+                nav_item("settings", "Settings", on_settings, &p, Viewer::act(cx, "settings", Value::Null)).into_any_element(),
+                div().flex_1().into_any_element(),
+                button("about", "About remoteman", BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null)),
+            ],
+            &p,
+        )
     };
-    let side = app_window::sidebar(
-        vec![
-            nav_item("computers", label("Computers", "Rechner"), !on_settings, &p, to_computers).into_any_element(),
-            nav_item("settings", label("Settings", "Einstellungen"), on_settings, &p, Viewer::act(cx, "settings", Value::Null)).into_any_element(),
-            div().flex_1().into_any_element(),
-            button("about", label("About remoteman", "Über Remoteman"), BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null)),
-        ],
-        &p,
-    );
-    let page: AnyElement = match kind.as_str() {
-        "connecting" | "problem" => status(v, window, cx),
-        "settings" => scroll(settings(v, cx), &p),
-        "computer" => scroll(computer(v, window, cx), &p),
-        _ => computers(v, cx),
+    let main = div().flex_1().min_w_0().h_full();
+    let main = if let Some(page) = foreground {
+        main.child(page)
+    } else {
+        let page = match kind.as_str() {
+            "connecting" | "problem" => status(v, window, cx),
+            "settings" => scroll(settings(v, cx), &p),
+            "computer" => scroll(computer(v, window, cx), &p),
+            _ => computers(v, cx),
+        };
+        main.bg(p.main_bg).child(page)
     };
-    div().flex_1().min_h_0().flex().child(side).child(div().flex_1().min_w_0().h_full().bg(p.main_bg).child(page)).into_any_element()
+    let row = div().flex_1().min_h_0().flex();
+    #[cfg(target_os = "macos")]
+    let row = row.children(side);
+    #[cfg(not(target_os = "macos"))]
+    let row = row.child(side);
+    row.child(main).into_any_element()
 }
 
 /// A page that scrolls, as wide as reads well.
@@ -107,25 +122,10 @@ fn toggle(cx: &Context<Viewer>, id: &str, name: &str, on: bool, enabled: bool, p
 fn computers(v: &mut Viewer, cx: &mut Context<Viewer>) -> AnyElement {
     let p = v.palette;
     let list = v.state.a("computers").to_vec();
-    let found = v.state.a("nearby").to_vec();
-    let discovery = v.state.get("discovery").and_then(Value::as_str);
-    let discovery_controls = (|| {
-        let (detail, action) = match discovery {
-            Some("idle") => ("Bonjour findet Remoteman-Rechner im lokalen Netzwerk.", Some("Netzwerk durchsuchen")),
-            Some("denied") => ("Erlaube Remoteman Viewer unter Systemeinstellungen → Datenschutz & Sicherheit → Lokales Netzwerk den Zugriff.", Some("Erneut suchen")),
-            Some("unavailable") => ("Die Netzwerksuche ist derzeit nicht verfügbar.", Some("Erneut suchen")),
-            Some("starting") => ("Netzwerksuche wird gestartet …", Some("Suche beenden")),
-            Some(_) => ("Die Netzwerksuche ist aktiv.", Some("Suche beenden")),
-            None => return None,
-        };
-        let mut contents = div().flex().flex_col().gap(px(8.0)).child(caption(detail, &p));
-        if let Some(action) = action {
-            let command = if matches!(discovery, Some("starting" | "searching")) { "stop-discovery" } else { "discover" };
-            contents = contents.child(button("discover", action, BtnKind::Secondary, true, &p, Viewer::act(cx, command, Value::Null)));
-        }
-        Some(contents.into_any_element())
-    })();
-    if list.is_empty() && found.is_empty() {
+    let found = v.state.a("nearby");
+    let title = if cfg!(target_os = "macos") { label("Virtual Machines", "Virtuelle Maschinen") } else { "Computers" };
+    let pair = || button("pair", if cfg!(target_os = "macos") { label("Pair a VM", "VM koppeln") } else { "Pair a computer" }, BtnKind::Primary, true, &p, Viewer::act(cx, "pair", Value::Null));
+    if list.is_empty() && (cfg!(target_os = "macos") || found.is_empty()) {
         let empty = div()
             .max_w(px(420.0))
             .flex()
@@ -134,43 +134,40 @@ fn computers(v: &mut Viewer, cx: &mut Context<Viewer>) -> AnyElement {
             .gap(px(12.0))
             .child(div().w(px(56.0)).h(px(56.0)).rounded(px(14.0)).bg(p.accent_bg).border_1().border_color(p.accent).flex().items_center().justify_center().child(div().w(px(26.0)).h(px(18.0)).rounded(px(3.0)).border_2().border_color(p.accent)))
             .child(div().text_size(px(18.0)).font_weight(FontWeight::BOLD).text_color(p.text).child({
-                drive::text(label("No computers yet", "Noch keine Rechner"));
-                label("No computers yet", "Noch keine Rechner")
+                drive::text(if cfg!(target_os = "macos") { label("No VMs yet", "Noch keine VMs") } else { "No computers yet" });
+                if cfg!(target_os = "macos") { label("No VMs yet", "Noch keine VMs") } else { "No computers yet" }
             }))
-            .child(div().text_center().child(words(&pc(label("See and use another computer's screen from this one. Pair a Linux PC, a Mac or another Windows PC that runs the remoteman host.", "Kopple einen Windows-, Linux- oder Mac-Rechner mit laufendem Remoteman-Host.")), &p)))
-            .child(button("pair", label("Pair a computer", "Rechner koppeln"), BtnKind::Primary, true, &p, Viewer::act(cx, "pair", Value::Null))).children(discovery_controls);
-        return div().size_full().flex().flex_col().child(div().px(px(32.0)).pt(px(20.0)).child(page_title(label("Computers", "Rechner"), &p))).child(div().flex_1().flex().items_center().justify_center().px(px(32.0)).child(empty)).into_any_element();
+            .child(div().text_center().child(words(&if cfg!(target_os = "macos") { label("Pair a VM running Remoteman Host.", "Kopple eine VM mit einem laufenden Remoteman-Host.").to_owned() } else { pc("See and use another computer's screen from this one. Pair a Linux PC, a Mac or another Windows PC that runs the remoteman host.") }, &p)))
+            .child(pair());
+        return div().size_full().flex().flex_col().child(div().px(px(32.0)).pt(px(20.0)).child(page_title(title, &p))).child(div().flex_1().flex().items_center().justify_center().px(px(32.0)).child(empty)).into_any_element();
     }
     let head = div()
         .flex()
         .items_center()
         .gap(px(8.0))
-        .child(div().flex_1().child(page_title(label("Computers", "Rechner"), &p)))
-        .child(button("pair", label("Pair a computer", "Rechner koppeln"), BtnKind::Primary, true, &p, Viewer::act(cx, "pair", Value::Null)));
+        .child(div().flex_1().child(page_title(title, &p)))
+        .child(pair());
     let cards: Vec<AnyElement> = list.iter().enumerate().map(|(i, c)| card(v, cx, i, c)).collect();
     let grid = div().grid().grid_cols(3).gap(px(12.0)).children(cards);
-    // Computers running remoteman on this network that this PC isn't paired with.
-    let mut nearby: Vec<AnyElement> = Vec::new();
-    for (i, near) in found.iter().enumerate() {
-        let name = near.s("name");
-        let address = near.s("address").to_owned();
-        let about = [near.s("os_name"), label("on this network", "im lokalen Netzwerk"), label("not paired", "nicht gekoppelt")].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
-        let pair = button_named(&format!("pair-{i}"), label("Pair…", "Koppeln …"), &format!("Pair {name}"), BtnKind::Secondary, true, &p, Viewer::act(cx, "pair", json!({"address": address})));
-        nearby.push(row(name, Some(&about), Some(pair), i == 0, &p));
+    let mut contents = vec![head.into_any_element(),
+        div().flex().flex_col().gap(px(8.0)).child(heading(if cfg!(target_os = "macos") { label("Saved VMs", "Gespeicherte VMs") } else { "Paired computers" }, &p)).child(grid).into_any_element()];
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut nearby = Vec::new();
+        for (i, near) in found.iter().enumerate() {
+            let name = near.s("name");
+            let about = [near.s("os_name"), "on this network", "not paired"].iter().filter(|x| !x.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+            let pair = button_named(&format!("pair-{i}"), "Pair…", &localized_format!("Pair {name}", "{name} koppeln"), BtnKind::Secondary, true, &p,
+                Viewer::act(cx, "pair", json!({"address": near.s("address")})));
+            nearby.push(row(name, Some(&about), Some(pair), i == 0, &p));
+        }
+        if nearby.is_empty() {
+            nearby.push(div().py(px(12.0)).child(caption("None found. A computer shows here while its remoteman host is on and it is on this network.", &p)).into_any_element());
+        }
+        contents.push(section(Some("Nearby"), nearby, &p));
     }
-    nearby.extend(discovery_controls);
-    if found.is_empty() && discovery.is_none() {
-        nearby.push(div().py(px(12.0)).child(caption("None found. A computer shows here while its remoteman host is on and it is on this network.", &p)).into_any_element());
-    }
-    scroll(
-        vec![
-            head.into_any_element(),
-            div().flex().flex_col().gap(px(8.0)).child(heading(label("Paired computers", "Gespeicherte Rechner"), &p)).child(grid).into_any_element(),
-            section(Some(label("Nearby", "Im lokalen Netzwerk")), nearby, &p),
-            caption(label("A computer that is not listed can be paired by its address.", "Weitere Rechner lassen sich über ihre Adresse koppeln."), &p),
-        ],
-        &p,
-    )
+    contents.push(caption(label("A computer that is not listed can be paired by its address.", "Weitere VMs lassen sich über ihre Adresse koppeln."), &p));
+    scroll(contents, &p)
 }
 
 fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement {
@@ -183,14 +180,16 @@ fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement
     let preview = v.platform.thumbnail(c.s("id")).map(|picture| {
         img(picture).absolute().top_0().left_0().size_full().rounded(px(8.0)).object_fit(ObjectFit::Cover)
     });
-    let thumbnail = div().h(px(112.0)).rounded(px(8.0)).bg(thumb(c.s("os"))).p(px(10.0)).flex().items_end().children(preview).child(tag);
+    // Cover can draw past the image's layout box. Keep that crop inside the preview so the
+    // card outline and the other content stay outside the image's paint bounds.
+    let thumbnail = div().relative().h(px(112.0)).flex_shrink_0().rounded(px(8.0)).overflow_hidden().bg(thumb(c.s("os"))).p(px(10.0)).flex().items_end().children(preview).child(tag);
     let state = match reach {
         "unreachable" => label("Not reachable", "Nicht erreichbar"),
         "asleep" => label("Asleep", "Im Ruhezustand"),
         "online" => "Online",
         _ => "",
     };
-    let used = if c.b("pairing") { "Kopplung ausstehend".to_owned() } else if c.s("last").is_empty() { label("never used", "noch nicht verwendet").to_owned() } else { format!("{} {}", label("used", "zuletzt"), c.s("last")) };
+    let used = if c.b("pairing") { label("Pairing pending", "Kopplung ausstehend").to_owned() } else if c.s("last").is_empty() { label("never used", "noch nicht verwendet").to_owned() } else { format!("{} {}", label("used", "zuletzt"), c.s("last")) };
     let line = if c.b("connected") {
         label("Connected now", "Verbunden").to_owned()
     } else if !state.is_empty() {
@@ -215,29 +214,29 @@ fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement
     // One that didn't answer and can be sent the waking packet is offered that.
     let wake = reach == "unreachable" && c.b("wakeable");
     let connect = if wake {
-        button_named(&format!("wake-{i}"), label("Wake and connect", "Aufwecken und verbinden"), &format!("Wake and connect {name}"), BtnKind::Secondary, true, &p, Viewer::act(cx, "wake", json!({"address": address})))
+        button_named(&format!("wake-{i}"), label("Wake and connect", "Aufwecken und verbinden"), &localized_format!("Wake and connect {name}", "{name} aufwecken und verbinden"), BtnKind::Secondary, true, &p, Viewer::act(cx, "wake", json!({"address": address})))
     } else if cfg!(target_os = "macos") && c.b("pairing") {
-        button_named(&format!("connect-{i}"), "Koppeln", &format!("{name} koppeln"), BtnKind::Primary, true, &p, Viewer::act(cx, "connect", json!({"address": address})))
+        button_named(&format!("connect-{i}"), label("Pair", "Koppeln"), &localized_format!("Pair {name}", "{name} koppeln"), BtnKind::Primary, true, &p, Viewer::act(cx, "connect", json!({"address": address})))
     } else {
-        button_named(&format!("connect-{i}"), label("Connect", "Verbinden"), &format!("Connect {name}"), BtnKind::Primary, true, &p, Viewer::act(cx, "connect", json!({"address": address})))
+        button_named(&format!("connect-{i}"), label("Connect", "Verbinden"), &localized_format!("Connect {name}", "Mit {name} verbinden"), BtnKind::Primary, true, &p, Viewer::act(cx, "connect", json!({"address": address})))
     };
     let id = format!("more-{i}");
     let mut items = vec![MenuItem::new(
-        label("Settings for this computer…", "Rechnereinstellungen …"),
+        label("Settings for this computer…", "VM-Einstellungen …"),
         Viewer::act(cx, if cfg!(target_os = "macos") { "settings" } else { "computer" }, json!({"address": address})),
     )];
     if cfg!(target_os = "macos") {
-        items.push(MenuItem::new("Rechnerdetails …", Viewer::act(cx, "computer", json!({"address": address}))));
+        items.push(MenuItem::new(label("VM details…", "VM-Details …"), Viewer::act(cx, "computer", json!({"address": address}))));
     }
     items.push(MenuItem::new(label("Edit address…", "Adresse bearbeiten …"), Viewer::act(cx, "edit-address", json!({"address": address}))));
     if cfg!(target_os = "macos") && c.b("wakeable") {
-        items.push(MenuItem::new("Wecksignal senden", Viewer::act(cx, "wake-only", json!({"address": address}))));
+        items.push(MenuItem::new(label("Send wake signal", "Wecksignal senden"), Viewer::act(cx, "wake-only", json!({"address": address}))));
     }
     items.extend([
         MenuItem::note(""),
         MenuItem::new(label("Forget…", "Entfernen …"), Viewer::act(cx, "forget", json!({"address": address}))),
     ]);
-    let more = menu(&id, &format!("More for {name}"), icon_button(&format!("{id}-button"), "…", &p), items, v.is_open(&id), true, &p, Viewer::menu_open(cx, &id));
+    let more = menu(&id, &localized_format!("More for {name}", "Weitere Aktionen für {name}"), icon_button(&format!("{id}-button"), "…", &p), items, v.is_open(&id), true, &p, Viewer::menu_open(cx, &id));
     let acts = div().flex().items_center().gap(px(8.0)).child(div().flex_1().flex().child(connect)).child(more);
     let selected = cfg!(target_os = "macos") && v.selected == address;
     let twice = cx.listener(move |v, e: &ClickEvent, window, cx| {
@@ -255,6 +254,7 @@ fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement
         .rounded(px(12.0))
         .bg(p.card_bg)
         .border_1()
+        .when(cfg!(target_os = "macos"), |card| card.border_2())
         .border_color(if selected { p.accent } else { p.border })
         .p(px(12.0))
         .flex()
@@ -301,7 +301,10 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
         let m = v.state.a("monitor");
         top = sign(None, &p);
         title = format!("{} {name}", label("Connecting to", "Verbindung mit"));
-        said = if !s.s("message").is_empty() { s.s("message").to_owned() } else if m.len() == 3 { format!("Asking {name} for a {} × {} display at {} Hz…", m[0], m[1], m[2]) } else { String::new() };
+        said = if !s.s("message").is_empty() { s.s("message").to_owned() } else if m.len() == 3 { localized_format!("Asking {name} for a {} × {} display at {} Hz…", "Bildschirm mit {} × {} bei {} Hz von {name} anfordern …", m[0], m[1], m[2]) } else { String::new() };
+        if s.b("canRetryMirror") {
+            add(label("Reconnect in mirror mode", "Im Spiegelmodus erneut verbinden"), act(cx, "retry-mirror", json!({"address": address})), true);
+        }
         add(label("Cancel", "Abbrechen"), act(cx, "cancel-connect", Value::Null), false);
     } else {
         let problem = s.o("problem");
@@ -310,13 +313,13 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
         match problem.s("kind") {
             "unreachable" => {
                 top = sign(Some(p.red), &p);
-                title = if cfg!(target_os = "macos") { format!("{name} ist nicht erreichbar") } else { format!("Can't reach {name}") };
+                title = if crate::uses_german() { format!("{name} ist nicht erreichbar") } else { format!("Can't reach {name}") };
                 said = if cfg!(target_os = "macos") { format!("{address} · {told}") } else { format!("{told} at {host}. It may be off, on another network, or its firewall may be closed to remoteman.") };
                 add(label("Try again", "Erneut versuchen"), connect(cx), true);
                 if v.state.a("computers").iter().any(|c| c.s("address") == address && c.b("wakeable")) {
                     add(label("Wake and connect", "Aufwecken und verbinden"), act(cx, "wake", json!({"address": address})), false);
                     if cfg!(target_os = "macos") {
-                        add("Wecksignal senden", act(cx, "wake-only", json!({"address": address})), false);
+                        add(label("Send wake signal", "Wecksignal senden"), act(cx, "wake-only", json!({"address": address})), false);
                     }
                 }
                 add(label("Edit address…", "Adresse bearbeiten …"), act(cx, "edit-address", json!({"address": address})), false);
@@ -324,62 +327,62 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
             }
             "asleep" => {
                 top = sign(Some(p.amber), &p);
-                title = format!("{name} is asleep");
-                said = "Waking it over the network takes a few seconds.".into();
+                title = localized_format!("{name} is asleep", "{name} ist im Ruhezustand");
+                said = label("Waking it over the network takes a few seconds.", "Das Aufwecken über das Netzwerk dauert einige Sekunden.").into();
                 add(label("Wake and connect", "Aufwecken und verbinden"), act(cx, "wake", json!({"address": address})), true);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
             "not-paired" => {
                 top = sign(Some(p.amber), &p);
-                title = if cfg!(target_os = "macos") { format!("Kopplung mit {name} erforderlich") } else { pc(&format!("{name} doesn't know this PC")) };
-                said = pc(label("It answered, but this PC is no longer on its list of paired devices. Put it in pairing mode and pair again.", "Aktiviere die Kopplung am entfernten Rechner und kopple ihn erneut."));
+                title = if crate::uses_german() { format!("Kopplung mit {name} erforderlich") } else { format!("{name} {}", pc("doesn't know this PC")) };
+                said = pc(label("It answered, but this PC is no longer on its list of paired devices. Put it in pairing mode and pair again.", "Aktiviere die Kopplung auf der VM und kopple sie erneut."));
                 add(label("Pair again…", "Erneut koppeln …"), act(cx, "pair", json!({"address": address})), true);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
             "changed" => {
                 top = sign(Some(p.red), &p);
-                title = if cfg!(target_os = "macos") { format!("Der Schlüssel von {name} stimmt nicht überein") } else { pc(&format!("This isn't the {name} this PC paired with")) };
-                said = if cfg!(target_os = "macos") { format!("Unter {address} antwortet ein anderer Schlüssel. Falls {name} neu eingerichtet wurde, entferne den Eintrag und kopple den Rechner erneut.") } else { format!("Something else answered at {host}, with another key. If {name} was set up again, forget it and pair it again.") };
+                title = if crate::uses_german() { format!("Der Schlüssel von {name} stimmt nicht überein") } else { format!("This isn't the {name} {}", pc("this PC paired with")) };
+                said = if crate::uses_german() { format!("Unter {address} antwortet ein anderer Schlüssel. Falls {name} neu eingerichtet wurde, entferne den Eintrag und kopple die VM erneut.") } else { format!("Something else answered at {host}, with another key. If {name} was set up again, forget it and pair it again.") };
                 add(label("Forget…", "Entfernen …"), act(cx, "forget", json!({"address": address})), false);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), true);
             }
             // `remoteman connect --expect`: nothing paired to forget, only the key it was given.
             "unexpected" => {
                 top = sign(Some(p.red), &p);
-                title = format!("This isn't the {name} that was expected");
-                said = format!("Something answered at {host} with a key other than the one remoteman was started with (--expect), so it wasn't let in.");
+                title = localized_format!("This isn't the {name} that was expected", "{name} hat einen unerwarteten Schlüssel");
+                said = localized_format!("Something answered at {host} with a key other than the one remoteman was started with (--expect), so it wasn't let in.", "Der Schlüssel von {host} entspricht nicht der Vorgabe (--expect). Die Verbindung wurde abgelehnt.");
                 add(label("Try again", "Erneut versuchen"), connect(cx), false);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), true);
             }
             "refused" => {
                 top = sign(Some(p.red), &p);
-                title = format!("{name} closed the connection");
-                said = format!("It answered, and said: {told}");
+                title = localized_format!("{name} closed the connection", "{name} hat die Verbindung beendet");
+                said = localized_format!("It answered, and said: {told}", "Antwort der VM: {told}");
                 add(label("Connect again", "Erneut verbinden"), connect(cx), true);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
             "logging-in" => {
                 top = sign(None, &p);
-                title = format!("{name} is logging in");
-                said = pc(&if told.is_empty() { "This PC tries again by itself.".to_owned() } else { format!("It said: {told}. This PC tries again by itself.") });
-                add("Try now", connect(cx), true);
+                title = localized_format!("{name} is logging in", "Anmeldung bei {name} läuft");
+                said = if told.is_empty() { pc(label("This PC tries again by itself.", "Die Verbindung wird automatisch erneut versucht.")) } else { format!("{} {told}. {}", label("It said:", "Meldung:"), pc(label("This PC tries again by itself.", "Die Verbindung wird automatisch erneut versucht."))) };
+                add(label("Try now", "Jetzt versuchen"), connect(cx), true);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
             "native-unlock" => {
                 top = sign(Some(p.muted), &p);
-                title = format!("{name} ist gesperrt");
+                title = localized_format!("{name} is locked", "{name} ist gesperrt");
                 said = told;
-                add("Entsperren …", act(cx, "native-unlock", Value::Null), true);
-                add("Zurück", act(cx, "back", Value::Null), false);
+                add(label("Unlock…", "Entsperren …"), act(cx, "native-unlock", Value::Null), true);
+                add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
             "locked" => {
                 top = sign(Some(p.muted), &p);
-                title = format!("{name} is locked");
+                title = localized_format!("{name} is locked", "{name} ist gesperrt");
                 said = told.clone();
-                let field = text_input::field(&v.password_input, "Password", &p, cx);
+                let field = text_input::field(&v.password_input, label("Password", "Passwort"), &p, cx);
                 let remember = v.remembering();
                 let flip = cx.entity().downgrade();
-                let remember_switch = switch("remember", &pc("Remember it on this PC"), remember, true, &p, move |on, _, cx| {
+                let remember_switch = switch("remember", &pc(label("Remember it on this PC", "Auf diesem Gerät merken")), remember, true, &p, move |on, _, cx| {
                     let _ = flip.update(cx, |v, cx| {
                         v.remember = Some(on);
                         cx.notify();
@@ -392,17 +395,20 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
                         .flex_col()
                         .gap(px(10.0))
                         .child(field)
-                        .child(div().flex().items_center().justify_between().child(words(&pc("Remember it on this PC"), &p)).child(remember_switch))
+                        .child(div().flex().items_center().justify_between().child(words(&pc(label("Remember it on this PC", "Auf diesem Gerät merken")), &p)).child(remember_switch))
                         .into_any_element(),
                 );
-                add("Unlock", Box::new(cx.listener(|v, _: &ClickEvent, window, cx| v.unlock(window, cx))), true);
+                add(label("Unlock", "Entsperren"), Box::new(cx.listener(|v, _: &ClickEvent, window, cx| v.unlock(window, cx))), true);
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
             _ => {
                 top = sign(Some(p.muted), &p);
-                title = if cfg!(target_os = "macos") { format!("Sitzung mit {name} beendet") } else { format!("The session with {name} ended") };
+                title = if crate::uses_german() { format!("Sitzung mit {name} beendet") } else { format!("The session with {name} ended") };
                 said = told.clone();
-                add(label("Connect again", "Erneut verbinden"), connect(cx), true);
+                if s.b("canRetryMirror") {
+                    add(label("Reconnect in mirror mode", "Im Spiegelmodus erneut verbinden"), act(cx, "retry-mirror", json!({"address": address})), true);
+                }
+                add(label("Connect again", "Erneut verbinden"), connect(cx), !s.b("canRetryMirror"));
                 add(label("Back", "Zurück"), act(cx, "back", Value::Null), false);
             }
         }
@@ -423,7 +429,7 @@ fn status(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> Any
     if let Some(l) = locked {
         col = col.child(l);
     }
-    col = col.child(div().flex().gap(px(8.0)).justify_center().children(acts));
+    col = col.child(div().flex().flex_wrap().gap(px(8.0)).justify_center().children(acts));
     div().size_full().flex().items_center().justify_center().px(px(32.0)).child(col).into_any_element()
 }
 
@@ -435,7 +441,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     let f = v.state.o("features").clone();
     let flag = |name: &str| cmd("toggle", json!({"flag": name}));
     let set = |what: &str| cmd("set", json!({"what": what}));
-    let head = div().flex().flex_col().gap(px(4.0)).child(page_title(label("Settings", "Einstellungen"), &p)).child(caption(label("For every computer. One computer can differ: open its own settings from the list.", "Diese Vorgaben gelten für alle Rechner. Einzelne Rechner lassen sich über ihre Karte anpassen."), &p)).into_any_element();
+    let head = div().flex().flex_col().gap(px(4.0)).child(page_title(label("Settings", "Einstellungen"), &p)).child(caption(label("For every computer. One computer can differ: open its own settings from the list.", "Diese Vorgaben gelten für alle VMs. Über die jeweilige Karte kannst du die Einstellungen einer VM anpassen."), &p)).into_any_element();
     let updates = updates(cx, s.get("updates").filter(|u| u.is_object()), &p);
     // The app's own look, where the engine keeps one.
     let look = s.get("look").map(|_| {
@@ -464,7 +470,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             vec![
                 setting(label("Default quality", "Standardprofil"), &pc(label("Automatic picks the best stream this PC decodes on its graphics card", "Codec-Reihenfolge, Bildrate und Bitratenlimit")), Some(choice(v, cx, s.o("default_quality"), label("Default quality", "Standardprofil"), "default-quality", None, true)), true, true, &p),
                 setting(label("Match this monitor's refresh rate", "Bildwiederholrate des Monitors anfordern"), label("Otherwise 60 Hz", "Sonst bis zu 60 Hz"), Some(toggle(cx, "match-refresh", label("Match this monitor's refresh rate", "Bildwiederholrate des Monitors anfordern"), s.b("match_refresh"), f.b("refresh_choice"), &p, flag("match-refresh"))), f.b("refresh_choice"), false, &p),
-                setting("HDR", label("Used when the computer offers it and this monitor is in HDR", "HDR verwenden, wenn Rechner und Monitor es unterstützen"), Some(toggle(cx, "hdr", "HDR", s.b("hdr"), f.b("hdr"), &p, flag("hdr"))), f.b("hdr"), false, &p),
+                setting("HDR", label("Used when the computer offers it and this monitor is in HDR", "HDR verwenden, wenn VM und Monitor es unterstützen"), Some(toggle(cx, "hdr", "HDR", s.b("hdr"), f.b("hdr"), &p, flag("hdr"))), f.b("hdr"), false, &p),
             ]
             .into_iter()
             .chain(s.get("picture_timing").map(|timing| {
@@ -479,11 +485,11 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
         section(
             Some(label("Keyboard", "Tastatur")),
             vec![
-                setting(label("Send system shortcuts to the computer", "Systemkurzbefehle an den Rechner senden"), &pc(label("Alt+Tab, the Windows key and others, while a session is in front. Ctrl+Alt+Delete is always in Send keys.", "Im Vollbild gehen ⌘Tab, ⌘Leertaste, ⌘Q und ⌘` an den Rechner. Erfordert die macOS-Freigabe für Bedienungshilfen.")), Some(toggle(cx, "shortcuts", label("Send system shortcuts to the computer", "Systemkurzbefehle an den Rechner senden"), f.b("system_shortcuts") && s.b("shortcuts"), f.b("system_shortcuts"), &p, flag("shortcuts"))), f.b("system_shortcuts"), true, &p),
+                setting(label("Send system shortcuts to the computer", "Systemkurzbefehle an die VM senden"), &pc(label("Alt+Tab, the Windows key and others, while a session is in front. Ctrl+Alt+Delete is always in Send keys.", "Im Vollbild gehen ⌘Tab, ⌘Leertaste, ⌘Q und ⌘` an die VM. Erfordert die macOS-Freigabe für Bedienungshilfen.")), Some(toggle(cx, "shortcuts", label("Send system shortcuts to the computer", "Systemkurzbefehle an die VM senden"), f.b("system_shortcuts") && s.b("shortcuts"), f.b("system_shortcuts"), &p, flag("shortcuts"))), f.b("system_shortcuts"), true, &p),
                 setting("Release the keyboard", &pc("Gives shortcuts back to this PC, and takes them again"), Some(pill_badge("Ctrl+Alt+Shift", p.subtext, p.surface0, false).into_any_element()), f.b("release_shortcut"), false, &p),
                 setting("On a Mac, Ctrl acts as Command", "Ctrl+C on this keyboard copies on a Mac, as it does here", Some(toggle(cx, "ctrl-as-command", "On a Mac, Ctrl acts as Command", s.b("ctrl_as_command"), f.b("ctrl_as_command"), &p, flag("ctrl-as-command"))), f.b("ctrl_as_command"), false, &p),
                 setting(&pc("Windows key"), "Opens the overview on a Linux computer, Spotlight's key on a Mac. Another key can act as it too", Some(choice(v, cx, s.o("windows_key"), &pc("Windows key"), "windows-key", None, f.b("key_mapping"))), f.b("key_mapping"), false, &p),
-            ].into_iter().chain([("Befehlstaste (⌘) sendet", "mac-command", "mac_command"), ("Control (⌃) sendet", "mac-control", "mac_control")].into_iter().filter_map(|(title, key, field)| {
+            ].into_iter().chain([(label("Command (⌘) sends", "Befehlstaste (⌘) sendet"), "mac-command", "mac_command"), (label("Control (⌃) sends", "Control (⌃) sendet"), "mac-control", "mac_control")].into_iter().filter_map(|(title, key, field)| {
                 s.get(field).map(|options| setting(title, "", Some(choice(v, cx, options, title, key, None, true)), true, field == "mac_command", &p))
             })).collect(),
             &p,
@@ -501,7 +507,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
         section(
             Some(label("Sound, microphone and camera", "Ton, Mikrofon und Kamera")),
             vec![
-                setting(label("Play the computer's sound here", "Ton des Rechners hier wiedergeben"), label("For computers paired from now on; each has its own switch", "Vorgabe für Rechner ohne eigene Tonauswahl"), Some(toggle(cx, "sound", label("Play the computer's sound here", "Ton des Rechners hier wiedergeben"), s.b("sound"), f.b("sound"), &p, flag("sound"))), f.b("sound"), true, &p),
+                setting(label("Play the computer's sound here", "Ton der VM hier wiedergeben"), label("For computers paired from now on; each has its own switch", "Vorgabe für VMs ohne eigene Tonauswahl"), Some(toggle(cx, "sound", label("Play the computer's sound here", "Ton der VM hier wiedergeben"), s.b("sound"), f.b("sound"), &p, flag("sound"))), f.b("sound"), true, &p),
                 setting("Let computers use this microphone", "Still switched on by you in each session", Some(toggle(cx, "microphone", "Let computers use this microphone", s.b("allow_microphone"), f.b("microphone"), &p, set("allow-microphone"))), f.b("microphone"), false, &p),
                 setting("Let computers use this camera", "For calls made on the other computer", Some(toggle(cx, "camera", "Let computers use this camera", s.b("allow_camera"), f.b("camera"), &p, set("allow-camera"))), f.b("camera"), false, &p),
             ],
@@ -512,7 +518,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             vec![
                 setting(label("Share the clipboard", "Zwischenablage teilen"), label("Text and images copied on either side can be pasted on the other. For computers paired from now on", "Text und Bilder zwischen beiden Geräten kopieren"), Some(toggle(cx, "clipboard", label("Share the clipboard", "Zwischenablage teilen"), s.b("clipboard"), f.b("clipboard"), &p, flag("clipboard"))), f.b("clipboard"), true, &p),
                 if f.b("mac_settings") {
-                    setting("Zielordner für empfangene Dateien", s.s("folder"), None, true, false, &p)
+                    setting(label("Received files folder", "Zielordner für empfangene Dateien"), s.s("folder"), None, true, false, &p)
                 } else { setting("Save received files to", s.s("folder"), Some(button_named("folder", "Change…", "Save received files to", BtnKind::Secondary, f.b("folder_choice"), &p, Viewer::act(cx, "pick-folder", Value::Null))), f.b("folder_choice"), false, &p) },
             ],
             &p,
@@ -570,7 +576,7 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
     let f = v.state.o("features").clone();
     let folder = v.state.o("settings").s("folder").to_owned();
     let a = Some(address.as_str());
-    let back = button("back", label("‹ Computers", "‹ Rechner"), BtnKind::Ghost, true, &p, Viewer::act(cx, "back", Value::Null));
+    let back = button("back", label("‹ Computers", "‹ Virtuelle Maschinen"), BtnKind::Ghost, true, &p, Viewer::act(cx, "back", Value::Null));
     let head = div()
         .flex()
         .flex_col()
@@ -592,8 +598,8 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
         .flex_col()
         .gap(px(2.0))
         .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child({
-            drive::text(label("Its key", "Schlüssel des Rechners"));
-            label("Its key", "Schlüssel des Rechners")
+            drive::text(label("Its key", "Schlüssel der VM"));
+            label("Its key", "Schlüssel der VM")
         }))
         .child({
             let line = format!("{} · {} {}", c.s("key"), label("the same is shown on", "zum Vergleich mit"), c.s("name"));
@@ -601,15 +607,15 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
             div().text_size(px(12.0)).font_family(remoteman_ui::theme::monospace_family()).text_color(p.subtext).child(line)
         })
         .into_any_element();
-    let forget = button_named("forget", label("Forget…", "Entfernen …"), label("Forget this computer", "Rechner entfernen"), BtnKind::Danger, true, &p, Viewer::act(cx, "forget", json!({"address": address})));
+    let forget = button_named("forget", label("Forget…", "Entfernen …"), label("Forget this computer", "VM entfernen"), BtnKind::Danger, true, &p, Viewer::act(cx, "forget", json!({"address": address})));
     let name = setting("Name", "", Some(name_box), true, true, &p);
     let address_row = setting(label("Address", "Adresse"), c.s("short"), Some(button("edit-address", label("Edit address…", "Adresse bearbeiten …"), BtnKind::Secondary, true, &p, Viewer::act(cx, "edit-address", json!({"address": address})))), true, false, &p);
-    let pairing = section(Some(label("Pairing", "Kopplung")), vec![key_row, setting(label("Forget this computer", "Rechner entfernen"), &pc(label("It has to be paired again before this PC can connect", "Für die nächste Verbindung ist eine neue Kopplung erforderlich")), Some(forget), true, false, &p)], &p);
+    let pairing = section(Some(label("Pairing", "Kopplung")), vec![key_row, setting(label("Forget this computer", "VM entfernen"), &pc(label("It has to be paired again before this PC can connect", "Für die nächste Verbindung ist eine neue Kopplung erforderlich")), Some(forget), true, false, &p)], &p);
     if cfg!(target_os = "macos") {
-        let settings = button("host-settings", "Einstellungen …", BtnKind::Secondary, true, &p,
+        let settings = button("host-settings", label("Settings…", "Einstellungen …"), BtnKind::Secondary, true, &p,
             Viewer::act(cx, "settings", json!({"address": address})));
-        return vec![head, section(Some("Verbindung"), vec![name, address_row,
-            setting("Einstellungen für diesen Rechner", "Bild, Anmeldung und Freigaben", Some(settings), true, false, &p),
+        return vec![head, section(Some(label("Connection", "Verbindung")), vec![name, address_row,
+            setting(label("Settings for this VM", "Einstellungen für diese VM"), label("Picture, login and sharing", "Bild, Anmeldung und Freigaben"), Some(settings), true, false, &p),
         ], &p), pairing];
     }
     vec![
@@ -619,7 +625,7 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
             vec![
                 name,
                 address_row,
-                if f.b("mac_settings") && !f.b("wake") { setting("Über das Netzwerk aufwecken", "Dafür muss eine Netzwerkadresse der Netzwerkkarte bekannt sein.", None, true, false, &p) } else { setting(label("Wake it over the network", "Über das Netzwerk aufwecken"), label("When it is asleep and on the same network", "Wenn der Rechner im selben Netzwerk im Ruhezustand ist"), Some(toggle(cx, "wake", label("Wake it over the network", "Über das Netzwerk aufwecken"), c.b("wake"), f.b("wake"), &p, cmd("set", json!({"what": "wake", "address": address})))), f.b("wake"), false, &p) },
+                if f.b("mac_settings") && !f.b("wake") { setting(label("Wake over the network", "Über das Netzwerk aufwecken"), label("Requires a saved network adapter address.", "Dafür muss eine Netzwerkadresse der Netzwerkkarte bekannt sein."), None, true, false, &p) } else { setting(label("Wake it over the network", "Über das Netzwerk aufwecken"), label("When it is asleep and on the same network", "Wenn die VM im selben Netzwerk im Ruhezustand ist"), Some(toggle(cx, "wake", label("Wake it over the network", "Über das Netzwerk aufwecken"), c.b("wake"), f.b("wake"), &p, cmd("set", json!({"what": "wake", "address": address})))), f.b("wake"), false, &p) },
                 setting(label("Getting in", "Sitzungsanmeldung"), label("Joins your session there if you are logged in, otherwise shows its login screen. A computer with one way in takes no notice", "An eine bestehende Sitzung anschließen oder den Anmeldebildschirm öffnen"), Some(choice(v, cx, opts.o("way_in"), label("Getting in", "Sitzungsanmeldung"), "way-in", a, f.b("way_in"))), f.b("way_in"), false, &p),
             ],
             &p,
@@ -633,7 +639,7 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
                 setting(label("Picture quality", "Bildprofil"), "", Some(choice(v, cx, opts.o("quality"), label("Picture quality", "Bildprofil"), "quality", a, true)), true, false, &p),
                 setting(label("Bitrate limit", "Bitratenlimit"), "", Some(choice(v, cx, opts.o("bitrate"), label("Bitrate limit", "Bitratenlimit"), "bitrate", a, true)), true, false, &p),
             ].into_iter().chain(opts.get("mac_screen").map(|screens| {
-                setting("Anzeige auf dem Mac", "", Some(choice(v, cx, screens, "Anzeige auf dem Mac", "mac-screen", a, true)), true, false, &p)
+                setting(label("Display on this Mac", "Anzeige auf dem Mac"), "", Some(choice(v, cx, screens, label("Display on this Mac", "Anzeige auf dem Mac"), "mac-screen", a, true)), true, false, &p)
             })).collect(),
             &p,
         ),
@@ -641,8 +647,8 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
             Some(label("Sound and sharing", "Ton und Freigaben")),
             vec![
                 setting(label("Play its sound here", "Ton hier wiedergeben"), label("When a session starts; the bar's button is for the session", "Beim Sitzungsstart. In der Sitzungsleiste lässt sich der Ton umschalten."), Some(toggle(cx, "c-sound", label("Play its sound here", "Ton hier wiedergeben"), c.b("sound"), f.b("sound"), &p, cmd("toggle", json!({"flag": "sound", "address": address})))), f.b("sound"), true, &p),
-                setting(label("Share the clipboard with it", "Zwischenablage teilen"), label("When a session starts, if the computer allows it", "Beim Sitzungsstart, sofern der Rechner dies erlaubt"), Some(toggle(cx, "c-clipboard", label("Share the clipboard with it", "Zwischenablage teilen"), c.b("clipboard"), f.b("clipboard"), &p, cmd("toggle", json!({"flag": "clipboard", "address": address})))), f.b("clipboard"), false, &p),
-                setting(label("Files it sends", "Empfangene Dateien"), &if cfg!(target_os = "macos") { format!("Zielordner: {folder}") } else { format!("Go into {folder}, never over a file that is there") }, None, f.b("files"), false, &p),
+                setting(label("Share the clipboard with it", "Zwischenablage teilen"), label("When a session starts, if the computer allows it", "Beim Sitzungsstart, sofern die VM dies erlaubt"), Some(toggle(cx, "c-clipboard", label("Share the clipboard with it", "Zwischenablage teilen"), c.b("clipboard"), f.b("clipboard"), &p, cmd("toggle", json!({"flag": "clipboard", "address": address})))), f.b("clipboard"), false, &p),
+                setting(label("Files it sends", "Empfangene Dateien"), &if crate::uses_german() { format!("Zielordner: {folder}") } else { format!("Go into {folder}, never over a file that is there") }, None, f.b("files"), false, &p),
             ],
             &p,
         ),

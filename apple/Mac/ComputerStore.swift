@@ -93,6 +93,14 @@ extension ViewerSession.Placement {
     }
 }
 
+private func storeErrorText(_ english: String, _ german: String) -> String {
+    #if REMOTEMAN_GPUI
+        return viewerText(english, german)
+    #else
+        return german
+    #endif
+}
+
 final class ComputerStore: ObservableObject {
     @Published private(set) var computers: [SavedComputer] = []
     private(set) var storageError: String?
@@ -111,7 +119,7 @@ final class ComputerStore: ObservableObject {
                 // Keep generated IDs stable across a reload of a legacy list.
                 if let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                    rows.contains(where: { $0["id"] == nil }) { save() }
-            } catch { storageError = "Rechnerliste konnte nicht gelesen werden. " + error.localizedDescription }
+            } catch { storageError = storeErrorText("Could not read the VM list. ", "Die VM-Liste konnte nicht gelesen werden. ") + error.localizedDescription }
         } else if ViewerSession.stateOverride == nil, let old = UserDefaults.standard.string(forKey: "host")?.trimmingCharacters(in: .whitespaces), !old.isEmpty {
             var c = SavedComputer(name: old.split(separator: ":").first.map(String.init) ?? old, address: old)
             c.place = .saved(for: old)
@@ -191,21 +199,21 @@ final class ComputerStore: ObservableObject {
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             backup = nil
         } catch {
-            storageError = "Das alte Vorschaubild konnte nicht gelesen werden. " + error.localizedDescription
+            storageError = storeErrorText("Could not read the previous preview. ", "Das alte Vorschaubild konnte nicht gelesen werden. ") + error.localizedDescription
             return
         }
         if backup != nil {
             do { try FileManager.default.removeItem(at: url) }
             catch let error as CocoaError where error.code == .fileNoSuchFile { }
             catch {
-                storageError = "Das alte Vorschaubild konnte nicht entfernt werden. " + error.localizedDescription
+                storageError = storeErrorText("Could not remove the previous preview. ", "Das alte Vorschaubild konnte nicht entfernt werden. ") + error.localizedDescription
                 return
             }
         }
         guard !change(), let backup else { return }
         do { try backup.write(to: url, options: .atomic) }
         catch {
-            storageError = [storageError, "Das Vorschaubild konnte nicht wiederhergestellt werden. " + error.localizedDescription]
+            storageError = [storageError, storeErrorText("Could not restore the preview. ", "Das Vorschaubild konnte nicht wiederhergestellt werden. ") + error.localizedDescription]
                 .compactMap { $0 }.joined(separator: " ")
         }
     }
@@ -219,7 +227,7 @@ final class ComputerStore: ObservableObject {
                 let key = ViewerSession.key(for: computer.address)
                 let stillUsed = remaining.contains { ViewerSession.key(for: $0.address).caseInsensitiveCompare(key) == .orderedSame }
                 if !stillUsed, rm_forget_host(url.deletingLastPathComponent().path, key) < 0, save(computers) {
-                    storageError = "Der Rechnerschlüssel konnte nicht entfernt werden."
+                    storageError = storeErrorText("Could not remove the VM key.", "Der Schlüssel der VM konnte nicht entfernt werden.")
                     return false
                 }
             }
@@ -239,7 +247,7 @@ final class ComputerStore: ObservableObject {
             try encoder.encode(updated ?? computers).write(to: url, options: .atomic)
             return true
         } catch {
-            storageError = "Rechnerliste konnte nicht gespeichert werden. " + error.localizedDescription
+            storageError = storeErrorText("Could not save the VM list. ", "Die VM-Liste konnte nicht gespeichert werden. ") + error.localizedDescription
             return false
         }
     }

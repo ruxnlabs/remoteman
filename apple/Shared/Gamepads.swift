@@ -23,6 +23,7 @@ final class Gamepads {
     private var last: [UInt8: State] = [:]
     private var observers: [NSObjectProtocol] = []
     private var timer: Timer?
+    private var ownership: UUID?
 
     /// `wanted`: whether the computer lists "gamepad". Called on the main thread.
     init(wanted: @escaping () -> Bool, send: @escaping Send) {
@@ -31,14 +32,16 @@ final class Gamepads {
     }
 
     func start() {
-        guard observers.isEmpty else { return }
+        guard ownership == nil else { return }
+        let owner = UUID()
+        ownership = owner
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: .GCControllerDidConnect, object: nil, queue: .main) { [weak self] n in
-                if let c = n.object as? GCController { self?.add(c) }
+                if self?.ownership == owner, let c = n.object as? GCController { self?.add(c) }
             },
             center.addObserver(forName: .GCControllerDidDisconnect, object: nil, queue: .main) { [weak self] n in
-                if let c = n.object as? GCController { self?.remove(c) }
+                if self?.ownership == owner, let c = n.object as? GCController { self?.remove(c) }
             },
         ]
         GCController.controllers().forEach(add)
@@ -48,6 +51,7 @@ final class Gamepads {
     }
 
     func stop() {
+        ownership = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         timer?.invalidate()
@@ -61,11 +65,14 @@ final class Gamepads {
     }
 
     private func add(_ c: GCController) {
-        guard pads[ObjectIdentifier(c)] == nil, let gamepad = c.extendedGamepad else { return }
+        guard let owner = ownership, pads[ObjectIdentifier(c)] == nil, let gamepad = c.extendedGamepad else { return }
         let used = Set(pads.values.map(\.pad))
         guard let pad = (UInt8(0)..<4).first(where: { !used.contains($0) }) else { return }
         pads[ObjectIdentifier(c)] = (c, pad)
-        gamepad.valueChangedHandler = { [weak self] g, _ in self?.changed(pad, Self.state(of: g)) }
+        gamepad.valueChangedHandler = { [weak self, weak c] g, _ in
+            guard let self, ownership == owner, let c, pads[ObjectIdentifier(c)]?.pad == pad else { return }
+            changed(pad, Self.state(of: g))
+        }
         emit(pad, connected: true, Self.state(of: gamepad))
     }
 

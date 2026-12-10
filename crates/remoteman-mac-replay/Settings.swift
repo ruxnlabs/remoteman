@@ -1,6 +1,56 @@
 // GPUI edits the same typed preferences that the Mac input, display and session code reads.
 import AppKit
 
+extension Notification.Name {
+    static let viewerLanguageDidChange = Notification.Name("RemotemanViewerLanguageDidChange")
+}
+
+private let viewerLanguageKey = "gpui.language"
+
+func viewerUsesGerman() -> Bool {
+    let defaults = UserDefaults.standard
+    if defaults.string(forKey: viewerLanguageKey) == "en" { return false }
+    let preferred = defaults.stringArray(forKey: "AppleLanguages") ?? Locale.preferredLanguages
+    // Regional variants and app-specific preferences follow Apple's language order.
+    for tag in preferred {
+        switch Locale(identifier: tag).language.languageCode?.identifier {
+        case "de": return true
+        case "en": return false
+        default: continue
+        }
+    }
+    return false
+}
+
+func viewerText(_ english: String, _ german: String) -> String {
+    viewerUsesGerman() ? german : english
+}
+
+@_cdecl("rm_viewer_uses_german")
+public func readViewerGerman() -> Bool { viewerUsesGerman() }
+
+private var lastGerman = false
+private var languageObservers: [NSObjectProtocol] = []
+
+private func updateViewerLanguage() {
+    let german = viewerUsesGerman()
+    guard german != lastGerman else { return }
+    lastGerman = german
+    settingsRevision &+= 1
+    NotificationCenter.default.post(name: .viewerLanguageDidChange, object: nil)
+}
+
+private func observeViewerLanguage() {
+    lastGerman = viewerUsesGerman()
+    guard languageObservers.isEmpty else { return }
+    for name in [NSLocale.currentLocaleDidChangeNotification, UserDefaults.didChangeNotification,
+                 NSApplication.didBecomeActiveNotification] {
+        languageObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+            updateViewerLanguage()
+        })
+    }
+}
+
 enum MacPictureProfile: String, CaseIterable {
     case desktop, latency, balanced, best, games
     static let key = "gpui.pictureProfile"
@@ -8,10 +58,10 @@ enum MacPictureProfile: String, CaseIterable {
     var title: String {
         switch self {
         case .desktop: return "Desktop & Code · 4:4:4"
-        case .latency: return "Geringe Latenz · 4:2:0"
-        case .balanced: return "Ausgewogen"
-        case .best: return "Beste Bildqualität · bis 300 Mbit/s"
-        case .games: return "Spiele · bis 120 Hz"
+        case .latency: return viewerText("Low latency · 4:2:0", "Geringe Latenz · 4:2:0")
+        case .balanced: return viewerText("Balanced", "Ausgewogen")
+        case .best: return viewerText("Best image quality · up to 300 Mbit/s", "Beste Bildqualität · bis 300 Mbit/s")
+        case .games: return viewerText("Games · up to 120 Hz", "Spiele · bis 120 Hz")
         }
     }
 
@@ -72,6 +122,7 @@ private enum Preference {
 }
 
 private let preferences: [String: Preference] = [
+    viewerLanguageKey: .choice("system", ["system", "en"]),
     "gpui.startFullscreen": .flag(false),
     "windowControls": .choice("slideIn", ["slideIn", "titleBar"]),
     "showFiguresAtStart": .flag(false),
@@ -119,6 +170,7 @@ private func savePreference(_ key: String, _ value: Any) throws {
         UserDefaults.standard.set(value, forKey: key)
     }
     settingsRevision &+= 1
+    if key == viewerLanguageKey { updateViewerLanguage() }
 }
 
 private func profileValue(_ key: String) -> Any? {
@@ -157,13 +209,14 @@ private func readIsolated(_ file: URL) throws -> [String: Any] {
     guard FileManager.default.fileExists(atPath: file.path) else { return [:] }
     let data = try Data(contentsOf: file)
     guard let settings = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-        throw BitstreamError("Das Einstellungsformat ist ungültig.")
+        throw BitstreamError(viewerText("Invalid settings file format.", "Das Einstellungsformat ist ungültig."))
     }
     return settings
 }
 
 @_cdecl("rm_settings_init")
 public func settingsInit() {
+    defer { observeViewerLanguage() }
     guard let path = ViewerSession.stateOverride else { return }
     let directory = URL(fileURLWithPath: path, isDirectory: true)
     Sharing.isolatedDirectory = directory
@@ -172,7 +225,7 @@ public func settingsInit() {
     do { applyIsolated(try readIsolated(file)) }
     catch {
         applyIsolated([:])
-        startupError = "Einstellungen konnten nicht gelesen werden. " + error.localizedDescription
+        startupError = viewerText("Could not read settings. ", "Einstellungen konnten nicht gelesen werden. ") + error.localizedDescription
     }
 }
 
@@ -241,17 +294,17 @@ public func settingsRead() -> UnsafeMutablePointer<CChar>? {
 public func settingsWrite(_ rawKey: UnsafePointer<CChar>, _ rawValue: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? {
     let key = String(cString: rawKey)
     guard let value = preferences[key]?.parse(String(cString: rawValue)) else {
-        return strdup("Der Einstellungswert ist ungültig.")
+        return strdup(viewerText("Invalid setting value.", "Der Einstellungswert ist ungültig."))
     }
     if key == SystemKeys.settingKey, value as? Bool == true, !SystemKeys.askForAccess() {
-        return strdup("Remoteman Viewer unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen erlauben und den Schalter erneut aktivieren.")
+        return strdup(viewerText("Allow Remoteman Viewer in System Settings → Privacy & Security → Accessibility, then turn this switch on again.", "Remoteman Viewer unter Systemeinstellungen → Datenschutz & Sicherheit → Bedienungshilfen erlauben und den Schalter erneut aktivieren."))
     }
     do {
         if key == "gpui.prefer420" {
             try savePreference(MacPictureProfile.key, value as? Bool == true ? "latency" : "desktop")
         } else { try savePreference(key, value) }
     }
-    catch { return strdup("Einstellungen konnten nicht gespeichert werden. " + error.localizedDescription) }
+    catch { return strdup(viewerText("Could not save settings. ", "Einstellungen konnten nicht gespeichert werden. ") + error.localizedDescription) }
     return nil
 }
 
@@ -261,7 +314,7 @@ public func settingsComputerWrite(_ rawID: UnsafePointer<CChar>, _ rawKey: Unsaf
     let library = ComputerStore()
     if let error = library.storageError { return strdup(error) }
     guard let id = UUID(uuidString: String(cString: rawID)), let host = library[id] else {
-        return strdup("Dieser Rechner ist nicht mehr in der Liste.")
+        return strdup(viewerText("This VM is no longer in the list.", "Diese VM ist nicht mehr in der Liste."))
     }
     let value = String(cString: rawValue)
     let key = String(cString: rawKey)
@@ -269,18 +322,18 @@ public func settingsComputerWrite(_ rawID: UnsafePointer<CChar>, _ rawKey: Unsaf
     do {
         switch key {
         case "size":
-            guard let n = Int(value), ViewerSession.PictureSize.choices.contains(where: { $0.rawValue == n }) else { throw BitstreamError("Ungültige Bildgröße.") }
+            guard let n = Int(value), ViewerSession.PictureSize.choices.contains(where: { $0.rawValue == n }) else { throw BitstreamError(viewerText("Invalid picture size.", "Ungültige Bildgröße.")) }
             try savePreference("pictureSize." + target, n)
         case "side":
-            guard let n = UInt8(value), ViewerSession.SecondSide(rawValue: n) != nil else { throw BitstreamError("Ungültige Anordnung.") }
+            guard let n = UInt8(value), ViewerSession.SecondSide(rawValue: n) != nil else { throw BitstreamError(viewerText("Invalid arrangement.", "Ungültige Anordnung.")) }
             try savePreference("secondSide." + target, Int(n))
         case "bitrate":
-            guard let n = Int(value), ViewerSession.BitrateCap.choices.contains(n) else { throw BitstreamError("Ungültige Bitrate.") }
+            guard let n = Int(value), ViewerSession.BitrateCap.choices.contains(n) else { throw BitstreamError(viewerText("Invalid bitrate.", "Ungültige Bitrate.")) }
             try savePreference("bitrateCap." + target, n)
         case "quality" where value == "default" || MacPictureProfile(rawValue: value) != nil:
             try savePreference("gpui.profile." + target, value)
         case "sound", "clipboard":
-            guard let on = Bool(value) else { throw BitstreamError("Ungültiger Wert.") }
+            guard let on = Bool(value) else { throw BitstreamError(viewerText("Invalid value.", "Ungültiger Wert.")) }
             try savePreference(key + "." + target, on)
         case "screen" where value.isEmpty || NSScreen.screens.contains(where: { $0.localizedName == value }):
             library.update(id) { $0.screen = value }
@@ -292,7 +345,7 @@ public func settingsComputerWrite(_ rawID: UnsafePointer<CChar>, _ rawKey: Unsaf
             library.update(id) { $0.wayIn = value == "true" ? "attach" : "" }
         case "wake" where !host.macs.isEmpty && Bool(value) != nil:
             library.update(id) { $0.wake = value == "true" }
-        default: return strdup("Diese Einstellung ist für den Rechner nicht verfügbar.")
+        default: return strdup(viewerText("This setting is unavailable for this VM.", "Diese Einstellung ist für die VM nicht verfügbar."))
         }
     } catch { return strdup(error.localizedDescription) }
     settingsRevision &+= 1

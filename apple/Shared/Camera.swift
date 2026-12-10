@@ -6,7 +6,8 @@ import VideoToolbox
 
 final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     private let session = AVCaptureSession()
-    private let queue = DispatchQueue(label: "remoteman.camera")
+    // Finish relinquishing the previous session's camera before starting its successor.
+    private static let queue = DispatchQueue(label: "remoteman.camera")
     private var encoder: VTCompressionSession?
     private var encodedSize = (width: 0, height: 0)
     private var wantKeyframe = true
@@ -14,7 +15,8 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     private var rotation: NSObject?  // AVCaptureDevice.RotationCoordinator
     private var connection: AVCaptureConnection?
     private var turnTimer: Timer?
-    private(set) var running = false
+    private var startRequested = false  // main thread
+    private var running = false         // camera queue
     /// For tests: how far the picture was last turned to stay upright, in degrees.
     private(set) var turned = 0.0
     /// Frames, bytes and keyframes sent, and the size they were last encoded at.
@@ -35,30 +37,32 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     }
 
     /// Returns why not, if the camera can't be started. On the main thread.
-    func start() -> String? {
-        guard !running else { return nil }
+    func start() -> ViewerText? {
+        guard !startRequested else { return nil }
         #if os(iOS)
             let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front) ?? AVCaptureDevice.default(for: .video)
         #else
             let device = AVCaptureDevice.default(for: .video)
         #endif
-        guard let device, let input = try? AVCaptureDeviceInput(device: device) else { return "This device has no camera to use." }
+        guard let device, let input = try? AVCaptureDeviceInput(device: device) else {
+            return ViewerText("This device has no camera to use.", "Auf diesem Gerät ist keine Kamera verfügbar.")
+        }
         session.beginConfiguration()
         session.inputs.forEach { session.removeInput($0) }
         session.outputs.forEach { session.removeOutput($0) }
         session.sessionPreset = session.canSetSessionPreset(.hd1280x720) ? .hd1280x720 : .high
         guard session.canAddInput(input) else {
             session.commitConfiguration()
-            return "The camera couldn't be opened."
+            return ViewerText("The camera couldn't be opened.", "Die Kamera konnte nicht geöffnet werden.")
         }
         session.addInput(input)
         let output = AVCaptureVideoDataOutput()
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange]
         output.alwaysDiscardsLateVideoFrames = true
-        output.setSampleBufferDelegate(self, queue: queue)
+        output.setSampleBufferDelegate(self, queue: Self.queue)
         guard session.canAddOutput(output) else {
             session.commitConfiguration()
-            return "The camera couldn't be opened."
+            return ViewerText("The camera couldn't be opened.", "Die Kamera konnte nicht geöffnet werden.")
         }
         session.addOutput(output)
         session.commitConfiguration()
@@ -85,8 +89,11 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         idr = 0
         asked = 0
         wantKeyframe = true
-        running = true
-        queue.async { [session] in session.startRunning() }
+        startRequested = true
+        Self.queue.async { [self] in
+            running = true
+            session.startRunning()
+        }
         return nil
     }
 
@@ -100,11 +107,12 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     #endif
 
     func stop() {
-        guard running else { return }
-        running = false
+        guard startRequested else { return }
+        startRequested = false
         turnTimer?.invalidate()
         turnTimer = nil
-        queue.async { [self] in
+        Self.queue.async { [self] in
+            running = false
             session.stopRunning()
             if let e = encoder { VTCompressionSessionInvalidate(e) }
             encoder = nil
@@ -114,7 +122,7 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
 
     /// The computer lost a frame: the next one is a keyframe.
     func keyframe() {
-        queue.async {
+        Self.queue.async {
             self.wantKeyframe = true
             self.asked += 1
         }
@@ -142,7 +150,7 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             frameProperties: options, infoFlagsOut: nil
         ) { [weak self] status, _, buffer in
             guard status == noErr, let buffer, let self else { return }
-            self.queue.async { self.encoded(buffer, timeUs: timeUs) }
+            Self.queue.async { self.encoded(buffer, timeUs: timeUs) }
         }
     }
 

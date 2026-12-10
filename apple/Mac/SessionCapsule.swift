@@ -84,17 +84,18 @@ struct BarDivider: View {
 struct WindowButtons: View {
     weak var window: NSWindow?
     var fullScreen = false
+    var localize: (String, String) -> String = { english, _ in english }
     @State private var hover = false
 
     var body: some View {
         HStack(spacing: 8) {
-            light(0xFF5F57, "xmark", "Close") { window?.performClose(nil) }
+            light(0xFF5F57, "xmark", localize("Close", "Schließen")) { window?.performClose(nil) }
             if fullScreen {
-                light(0xFEBC2E, "minus", "Hide remoteman") { NSApp.hide(nil) }
-                light(0x28C840, "arrow.down.right.and.arrow.up.left", "Exit Full Screen") { window?.toggleFullScreen(nil) }
+                light(0xFEBC2E, "minus", localize("Hide remoteman", "remoteman ausblenden")) { NSApp.hide(nil) }
+                light(0x28C840, "arrow.down.right.and.arrow.up.left", localize("Exit Full Screen", "Vollbild verlassen")) { window?.toggleFullScreen(nil) }
             } else {
-                light(0xFEBC2E, "minus", "Minimise") { window?.miniaturize(nil) }
-                light(0x28C840, "arrow.up.left.and.arrow.down.right", "Full screen") { window?.toggleFullScreen(nil) }
+                light(0xFEBC2E, "minus", localize("Minimise", "Minimieren")) { window?.miniaturize(nil) }
+                light(0x28C840, "arrow.up.left.and.arrow.down.right", localize("Full screen", "Vollbild")) { window?.toggleFullScreen(nil) }
             }
         }
         .onHover { hover = $0 }
@@ -125,13 +126,15 @@ struct SessionCapsule<Controls: View>: View {
     var name: String
     var caption: String
     var nameWidth: CGFloat? = nil
+    var fillWidth = false
+    var localize: (String, String) -> String = { english, _ in english }
     @ViewBuilder var controls: Controls
 
     var body: some View {
         HStack(spacing: 4) {
             // The pill carries the window's own buttons: there is no title bar, and in full screen
             // no menu bar either.
-            WindowButtons(window: window, fullScreen: fullScreen).padding(.leading, 8).padding(.trailing, 4)
+            WindowButtons(window: window, fullScreen: fullScreen, localize: localize).padding(.leading, 8).padding(.trailing, 4)
             BarDivider()
             // The computer's name over the picture's size and rate, as on the iPad and the Linux viewer.
             HStack(spacing: 7) {
@@ -149,12 +152,12 @@ struct SessionCapsule<Controls: View>: View {
             .contentShape(Rectangle())
             // The window has no title bar in a session: it is moved by the pill's name.
             .modifier(MovesWindow())
-            .help("Drag to move the window")
+            .help(localize("Drag to move the window", "Ziehen, um das Fenster zu bewegen"))
             BarDivider()
             controls
         }
         .padding(.horizontal, 8)
-        .frame(height: 48)
+        .frame(maxWidth: fillWidth ? .infinity : nil, minHeight: 48, maxHeight: 48)
         .background(.regularMaterial, in: Capsule())
         .overlay(Capsule().strokeBorder(.white.opacity(0.17), lineWidth: 1))
         .shadow(color: .black.opacity(0.16), radius: 11, y: 6)

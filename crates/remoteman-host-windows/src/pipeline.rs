@@ -270,7 +270,7 @@ fn wait_for_channel(s: &Settings, patience: Duration) -> Result<crate::vdd::Chan
             }
         }
         if tries == 0 {
-            tracing::info!("the driver has no frame channel yet (it makes one at the next frame Windows shows); making the desktop draw");
+            tracing::info!(monitor = s.monitor, expected = ?s.expect, origin = ?s.nudge_at, "the driver has no frame channel yet (it makes one at the next frame Windows shows); making the desktop draw");
         }
         ensure!(began.elapsed() < patience, "the driver's frame channel didn't appear in {} s: no frame was shown on its monitor (is the monitor part of the desktop, and is this process in the desktop's session?)", patience.as_secs());
         tries += 1;

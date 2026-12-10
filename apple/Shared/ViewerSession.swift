@@ -233,7 +233,7 @@ final class ViewerSession: ObservableObject {
         renderer2?.clear()
         if aimed != 0 {
             aimed = 0
-            client?.pointerOn(0)
+            input?.pointerOn(0)
         }
     }
 
@@ -292,8 +292,27 @@ final class ViewerSession: ObservableObject {
     /// Set while a modifier is latched on the key strip: text typed on the on-screen keyboard
     /// then goes as keys, so that Ctrl held and "c" typed is Ctrl-C rather than the letter c.
     var modifiersLatched = false
-    /// Where input goes: the client, unless the session is view-only.
-    var input: CoreClient? { !viewOnly && has("input") ? client : nil }
+    /// Standalone viewers own their devices by default. A multi-window client grants
+    /// ownership to one viewer at a time, synchronously on the main thread.
+    @Published private(set) var interactionActive = true
+    #if os(macOS)
+        let inputViews = NSHashTable<ViewerView>.weakObjects()
+    #endif
+
+    func setInteractionActive(_ active: Bool) {
+        guard active != interactionActive else { return }
+        if !active {
+            #if os(macOS)
+                for view in inputViews.allObjects { view.releaseInput() }
+            #endif
+            gamepads?.stop()
+        }
+        interactionActive = active
+        updateMedia()
+        if active { gamepads?.start() }
+    }
+
+    var input: CoreClient? { interactionActive && !viewOnly && has("input") ? client : nil }
 
     /// A refusal as the computer worded it ("the host refused: not_paired: pairing was declined
     /// on the computer" is shown as "Pairing was declined on the computer").
@@ -436,8 +455,8 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var micOn = false
     @Published private(set) var clipboardOn = false
     @Published private(set) var cameraOn = false
-    private var micPermissionRequest: UUID?
-    private var cameraPermissionRequest: UUID?
+    private let micRoute = ViewerMediaRoute()
+    private let cameraRoute = ViewerMediaRoute()
     private var camera: CameraSender?
     /// Files on their way to or from the computer, newest last.
     @Published private(set) var transfers: [Transfer] = []
@@ -449,13 +468,38 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var bitrateLimit = 0
     private var manualBitrate = false
     private(set) var activeProfile: PictureProfile = .balanced
+    private static let viewOnlyNotice = ViewerText(
+        "View only: this computer shows its screen but takes no input from this device.",
+        "Die VM zeigt ihren Bildschirm im Ansichtsmodus und nimmt keine Eingaben von diesem Gerät an."
+    )
+
+    static func isViewOnlyNotice(_ text: String?) -> Bool {
+        // The user can change languages while a notice is still displayed.
+        text == viewOnlyNotice.english || text == viewOnlyNotice.german
+    }
+
     /// Something for the user to read about a feature that didn't work.
-    static let viewOnlyNotice = "View only: this computer shows its screen but takes no input from this device."
-    @Published var notice: String?
+    @Published var notice: String? {
+        didSet { renderNotice = nil }
+    }
+    private var renderNotice: (() -> String)?
+    var displayedNotice: String? { renderNotice?() ?? notice }
+
+    private func showNotice(_ render: @escaping () -> String) {
+        notice = render()
+        renderNotice = render
+    }
+
+    func showNotice(_ text: ViewerText) {
+        showNotice { text.localized }
+    }
     /// Full-size input, kept so a changed preference can be applied without resizing the window.
     private(set) var display: Display?
     private var sentDisplay: Display?
     private var sentHeadroom: Float?
+    // A close can be queued before CoreClient.connect hands its handle to the main thread.
+    private var earlyClose: String?
+    private(set) var mirrorAvailableAfterDisplayFailure = false
     private(set) var placement = Placement.extend
     private var target = ""
     /// The connected computer's address as settings are kept under it.
@@ -511,11 +555,31 @@ final class ViewerSession: ObservableObject {
 
     /// Play the computer's sound here. While on, the computer's own speakers are silent.
     func setSound(_ on: Bool) {
-        guard let client, has("sound"), on != soundOn else { return }
-        soundOn = on
+        guard client != nil, has("sound") else { return }
+        sound.route.wanted = on
         remember("sound", on)
-        client.send(["t": "sound", "on": on])
-        if !on { soundSetup.async { [sound] in sound.stop() } }
+        updateMedia()
+    }
+
+    private func updateMedia() {
+        // Revoke all old callbacks before waiting for hardware teardown on any one device.
+        let eligible = interactionActive && client != nil
+        let soundChanged = sound.route.update(eligible: eligible && has("sound"), connection: generation)
+        let micChanged = micRoute.update(eligible: eligible && has("mic"), connection: generation)
+        let cameraChanged = cameraRoute.update(eligible: eligible && has("camera"), connection: generation)
+        if soundChanged { applySoundRoute() }
+        if micChanged { applyMicRoute() }
+        if cameraChanged { applyCameraRoute() }
+    }
+
+    private func applySoundRoute() {
+        let on = sound.route.current(for: generation) != nil
+        if !on {
+            sound.silence()
+            soundSetup.async { [sound] in sound.stop() }
+        }
+        soundOn = on
+        if has("sound") { client?.send(["t": "sound", "on": on]) }
     }
 
     /// Use the host mixer when available. Mac hosts still use local playback gain.
@@ -554,33 +618,43 @@ final class ViewerSession: ObservableObject {
 
     /// This device's microphone as a microphone on the computer. Never switched on by itself.
     func setMic(_ on: Bool) {
-        if !on { micPermissionRequest = nil }
-        guard let client, has("mic"), on != micOn, micPermissionRequest == nil else { return }
+        guard client != nil, has("mic") else { return }
+        micRoute.wanted = on
         remember("mic", on)
-        if !on {
-            micOn = false
+        updateMedia()
+    }
+
+    private func applyMicRoute() {
+        let route = micRoute
+        guard let grant = route.current(for: generation), let client else {
             mic?.stop()
             micSent = mic?.totals ?? micSent
             mic = nil
-            client.send(["t": "mic", "on": false])
+            if micOn, has("mic") { self.client?.send(["t": "mic", "on": false]) }
+            micOn = false
             return
         }
-        let request = UUID()
-        micPermissionRequest = request
-        MicSender.allowed { [weak self, weak client] ok in
-            guard let self, self.micPermissionRequest == request else { return }
-            self.micPermissionRequest = nil
-            guard let client, client === self.client, self.has("mic"), !self.micOn else { return }
+        route.requestPermission(grant, using: MicSender.allowed) { [weak self, weak client] ok in
+            guard let self, let client else { return }
             guard ok else {
-                self.notice = "remoteman isn't allowed to use the microphone. Allow it in Settings, under Privacy & Security."
+                route.wanted = false
+                self.updateMedia()
+                self.showNotice(ViewerText(
+                    "remoteman isn't allowed to use the microphone. Allow it in Settings, under Privacy & Security.",
+                    "Remoteman Viewer hat keinen Zugriff auf das Mikrofon. Erlaube den Zugriff in den Systemeinstellungen unter „Datenschutz & Sicherheit“."
+                ))
                 return
             }
             let m = MicSender()
-            m.send = { [weak client] data, start, seq, timeUs in client?.sendMic(data, start: start, seq: seq, timeUs: timeUs) }
+            m.send = { [weak client] data, start, seq, timeUs in
+                route.whileGranted(grant) { client?.sendMic(data, start: start, seq: seq, timeUs: timeUs) }
+            }
             client.send(["t": "mic", "on": true, "codec": "opus", "rate": 48000, "channels": 1, "frame_us": 10000])
             if let why = m.start() {
                 client.send(["t": "mic", "on": false])
-                self.notice = why
+                route.wanted = false
+                self.updateMedia()
+                self.showNotice(why)
                 return
             }
             self.mic = m
@@ -590,32 +664,42 @@ final class ViewerSession: ObservableObject {
 
     /// This device's camera as a camera on the computer. Never switched on by itself.
     func setCamera(_ on: Bool) {
-        if !on { cameraPermissionRequest = nil }
-        guard let client, has("camera"), on != cameraOn, cameraPermissionRequest == nil else { return }
+        guard client != nil, has("camera") else { return }
+        cameraRoute.wanted = on
         remember("camera", on)
-        if !on {
-            cameraOn = false
+        updateMedia()
+    }
+
+    private func applyCameraRoute() {
+        let route = cameraRoute
+        guard let grant = route.current(for: generation), let client else {
             camera?.stop()
             camera = nil
-            client.send(["t": "camera", "on": false])
+            if cameraOn, has("camera") { self.client?.send(["t": "camera", "on": false]) }
+            cameraOn = false
             return
         }
-        let request = UUID()
-        cameraPermissionRequest = request
-        CameraSender.allowed { [weak self, weak client] ok in
-            guard let self, self.cameraPermissionRequest == request else { return }
-            self.cameraPermissionRequest = nil
-            guard let client, client === self.client, self.has("camera"), !self.cameraOn else { return }
+        route.requestPermission(grant, using: CameraSender.allowed) { [weak self, weak client] ok in
+            guard let self, let client else { return }
             guard ok else {
-                self.notice = "remoteman isn't allowed to use the camera. Allow it in Settings, under Privacy & Security."
+                route.wanted = false
+                self.updateMedia()
+                self.showNotice(ViewerText(
+                    "remoteman isn't allowed to use the camera. Allow it in Settings, under Privacy & Security.",
+                    "Remoteman Viewer hat keinen Zugriff auf die Kamera. Erlaube den Zugriff in den Systemeinstellungen unter „Datenschutz & Sicherheit“."
+                ))
                 return
             }
             let c = CameraSender()
-            c.send = { [weak client] data, key, timeUs in client?.sendCamera(data, key: key, timeUs: timeUs) }
+            c.send = { [weak client] data, key, timeUs in
+                route.whileGranted(grant) { client?.sendCamera(data, key: key, timeUs: timeUs) }
+            }
             client.send(["t": "camera", "on": true, "codec": "h264", "width": 1280, "height": 720, "fps": 30])
             if let why = c.start() {
                 client.send(["t": "camera", "on": false])
-                self.notice = why
+                route.wanted = false
+                self.updateMedia()
+                self.showNotice(why)
                 return
             }
             self.camera = c
@@ -728,9 +812,16 @@ final class ViewerSession: ObservableObject {
             let frameUs = (m["frame_us"] as? NSNumber)?.intValue ?? 10000
             // Off the core's thread: a sound output that is slow to start (or stuck) must not
             // hold up the picture. Packets that come before it is ready are let go.
+            guard let grant = sound.route.current(for: gen) else { return }
             soundSetup.async { [self] in
-                let why = (m["codec"] as? String ?? "opus") == "opus" ? sound.start(channels: channels, frameUs: frameUs) : "The computer's sound is in a form this device can't play."
-                if let why { DispatchQueue.main.async { if self.generation == gen { self.notice = why } } }
+                let why = (m["codec"] as? String ?? "opus") == "opus"
+                    ? sound.start(channels: channels, frameUs: frameUs, grant: grant)
+                    : ViewerText("The computer's sound is in a form this device can't play.", "Dieses Gerät kann das Tonformat der VM nicht wiedergeben.")
+                if let why {
+                    DispatchQueue.main.async {
+                        if self.sound.route.current(for: self.generation) == grant { self.showNotice(why) }
+                    }
+                }
             }
         case "stream_light":
             // Before an HDR stream: where SDR white sits in it (nits).
@@ -757,31 +848,22 @@ final class ViewerSession: ObservableObject {
                 features = list
                 if !canRequestVolume && !usesLocalVolume { resetOutputVolume() }
                 if !canConfigure, let sentDisplay { applyPreferredBitrate(for: sentDisplay) }
-                if list.contains("input"), notice == Self.viewOnlyNotice { notice = nil }
+                if list.contains("input"), Self.isViewOnlyNotice(notice) { notice = nil }
                 if secondOn, !has("displays") { endSecond() }
-                if soundOn, !has("sound") {
-                    soundOn = false
-                    soundSetup.async { [sound] in sound.stop() }
-                }
-                if !has("mic") {
-                    micPermissionRequest = nil
-                    micOn = false
-                    mic?.stop()
-                    mic = nil
-                }
-                if !has("camera") {
-                    cameraPermissionRequest = nil
-                    cameraOn = false
-                    camera?.stop()
-                    camera = nil
-                }
+                if !has("sound") { sound.route.wanted = false }
+                if !has("mic") { micRoute.wanted = false }
+                if !has("camera") { cameraRoute.wanted = false }
+                updateMedia()
                 if clipboardOn, !has("clipboard") {
                     clipboardOn = false
                     sharing.setClipboard(false, sendCurrent: false)
                 }
             }
         case "camera_keyframe":
-            DispatchQueue.main.async { self.camera?.keyframe() }
+            guard let grant = cameraRoute.current(for: gen) else { return }
+            DispatchQueue.main.async {
+                if self.cameraRoute.current(for: self.generation) == grant { self.camera?.keyframe() }
+            }
         case "file_result":
             sharing.fileResult(m)
         case "display":
@@ -791,7 +873,7 @@ final class ViewerSession: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.generation == gen else { return }
                     self.endSecond()
-                    self.notice = why.map { "The second display ended: \($0)" } ?? "The second display ended."
+                    self.showNotice { Self.secondDisplayNotice(why) }
                 }
             }
         default:
@@ -799,9 +881,44 @@ final class ViewerSession: ObservableObject {
         }
     }
 
+    private static func secondDisplayNotice(_ detail: String?) -> String {
+        let english = detail.map { "The second display ended: \($0)" } ?? "The second display ended."
+        #if REMOTEMAN_GPUI
+            guard viewerUsesGerman() else { return english }
+            switch detail {
+            case nil, "": return "Der zweite Bildschirm wurde beendet."
+            case "a login screen has one display": return "Der Anmeldebildschirm unterstützt nur einen Bildschirm."
+            case "no second display while the device mirrors the PC's screen": return "Beim Spiegeln des Hauptbildschirms ist kein zweiter Bildschirm verfügbar."
+            case "display sizes must be even, from 64 to 8192": return "Breite und Höhe müssen gerade Zahlen zwischen 64 und 8192 Pixeln sein."
+            case "this macOS has no virtual displays": return "Diese macOS-Version unterstützt keine virtuellen Bildschirme."
+            case "couldn't create a second virtual display": return "Der zweite virtuelle Bildschirm konnte nicht erstellt werden."
+            case "the second display didn't appear for capture": return "Der zweite Bildschirm war für die Aufnahme nicht verfügbar."
+            case let detail?:
+                let refused = "the second display refused "
+                if detail.hasPrefix(refused) {
+                    let mode = detail.dropFirst(refused.count).replacingOccurrences(of: " at ", with: " bei ")
+                    return "Der zweite Bildschirm unterstützt \(mode) nicht."
+                }
+                let noEncoder = "no hardware encoder for a second picture of "
+                if detail.hasPrefix(noEncoder) {
+                    return "Kein Hardwareencoder für ein zweites Bild mit \(detail.dropFirst(noEncoder.count))."
+                }
+                let captureFailed = "capturing the second display failed: "
+                if detail.hasPrefix(captureFailed) {
+                    return "Der zweite Bildschirm konnte nicht aufgenommen werden. \(detail.dropFirst(captureFailed.count))"
+                }
+                return "Der zweite Bildschirm wurde beendet. \(detail)"
+            }
+        #else
+            return english
+        #endif
+    }
+
     private func transferChanged(_ t: Transfer) {
         if let i = transfers.firstIndex(where: { $0.id == t.id }) { transfers[i] = t } else { transfers.append(t) }
-        if case .failed(let why) = t.state { notice = "\(t.name): \(why)" }
+        if case .failed(let why) = t.state {
+            showNotice { "\(t.name): \(t.failureMessage(why))" }
+        }
     }
 
     private let pipeLock = NSLock()
@@ -904,6 +1021,8 @@ final class ViewerSession: ObservableObject {
         stage = 0
         closeCode = -1
         self.display = display
+        earlyClose = nil
+        mirrorAvailableAfterDisplayFailure = false
         self.placement = placement
         // `self.display` stays this screen's own; what is asked for may be smaller, or slower.
         let profile = pictureProfile ?? ViewerPrefs.profile(for: target)
@@ -959,7 +1078,7 @@ final class ViewerSession: ObservableObject {
                             if self.soundAges.count > 400 { self.soundAges.removeFirst(200) }
                         }
                         self.statsLock.unlock()
-                        self.sound.packet(data, start: start, seq: seq)
+                        self.sound.packet(data, start: start, seq: seq, connection: gen)
                     }
                     c.onBlob = { what, id, kind, header, data, complete in
                         sharing.blob(what: what, id: id, kind: kind, header: header, data: data, complete: complete)
@@ -1005,7 +1124,14 @@ final class ViewerSession: ObservableObject {
                         }
                     }
                     c.onClosed = { [weak self] reason in
-                        DispatchQueue.main.async { self?.closed(reason, generation: gen) }
+                        DispatchQueue.main.async {
+                            guard let self, self.generation == gen else { return }
+                            if self.client == nil, case .connecting = self.state {
+                                self.earlyClose = reason
+                            } else {
+                                self.closed(reason, generation: gen)
+                            }
+                        }
                     }
                 }
                 let hostName = client.host.name
@@ -1017,6 +1143,11 @@ final class ViewerSession: ObservableObject {
                     }
                     self.client = client
                     self.features = features
+                    if let reason = self.earlyClose {
+                        self.earlyClose = nil
+                        self.closed(reason, generation: gen)
+                        return
+                    }
                     client.onSecondFactor { [weak self, weak client] left in
                         DispatchQueue.main.async {
                             guard let self, let client, self.generation == gen else { return }
@@ -1030,7 +1161,7 @@ final class ViewerSession: ObservableObject {
                         }
                     }
                     // A computer that lets this device watch only: say so once, since nothing it does will reach it.
-                    if !features.contains("input") { self.notice = Self.viewOnlyNotice }
+                    if !features.contains("input") { self.showNotice(Self.viewOnlyNotice) }
                     self.sharing = shared
                     shared?.transferChanged = { [weak self] t in
                         guard let self, self.generation == gen else { return }
@@ -1040,12 +1171,12 @@ final class ViewerSession: ObservableObject {
                     self.loggingIn = false
                     self.state = .streaming(hostName.isEmpty ? target : hostName)
                     self.startStats()
-                    let pads = Gamepads(wanted: { [weak self] in self?.has("gamepad") ?? false }) { [weak self] pad, flags, buttons, lt, rt, lx, ly, rx, ry in
+                    let pads = Gamepads(wanted: { [weak self] in self?.interactionActive == true && self?.has("gamepad") == true }) { [weak self] pad, flags, buttons, lt, rt, lx, ly, rx, ry in
                         self?.client?.gamepad(pad: pad, flags: flags, buttons: buttons, lt: lt, rt: rt, lx: lx, ly: ly, rx: rx, ry: ry) ?? false
                     }
                     self.gamepads?.stop()
                     self.gamepads = pads
-                    pads.start()
+                    if self.interactionActive { pads.start() }
                     // What was on for this computer last time comes back on. The microphone and
                     // camera only for those who asked for that, and only where the system has
                     // already said yes (so that nothing is asked as a session starts).
@@ -1156,6 +1287,10 @@ final class ViewerSession: ObservableObject {
     private func closed(_ reason: String, generation gen: Int) {
         guard gen == generation else { return }
         if comeBack(after: reason, generation: gen) { return }
+        // The Windows host reports failure to open the virtual display before it sends its
+        // stream. Keep this attempt's mirror capability before teardown clears the hello.
+        mirrorAvailableAfterDisplayFailure = placement != .mirror && has("mirror")
+            && renderer?.videoSize == nil && reason.contains("the driver's frame channel didn't appear in ")
         closeCode = client?.closeCode ?? -1
         secondFactor = nil
         // On 3 the computer's key is kept: pairing again still checks it is the same computer.
@@ -1168,8 +1303,10 @@ final class ViewerSession: ObservableObject {
     }
 
     private func teardown() {
-        micPermissionRequest = nil
-        cameraPermissionRequest = nil
+        sound.route.wanted = false
+        micRoute.wanted = false
+        cameraRoute.wanted = false
+        updateMedia()
         gamepads?.stop()
         gamepads = nil
         pairingCode = nil
@@ -1195,12 +1332,6 @@ final class ViewerSession: ObservableObject {
         secondOn = false
         secondDisplay = nil
         aimed = 0
-        soundSetup.async { [sound] in sound.stop() }
-        mic?.stop()
-        mic = nil
-        camera?.stop()
-        camera = nil
-        cameraOn = false
         sharing?.stop()
         sharing = nil
         features = []

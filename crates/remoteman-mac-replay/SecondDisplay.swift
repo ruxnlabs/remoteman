@@ -28,11 +28,15 @@ final class SecondDisplay: NSObject, NSWindowDelegate {
         window.isRestorable = false
         window.tabbingMode = .disallowed
         window.collectionBehavior = [.fullScreenPrimary]
-        window.title = "\(name) · Zweiter Bildschirm"
+        updateTitle(name: name)
         window.backgroundColor = .black
         window.contentMinSize = NSSize(width: 320, height: 180)
         window.contentView = picture
         window.delegate = self
+    }
+
+    func updateTitle(name: String) {
+        window.title = viewerText("\(name) · Second display", "\(name) · Zweiter Bildschirm")
     }
 
     func show() {

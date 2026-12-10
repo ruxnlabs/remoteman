@@ -45,7 +45,9 @@ final class SoundPlayer {
         var queuedMs = 0.0
     }
 
+    let route = ViewerMediaRoute()
     private let lock = NSLock()
+    private var installed: ViewerMediaRoute.Grant?
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var playbackGain: Float = 1
@@ -53,8 +55,16 @@ final class SoundPlayer {
     func setPlaybackGain(_ gain: Float) {
         lock.lock()
         playbackGain = gain
-        node?.volume = gain
+        node?.volume = installed == nil ? 0 : gain
         lock.unlock()
+    }
+
+    /// Silence queued samples synchronously. A later grant gets a fresh player node.
+    func silence() {
+        lock.withLock {
+            installed = nil
+            node?.volume = 0
+        }
     }
 
     private var decoder: AVAudioConverter?
@@ -97,12 +107,15 @@ final class SoundPlayer {
 
     /// Set up for the format the host announced. Returns why not, if it can't be played.
     @discardableResult
-    func start(channels: Int, frameUs: Int) -> String? {
+    func start(channels: Int, frameUs: Int, grant: ViewerMediaRoute.Grant) -> ViewerText? {
+        guard route.current(for: grant.connection) == grant else { return nil }
         stop()
         let fpp = UInt32(max(120, 48 * frameUs / 1000))
         guard let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: UInt32(channels), interleaved: false),
             let opus = opusFormat(channels: UInt32(channels), framesPerPacket: fpp), let decoder = AVAudioConverter(from: opus, to: pcm)
-        else { return "This device has no decoder for the computer's sound." }
+        else {
+            return ViewerText("This device has no decoder for the computer's sound.", "Auf diesem Gerät ist kein Decoder für das Tonformat der VM verfügbar.")
+        }
         var engine: AVAudioEngine?
         var node: AVAudioPlayerNode?
         if !Self.silent {
@@ -113,14 +126,18 @@ final class SoundPlayer {
             let n = AVAudioPlayerNode()
             e.attach(n)
             e.connect(n, to: e.mainMixerNode, format: pcm)
-            do { try e.start() } catch { return "The sound output couldn't be started: \(error.localizedDescription)" }
+            do { try e.start() } catch {
+                let detail = error.localizedDescription
+                return ViewerText("The sound output couldn't be started: \(detail)", "Die Tonausgabe konnte nicht gestartet werden. \(detail)")
+            }
             n.play()
             engine = e
             node = n
         }
         lock.lock()
+        installed = route.current(for: grant.connection) == grant ? grant : nil
         self.engine = engine
-        node?.volume = playbackGain
+        node?.volume = installed == nil ? 0 : playbackGain
         self.node = node
         self.decoder = decoder
         self.opus = opus
@@ -141,6 +158,8 @@ final class SoundPlayer {
     func stop() {
         lock.lock()
         let e = engine, n = node
+        n?.volume = 0
+        installed = nil
         engine = nil
         node = nil
         decoder = nil
@@ -164,10 +183,10 @@ final class SoundPlayer {
     }
 
     /// One packet from the core (its thread).
-    func packet(_ data: UnsafeRawBufferPointer, start: Bool, seq: UInt32) {
+    func packet(_ data: UnsafeRawBufferPointer, start: Bool, seq: UInt32, connection: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard decoder != nil else { return }
+        guard installed?.connection == connection, decoder != nil else { return }
         counters.packets += 1
         totals.packets += 1
         totals.bytes += data.count
@@ -290,9 +309,10 @@ final class MicSender {
     private var first = true
     private let began = DispatchTime.now().uptimeNanoseconds
     private let queue = DispatchQueue(label: "remoteman.mic")
-    private(set) var running = false
+    private var running = false // microphone queue
     /// Packets and bytes sent since the microphone went on, for comparing with the host's count.
-    private(set) var totals = (packets: 0, bytes: 0)
+    private var sent = (packets: 0, bytes: 0)
+    var totals: (packets: Int, bytes: Int) { queue.sync { sent } }
     var send: ((UnsafeRawBufferPointer, _ start: Bool, _ seq: UInt32, _ timeUs: UInt64) -> Void)?
 
     static func allowed(_ then: @escaping (Bool) -> Void) {
@@ -304,8 +324,8 @@ final class MicSender {
     }
 
     /// Returns why not, if the microphone can't be started.
-    func start() -> String? {
-        guard !running else { return nil }
+    func start() -> ViewerText? {
+        guard !queue.sync(execute: { running }) else { return nil }
         #if os(iOS)
             AudioSession.set(recording: true)
         #endif
@@ -315,7 +335,7 @@ final class MicSender {
             let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false),
             let opus = opusFormat(channels: 1, framesPerPacket: 480), let resampler = AVAudioConverter(from: native, to: mono),
             let encoder = AVAudioConverter(from: mono, to: opus)
-        else { return "This device has no microphone to use." }
+        else { return ViewerText("This device has no microphone to use.", "Auf diesem Gerät ist kein Mikrofon verfügbar.") }
         encoder.bitRate = 32000
         self.mono = mono
         self.opus = opus
@@ -331,15 +351,20 @@ final class MicSender {
             #if os(iOS)
                 AudioSession.set(recording: false)
             #endif
-            return "The microphone couldn't be started: \(error.localizedDescription)"
+            let detail = error.localizedDescription
+            return ViewerText("The microphone couldn't be started: \(detail)", "Das Mikrofon konnte nicht gestartet werden. \(detail)")
         }
-        running = true
+        queue.sync { running = true }
         return nil
     }
 
     func stop() {
-        guard running else { return }
-        running = false
+        let wasRunning = queue.sync {
+            let previous = running
+            running = false
+            return previous
+        }
+        guard wasRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         #if os(iOS)
@@ -392,8 +417,8 @@ final class MicSender {
             let d = descriptions[i]
             let bytes = UnsafeRawBufferPointer(start: out.data + Int(d.mStartOffset), count: Int(d.mDataByteSize))
             send?(bytes, first, seq, timeUs)
-            totals.packets += 1
-            totals.bytes += bytes.count
+            sent.packets += 1
+            sent.bytes += bytes.count
             first = false
             seq &+= 1
         }
