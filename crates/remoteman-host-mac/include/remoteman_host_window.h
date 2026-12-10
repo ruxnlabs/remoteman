@@ -11,5 +11,8 @@ void rm_host_window_connect(char *(*snapshot)(void), void (*act)(const char *wha
 void rm_host_window_show(const char *page);
 // The host changed: the window is drawn again.
 void rm_host_window_changed(void);
+// What the menu-bar menu's first lines say, as the window's status row says it: JSON
+// {"title": "...", "lines": ["..."]}. Free it with rm_string_free.
+char *rm_host_window_status(void);
 // Whether the window is open.
 bool rm_host_window_open(void);

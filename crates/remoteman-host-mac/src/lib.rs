@@ -76,6 +76,15 @@ pub extern "C" fn rm_host_window_open() -> bool {
     window::is_open()
 }
 
+/// What the menu-bar menu's first lines say, as the window's status row says it: JSON
+/// `{"title": "…", "lines": ["…"]}`. Free it with rm_string_free.
+#[unsafe(no_mangle)]
+pub extern "C" fn rm_host_window_status() -> *mut c_char {
+    let (title, lines) = window::status();
+    let text = serde_json::json!({"title": title, "lines": lines}).to_string();
+    std::ffi::CString::new(text).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
 fn with_app(f: impl FnOnce(&mut gpui::App)) {
     let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
     // Swift calls in from its own events, never while GPUI is handling one.
