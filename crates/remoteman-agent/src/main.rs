@@ -19,6 +19,7 @@ mod gpu;
 mod pam;
 mod pipeline;
 mod session;
+mod volume;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

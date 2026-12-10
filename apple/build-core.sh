@@ -15,8 +15,11 @@ case "${1:-all}" in
 esac
 
 out=apple/build/RemotemanCore.xcframework
-headers=apple/build/core-headers
-rm -rf "$out" "$headers"
+mkdir -p apple/build
+stage=$(mktemp -d apple/build/.core.XXXXXX)
+trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+headers="$stage/headers"
 mkdir -p "$headers"
 cp crates/remoteman-core/include/remoteman_core.h "$headers/"
 cat > "$headers/module.modulemap" <<EOF
@@ -32,4 +35,16 @@ for t in $targets; do
     args="$args -library target/$t/release/libremoteman_core.a -headers $headers"
 done
 # shellcheck disable=SC2086
-xcodebuild -create-xcframework $args -output "$out"
+xcodebuild -create-xcframework $args -output "$stage/RemotemanCore.xcframework"
+
+# Keep a complete framework available to simultaneous Swift builds and readers.
+xcrun swift - "$stage/RemotemanCore.xcframework" "$out" <<'SWIFT'
+import Darwin
+let source = CommandLine.arguments[1], destination = CommandLine.arguments[2]
+if renamex_np(source, destination, UInt32(RENAME_EXCL)) != 0 {
+    guard errno == EEXIST, renamex_np(source, destination, UInt32(RENAME_SWAP)) == 0 else {
+        perror("publish RemotemanCore.xcframework")
+        exit(1)
+    }
+}
+SWIFT

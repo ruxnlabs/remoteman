@@ -37,6 +37,7 @@ impl Permissions {
                 "input" | "pen" => self.input,
                 "clipboard" => self.clipboard,
                 "files" => self.files,
+                "output_volume" => self.input && self.sound,
                 "sound" => self.sound,
                 "mic" => self.mic,
                 "camera" => self.camera,
@@ -246,7 +247,7 @@ mod tests {
 
     #[test]
     fn view_only_drops_input_and_pen_from_features() {
-        let all: Vec<String> = ["input", "pen", "clipboard", "files", "sound", "mic", "camera", "parity"].iter().map(|s| s.to_string()).collect();
+        let all: Vec<String> = ["input", "pen", "clipboard", "files", "sound", "output_volume", "mic", "camera", "parity"].iter().map(|s| s.to_string()).collect();
         let p = Permissions { input: false, camera: false, ..Permissions::default() };
         assert_eq!(p.filter(&all), ["clipboard", "files", "sound", "mic", "parity"]);
         assert_eq!(Permissions::default().filter(&all), all);

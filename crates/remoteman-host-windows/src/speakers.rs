@@ -134,26 +134,55 @@ fn as_console_user<T: Send>(work: impl FnOnce() -> Result<T> + Send) -> Result<T
         std::thread::Builder::new()
             .name("speakers".into())
             .spawn_scoped(scope, || {
-                // SAFETY: plain calls, undone at the end of this thread's work.
-                let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                let token = if crate::desk::is_system() { crate::desk::console_user() } else { None };
-                let impersonating = token.as_ref().is_some_and(|t| unsafe { ImpersonateLoggedOnUser(t.0) }.is_ok());
-                let result = work();
-                if impersonating {
-                    // SAFETY: undoes the impersonation above.
-                    let _ = unsafe { RevertToSelf() };
-                }
-                drop(token);
-                if com {
-                    // SAFETY: balances the CoInitializeEx above.
-                    unsafe { CoUninitialize() };
-                }
-                result
+                with_console_audio(false, work)
             })
             .context("a thread for the sound settings")?
             .join()
             .map_err(|_| anyhow::anyhow!("the sound settings' thread died"))?
     })
+}
+
+// The mixer already has a worker thread. Use the same user and COM context as the
+// speaker-switching code so a service reads the endpoint shown on the signed-in desktop.
+fn with_console_audio<T>(require_user: bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let system = crate::desk::is_system();
+    let token = if system { crate::desk::console_user() } else { None };
+    let impersonating = token.as_ref().is_some_and(|t| unsafe { ImpersonateLoggedOnUser(t.0) }.is_ok());
+    let result = if require_user && system && !impersonating {
+        Err(anyhow::anyhow!("no active console user for the system mixer"))
+    } else {
+        work()
+    };
+    if impersonating {
+        let _ = unsafe { RevertToSelf() };
+    }
+    drop(token);
+    if com { unsafe { CoUninitialize() }; }
+    result
+}
+
+// The host can temporarily mute an endpoint while streaming. An explicit user mute
+// change takes ownership of that endpoint, including across disconnect or host restart.
+static MUTE_OWNERSHIP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn output_volume(level: Option<u16>, muted: Option<bool>) -> Result<(u16, bool)> {
+    let _guard = MUTE_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+    let (state, endpoint) = with_console_audio(true, || unsafe {
+        let device = enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        let volume = endpoint_volume(&device)?;
+        if let Some(level) = level {
+            volume.SetMasterVolumeLevelScalar(f32::from(level.min(100)) / 100.0, std::ptr::null())?;
+        }
+        if let Some(on) = muted { volume.SetMute(on, std::ptr::null())?; }
+        let state = ((volume.GetMasterVolumeLevelScalar()? * 100.0).round() as u16, volume.GetMute()?.as_bool());
+        Ok((state, if muted.is_some() { id_of(&device) } else { None }))
+    })?;
+    if let (Some(id), Some(file)) = (endpoint, mute_file()) {
+        let saved = std::fs::read_to_string(&file).ok().and_then(|s| MuteSaved::from_json(&s));
+        if saved.is_some_and(|saved| saved.endpoint == id) { std::fs::remove_file(file)?; }
+    }
+    Ok(state)
 }
 
 fn enumerator() -> Result<IMMDeviceEnumerator> {
@@ -234,6 +263,7 @@ fn set_mute(endpoint: &str, on: bool) -> Result<()> {
 /// administrators', and a thread acting as the user may not write there (seen 2026-11-20: the
 /// write was refused and nothing was muted).
 fn mute_default() -> Result<Option<MuteSaved>> {
+    let _guard = MUTE_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
     let (endpoint, muted, name) = as_console_user(default_output)?;
     if muted {
         tracing::info!(output = name, "the PC's speakers are muted already");
@@ -256,6 +286,8 @@ fn mute_default() -> Result<Option<MuteSaved>> {
 }
 
 fn unmute(saved: &MuteSaved, why: &str) {
+    let _guard = MUTE_OWNERSHIP.lock().unwrap_or_else(|e| e.into_inner());
+    if mute_file().is_some_and(|f| !f.exists()) { return; }
     let result = as_console_user(|| {
         // SAFETY: COM calls on this thread's own objects.
         let device = unsafe { enumerator()?.GetDevice(&windows::core::HSTRING::from(saved.endpoint.as_str())) }.context("the muted output has gone")?;

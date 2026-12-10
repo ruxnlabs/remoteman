@@ -194,78 +194,6 @@ struct FiguresOverlay: View {
 
 // MARK: The controls
 
-/// A place an AppKit menu can be opened from.
-final class MenuAnchor {
-    weak var view: NSView?
-}
-
-private struct AnchorView: NSViewRepresentable {
-    let anchor: MenuAnchor
-    func makeNSView(context: Context) -> NSView {
-        let v = NSView()
-        anchor.view = v
-        return v
-    }
-    func updateNSView(_ v: NSView, context: Context) { anchor.view = v }
-}
-
-/// Where the controls are drawn, which decides how they look.
-enum BarKind {
-    case toolbar, slideIn, capsule
-}
-
-/// One control: an icon (and in the capsule sometimes a word), with its full name for
-/// VoiceOver and the tooltip. `on` draws it pressed; a control that can't do anything yet is
-/// passed `enabled: false`.
-struct ControlButton: View {
-    var symbol: String
-    var name: String
-    var word: String?
-    var kind: BarKind
-    var on = false
-    var enabled = true
-    var action: (NSView?) -> Void
-    @State private var anchor = MenuAnchor()
-
-    var body: some View {
-        let button = Button {
-            action(anchor.view)
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                if kind == .capsule, let word { Text(word) }
-            }
-            .background(AnchorView(anchor: anchor))
-        }
-        .help(enabled ? name : "\(name): not available yet")
-        .accessibilityLabel(name)
-        .disabled(!enabled)
-        .focusable(false)
-        if kind == .toolbar {
-            button.background(on ? Tokens.sel : .clear, in: RoundedRectangle(cornerRadius: 6))
-        } else {
-            button.buttonStyle(BarButtonStyle(on: on, radius: kind == .capsule ? 17 : 14))
-        }
-    }
-}
-
-private struct BarButtonStyle: ButtonStyle {
-    var on: Bool
-    var radius: CGFloat
-    @Environment(\.isEnabled) private var enabled
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.system(size: 13))
-            .padding(.horizontal, 9)
-            .frame(minWidth: 34, minHeight: 28)
-            .background(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(on || configuration.isPressed ? Tokens.sel : .clear))
-            .opacity(enabled ? 1 : 0.35)
-            .contentShape(Rectangle())
-    }
-}
-
 /// The controls themselves, in the order the design gives them. Each is used by all three bars.
 struct SessionControls {
     let model: AppModel
@@ -362,10 +290,6 @@ private struct GroupCapsule<Content: View>: View {
     }
 }
 
-private struct BarDivider: View {
-    var body: some View { Rectangle().fill(Tokens.sep).frame(width: 1, height: 20).padding(.horizontal, 5) }
-}
-
 /// Windowed (b): the same bar, as dark glass across the top of the picture, window buttons
 /// included, while the pointer is at the top edge.
 struct SlideInBar: View {
@@ -407,40 +331,6 @@ struct SlideInBar: View {
     }
 }
 
-/// Close, minimise and zoom, drawn as the design draws them, for a window whose title bar is hidden.
-/// In full screen a window can't be minimised: yellow hides remoteman instead (as ⌘H), and full
-/// screen stays for when it comes back; green leaves full screen.
-private struct WindowButtons: View {
-    weak var window: NSWindow?
-    var fullScreen = false
-    @State private var hover = false
-
-    var body: some View {
-        HStack(spacing: 8) {
-            light(0xFF5F57, "xmark", "Close") { window?.performClose(nil) }
-            if fullScreen {
-                light(0xFEBC2E, "minus", "Hide remoteman") { NSApp.hide(nil) }
-                light(0x28C840, "arrow.down.right.and.arrow.up.left", "Exit Full Screen") { window?.toggleFullScreen(nil) }
-            } else {
-                light(0xFEBC2E, "minus", "Minimise") { window?.miniaturize(nil) }
-                light(0x28C840, "arrow.up.left.and.arrow.down.right", "Full screen") { window?.toggleFullScreen(nil) }
-            }
-        }
-        .onHover { hover = $0 }
-    }
-
-    private func light(_ hex: UInt32, _ symbol: String, _ name: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Circle().fill(Tokens.fixed(hex)).frame(width: 13, height: 13)
-                .overlay(Image(systemName: symbol).font(.system(size: 7, weight: .bold)).foregroundStyle(.black.opacity(hover ? 0.55 : 0)))
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .help(name)
-        .accessibilityLabel(name)
-    }
-}
-
 /// Full screen: a glass capsule at the top centre while the pointer is at the top edge.
 struct HoverBar: View {
     @EnvironmentObject private var model: AppModel
@@ -450,28 +340,10 @@ struct HoverBar: View {
 
     var body: some View {
         let c = SessionControls(model: model, session: session, computer: computer, kind: .capsule)
-        HStack(spacing: 4) {
-            // The pill carries the window's own buttons: there is no title bar, and in full screen
-            // no menu bar either.
-            WindowButtons(window: model.window, fullScreen: model.fullScreen).padding(.leading, 8).padding(.trailing, 4)
-            BarDivider()
-            // The computer's name over the picture's size and rate, as on the iPad and the Linux viewer.
-            HStack(spacing: 7) {
-                StatusDot(color: Tokens.green)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(computer.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    if let w = facts.width, let h = facts.height, let r = facts.refresh {
-                        Text(verbatim: "\(w) × \(h) at \(r) Hz" + (session.streamHDR ? " · HDR" : "")).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(height: 48)
-            .contentShape(Rectangle())
-            // The window has no title bar in a session: it is moved by the pill's name.
-            .modifier(MovesWindow())
-            .help("Drag to move the window")
-            BarDivider()
+        let caption = if let w = facts.width, let h = facts.height, let r = facts.refresh {
+            "\(w) × \(h) at \(r) Hz" + (session.streamHDR ? " · HDR" : "")
+        } else { "" }
+        SessionCapsule(window: model.window, fullScreen: model.fullScreen, name: computer.name, caption: caption) {
             c.main
             BarDivider()
             c.media
@@ -480,12 +352,6 @@ struct HoverBar: View {
             BarDivider()
             c.disconnect.buttonStyle(.plain).padding(.horizontal, 10)
         }
-        .padding(.horizontal, 8)
-        .frame(height: 48)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.17), lineWidth: 1))
-        .shadow(color: .black.opacity(0.16), radius: 11, y: 6)
-        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -842,13 +708,5 @@ struct ConnectingView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(state == .busy ? Tokens.tintfg : .white.opacity(0.085), lineWidth: 1))
         .accessibilityElement(children: .combine)
-    }
-}
-
-
-/// Dragging here moves the window (macOS 15 and later; before that the window is moved from its edges' title strip).
-private struct MovesWindow: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) { content.gesture(WindowDragGesture()) } else { content }
     }
 }

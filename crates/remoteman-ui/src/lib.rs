@@ -14,39 +14,39 @@
 //! button layout, the file chooser portal, a token for another program's window to take the focus
 //! with, and [`check_window`] (GPUI panics where it can't draw a window).
 //!
-//! The interface parts need GPUI, which this crate takes on Windows and Linux; elsewhere only
+//! The interface parts need GPUI, which this crate takes on Windows, Linux and macOS; elsewhere only
 //! the theme's choices (which are saved in settings) are here.
 
 #[cfg(target_os = "linux")]
 pub mod activation;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod app_window;
 #[cfg(target_os = "linux")]
 mod blur;
 #[cfg(target_os = "linux")]
 mod client_frame;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod components;
 #[cfg(target_os = "linux")]
 mod desktop;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod drive;
 #[cfg(target_os = "linux")]
 pub mod file_chooser;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod setup;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod text_input;
 pub mod theme;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod window_buttons;
 #[cfg(target_os = "linux")]
 mod window_check;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod window_placement;
 
 pub use theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor};
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub use theme::{Palette, resolve_flavor};
 
 /// The window's frame on Linux, which the window draws itself.

@@ -721,18 +721,11 @@ var own = Picture(
             else { return false }
             return rm_host_send_message(h, json) != 0
         }
-        func sendBlob(kind: UInt8, header: [String: Any], next: () -> Data?) -> Bool {
+        func sendBlob(kind: UInt8, header: [String: Any], next: () throws -> Data?) -> Bool {
             guard let h = owner?.host, let d = try? JSONSerialization.data(withJSONObject: header), let json = String(data: d, encoding: .utf8),
                 let blob = rm_host_blob_open(h, kind, json)
             else { return false }
-            while let piece = next() {
-                if piece.isEmpty { continue }
-                if piece.withUnsafeBytes({ rm_blob_write(blob, $0.bindMemory(to: UInt8.self).baseAddress, piece.count) }) == 0 {
-                    rm_blob_cancel(blob)
-                    return false
-                }
-            }
-            return rm_blob_finish(blob) != 0
+            return writeSharingBlob(blob, next: next)
         }
     }
     private lazy var link = Link(self)

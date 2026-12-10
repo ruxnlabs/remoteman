@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use remoteman_core::host::{Accept, ClientInfo, Host, HostHandler, HostOptions, Link};
-use remoteman_core::{Chroma, Client, Codec, Display, Event, Frame, Given, Handler, Mode, Options, StreamInfo, check_identity, knows_host};
+use remoteman_core::{Chroma, Client, Codec, Display, Event, Frame, Given, Handler, Mode, Options, Stage, StreamInfo, check_identity, knows_host};
 
 const MODE: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
 
@@ -30,6 +30,16 @@ impl Handler for Screen {
         panic!("a device given the host's key was asked to pair");
     }
     fn closed(&mut self, _reason: &str) {}
+}
+
+// This probe stops before any network handshake could carry the dummy credential.
+struct BeforeHandshake;
+
+impl Handler for BeforeHandshake {
+    fn stage(&mut self, stage: Stage) { assert!(matches!(stage, Stage::Lookup), "unlock must stop before connecting"); }
+    fn stream(&mut self, _: &StreamInfo) {}
+    fn frame(&mut self, _: &Frame, _: Option<i64>) {}
+    fn closed(&mut self, _: &str) {}
 }
 
 #[test]
@@ -82,9 +92,15 @@ fn the_keys_given_win_over_the_state_folders() {
     // Again with the right one, the host no longer pairing: the identity given is the trusted one.
     std::thread::sleep(Duration::from_millis(100));
     assert!(!host.pairing());
-    let again = Client::connect_given(options(false), given(&host.fingerprint), Screen).expect("the identity given wasn't let in again");
+    let unlock = || Options { unlock: Some("guard-test".into()), ..options(true) };
+    let identity = || Given { identity: Some((cert.clone(), key.clone())), expect: None };
+    let no_pin = Client::connect_given(unlock(), identity(), BeforeHandshake).err().expect("unlock needs a verified host");
+    assert!(no_pin.to_string().contains("isn't paired yet"));
+    let again = Client::connect_given(unlock(), given(&host.fingerprint), Screen).expect("unlock with an explicit fingerprint was refused");
     assert!(!knows_host(&state, &address));
     again.close();
+    std::fs::write(&kept, &host.fingerprint).unwrap();
+    Client::connect_given(unlock(), identity(), Screen).expect("unlock with a saved fingerprint was refused").close();
 
     host.stop();
     let _ = std::fs::remove_dir_all(&dir);

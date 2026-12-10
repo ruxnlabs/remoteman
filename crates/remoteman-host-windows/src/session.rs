@@ -30,6 +30,7 @@ const BITRATE: std::ops::RangeInclusive<u32> = 1_000_000..=300_000_000;
 
 /// A client being served.
 struct Live {
+    mixer: remoteman_core::host::OutputMixer,
     pipeline: Pipeline,
     /// Reporting the cursor, if the client draws it itself.
     cursor: Option<Cursor>,
@@ -299,7 +300,7 @@ impl Host {
         }
         let mut injector = Injector::new(area);
         injector.wake_pointer();
-        self.live = Some(Live { pipeline, cursor, injector, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
+        self.live = Some(Live { mixer: Default::default(), pipeline, cursor, injector, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
         // A new picture shares the clipboard anew.
         self.share_clipboard(self.clipboard_wanted);
         {
@@ -592,6 +593,11 @@ impl HostHandler for Host {
             Message::Clipboard { on } => {
                 self.clipboard_wanted = *on;
                 self.share_clipboard(*on);
+            }
+            Message::OutputVolume { id, level, muted } => {
+                if let Some(live) = self.live.as_mut() {
+                    live.mixer.request(&live.link, *id, *level, *muted, crate::speakers::output_volume);
+                }
             }
             Message::Sound { on } => {
                 self.send_sound(*on);

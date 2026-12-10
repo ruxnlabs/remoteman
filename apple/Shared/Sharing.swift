@@ -1,6 +1,7 @@
 // The clipboard shared both ways, and files sent to and taken from the computer. Both travel
 // as blobs (docs/PROTOCOL.md, "Features").
 import Foundation
+import RemotemanCore
 
 #if os(macOS)
     import AppKit
@@ -17,7 +18,45 @@ enum BlobKind {
 protocol SharingLink: AnyObject {
     @discardableResult func send(_ message: [String: Any]) -> Bool
     /// Send a blob, a piece at a time from `next` (nil: the end). Waits while the network is behind.
-    func sendBlob(kind: UInt8, header: [String: Any], next: () -> Data?) -> Bool
+    func sendBlob(kind: UInt8, header: [String: Any], next: () throws -> Data?) -> Bool
+}
+
+/// A read error abandons the stream, so the receiver discards its partial file.
+func writeSharingBlob(_ blob: OpaquePointer, next: () throws -> Data?) -> Bool {
+    do {
+        while let piece = try next() {
+            if piece.isEmpty { continue }
+            let ok = piece.withUnsafeBytes { rm_blob_write(blob, $0.bindMemory(to: UInt8.self).baseAddress, piece.count) }
+            if ok == 0 {
+                rm_blob_cancel(blob)
+                return false
+            }
+        }
+    } catch {
+        rm_blob_cancel(blob)
+        return false
+    }
+    return rm_blob_finish(blob) != 0
+}
+
+/// Cancellation and end-of-file race on different threads. Only one can win.
+final class FileSendCancellation {
+    private enum State { case writing, cancelled, finished }
+    private let lock = NSLock()
+    private var state = State.writing
+
+    var canCancel: Bool { lock.withLock { state == .writing } }
+
+    func cancel() {
+        lock.withLock { if state == .writing { state = .cancelled } }
+    }
+
+    func check(atEnd: Bool = false) throws {
+        try lock.withLock {
+            if state == .cancelled { throw CocoaError(.userCancelled) }
+            if atEnd { state = .finished }
+        }
+    }
 }
 
 /// What is on this device's clipboard, in the two forms the protocol carries.
@@ -26,9 +65,16 @@ private enum Clip {
     static let png = "image/png"
     static let most = 8 << 20
 
+    #if os(macOS)
+        static var board: NSPasteboard {
+            if let dir = Sharing.isolatedDirectory { return NSPasteboard(name: .init("remoteman.test." + dir.standardizedFileURL.path)) }
+            return .general
+        }
+    #endif
+
     static var changeCount: Int {
         #if os(macOS)
-            NSPasteboard.general.changeCount
+            board.changeCount
         #else
             UIPasteboard.general.changeCount
         #endif
@@ -38,7 +84,7 @@ private enum Clip {
     /// copied makes the system ask the user first, each time, unless they allowed it in Settings.
     static func read() -> (type: String, data: Data)? {
         #if os(macOS)
-            let pb = NSPasteboard.general
+            let pb = board
             if let s = pb.string(forType: .string), !s.isEmpty { return (text, Data(s.utf8)) }
             if let d = pb.data(forType: .png) { return (png, d) }
             if let d = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: d), let p = rep.representation(using: .png, properties: [:]) {
@@ -55,7 +101,7 @@ private enum Clip {
 
     static func write(type: String, data: Data) -> Bool {
         #if os(macOS)
-            let pb = NSPasteboard.general
+            let pb = board
             if type.hasPrefix("text/plain"), let s = String(data: data, encoding: .utf8) {
                 pb.clearContents()
                 return pb.setString(s, forType: .string)
@@ -91,7 +137,33 @@ struct Transfer: Identifiable, Equatable {
     let size: Int
     let incoming: Bool
     var moved = 0
+    var awaitingReceipt = false
     var state = State.moving
+
+    func failureMessage(_ reason: String) -> String {
+        #if REMOTEMAN_GPUI
+            guard viewerUsesGerman() else { return reason }
+            let saveFailure = "This device couldn't save it: "
+            if incoming, reason.hasPrefix(saveFailure) {
+                return "Dieses Gerät konnte die Datei nicht speichern. \(reason.dropFirst(saveFailure.count))"
+            }
+            switch reason {
+            case "The computer gave the file up.": return "Die VM hat die Dateiübertragung abgebrochen."
+            case "The connection ended before it was all sent.": return "Die Verbindung wurde vor Abschluss der Dateiübertragung getrennt."
+            case "The file couldn't be read.", CocoaError(.fileReadCorruptFile).localizedDescription: return "Die Datei konnte nicht gelesen werden."
+            case CocoaError(.userCancelled).localizedDescription: return "Dateiübertragung abgebrochen."
+            case "The computer didn't take it.", "this computer doesn't take files from this device", "This Mac doesn't take files.":
+                return "Die VM nimmt keine Dateien von diesem Gerät an."
+            case "nobody is signed in on this computer to take the file": return "Auf der VM ist niemand angemeldet, der die Datei empfangen kann."
+            case "too many files of that name": return "Auf der VM gibt es zu viele Dateien mit diesem Namen."
+            case "it was longer than it said": return "Die Datei war größer als angekündigt."
+            case "it didn't arrive whole": return "Die Datei ist unvollständig angekommen."
+            default: return "Dateiübertragung fehlgeschlagen. \(reason)"
+            }
+        #else
+            return reason
+        #endif
+    }
 }
 
 /// Clipboard and files for one connection. Made on the main thread; `blob` and `fileResult`
@@ -103,10 +175,14 @@ final class Sharing {
     private let work = DispatchQueue(label: "remoteman.sharing")
     /// Called on the main thread whenever a transfer changes.
     var transferChanged: ((Transfer) -> Void)?
+    #if os(macOS)
+        // The GPUI viewer's --state fixtures keep file transfers and clipboard traffic in their own test session.
+        static var isolatedDirectory: URL?
+    #endif
     /// Where files from the computer are put.
     static var received: URL {
         #if os(macOS)
-            FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+            isolatedDirectory?.appendingPathComponent("Downloads", isDirectory: true) ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         #else
             FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         #endif
@@ -329,11 +405,11 @@ final class Sharing {
     }
 
     /// Send a file to the computer. On the main thread.
-    func send(file url: URL) {
+    func send(file url: URL, cancellation: FileSendCancellation? = nil, finishedWriting: (() -> Void)? = nil) {
         let scoped = url.startAccessingSecurityScopedResource()
         let id = nextFile
         nextFile += 1
-        let size = ((try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize) ?? 0
+        let size = ((try? url.resolvingSymlinksInPath().resourceValues(forKeys: [.fileSizeKey]))?.fileSize) ?? 0
         var t = Transfer(id: id, name: url.lastPathComponent, size: size, incoming: false)
         outgoing[id] = t
         transferChanged?(t)
@@ -346,7 +422,20 @@ final class Sharing {
                 var last = 0
                 sent =
                     client?.sendBlob(kind: BlobKind.file, header: ["id": id, "name": t.name, "size": size]) {
-                        guard let piece = try? handle.read(upToCount: 256 << 10), !piece.isEmpty else { return nil }
+                        let piece: Data
+                        do {
+                            try cancellation?.check()
+                            piece = try handle.read(upToCount: 256 << 10) ?? Data()
+                            if piece.isEmpty {
+                                guard t.moved == size else { throw CocoaError(.fileReadCorruptFile) }
+                                try cancellation?.check(atEnd: true)
+                                return nil
+                            }
+                            guard piece.count <= size - t.moved else { throw CocoaError(.fileReadCorruptFile) }
+                        } catch {
+                            why = error.localizedDescription
+                            throw error
+                        }
                         t.moved += piece.count
                         if t.moved - last >= 1 << 20 {
                             last = t.moved
@@ -360,9 +449,11 @@ final class Sharing {
                 why = "The file couldn't be read."
             }
             DispatchQueue.main.async {
-                guard let self else { return }
+                defer { finishedWriting?() }
+                guard let self, self.outgoing[id] != nil else { return }
                 if sent {
                     // Wait for the computer's word on it (file_result).
+                    t.awaitingReceipt = true
                     self.progress(t)
                 } else {
                     t.state = .failed(why)
@@ -386,7 +477,8 @@ final class Sharing {
         let message = m["message"] as? String ?? ""
         DispatchQueue.main.async { [self] in
             guard var t = outgoing.removeValue(forKey: id) else { return }
-            t.moved = t.size
+            if ok { t.moved = t.size }
+            t.awaitingReceipt = false
             t.state = ok ? .done(message) : .failed(message.isEmpty ? "The computer didn't take it." : message)
             transferChanged?(t)
         }

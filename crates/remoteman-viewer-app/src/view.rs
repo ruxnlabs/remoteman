@@ -33,16 +33,35 @@ pub fn exit_code() -> i32 {
 pub const SIZE: (f32, f32) = (1180.0, 760.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 
+const LAUNCHER_BACKDROP: BackdropMode = if cfg!(target_os = "macos") {
+    BackdropMode::Solid
+} else {
+    BackdropMode::FrostedGlass
+};
+
 /// Says the engine's state has changed. It may be called on any thread.
 pub type Notify = Box<dyn Fn() + Send + Sync>;
 
 /// The engine, and what only the platform can do with the window. Every call comes on the
 /// window's thread.
 pub trait Platform: 'static {
+    /// Installs platform menus and application actions.
+    fn init(&mut self, _cx: &mut App) {}
     /// Starts the engine.
     fn start(&mut self, notify: Notify) -> Result<(), String>;
     /// The whole state, if there is one to read.
     fn state(&mut self) -> Option<Value>;
+    /// Current discovery status for the persistent macOS sidebar, including during settings.
+    #[cfg(target_os = "macos")]
+    fn discovery(&self) -> Option<&str> { None }
+    /// A platform page displayed in place of the launcher or session.
+    fn foreground_page(&mut self, _window: &mut Window, _cx: &mut Context<Viewer>) -> Option<AnyElement> {
+        None
+    }
+    /// The saved picture for a computer's launcher card, when the platform provides one.
+    fn thumbnail(&self, _id: &str) -> Option<std::sync::Arc<gpui::Image>> {
+        None
+    }
     /// What people did; false if the engine didn't take it.
     fn command(&mut self, v: &Value) -> bool;
     /// A line for the log.
@@ -61,7 +80,9 @@ pub trait Platform: 'static {
     fn effect(&mut self, _e: &Value, _window: &mut Window) -> bool {
         false
     }
-    /// Every 16 ms, on the window's thread, for an engine that works there; true if the state
+    /// How often to poll for engine changes on this platform.
+    fn tick_interval(&self) -> Duration { Duration::from_millis(16) }
+    /// On the window's thread, for an engine that works there; true if the state
     /// has changed.
     fn tick(&mut self, _window: &mut Window, _cx: &mut App) -> bool {
         false
@@ -116,9 +137,22 @@ impl J for Value {
     }
 }
 
-/// An engine command: `{"do": what, ...more}`.
-/// Words written for Windows as this platform says them: a PC elsewhere is "this device", and
-/// its Windows key the Super key (as the GTK viewer said them).
+static GERMAN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub fn set_german(german: bool) {
+    GERMAN.store(german, Ordering::Relaxed);
+}
+
+pub fn uses_german() -> bool {
+    GERMAN.load(Ordering::Relaxed)
+}
+
+/// Text of a shared control in the viewer's selected language.
+pub fn label<'a>(english: &'a str, german: &'a str) -> &'a str {
+    if uses_german() { german } else { english }
+}
+
 pub fn pc(words: &str) -> String {
     if cfg!(windows) {
         return words.to_owned();
@@ -127,6 +161,7 @@ pub fn pc(words: &str) -> String {
     words.replace("Pair a Linux PC, a Mac or another Windows PC", "Pair a Windows PC, a Mac or another Linux computer")
 }
 
+/// An engine command: `{"do": what, ...more}`.
 pub fn cmd(what: &str, more: Value) -> Value {
     let mut v = if more.is_object() { more } else { Value::Object(Default::default()) };
     v["do"] = Value::String(what.into());
@@ -137,6 +172,9 @@ pub struct Viewer {
     /// Why the engine didn't start, if it didn't.
     pub failed: Option<String>,
     pub state: Value,
+    pub(crate) selected: String,
+    #[cfg(target_os = "macos")]
+    pub(crate) sidebar_collapsed: bool,
     pub platform: Box<dyn Platform>,
     flavor: ThemeFlavor,
     /// The theme the app was started with (`--theme`): it stands over the one in the settings.
@@ -151,6 +189,8 @@ pub struct Viewer {
     /// What is being typed: the pair dialog's address, the edit dialog's, the locked page's
     /// password (and the second factor's code), a computer's new name. And "Remember it".
     pub pair_input: Entity<TextInput>,
+    #[cfg(target_os = "macos")]
+    pub pair_name_input: Entity<TextInput>,
     pub address_input: Entity<TextInput>,
     pub password_input: Entity<TextInput>,
     pub name_input: Entity<TextInput>,
@@ -176,82 +216,100 @@ pub struct Viewer {
     buttons: Option<remoteman_ui::window_buttons::ButtonLayout>,
 }
 
-pub fn run(options: Options, platform: Box<dyn Platform>) {
+pub fn run(options: Options, mut platform: Box<dyn Platform>) {
     gpui_platform::application().run(move |cx| {
         text_input::bind_keys(cx);
-        let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
-        let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
-        let app_id = options.app_id;
-        let opened = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("remoteman".into()), appears_transparent: true, traffic_light_position: None }),
-                window_background: BackdropMode::FrostedGlass.window_background(),
-                display_id,
-                show: cfg!(not(windows)),
-                focus: cfg!(not(windows)),
-                window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
-                // Linux: the compositor draws no frame, the window draws its own.
-                #[cfg(target_os = "linux")]
-                window_decorations: Some(gpui::WindowDecorations::Client),
-                app_id: app_id.map(Into::into),
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.set_window_title("remoteman");
-                let view = cx.new(|cx| Viewer::new(options, platform, window, cx));
-                let closing = view.clone();
-                window.on_window_should_close(cx, move |window, cx| {
-                    closing.update(cx, |v, _| v.close(window));
-                    cx.quit();
-                    true
-                });
-                #[cfg(target_os = "linux")]
-                follow_button_layout(&view, cx);
-                drive::attach(&view, window, cx);
-                // The engine's news every 16 ms; the walk file every 300 ms.
-                let app = view.clone();
-                window
-                    .spawn(cx, async move |cx| {
-                        let mut n = 0u32;
-                        loop {
-                            cx.background_executor().timer(Duration::from_millis(16)).await;
-                            n += 1;
-                            let walk = n.is_multiple_of(19);
-                            let done = cx.update(|window, cx| {
-                                app.update(cx, |v, cx| {
-                                    if walk {
-                                        v.walk_tick(window, cx);
-                                    }
-                                    if v.platform.tick(window, cx) {
-                                        v.pending.store(true, Ordering::Release);
-                                    }
-                                    if v.pending.swap(false, Ordering::AcqRel) {
-                                        v.refresh(window, cx);
-                                        cx.notify();
-                                    }
-                                })
-                            });
-                            if done.is_err() {
-                                return;
-                            }
-                        }
-                    })
-                    .detach();
-                view
-            },
-        );
-        cx.spawn(async move |cx| match opened.await {
-            Ok(window) => {
-                let _ = window.update(cx, |v, window, cx| v.attach(window, cx));
-            }
-            Err(e) => {
+        platform.init(cx);
+        let opened = open_viewer_window(options, platform, cx, |v, window, cx| {
+            v.close(window);
+            cx.quit();
+            true
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
                 eprintln!("remoteman: the window can't be opened: {e}");
                 cx.update(|cx| cx.quit());
             }
         })
         .detach();
     });
+}
+
+/// Creates a viewer with its own navigation, engine polling and close behavior. The window opens
+/// after this returns (GPUI 0.3 opens windows as a task): the task ends with it open and attached,
+/// or with why it didn't open.
+pub fn open_viewer_window(
+    options: Options,
+    platform: Box<dyn Platform>,
+    cx: &mut App,
+    on_close: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
+) -> gpui::Task<Result<gpui::WindowHandle<Viewer>, String>> {
+    let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
+    let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
+    let app_id = options.app_id;
+    let tick = platform.tick_interval();
+    let opened = cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("remoteman".into()), appears_transparent: !cfg!(target_os = "macos"), traffic_light_position: None }),
+            window_background: LAUNCHER_BACKDROP.window_background(),
+            display_id,
+            show: cfg!(not(windows)),
+            focus: cfg!(not(windows)),
+            window_min_size: Some(gpui::size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+            // Linux: the compositor draws no frame, the window draws its own.
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            app_id: app_id.map(Into::into),
+            ..Default::default()
+        },
+        move |window, cx| {
+            window.set_window_title(if cfg!(target_os = "macos") { "Remoteman Viewer" } else { "remoteman" });
+            let view = cx.new(|cx| Viewer::new(options, platform, window, cx));
+            let closing = view.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                closing.update(cx, |v, cx| on_close(v, window, cx))
+            });
+            #[cfg(target_os = "linux")]
+            follow_button_layout(&view, cx);
+            drive::attach(&view, window, cx);
+            // The engine's news every 16 ms; the walk file every 300 ms.
+            let app = view.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let mut n = 0u32;
+                    loop {
+                        cx.background_executor().timer(tick).await;
+                        n += 1;
+                        let walk = n.is_multiple_of(19);
+                        let done = cx.update(|window, cx| {
+                            app.update(cx, |v, cx| {
+                                if walk {
+                                    v.walk_tick(window, cx);
+                                }
+                                if v.platform.tick(window, cx) {
+                                    v.pending.store(true, Ordering::Release);
+                                }
+                                if v.pending.swap(false, Ordering::AcqRel) {
+                                    v.refresh(window, cx);
+                                    cx.notify();
+                                }
+                            })
+                        });
+                        if done.is_err() {
+                            return;
+                        }
+                    }
+                })
+                .detach();
+            view
+        },
+    );
+    cx.spawn(async move |cx| {
+        let window = opened.await.map_err(|error| error.to_string())?;
+        window.update(cx, |v, window, cx| v.attach(window, cx)).map_err(|error| error.to_string())?;
+        Ok(window)
+    })
 }
 
 /// The titlebar's buttons follow the desktop's layout, from the Settings portal, and its changes.
@@ -297,13 +355,17 @@ impl Viewer {
             Some(why) => format!("window: the engine didn't start: {why}"),
             None => "window: made, engine started".into(),
         });
-        let palette = Palette::build(options.theme, remoteman_ui::AccentColor::Blue, BackdropMode::FrostedGlass, &Default::default(), window.appearance());
+        let palette = Palette::build(options.theme, remoteman_ui::AccentColor::Blue, LAUNCHER_BACKDROP, &Default::default(), window.appearance());
         cx.observe_window_appearance(window, |v, window, cx| {
             v.palette = Palette::build(v.flavor, v.accent, v.backdrop, &Default::default(), window.appearance());
             v.tell_dark(window, cx);
             cx.notify();
         })
         .detach();
+        #[cfg(target_os = "macos")]
+        if drive::on() {
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
+        }
         let input = |placeholder: &str, cx: &mut Context<Self>| cx.new(|cx| TextInput::new(placeholder, cx));
         let name_input = input("Name", cx);
         cx.subscribe(&name_input, |v, _, _: &text_input::Changed, cx| v.name_changed(cx)).detach();
@@ -311,17 +373,22 @@ impl Viewer {
         Self {
             failed,
             state: Value::Null,
+            selected: String::new(),
+            #[cfg(target_os = "macos")]
+            sidebar_collapsed: false,
             platform,
             flavor: options.theme,
             asked: options.theme,
             accent: Default::default(),
-            backdrop: Default::default(),
+            backdrop: LAUNCHER_BACKDROP,
             palette,
             pending,
             open_menu: None,
-            pair_input: input("workshop.local or 192.168.1.20", cx),
-            address_input: input("Address", cx),
-            password_input: input("Password", cx),
+            pair_input: input(if cfg!(target_os = "macos") { "workshop.local" } else { "workshop.local or 192.168.1.20" }, cx),
+            #[cfg(target_os = "macos")]
+            pair_name_input: input("Name", cx),
+            address_input: input(if cfg!(target_os = "macos") { "192.168.1.20" } else { "Address" }, cx),
+            password_input: input(if cfg!(target_os = "macos") { "123456" } else { "Password" }, cx),
             name_input,
             remember: None,
             name_for: String::new(),
@@ -347,6 +414,8 @@ impl Viewer {
             Err(e) if self.failed.is_none() => self.failed = Some(e),
             _ => {}
         }
+        #[cfg(target_os = "macos")]
+        self.focus.focus(window, cx);
         self.tell_dark(window, cx);
         self.refresh(window, cx);
     }
@@ -358,10 +427,12 @@ impl Viewer {
     fn take_look(&mut self, state: &Value, window: &mut Window, cx: &mut Context<Self>) {
         let Some(look) = state.o("settings").get("look").filter(|l| l.is_object()) else { return };
         let (flavor, backdrop, accent) = remoteman_ui::theme::look_of(look.s("theme"), look.s("backdrop"), look.s("accent"));
+        let backdrop = if cfg!(target_os = "macos") { LAUNCHER_BACKDROP } else { backdrop };
         let flavor = if self.asked == ThemeFlavor::System { flavor } else { self.asked };
         if (flavor, accent, backdrop) == (self.flavor, self.accent, self.backdrop) {
             return;
         }
+        #[cfg(not(target_os = "macos"))]
         if backdrop != self.backdrop {
             window.set_background_appearance(backdrop.framed_window_background());
         }
@@ -435,8 +506,17 @@ impl Viewer {
             if now != was {
                 let address = d.s("address").to_owned();
                 self.pair_input.update(cx, |i, cx| i.set_text(&address, cx));
+                #[cfg(target_os = "macos")]
+                if now == "pair" { self.pair_name_input.update(cx, |i, cx| i.set_text("", cx)); }
                 let short = address.strip_suffix(":7791").unwrap_or(&address).to_owned();
                 self.address_input.update(cx, |i, cx| i.set_text(&short, cx));
+                #[cfg(target_os = "macos")]
+                match now.as_str() {
+                    "pair" => self.pair_input.read(cx).focus_handle(cx).focus(window, cx),
+                    "address" => self.address_input.read(cx).focus_handle(cx).focus(window, cx),
+                    "second-factor" => self.password_input.read(cx).focus_handle(cx).focus(window, cx),
+                    _ => self.focus.focus(window, cx),
+                }
             }
             // A code that was wrong, or a dialog that is over: the field starts empty.
             if now == "second-factor" || was == "second-factor" {
@@ -445,6 +525,10 @@ impl Viewer {
             }
             self.dialog_key = key;
             self.open_menu = None;
+        }
+        if state.get("toast") != self.state.get("toast") { self.toast_closed = None; }
+        if kind == "computers" && !state.a("computers").iter().any(|c| c.s("address") == self.selected) {
+            self.selected = state.a("computers").first().map(|c| c.s("address").to_owned()).unwrap_or_default();
         }
         self.state = state;
     }
@@ -463,6 +547,7 @@ impl Viewer {
                 cx.quit();
             }
             "title" => window.set_window_title(e.s("text")),
+            "focus-launcher" => self.focus.focus(window, cx),
             _ => {}
         }
     }
@@ -471,6 +556,7 @@ impl Viewer {
         if v.is_null() {
             return;
         }
+        if !self.name_for.is_empty() { self.rename(cx); }
         if !self.platform.command(v) {
             self.platform.say(&format!("the engine didn't take {v}"));
         }
@@ -571,7 +657,30 @@ impl Viewer {
             }
             "escape" if !self.dialog_key.is_empty() => crate::dialogs::cancel(self, window, cx),
             "enter" if !self.dialog_key.is_empty() => crate::dialogs::primary(self, window, cx),
+            #[cfg(target_os = "macos")]
+            "tab" if self.state.o("dialog").s("kind") == "pair" => {
+                let address = self.pair_input.read(cx).focus_handle(cx);
+                let name = self.pair_name_input.read(cx).focus_handle(cx);
+                if address.is_focused(window) { name.focus(window, cx); } else { address.focus(window, cx); }
+            }
             "enter" if self.state.o("screen").o("problem").s("kind") == "locked" => self.unlock(window, cx),
+            "up" | "down" | "enter" if cfg!(target_os = "macos") && self.open_menu.is_none()
+                && self.dialog_key.is_empty() && self.state.o("screen").s("kind") == "computers" => {
+                let rows = self.state.a("computers");
+                if rows.is_empty() { return; }
+                let index = rows.iter().position(|c| c.s("address") == self.selected).unwrap_or(0);
+                match event.keystroke.key.as_str() {
+                    "enter" => self.command(&cmd("connect", json!({"address":self.selected})), window, cx),
+                    direction => {
+                        let next = if direction == "up" { index.saturating_sub(1) } else { (index + 1).min(rows.len()-1) };
+                        self.selected = rows[next].s("address").to_owned();
+                        cx.notify();
+                    }
+                }
+            }
+            "escape" if cfg!(target_os = "macos") && self.state.o("screen").s("kind") != "computers" => {
+                self.command(&cmd("back", Value::Null), window, cx)
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -591,6 +700,9 @@ impl Focusable for Viewer {
 
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "macos")]
+        drive::begin_window_frame(window);
+        #[cfg(not(target_os = "macos"))]
         drive::begin_frame();
         let p = self.palette;
         let mut root = div()
@@ -600,8 +712,13 @@ impl Render for Viewer {
             .flex()
             .flex_col()
             .font_family(".SystemUIFont")
-            .text_color(p.text)
-            .on_key_down(cx.listener(Self::key));
+            .text_color(p.text);
+        if let Some(page) = self.platform.foreground_page(window, cx) {
+            root = root.child(crate::pages::body(self, window, cx, Some(page)));
+            drive::end_frame();
+            return self.frame(root, window);
+        }
+        root = root.on_key_down(cx.listener(Self::key));
         let kind = self.state.o("screen").s("kind").to_owned();
         if kind == "session" {
             drive::text("session");
@@ -616,10 +733,11 @@ impl Render for Viewer {
                 }
             }
         } else {
-            root = root.child(self.titlebar(window, cx));
+            #[cfg(not(target_os = "macos"))]
+            { root = root.child(self.titlebar(window, cx)); }
             let body: AnyElement = match &self.failed {
-                Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("remoteman can't start: {why}"), &p)).into_any_element(),
-                None => crate::pages::body(self, window, cx),
+                Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("{} {why}", label("remoteman can't start:", "Remoteman kann nicht gestartet werden:")), &p)).into_any_element(),
+                None => crate::pages::body(self, window, cx, None),
             };
             root = root.child(body);
         }
@@ -682,7 +800,7 @@ impl Viewer {
         Some(remoteman_ui::window_buttons::window_buttons(&buttons, window.is_maximized(), &self.palette, &hook))
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn frame(&mut self, root: gpui::Stateful<gpui::Div>, _window: &mut Window) -> gpui::AnyElement {
         root.into_any_element()
     }

@@ -1,0 +1,3 @@
+"NSCameraUsageDescription" = "Teile deine Kamera mit der VM, wenn du sie in der Sitzung einschaltest.";
+"NSLocalNetworkUsageDescription" = "Finde Remoteman-Computer in deinem lokalen Netzwerk und stelle eine Verbindung zu ihnen her.";
+"NSMicrophoneUsageDescription" = "Teile dein Mikrofon mit der VM, wenn du es in der Sitzung einschaltest.";

@@ -24,14 +24,14 @@ enum Gate {
 
     /// Calls `then` on the main thread with whether the person proved it is them. A device with
     /// neither biometrics nor a passcode lets everyone through: there is nothing to ask.
-    static func pass(for computer: String, then: @escaping (Bool) -> Void) {
+    static func pass(for computer: String, reason: String? = nil, then: @escaping (Bool) -> Void) {
         let c = LAContext()
         var error: NSError?
         guard c.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
             then(true)
             return
         }
-        c.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "connect to \(computer)") { ok, _ in
+        c.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason ?? "connect to \(computer)") { ok, _ in
             DispatchQueue.main.async { then(ok) }
         }
     }

@@ -105,12 +105,14 @@ final class RefreshMeter {
         private var lastNs: UInt64 = 0
         private var connected: NSObjectProtocol?
         private var on = false
+        private var captureID: UUID?
 
         /// Main thread. `client` again whenever it may have changed (a session started anew).
         func start(_ client: CoreClient?) {
             aim(client)
             guard !on else { return }
             on = true
+            lock.withLock { captureID = UUID() }
             GCMouse.mice().forEach(attach)
             connected = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] n in
                 if let m = n.object as? GCMouse, self?.on == true { self?.attach(m) }
@@ -129,10 +131,13 @@ final class RefreshMeter {
             if let c = connected { NotificationCenter.default.removeObserver(c) }
             connected = nil
             GCMouse.mice().forEach { $0.mouseInput?.mouseMovedHandler = nil }
-            aim(nil)
-            lock.lock()
-            sum = (0, 0)
-            lock.unlock()
+            lock.withLock {
+                captureID = nil
+                client = nil
+                lastNs = 0
+                sum = (0, 0)
+                due = false
+            }
         }
 
         /// Whether a mouse is saying its own movement just now: AppKit's events for the same
@@ -159,6 +164,7 @@ final class RefreshMeter {
         }
 
         private func attach(_ mouse: GCMouse) {
+            guard let captureID = lock.withLock({ self.captureID }) else { return }
             mouse.handlerQueue = queue
             mouse.mouseInput?.mouseMovedHandler = { [weak self] _, dx, dy in
                 guard let self, dx != 0 || dy != 0 else { return }
@@ -167,6 +173,7 @@ final class RefreshMeter {
                 Self.counts.said += 1
                 Self.countLock.unlock()
                 self.lock.lock()
+                guard self.captureID == captureID else { self.lock.unlock(); return }
                 self.lastNs = now
                 // Up is positive here; down is on the computer.
                 self.sum.0 += dx
@@ -178,27 +185,27 @@ final class RefreshMeter {
                 if schedule { self.due = true }
                 self.lock.unlock()
                 if wait == 0 {
-                    self.flush()
+                    self.flush(captureID: captureID)
                 } else if schedule {
-                    self.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(wait))) { [weak self] in self?.flush() }
+                    self.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(wait))) { [weak self] in self?.flush(captureID: captureID) }
                 }
             }
         }
 
         /// Send what has added up. Also before a click or a key, so that it lands after the move.
-        func flush() {
+        func flush(captureID expected: UUID? = nil) {
             lock.lock()
+            defer { lock.unlock() }
+            guard let captureID, expected == nil || captureID == expected else { return }
             let (dx, dy) = sum
             sum = (0, 0)
             due = false
-            let c = client
-            if dx != 0 || dy != 0 { sentNs = DispatchTime.now().uptimeNanoseconds }
-            lock.unlock()
             guard dx != 0 || dy != 0 else { return }
+            sentNs = DispatchTime.now().uptimeNanoseconds
             Self.countLock.lock()
             Self.counts.sent += 1
             Self.countLock.unlock()
-            c?.pointerBy(dx: dx, dy: dy)
+            client?.pointerBy(dx: dx, dy: dy)
         }
     }
 
@@ -207,6 +214,7 @@ final class RefreshMeter {
         private var link: CADisplayLink?
         private var pendingPointer: (Float, Float)?
         private var modifiersDown: Set<UInt16> = []
+        var keyboardFocusChanged: ((Bool) -> Void)?
 
         /// Which of the session's displays this view shows and sends its pointer to: 0 the
         /// first, 1 the second (a window of its own; the computer draws its pointer into that picture).
@@ -217,6 +225,7 @@ final class RefreshMeter {
             self.session = session
             self.index = index
             super.init(frame: .zero)
+            session.inputViews.add(self)
             guard index == 0 else {
                 wantsLayer = true
                 layerContentsRedrawPolicy = .never
@@ -237,7 +246,11 @@ final class RefreshMeter {
 
         private func updateCursor() {
             hostCursor = nil
-            if let known = session.hostCursor {
+            // The Mac host samples the system cursor. While it is outside the streamed
+            // display that shape belongs to another window (possibly this viewer itself).
+            if session.pointerHere, session.client?.host.os == "macos", session.hostCursorAt?.visible != true {
+                hostCursor = .arrow
+            } else if let known = session.hostCursor {
                 if let c = known, let r = renderer, let v = r.videoSize, v.width > 0 {
                     // The image is in the host display's pixels; draw it at the size it has there.
                     let k = r.videoRect(in: bounds.size).width / v.width
@@ -271,7 +284,7 @@ final class RefreshMeter {
             link = nil
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
             guard let window else {
-                capture(false)
+                releaseInput()
                 return
             }
             NotificationCenter.default.addObserver(self, selector: #selector(lostKey), name: NSWindow.didResignKeyNotification, object: window)
@@ -322,6 +335,7 @@ final class RefreshMeter {
                 updateCursor()
             }
             if capturing {
+                guard session.input != nil else { capture(false); return }
                 placeCapturedCursor()
                 rawMouse.aim(session.input)
             }
@@ -344,7 +358,10 @@ final class RefreshMeter {
             // Every move its own event while captured (for a trackpad, and a mouse that isn't
             // heard from directly).
             NSEvent.isMouseCoalescingEnabled = !on
-            if on { rawMouse.start(session.input) } else { rawMouse.stop() }
+            if on {
+                session.aim(index)
+                rawMouse.start(session.input)
+            } else { rawMouse.stop() }
             pendingPointer = nil
             if on, capturedCursor.superview == nil {
                 capturedCursor.imageScaling = .scaleAxesIndependently
@@ -357,7 +374,18 @@ final class RefreshMeter {
         /// The window is no longer the one typed into (⌘Tab to another app): what is held is let go
         /// on the computer too, or the ⌘ of ⌘Tab stays down there as Ctrl.
         @objc private func lostKey() {
-            letGoOfModifiers()
+            releaseInput()
+        }
+
+        func releaseInput() {
+            pendingPointer = nil
+            swallowedDown = false
+            if !pressedButtons.isEmpty, index == 0 || session.secondOn {
+                session.aim(index)
+                for button in pressedButtons { session.input?.button(button, down: false) }
+            }
+            pressedButtons.removeAll()
+            letGoOfKeys()
             capture(false)
         }
 
@@ -410,7 +438,7 @@ final class RefreshMeter {
         /// and is sent ahead of any click or key. (Held for the refresh, a move waited up to 7 ms
         /// on a 144 Hz screen before it left.)
         private func moved(_ e: NSEvent) {
-            guard let r = renderer else { return }
+            guard session.input != nil, let r = renderer else { return }
             let p = convert(e.locationInWindow, from: nil)
             let rect = r.videoRect(in: bounds.size)
             guard rect.width > 0, rect.height > 0 else { return }
@@ -429,7 +457,12 @@ final class RefreshMeter {
             if now - pointerSentAt >= 0.001 { flushPointer() }
         }
 
+        private var pressedButtons: Set<UInt8> = []
+
         private func button(_ e: NSEvent, _ b: UInt8, down: Bool) {
+            guard session.input != nil else { return }
+            if down { pressedButtons.insert(b) }
+            else if pressedButtons.remove(b) == nil { return }
             moved(e)
             flushPointer()
             session.aim(index)
@@ -463,6 +496,7 @@ final class RefreshMeter {
         override func magnify(with e: NSEvent) {
             guard InputSettings.pinchZooms, let c = session.input, e.magnification != 0 else { return }
             flushPointer()
+            session.aim(index)
             c.key(usage: 0xE0, down: true)
             c.scroll(dx: 0, dy: Float(-e.magnification * 600))
             c.key(usage: 0xE0, down: false)
@@ -486,10 +520,25 @@ final class RefreshMeter {
 
         // MARK: Keys
 
+        // A menu or sheet may consume the press and return focus before release.
+        // Match ordinary releases to presses the picture actually forwarded.
+        private var pressedKeys: Set<UInt16> = []
+
         private func key(_ e: NSEvent, down: Bool) {
-            guard let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
+            guard session.input != nil, let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
+            if down {
+                if e.isARepeat, !pressedKeys.contains(usage) { return }
+                pressedKeys.insert(usage)
+            } else if pressedKeys.remove(usage) == nil { return }
             flushPointer()
+            session.aim(index)
             session.hardKey(usage, down: down)
+        }
+
+        private func letGoOfKeys() {
+            for usage in pressedKeys { session.hardKey(usage, down: false) }
+            pressedKeys.removeAll()
+            letGoOfModifiers()
         }
 
         /// A key held down repeats here, and the repeats are sent, as the Windows and Linux viewers
@@ -515,8 +564,9 @@ final class RefreshMeter {
         }
 
         override func flagsChanged(with e: NSEvent) {
-            guard let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
+            guard session.input != nil, let usage = hidUsage(forMacKeyCode: e.keyCode) else { return }
             flushPointer()
+            session.aim(index)
             if e.keyCode == 57 {  // caps lock reports a change of state, not a press
                 session.input?.key(usage: usage, down: true)
                 session.input?.key(usage: usage, down: false)
@@ -535,10 +585,16 @@ final class RefreshMeter {
             if capturing, down, held == [.control, .option] { capture(false) }
         }
 
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            if accepted { keyboardFocusChanged?(true) }
+            return accepted
+        }
+
         /// Let go of anything still held when the window loses the keyboard.
         override func resignFirstResponder() -> Bool {
-            letGoOfModifiers()
-            capture(false)
+            keyboardFocusChanged?(false)
+            releaseInput()
             return super.resignFirstResponder()
         }
     }

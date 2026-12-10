@@ -234,6 +234,14 @@ A blob is a stream that begins with a kind byte, then a `u32` length and that ma
 - Host → client: `{"t":"sound_format","codec":"opus","rate":48000,"channels":2,"frame_us":10000}` before the first packet and whenever it changes. Then sound datagrams.
 - The host stops sending while there is nothing but silence, and marks the first packet afterwards (flag bit 0). A missing `seq` is a lost packet: the client conceals it (an Opus decoder does, given an empty packet in its place) and plays through a buffer of 20 to 40 ms.
 
+### System output volume (`output_volume`)
+
+A controlling viewer with both input and sound permission may query the host's default audio output independently of sound streaming. A viewer only sends requests after the host advertises this feature. A request without either optional field reads the mixer. A write changes only the supplied fields. Mute and level are independent.
+
+- Client → host `{"t":"output_volume","id":1}` to read, optionally with `"level":70` (integer percent) or `"muted":true` to write.
+- Host → client `{"t":"output_volume_state","id":1,"level":70,"muted":true}` after reading both values back. A null level means the default output is unavailable.
+- Windows targets the active console user's default render endpoint. Linux uses WirePlumber's `wpctl` and the graphical session's default PipeWire sink. Windows accepts levels through 100%, Linux through 150%. The viewer periodically reads external changes and matches replies by request ID.
+
 ### Microphone (`mic`)
 
 - Client → host: `{"t":"mic","on":true,"codec":"opus","rate":48000,"channels":1,"frame_us":10000}`, then microphone datagrams; `{"t":"mic","on":false}` to stop. The host presents it as a microphone that programs on the desktop can pick.

@@ -68,9 +68,15 @@ final class CoreClient: SharingLink {
 
     private init() {}
 
-    /// Blocks until the host answers: call it off the main thread. `configure` sets the
-    /// callbacks before anything can arrive.
-    static func connect(_ c: Config, configure: (CoreClient) -> Void) throws -> CoreClient {
+    /// Owned by the session and the connecting thread until the handshake ends.
+    final class Attempt {
+        fileprivate let handle = rm_connect_attempt_new()!
+        func cancel() { rm_connect_attempt_cancel(handle) }
+        deinit { rm_connect_attempt_free(handle) }
+    }
+
+    /// Blocks until the host answers or the attempt is cancelled.
+    static func connect(_ c: Config, attempt: Attempt, configure: (CoreClient) -> Void) throws -> CoreClient {
         let client = CoreClient()
         configure(client)
         // The core keeps `ctx` until on_closed; hold the object for that long.
@@ -159,9 +165,11 @@ final class CoreClient: SharingLink {
                 me.onFrame2?(UnsafeRawBufferPointer(start: data, count: len), key, number, captureUs, ageUs)
             })
         var err = [CChar](repeating: 0, count: 512)
-        let h = rm_client_connect(
-            c.host, c.stateDir, c.name, c.pair ? 1 : 0, UInt32(c.width), UInt32(c.height), c.scale,
-            UInt32(c.refresh), c.decoders, c.options, callbacks, &err, err.count)
+        let h = withExtendedLifetime(attempt) {
+            rm_client_connect_with_attempt(
+                c.host, c.stateDir, c.name, c.pair ? 1 : 0, UInt32(c.width), UInt32(c.height), c.scale,
+                UInt32(c.refresh), c.decoders, c.options, callbacks, &err, err.count, attempt.handle)
+        }
         guard let h else {
             Unmanaged<CoreClient>.fromOpaque(ctx).release()
             throw BitstreamError(String(cString: err))
@@ -217,21 +225,13 @@ final class CoreClient: SharingLink {
 
     /// Send a blob, a piece at a time from `next` (nil: the end). Waits while the network is
     /// behind: never call it on the main thread or from a callback. False if it didn't all go.
-    func sendBlob(kind: UInt8, header: [String: Any], next: () -> Data?) -> Bool {
+    func sendBlob(kind: UInt8, header: [String: Any], next: () throws -> Data?) -> Bool {
         guard let h = try? JSONSerialization.data(withJSONObject: header), let json = String(data: h, encoding: .utf8)
         else { return false }
         var blob: OpaquePointer?
         with { blob = rm_client_blob_open($0, kind, json) }
         guard let blob else { return false }
-        while let piece = next() {
-            if piece.isEmpty { continue }
-            let ok = piece.withUnsafeBytes { rm_blob_write(blob, $0.bindMemory(to: UInt8.self).baseAddress, piece.count) }
-            if ok == 0 {
-                rm_blob_cancel(blob)
-                return false
-            }
-        }
-        return rm_blob_finish(blob) != 0
+        return writeSharingBlob(blob, next: next)
     }
 
     var stats: Stats {
