@@ -9,6 +9,7 @@ private final class WindowMenuItem: NSMenuItem {
     private let fullScreenButton = NSButton()
     private enum AfterFullScreen { case focus, minimize }
     private var afterFullScreen: AfterFullScreen?
+    private var changingFullScreen = false
 
     init(window: NSWindow, name: String) {
         self.targetWindow = window
@@ -51,6 +52,9 @@ private final class WindowMenuItem: NSMenuItem {
         fullScreenButton.action = #selector(toggleFullScreen)
         view = row
         refresh()
+        for name in [NSWindow.willEnterFullScreenNotification, NSWindow.willExitFullScreenNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(startedFullScreenTransition), name: name, object: window)
+        }
         for notification in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(finishedFullScreenTransition),
                                                    name: notification, object: window)
@@ -91,17 +95,25 @@ private final class WindowMenuItem: NSMenuItem {
     }
 
     @objc private func minimizeWindow() {
-        perform { window in
-            if window.styleMask.contains(.fullScreen) {
-                self.afterFullScreen = .minimize
-                window.toggleFullScreen(nil)
-            } else {
-                window.miniaturize(nil)
-            }
+        perform { _ in self.requestMinimize() }
+    }
+
+    func requestMinimize() {
+        guard let window = targetWindow, !window.isMiniaturized else { return }
+        afterFullScreen = .minimize
+        guard !changingFullScreen else { return }
+        if window.styleMask.contains(.fullScreen) {
+            window.toggleFullScreen(nil)
+        } else {
+            afterFullScreen = nil
+            window.miniaturize(nil)
         }
     }
 
+    @objc private func startedFullScreenTransition() { changingFullScreen = true }
+
     @objc private func finishedFullScreenTransition() {
+        changingFullScreen = false
         guard let action = afterFullScreen else { return }
         afterFullScreen = nil
         DispatchQueue.main.async { [weak window = targetWindow] in
@@ -109,21 +121,26 @@ private final class WindowMenuItem: NSMenuItem {
             switch action {
             case .focus:
                 // AppKit can leave the library key on the Space we just left.
-                if NSApp.isActive && window.isOnActiveSpace && NSApp.keyWindow?.isOnActiveSpace != true {
+                let key = NSApp.keyWindow
+                if NSApp.isActive && window.isOnActiveSpace &&
+                    (key?.isOnActiveSpace != true || (window.styleMask.contains(.fullScreen) && key === ViewerWindows.shared.launcher)) {
                     window.makeKeyAndOrderFront(nil)
                 }
             case .minimize:
-                window.miniaturize(nil)
+                self.requestMinimize()
             }
         }
     }
 
     @objc private func toggleFullScreen() {
-        perform { window in
-            self.afterFullScreen = .focus
-            ViewerWindows.shared.show(window)
-            window.toggleFullScreen(nil)
-        }
+        perform { _ in self.requestToggleFullScreen() }
+    }
+
+    func requestToggleFullScreen() {
+        guard let window = targetWindow, !changingFullScreen else { return }
+        afterFullScreen = .focus
+        ViewerWindows.shared.show(window)
+        window.toggleFullScreen(nil)
     }
 }
 
@@ -197,6 +214,10 @@ private final class ViewerWindows: NSObject, NSMenuDelegate {
         sessions[handle] = item
     }
 
+    fileprivate func item(for window: NSWindow) -> WindowMenuItem? {
+        sessions.values.first { $0.targetWindow === window }
+    }
+
     func removeSession(_ handle: UnsafeRawPointer) {
         guard let item = sessions.removeValue(forKey: handle) else { return }
         menu.removeItem(item)
@@ -256,6 +277,10 @@ private final class ViewerWindows: NSObject, NSMenuDelegate {
     }
 }
 
+func minimizeSessionWindow(_ window: NSWindow) { ViewerWindows.shared.item(for: window)?.requestMinimize() }
+
+func toggleSessionFullScreen(_ window: NSWindow) { ViewerWindows.shared.item(for: window)?.requestToggleFullScreen() }
+
 @_cdecl("rm_launcher_window")
 public func registerLauncherWindow(_ raw: UnsafeRawPointer) {
     if let window = Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue().window {
@@ -268,6 +293,13 @@ public func registerSessionWindow(_ raw: UnsafeRawPointer, _ name: UnsafePointer
     if let window = Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue().window {
         ViewerWindows.shared.setSession(raw, window: window, name: String(cString: name))
     }
+}
+
+@_cdecl("rm_enter_session_fullscreen")
+public func enterSessionFullScreen(_ raw: UnsafeRawPointer) {
+    guard let window = Unmanaged<NSView>.fromOpaque(raw).takeUnretainedValue().window,
+          !window.styleMask.contains(.fullScreen) else { return }
+    toggleSessionFullScreen(window)
 }
 
 @_cdecl("rm_remove_session_window")

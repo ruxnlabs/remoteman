@@ -79,25 +79,31 @@ struct BarDivider: View {
 }
 
 /// Close, minimise and zoom, drawn as the design draws them, for a window whose title bar is hidden.
-/// In full screen a window can't be minimised: yellow hides remoteman instead (as ⌘H), and full
-/// screen stays for when it comes back; green leaves full screen.
+/// The standalone viewer hides the app in full screen. A multi-window viewer supplies its own minimize action.
 struct WindowButtons: View {
     weak var window: NSWindow?
     var fullScreen = false
     var localize: (String, String) -> String = { english, _ in english }
+    var minimize: (() -> Void)?
+    var toggleFullScreen: (() -> Void)?
     @State private var hover = false
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 0) {
             light(0xFF5F57, "xmark", localize("Close", "Schließen")) { window?.performClose(nil) }
-            if fullScreen {
+            if let minimize {
+                light(0xFEBC2E, "minus", localize("Minimise", "Minimieren"), minimize)
+            } else if fullScreen {
                 light(0xFEBC2E, "minus", localize("Hide remoteman", "remoteman ausblenden")) { NSApp.hide(nil) }
-                light(0x28C840, "arrow.down.right.and.arrow.up.left", localize("Exit Full Screen", "Vollbild verlassen")) { window?.toggleFullScreen(nil) }
             } else {
                 light(0xFEBC2E, "minus", localize("Minimise", "Minimieren")) { window?.miniaturize(nil) }
-                light(0x28C840, "arrow.up.left.and.arrow.down.right", localize("Full screen", "Vollbild")) { window?.toggleFullScreen(nil) }
+            }
+            light(0x28C840, fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                  fullScreen ? localize("Exit Full Screen", "Vollbild verlassen") : localize("Full screen", "Vollbild")) {
+                if let toggleFullScreen { toggleFullScreen() } else { window?.toggleFullScreen(nil) }
             }
         }
+        .padding(.horizontal, -4)
         .onHover { hover = $0 }
     }
 
@@ -105,6 +111,8 @@ struct WindowButtons: View {
         Button(action: action) {
             Circle().fill(Tokens.fixed(hex)).frame(width: 13, height: 13)
                 .overlay(Image(systemName: symbol).font(.system(size: 7, weight: .bold)).foregroundStyle(.black.opacity(hover ? 0.55 : 0)))
+                .frame(width: 21, height: 28)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)
@@ -120,11 +128,29 @@ private struct MovesWindow: ViewModifier {
     }
 }
 
+final class CapsuleFrameRate: ObservableObject {
+    @Published var value = 0
+}
+
+private struct FrameRateLabel: View {
+    @ObservedObject var rate: CapsuleFrameRate
+
+    var body: some View {
+        Text(verbatim: "9999 fps").hidden().accessibilityHidden(true)
+            .overlay(alignment: .trailing) { Text(verbatim: "\(rate.value) fps") }
+            .monospacedDigit()
+            .fixedSize()
+    }
+}
+
 struct SessionCapsule<Controls: View>: View {
     weak var window: NSWindow?
     var fullScreen: Bool
     var name: String
     var caption: String
+    var rate: CapsuleFrameRate? = nil
+    var minimize: (() -> Void)? = nil
+    var toggleFullScreen: (() -> Void)? = nil
     var nameWidth: CGFloat? = nil
     var fillWidth = false
     var localize: (String, String) -> String = { english, _ in english }
@@ -134,15 +160,24 @@ struct SessionCapsule<Controls: View>: View {
         HStack(spacing: 4) {
             // The pill carries the window's own buttons: there is no title bar, and in full screen
             // no menu bar either.
-            WindowButtons(window: window, fullScreen: fullScreen, localize: localize).padding(.leading, 8).padding(.trailing, 4)
+            WindowButtons(window: window, fullScreen: fullScreen, localize: localize, minimize: minimize, toggleFullScreen: toggleFullScreen)
+                .padding(.leading, 8).padding(.trailing, 4)
             BarDivider()
             // The computer's name over the picture's size and rate, as on the iPad and the Linux viewer.
             HStack(spacing: 7) {
                 StatusDot(color: Tokens.green)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    if !caption.isEmpty {
-                        Text(verbatim: caption).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    if !caption.isEmpty || rate != nil {
+                        HStack(spacing: 0) {
+                            if !caption.isEmpty {
+                                Text(verbatim: caption + (rate == nil ? "" : " · "))
+                            }
+                            if let rate {
+                                FrameRateLabel(rate: rate).layoutPriority(1)
+                            }
+                        }
+                        .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
                     }
                 }
             }

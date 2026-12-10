@@ -227,6 +227,7 @@ private struct LiveCapsule: View {
     weak var owner: LiveWindow?
     let name: String
     let caption: String
+    var rate: CapsuleFrameRate? = nil
     let fullScreen: Bool
     let german = viewerUsesGerman()
 
@@ -244,7 +245,11 @@ private struct LiveCapsule: View {
 
     private func bar(compact: Bool) -> some View {
         SessionCapsule(window: owner?.picture.window, fullScreen: fullScreen, name: name,
-                       caption: caption, nameWidth: compact ? 80 : 140, fillWidth: true, localize: { viewerText($0, $1) }) {
+                       caption: caption, rate: rate, minimize: { [weak owner] in
+                           if let window = owner?.picture.window { minimizeSessionWindow(window) }
+                       }, toggleFullScreen: { [weak owner] in
+                           if let window = owner?.picture.window { toggleSessionFullScreen(window) }
+                       }, nameWidth: compact ? 80 : 140, fillWidth: true, localize: { viewerText($0, $1) }) {
             menu(viewerText("Display", "Anzeige"), "display", 0, compact: compact)
             menu(viewerText("Picture", "Bild"), "circle.lefthalf.filled", 1, compact: compact)
             menu(viewerText("Input", "Eingabe"), "keyboard", 2, compact: compact)
@@ -393,6 +398,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     var profile: MacPictureProfile
     var profileRevision: UInt64
     let clip = VideoClip()
+    let frameRate = CapsuleFrameRate()
     let figures = FiguresLabel(labelWithString: "")
     let transferLabel = FiguresLabel(labelWithString: "")
     private lazy var fileQueue = SessionFileQueue(session)
@@ -902,16 +908,22 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             }
             var parts = [s.size, s.codec, s.chroma].filter { !$0.isEmpty }
             if session.streamHDR { parts.append("HDR") }
-            parts.append("\(Int(s.shownFps.rounded())) fps")
-            if !session.has("input") || session.viewOnly { parts.append(viewerText("View only", "Nur ansehen")) }
+            let fps = Int(s.shownFps.rounded())
+            let viewOnly = !session.has("input") || session.viewOnly
+            let viewOnlyLabel = viewerText("View only", "Nur ansehen")
+            parts.append("\(fps) fps")
+            if viewOnly { parts.append(viewOnlyLabel) }
             if let notice = session.displayedNotice, !ViewerSession.isViewOnlyNotice(notice) { parts.append(notice) }
             let detail = parts.joined(separator: " · ")
-            let caption = [s.size, (!session.has("input") || session.viewOnly) ? viewerText("View only", "Nur ansehen") : "\(Int(s.shownFps.rounded())) fps"]
+            let caption = [s.size, viewOnly ? viewOnlyLabel : ""]
                 .filter { !$0.isEmpty }.joined(separator: " · ")
             if capsule.toolTip != detail { capsule.toolTip = detail }
             let fullScreen = picture.window?.styleMask.contains(.fullScreen) == true
-            if capsule.rootView.caption != caption || capsule.rootView.fullScreen != fullScreen || capsule.rootView.name != displayName {
-                capsule.rootView = LiveCapsule(owner: self, name: displayName, caption: caption, fullScreen: fullScreen)
+            let rate = viewOnly ? nil : frameRate
+            if frameRate.value != fps { frameRate.value = fps }
+            if capsule.rootView.caption != caption || capsule.rootView.rate !== rate
+                || capsule.rootView.fullScreen != fullScreen || capsule.rootView.name != displayName {
+                capsule.rootView = LiveCapsule(owner: self, name: displayName, caption: caption, rate: rate, fullScreen: fullScreen)
             }
             return SessionStatus(phase: "streaming", message: detail,
                                  pairedFingerprint: pairedFingerprint, disconnectRequested: disconnectRequested)
@@ -1138,7 +1150,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
 
     @objc private func languageChanged() {
         let old = capsule.rootView
-        capsule.rootView = LiveCapsule(owner: self, name: displayName, caption: old.caption, fullScreen: old.fullScreen)
+        capsule.rootView = LiveCapsule(owner: self, name: displayName, caption: old.caption, rate: old.rate, fullScreen: old.fullScreen)
         refreshMenu?()
         refreshPrompt?()
         secondDisplay?.updateTitle(name: displayName)

@@ -52,6 +52,7 @@ unsafe extern "C" {
     fn rm_live_unlock_prompt(view: *mut c_void);
     fn rm_launcher_window(view: *mut c_void);
     fn rm_session_window(view: *mut c_void, name: *const c_char);
+    fn rm_enter_session_fullscreen(view: *mut c_void);
     fn rm_show_session(view: *mut c_void);
     fn rm_remove_session_window(view: *mut c_void);
     fn rm_open_settings_window();
@@ -204,6 +205,7 @@ struct Mac {
     dialog: Value,
     active: Option<Value>,
     confirm_first_pairing: bool,
+    start_fullscreen_pending: bool,
     waking: Option<PendingWake>,
     toast: Option<String>,
     revision: (u64, u64),
@@ -229,6 +231,7 @@ impl Mac {
             dialog: Value::Null,
             active: None,
             confirm_first_pairing: false,
+            start_fullscreen_pending: false,
             waking: None,
             toast: None,
             revision: (0, 0),
@@ -261,6 +264,7 @@ impl Mac {
     fn logout(&mut self) {
         self.waking = None;
         self.confirm_first_pairing = false;
+        self.start_fullscreen_pending = false;
         if self.active.take().is_some() {
             unsafe { rm_live_end(self.view) }
         }
@@ -470,7 +474,7 @@ impl Mac {
                 if self.screen.s("kind") != "session"
                     && self.prefs.o("values").s("gpui.startFullscreen") == "true"
                 {
-                    self.effects.push(cmd("start-fullscreen", Value::Null));
+                    self.start_fullscreen_pending = true;
                 }
             }
             "failed" => {
@@ -893,6 +897,15 @@ impl Platform for Mac {
         }
         changed |= self.poll_wake(Instant::now());
         changed |= self.poll_session();
+        // Another VM or the launcher can still be key when the first frame arrives.
+        if self.start_fullscreen_pending && self.screen.s("kind") == "session" {
+            if owner.is_fullscreen() {
+                self.start_fullscreen_pending = false;
+            } else if owner.is_window_active() {
+                self.start_fullscreen_pending = false;
+                unsafe { rm_enter_session_fullscreen(self.view) };
+            }
+        }
         if self.window_computer.is_none() && self.revision.1 != unsafe { rm_settings_revision() } {
             sync_language(cx);
         }
@@ -908,17 +921,6 @@ impl Platform for Mac {
             let _ = window.update(cx, |view, _, cx| view.sync(&self.machines, cx));
         }
         changed
-    }
-    fn effect(&mut self, e: &Value, window: &mut Window) -> bool {
-        match e.s("do") {
-            "start-fullscreen" => {
-                if window.is_window_active() && !window.is_fullscreen() {
-                    window.toggle_fullscreen()
-                }
-                true
-            }
-            _ => false,
-        }
     }
     fn close(&mut self, _: &Window) -> i32 {
         if let Some(id) = self.window_computer.take() {
