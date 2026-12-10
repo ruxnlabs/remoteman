@@ -19,6 +19,8 @@ remoteman-update = { path = "../remoteman-update" }
 serde_json = "1"
 # The window: GPUI with remoteman's shared parts, as Remoteman Host on Windows has it.
 remoteman-ui = { path = "../remoteman-ui" }
+# The window's sidebar, pages and dialogs, the same as on Windows and macOS.
+remoteman-host-ui = { path = "../remoteman-host-ui" }
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland", "x11"] }
 # The file chooser portal is asked from a thread of the app's own.

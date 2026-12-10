@@ -7,6 +7,7 @@
 //!
 //! GPUI ends an app whose last window closes, so the window is never closed: it hides.
 
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
 
@@ -15,7 +16,8 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_ui::text_input::{self, TextInput};
-use remoteman_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
+use remoteman_host_ui::{Do, Look, look_of};
+use remoteman_ui::{CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindow};
 
@@ -28,30 +30,11 @@ const TITLE: &str = "Remoteman Host";
 const SIZE: (f32, f32) = (900.0, 680.0);
 const MIN_SIZE: (f32, f32) = (640.0, 480.0);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Sharing,
-    Devices,
-    About,
-}
+pub use remoteman_host_ui::Page;
 
-impl Page {
-    pub fn tag(self) -> &'static str {
-        match self {
-            Page::Sharing => "sharing",
-            Page::Devices => "devices",
-            Page::About => "about",
-        }
-    }
-
-    pub fn from_tag(tag: &str) -> Option<Page> {
-        match tag {
-            "sharing" => Some(Page::Sharing),
-            "devices" => Some(Page::Devices),
-            "about" => Some(Page::About),
-            _ => None,
-        }
-    }
+/// Where the window's look is kept: `%LOCALAPPDATA%\remoteman`.
+fn look_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("remoteman")
 }
 
 /// How the app was started.
@@ -142,7 +125,12 @@ pub struct HostApp {
     told_update: Option<String>,
     jobs: Sender<Job>,
     icons: Icons,
+    /// The theme asked for at the start (`--theme`): it stands over the one chosen.
     theme: ThemeFlavor,
+    /// The look chosen on the About page.
+    pub(crate) look: Look,
+    /// The drop-down that is open, by its id.
+    pub(crate) open_menu: Option<String>,
     hwnd: isize,
     /// Whether the window is on screen, and whether it ever was (a window opened hidden is first
     /// shown by GPUI, which puts it where it was meant to be).
@@ -158,11 +146,12 @@ pub fn run(start: Start) {
         let size = gpui::size(px(SIZE.0), px(SIZE.1));
         let (display_id, bounds) = window_placement::centered_window_bounds(size, cx);
         let background = start.background;
+        let look = Look::load(&look_dir());
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some(TITLE.into()), appears_transparent: true, traffic_light_position: None }),
-                window_background: BackdropMode::FrostedGlass.window_background(),
+                window_background: look_of(look).1.window_background(),
                 display_id,
                 show: !background,
                 focus: !background,
@@ -268,6 +257,8 @@ impl HostApp {
             jobs,
             icons,
             theme: start.theme,
+            look: Look::load(&look_dir()),
+            open_menu: None,
             hwnd: 0,
             shown: false,
             shown_once: false,
@@ -278,7 +269,51 @@ impl HostApp {
     }
 
     pub(crate) fn palette(&self, window: &Window) -> Palette {
-        Palette::build(self.theme, AccentColor::Blue, BackdropMode::FrostedGlass, &CustomThemeColors::default(), window.appearance())
+        let (theme, backdrop, accent) = look_of(self.look);
+        Palette::build(if self.theme == ThemeFlavor::System { theme } else { self.theme }, accent, backdrop, &CustomThemeColors::default(), window.appearance())
+    }
+
+    /// What the owner did in the window's shared parts, in this app's terms.
+    pub(crate) fn act(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
+        let message = match what {
+            Do::Page(page) => AppMessage::Page(page),
+            Do::NewsClosed => AppMessage::NewsClosed,
+            Do::Menu(open) => {
+                self.open_menu = open;
+                cx.notify();
+                return;
+            }
+            Do::Look(look) => {
+                self.look = look;
+                if let Err(e) = look.save(&look_dir()) {
+                    crate::log::say(&format!("the look couldn't be kept: {e}"));
+                }
+                window.set_background_appearance(look_of(look).1.window_background());
+                cx.notify();
+                return;
+            }
+            Do::Share(on) => AppMessage::Share(on),
+            Do::Pair(on) => AppMessage::Tell(if on { "pair on" } else { "pair off" }.into()),
+            Do::Disconnect => AppMessage::Tell("drop".into()),
+            Do::SendFile => AppMessage::SendFile,
+            Do::Revoke(fingerprint) => match self.status.as_ref().ok().and_then(|s| s.devices.iter().find(|d| d.fingerprint == fingerprint)) {
+                Some(device) => AppMessage::Revoke(device.clone()),
+                None => return,
+            },
+            Do::Revoked(yes) => AppMessage::Revoked(yes),
+            Do::Answer(yes) => AppMessage::Answer(yes),
+            Do::Install => AppMessage::Install,
+            Do::Installed(yes) => AppMessage::Installed(yes),
+            Do::CheckUpdates => AppMessage::Tell("update check".into()),
+            Do::AutoUpdate(on) => AppMessage::Tell(format!("set updates {}", if on { "install" } else { "check" })),
+            Do::Clipboard(on) => AppMessage::Clipboard(on),
+            Do::Files(on) => AppMessage::Files(on),
+            Do::SecondDevice(i) => AppMessage::SecondDevice(i),
+            Do::LockOnLeave(on) => AppMessage::LockOnLeave(on),
+            Do::Speakers(on) => AppMessage::Speakers(on),
+            Do::Notify(on) => AppMessage::Notify(on),
+        };
+        self.update(message, window, cx);
     }
 
     /// This PC's name as devices are told it.

@@ -151,15 +151,7 @@ pub fn wait_for_the_one_before() {
 }
 
 /// A host's words as a sentence: a capital first, a full stop last.
-pub fn sentence(words: &str) -> String {
-    let mut chars = words.trim().chars();
-    let mut out: String = chars.next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
-    out.push_str(chars.as_str());
-    if !out.is_empty() && !out.ends_with(['.', '!', '?']) {
-        out.push('.');
-    }
-    out
-}
+pub use remoteman_host_ui::sentence;
 
 pub fn set_autostart(on: bool) -> std::io::Result<()> {
     let path = autostart();
@@ -180,23 +172,6 @@ pub fn set_autostart(on: bool) -> std::io::Result<()> {
     std::fs::write(path, format!("[Desktop Entry]\nType=Application\nName=Remoteman Host\nComment=The icon in the top bar for this computer's sharing\nExec=\"{}\" --background\nIcon=dev.remoteman.Host\nX-GNOME-Autostart-enabled=true\n", program.display()))
 }
 
-/// The window's look, as chosen on its About page: which of `remoteman_ui::theme`'s themes,
-/// backdrops and accents. Kept by this app, not the host: it is this window's alone.
-pub fn look() -> [usize; 3] {
-    use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES};
-    let text = std::fs::read_to_string(state_dir().join("host-look")).unwrap_or_default();
-    let at = |key: &str, list: &[(&str, &str)]| {
-        let value = text.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v));
-        list.iter().position(|(k, _)| Some(*k) == value).unwrap_or(0)
-    };
-    [at("theme", &LOOK_THEMES), at("backdrop", &LOOK_BACKDROPS), at("accent", &LOOK_ACCENTS)]
-}
-
-pub fn set_look(look: [usize; 3]) -> std::io::Result<()> {
-    use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES};
-    std::fs::create_dir_all(state_dir())?;
-    std::fs::write(state_dir().join("host-look"), format!("theme={}\nbackdrop={}\naccent={}\n", LOOK_THEMES[look[0].min(2)].0, LOOK_BACKDROPS[look[1].min(2)].0, LOOK_ACCENTS[look[2].min(2)].0))
-}
 
 /// Whether its owner wants to be told when a device connects. Off until asked for.
 pub fn notifies() -> bool {

@@ -1,31 +1,31 @@
-//! The window: the titlebar, the sidebar (Sharing, Devices, About), the page, a line of news in
-//! the corner, and the dialogs (the pairing question, Revoke…, installing an update while a device
-//! is connected, the whole-computer install). Drawn with remoteman-ui's parts in Guesthouse's look,
-//! as Remoteman Host on Windows is, with the Linux host's own settings and words.
+//! The window: the titlebar and, from crates/remoteman-host-ui as on Windows and macOS, the
+//! sidebar (Sharing, Devices, About), the pages, the news line and the dialogs. What only Linux's
+//! host has goes in the shared pages' places for it: this app's start at sign-in, the
+//! whole-computer install, the graphics card, how a locked computer lets a device in, this
+//! AppImage's own updates.
 //!
-//! What it shows is the controller's state (core.rs); what its owner does goes back as an `Action`.
+//! What it shows is the controller's state (core.rs); what its owner does goes back as a `Do` (the
+//! shared parts) or an `Action` (this app's own).
 //! The frame, its shadow and its buttons are the window's own: Wayland compositors such as GNOME's
 //! draw none.
 
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{
-    AnyElement, AppContext, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, TitlebarOptions, Window, WindowBounds,
-    WindowDecorations, WindowOptions, div, px,
-};
+use gpui::{AnyElement, AppContext, Context, IntoElement, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions, div, px};
+use remoteman_host_ui::{self as shared, Act, Card, Do, Extras, Frame, Host, Look, Reach, look_of};
 use remoteman_ui::app_window as ui;
-use remoteman_ui::components::{BtnKind, pill_badge};
+use remoteman_ui::components::BtnKind;
 use remoteman_ui::frame::{self, BlurRequest};
 use remoteman_ui::window_buttons::ButtonLayout;
-use remoteman_ui::{AccentColor, BackdropMode, CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
+use remoteman_ui::{CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
 
-use crate::core::{Action, Controller, Core, Dialog, Page, Whole};
-use crate::host::{self, Device, Pending, State, Update};
-use remoteman_update::appimage::Status;
-use remoteman_update::{Mode, State as UpdateState};
+use crate::core::{Action, Controller, Core, Dialog, Whole};
+use crate::host::{self, State};
 use crate::system::{self, GRAPHICS, GRAPHICS_SAID, UNLOCKS, sentence};
 use crate::tray::words;
+use remoteman_update::appimage::Status;
+use remoteman_update::{Mode, State as UpdateState};
 
 const TITLE: &str = "Remoteman Host";
 const SIZE: (f32, f32) = (900.0, 680.0);
@@ -35,8 +35,8 @@ pub struct HostWindow {
     ctrl: Controller,
     /// The theme asked for at the start (`--theme`): it stands over the one chosen.
     theme: ThemeFlavor,
-    /// The look chosen on the About page (`system::look`).
-    look: [usize; 3],
+    /// The look chosen on the About page.
+    look: Look,
     blur: BlurRequest,
     /// The desktop's titlebar button layout, once the Settings portal has said it.
     buttons: Option<ButtonLayout>,
@@ -52,7 +52,7 @@ pub fn run(ctrl: Controller, theme: ThemeFlavor) {
         remoteman_ui::text_input::bind_keys(cx);
         let size = gpui::size(px(SIZE.0), px(SIZE.1));
         let (display_id, bounds) = window_placement::centered_window_bounds(size, cx);
-        let look = system::look();
+        let look = Look::load(&system::state_dir());
         let opened = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -156,48 +156,6 @@ fn follow_button_layout(view: &gpui::Entity<HostWindow>, cx: &mut gpui::App) {
     });
 }
 
-/// The rows of a page, gathered into cards: a heading starts a new card.
-struct Cards<'a> {
-    p: &'a Palette,
-    parts: Vec<AnyElement>,
-    heading: Option<String>,
-    rows: Vec<AnyElement>,
-}
-
-impl<'a> Cards<'a> {
-    fn new(title: &str, p: &'a Palette) -> Self {
-        Cards { p, parts: vec![ui::page_title(title, p)], heading: None, rows: Vec::new() }
-    }
-
-    fn row(&mut self, title: &str, words: Option<&str>, right: Option<AnyElement>) {
-        let first = self.rows.is_empty();
-        self.rows.push(ui::row(title, words, right, first, self.p));
-    }
-
-    fn add(&mut self, element: AnyElement) {
-        self.rows.push(element);
-    }
-
-    fn heading(&mut self, heading: &str) {
-        self.flush();
-        self.heading = Some(heading.to_string());
-    }
-
-    fn flush(&mut self) {
-        if !self.rows.is_empty() || self.heading.is_some() {
-            let rows = std::mem::take(&mut self.rows);
-            self.parts.push(ui::section(self.heading.take().as_deref(), rows, self.p));
-        }
-    }
-
-    fn done(mut self) -> Vec<AnyElement> {
-        self.flush();
-        self.parts
-    }
-}
-
-type Click = Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static>;
-
 impl HostWindow {
     /// A button's handler that does `action`.
     fn on(&self, action: Action) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
@@ -215,10 +173,6 @@ impl HostWindow {
             ctrl.act(action(on));
             window.refresh();
         }
-    }
-
-    fn tell(&self, words: &str) -> Click {
-        Box::new(self.on(Action::Tell(words.to_owned())))
     }
 
     /// A drop-down whose choice becomes words for the host: `words[i]` for choice `i`.
@@ -253,40 +207,55 @@ impl HostWindow {
         Palette::build(if self.theme == ThemeFlavor::System { theme } else { self.theme }, accent, backdrop, &CustomThemeColors::default(), window.appearance())
     }
 
-    /// A drop-down for one part of the window's look (`which`: theme, backdrop, accent).
-    fn look_dropdown(&self, which: usize, name: &str, options: &[(&str, &str)], p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let options: Vec<String> = options.iter().map(|o| o.1.to_owned()).collect();
-        let id = format!("look-{which}");
-        let open = self.open_menu.as_deref() == Some(id.as_str());
-        let (view, key) = (cx.entity().downgrade(), id.clone());
-        let on_open = move |now: bool, window: &mut Window, cx: &mut gpui::App| {
-            let key = key.clone();
-            let _ = view.update(cx, |view, cx| {
-                view.open_menu = if now { Some(key) } else { None };
+    /// What the owner did in the window's shared parts, in this app's terms.
+    fn act(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
+        let tell = |words: String| Action::Tell(words);
+        let switch = |what: &str, on: bool| Action::Tell(format!("allow {what} {}", if on { "on" } else { "off" }));
+        let action = match what {
+            Do::Menu(open) => {
+                self.open_menu = open;
                 cx.notify();
-            });
-            window.refresh();
-        };
-        let view = cx.entity().downgrade();
-        let on_pick = move |i: usize, window: &mut Window, cx: &mut gpui::App| {
-            let _ = view.update(cx, |view, cx| {
-                view.look[which] = i;
-                if let Err(e) = system::set_look(view.look) {
+                return;
+            }
+            Do::Look(look) => {
+                self.look = look;
+                if let Err(e) = look.save(&system::state_dir()) {
                     eprintln!("remoteman-tray: the look couldn't be kept: {e}");
                 }
-                window.set_background_appearance(look_of(view.look).1.framed_window_background());
+                window.set_background_appearance(look_of(look).1.framed_window_background());
                 cx.notify();
-            });
-            window.refresh();
+                return;
+            }
+            Do::Page(page) => Action::Page(page),
+            Do::NewsClosed => Action::NewsClosed,
+            Do::Share(on) => Action::Share(on),
+            Do::Pair(true) => Action::Pair,
+            Do::Pair(false) => tell("pair off".into()),
+            Do::Disconnect => tell("drop".into()),
+            Do::SendFile => Action::SendFile,
+            Do::Revoke(fingerprint) => {
+                let core = self.ctrl.snapshot();
+                let Some(State::Sharing { devices, .. }) = &core.state else { return };
+                match devices.iter().find(|d| d.fingerprint == fingerprint) {
+                    Some(device) => Action::Revoke(device.clone()),
+                    None => return,
+                }
+            }
+            Do::Revoked(yes) => Action::Revoked(yes),
+            Do::Answer(yes) => Action::Answer(yes),
+            Do::Install => Action::Install,
+            Do::Installed(yes) => Action::Installed(yes),
+            Do::CheckUpdates => tell("update check".into()),
+            Do::AutoUpdate(on) => tell(format!("set updates {}", if on { "install" } else { "check" })),
+            Do::Clipboard(on) => switch("clipboard", on),
+            Do::Files(on) => switch("files", on),
+            Do::Notify(on) => Action::Notify(on),
+            // Not settings this host has: their rows aren't shown.
+            Do::SecondDevice(_) | Do::LockOnLeave(_) | Do::Speakers(_) => return,
         };
-        ui::dropdown(&id, name, &options, self.look[which], true, open, p, on_open, on_pick)
+        self.ctrl.act(action);
+        window.refresh();
     }
-}
-
-/// The theme's values for a look as it is kept.
-fn look_of(look: [usize; 3]) -> (ThemeFlavor, BackdropMode, AccentColor) {
-    use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES, look_of};
-    look_of(LOOK_THEMES[look[0].min(2)].0, LOOK_BACKDROPS[look[1].min(2)].0, LOOK_ACCENTS[look[2].min(2)].0)
 }
 
 impl Render for HostWindow {
@@ -297,277 +266,194 @@ impl Render for HostWindow {
         let p = self.palette(window);
         let layout = self.buttons.clone().unwrap_or_else(|| ButtonLayout { left: Vec::new(), right: Vec::new() });
         let titlebar = ui::titlebar("remoteman host", window.is_maximized(), &layout, Rc::new(|window, _| window.remove_window()), &p);
-
-        let nav = |page: Page, label: &str| ui::nav_item(page.tag(), label, core.page == page, &p, self.on(Action::Page(page))).into_any_element();
-        let mut side = vec![nav(Page::Sharing, "Sharing"), nav(Page::Devices, "Devices"), nav(Page::About, "About")];
-        side.push(div().flex_1().into_any_element());
-        side.push(div().px(px(8.0)).pb(px(4.0)).child(state_pill(&core, &p)).into_any_element());
-        let sidebar = ui::sidebar(side, &p);
-
-        let parts = match core.page {
-            Page::Sharing => self.sharing(&core, &p, cx),
-            Page::Devices => self.devices(&core, &p, cx),
-            Page::About => self.about(&core, &p, cx),
+        let act: Act = {
+            let view = cx.entity().downgrade();
+            Rc::new(move |what, window, cx| {
+                let _ = view.update(cx, |view, cx| view.act(what, window, cx));
+            })
         };
-        let page = div()
-            .id("page")
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .bg(p.main_bg)
-            .overflow_y_scroll()
-            .child(div().w_full().max_w(px(880.0)).px(px(28.0)).pt(px(18.0)).pb(px(28.0)).flex().flex_col().gap(px(14.0)).children(parts));
-
-        // No background of its own: the sidebar and the page paint theirs over the backdrop (two
-        // translucent layers stacked would hide its blur).
-        let mut root: Div = div()
-            .size_full()
-            .relative()
-            .text_color(p.text)
-            .flex()
-            .flex_col()
-            .child(titlebar)
-            .child(div().flex_1().min_h_0().flex().child(sidebar).child(page));
-        if let Some(news) = &core.news {
-            root = root.child(ui::toast(news, &p, self.on(Action::NewsClosed)));
-        }
+        let host = host_of(&core);
         // One dialog at a time: the pairing question goes first. Closing the window with it open
         // doesn't answer it (it is asked again in the next window, until the host's time is up).
-        if let Some(pending) = &core.asking {
-            root = root.child(self.pair_dialog(pending, &p));
-        } else if let Some(dialog) = &core.dialog {
-            root = root.child(self.dialog(dialog, &core, &p));
-        }
+        let dialog = if let Some(pending) = &core.asking {
+            Some(shared::Dialog::Pair { name: pending.name.clone(), code: pending.code.clone(), key: None })
+        } else {
+            match &core.dialog {
+                Some(Dialog::Revoke(device)) => Some(shared::Dialog::Revoke { name: device.name.clone() }),
+                Some(Dialog::InstallUpdate { newer, device }) => Some(shared::Dialog::Install { newer: newer.clone(), device: device.clone() }),
+                _ => None,
+            }
+        };
+        let mut frame = Frame {
+            host: &host,
+            page: core.page,
+            look: self.look,
+            open_menu: self.open_menu.as_deref(),
+            news: core.news.as_deref(),
+            dialog: dialog.as_ref(),
+            extras: self.extras(&core, &p, cx),
+        };
+        let body = shared::body(&mut frame, &act, &p);
+        let over = shared::overlays(&mut frame, &act, &p);
         drive::end_frame();
+        // No background of its own: the sidebar and the page paint theirs over the backdrop (two
+        // translucent layers stacked would hide its blur).
+        let root = div().size_full().relative().text_color(p.text).flex().flex_col().child(titlebar).child(body).children(over);
         frame::framed(root, &p, window, &mut self.blur)
     }
 }
 
-/// The state in a word or two, at the bottom of the sidebar.
-fn state_pill(core: &Core, p: &Palette) -> AnyElement {
-    let (fg, bg, words) = match &core.state {
-        None => (p.muted, p.surface0, "Asking the host…"),
-        Some(State::Failed(_)) => (p.red, p.red_bg, "Sharing couldn't start"),
-        Some(State::Paused) => (p.amber, p.amber_bg, "Not sharing"),
-        Some(State::Sharing { client: Some(_), .. }) => (p.green, p.green_bg, "Device connected"),
-        Some(State::Sharing { .. }) => (p.green, p.green_bg, "Sharing on"),
-    };
-    drive::text(words);
-    pill_badge(words, fg, bg, true).into_any_element()
+/// What the window shows of the host, in the words every host's window uses.
+fn host_of(core: &Core) -> Host {
+    let mut h = Host::asking("computer", core.name.clone());
+    h.about = format!("Version {}. Shares this computer's screen with your paired devices. The host runs on its own: closing this window leaves it sharing as it is.", env!("CARGO_PKG_VERSION"));
+    h.notify = Some(core.notify);
+    h.notify_here = true;
+    h.update = core.update.clone();
+    h.host_line = "Not asked yet".into();
+    let Some(state) = &core.state else { return h };
+    h.status = Some(words(state, &core.name));
+    match state {
+        State::Failed(why) => {
+            h.reach = Reach::Down { pill: "Sharing couldn't start".into(), title: "Sharing couldn't start".into(), words: sentence(why), startable: true };
+            h.host_line = sentence(why);
+        }
+        State::Paused => {
+            h.reach = Reach::Paused;
+            h.host_line = "Not sharing: no device can connect".into();
+        }
+        State::Sharing { fingerprint, port, pairing, clipboard, files, client, devices, .. } => {
+            h.reach = Reach::Sharing;
+            h.settable = true;
+            h.connected = client.is_some();
+            h.pairing = *pairing;
+            h.can_send_file = *files;
+            h.devices = Some(devices.iter().map(|d| shared::Device { name: d.name.clone(), fingerprint: d.fingerprint.clone(), connected: d.connected, joined: false, view_only: false }).collect());
+            h.clipboard = Some(*clipboard);
+            h.files = Some(*files);
+            let (name, ip) = host::reach(*port);
+            h.address = Some(if ip.is_empty() { name } else { format!("{name}  ·  also {ip}") });
+            h.fingerprint = Some(fingerprint.clone());
+            h.host_line = format!("Running, listening on port {port}");
+        }
+    }
+    // Shown off, until sharing is on and the host can say them.
+    h.clipboard.get_or_insert(false);
+    h.files.get_or_insert(false);
+    h
 }
 
-// ---- The pages ----
-
 impl HostWindow {
-    fn sharing(&self, core: &Core, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut c = Cards::new("Sharing", p);
-        if let Some(u) = &core.update {
-            self.update_notice(u, &mut c, p);
-        }
-        let name = &core.name;
-        let sharing = matches!(core.state, Some(State::Sharing { .. }));
-        let words_on = if sharing { format!("Sharing {name}. Paired devices can connect while it is on.") } else { "Off: no device can connect.".to_owned() };
-        c.row("Share this computer", Some(&words_on), Some(ui::switch("share", "Share this computer", sharing, core.state.is_some(), p, self.on_switch(Action::Share))));
-        if let Some(state) = &core.state {
-            let (title, lines) = words(state, name);
-            let mut buttons: Vec<AnyElement> = Vec::new();
-            if let State::Sharing { client: Some(_), files, .. } = state {
-                if *files {
-                    buttons.push(ui::button("send", "Send a file…", BtnKind::Secondary, true, p, self.on(Action::SendFile)));
-                }
-                buttons.push(ui::button("drop", "Disconnect", BtnKind::Secondary, true, p, self.tell("drop")));
-            }
-            // Pairing open with no device connected: the state's own row says so, with the way to close it.
-            if let State::Sharing { client: None, pairing: true, .. } = state {
-                buttons.push(ui::button("pair-off", "Close pairing", BtnKind::Secondary, true, p, self.tell("pair off")));
-            }
-            let right = (!buttons.is_empty()).then(|| div().flex().gap(px(8.0)).children(buttons).into_any_element());
-            c.row(&title, Some(&lines.join("\n")), right);
-        }
-        match &core.state {
-            Some(State::Sharing { pairing: false, .. }) => {
-                c.row("Pair a device", Some("On the device, choose to add a computer and pick this one, or enter its address. You compare a code here."), Some(ui::button("pair-on", "Pair a device…", BtnKind::Primary, true, p, self.on(Action::Pair))));
-            }
-            Some(State::Sharing { pairing: true, client: Some(_), .. }) => {
-                c.row("Pairing is open", Some("The next new device to connect is paired, once you say yes here; then pairing closes."), Some(ui::button("pair-off", "Close pairing", BtnKind::Secondary, true, p, self.tell("pair off"))));
-            }
-            _ => {}
-        }
-
-        c.heading("This app");
-        c.row(
+    /// What only Linux's host has, in the shared pages' places for it.
+    fn extras(&self, core: &Core, p: &Palette, cx: &mut Context<Self>) -> Extras {
+        let mut extras = Extras::default();
+        let mut this_app = Card::new(Some("This app"));
+        this_app.row(
             "Open Remoteman Host when I sign in",
             Some("The icon in the top bar. Sharing itself starts at sign-in once it has been turned on"),
             Some(ui::switch("autostart", "Open Remoteman Host when I sign in", core.autostart, true, p, self.on_switch(Action::Autostart))),
         );
-        c.row("Notify me when a device connects", None, Some(ui::switch("notify", "Notify me when a device connects", core.notify, true, p, self.on_switch(Action::Notify))));
+        extras.sharing.push(this_app);
+        if let Some(card) = self.whole(core, p) {
+            extras.sharing.push(card);
+        }
+        if let Some(State::Sharing { graphics, .. }) = &core.state
+            && graphics.two
+        {
+            let mut picture = Card::new(Some("Picture"));
+            let said = if graphics.now.is_empty() { GRAPHICS_SAID.to_owned() } else { format!("{GRAPHICS_SAID} Now: {}.", graphics.now) };
+            let selected = GRAPHICS.iter().position(|g| g.0 == graphics.chosen).unwrap_or(0);
+            let words = GRAPHICS.iter().map(|g| format!("allow graphics {}", g.0)).collect();
+            picture.row("Graphics card", Some(&said), Some(self.dropdown("graphics", "Graphics card", &GRAPHICS.map(|g| g.1), selected, true, words, p, cx)));
+            extras.sharing.push(picture);
+        }
 
+        let unlock = match &core.state {
+            Some(State::Sharing { unlock, .. }) => Some(UNLOCKS.iter().position(|u| u.0 == unlock).unwrap_or(0)),
+            _ => None,
+        };
+        let mut locked = Card::new(Some("When this computer is locked"));
+        let words = UNLOCKS.iter().map(|u| format!("allow unlock {}", u.0)).collect();
+        locked.row(
+            "A paired device",
+            Some("Unlocked for a device, this computer's own screens stay off unless the device mirrors them, and it locks again when the device leaves"),
+            Some(self.dropdown("unlock", "A paired device", &UNLOCKS.map(|u| u.1), unlock.unwrap_or(0), unlock.is_some(), words, p, cx)),
+        );
+        extras.devices_end.push(locked);
+
+        // The whole-computer host's updates where its daemon says how they stand (the shared
+        // page draws them); otherwise this AppImage's own.
+        if core.update.is_none()
+            && let Some(own) = &core.own
+        {
+            extras.updates = Some(vec![self.own_updates(own, p)]);
+        }
+        extras.dialog = match &core.dialog {
+            Some(Dialog::Whole) => Some(self.whole_dialog(core, p)),
+            Some(Dialog::WholeDone { title, body }) => Some(ui::dialog(title, vec![shared::dialog_words(body, p)], vec![ui::button("whole-ok", "OK", BtnKind::Primary, true, p, self.on(Action::CloseDialog))], p)),
+            _ => None,
+        };
+        extras
+    }
+
+    /// Sharing before anyone has signed in: the whole-computer host, as this AppImage can offer it.
+    fn whole(&self, core: &Core, p: &Palette) -> Option<Card> {
         match &core.whole {
-            Whole::Hidden => {}
+            Whole::Hidden => None,
             Whole::Offer => {
-                c.heading("Before anyone has signed in");
-                c.row(
+                let mut card = Card::new(Some("Before anyone has signed in"));
+                card.row(
                     "Install for the whole computer",
                     Some("As it is, devices reach this computer only while you are signed in and it is unlocked or may be unlocked for them. Installed for the whole computer, sharing starts when the computer does: a device is shown the login screen when nobody is signed in."),
                     Some(ui::button("whole", if core.whole_busy { "Installing…" } else { "Install…" }, BtnKind::Secondary, !core.whole_busy, p, self.on(Action::Whole))),
                 );
+                Some(card)
             }
             Whole::Outdated(version) => {
-                c.heading("The whole-computer host is out of date");
+                let mut card = Card::new(Some("The whole-computer host is out of date"));
                 let said = format!(
                     "It was installed from an older version of this app{}, and keeps running that version until it is installed again from this one ({}). Your paired devices and settings stay as they are.",
                     version.as_ref().map(|v| format!(" ({v})")).unwrap_or_default(),
                     env!("CARGO_PKG_VERSION")
                 );
-                c.row("Update the whole-computer host", Some(&said), Some(ui::button("whole", if core.whole_busy { "Updating…" } else { "Update…" }, BtnKind::Primary, !core.whole_busy, p, self.on(Action::Whole))));
+                card.row("Update the whole-computer host", Some(&said), Some(ui::button("whole", if core.whole_busy { "Updating…" } else { "Update…" }, BtnKind::Primary, !core.whole_busy, p, self.on(Action::Whole))));
+                Some(card)
             }
             Whole::Unsupported(manager) => {
-                c.heading("Before anyone has signed in");
-                c.row("Sharing before anyone has signed in", Some(&format!("Devices reach this computer while you are signed in and it is unlocked or may be unlocked for them. Sharing before anyone has signed in needs GDM or Plasma Login as the login screen, and {manager}")), None);
+                let mut card = Card::new(Some("Before anyone has signed in"));
+                card.row("Sharing before anyone has signed in", Some(&format!("Devices reach this computer while you are signed in and it is unlocked or may be unlocked for them. Sharing before anyone has signed in needs GDM or Plasma Login as the login screen, and {manager}")), None);
+                Some(card)
             }
         }
-
-        if let Some(State::Sharing { graphics, .. }) = &core.state
-            && graphics.two
-        {
-            c.heading("Picture");
-            let said = if graphics.now.is_empty() { GRAPHICS_SAID.to_owned() } else { format!("{GRAPHICS_SAID} Now: {}.", graphics.now) };
-            let selected = GRAPHICS.iter().position(|g| g.0 == graphics.chosen).unwrap_or(0);
-            let words = GRAPHICS.iter().map(|g| format!("allow graphics {}", g.0)).collect();
-            c.row("Graphics card", Some(&said), Some(self.dropdown("graphics", "Graphics card", &GRAPHICS.map(|g| g.1), selected, true, words, p, cx)));
-        }
-        c.done()
     }
 
-    fn devices(&self, core: &Core, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut c = Cards::new("Devices", p);
-        let sharing = match &core.state {
-            Some(State::Sharing { fingerprint, port, pairing, clipboard, files, unlock, devices, .. }) => Some((fingerprint, *port, *pairing, *clipboard, *files, unlock, devices)),
-            _ => None,
-        };
-        match sharing {
-            Some((.., true, _, _, _, _)) => c.row("Pairing is open", Some("The next new device to connect is paired, once you say yes here; then pairing closes."), Some(ui::button("pair-off", "Close pairing", BtnKind::Secondary, true, p, self.tell("pair off")))),
-            _ => c.row("Pair a device", Some(if sharing.is_some() { "Open pairing for one new device." } else { "Shown while sharing is on" }), Some(ui::button("pair-on", "Pair a device…", BtnKind::Primary, sharing.is_some(), p, self.on(Action::Pair)))),
-        }
-
-        c.heading("Paired devices");
-        match sharing {
-            None => c.row("Shown while sharing is on", None, None),
-            Some((.., devices)) if devices.is_empty() => c.row("No device is paired yet", None, None),
-            Some((.., devices)) => {
-                for (i, d) in devices.iter().enumerate() {
-                    let mut actions: Vec<AnyElement> = Vec::new();
-                    if d.connected {
-                        actions.push(ui::button(&format!("drop-{i}"), "Disconnect", BtnKind::Secondary, true, p, self.tell("drop")));
-                    }
-                    actions.push(ui::button_named(&format!("revoke-{i}"), "Revoke…", &format!("Revoke {}", d.name), BtnKind::Danger, true, p, self.on(Action::Revoke(d.clone()))));
-                    c.row(&d.name, Some(if d.connected { "Connected now" } else { "Paired" }), Some(div().flex().gap(px(8.0)).children(actions).into_any_element()));
-                }
-            }
-        }
-        c.add(div().pb(px(8.0)).child(ui::caption("A revoked device has to be paired again before it can connect.", p)).into_any_element());
-
-        c.heading("Clipboard and files");
-        let (clipboard, files) = sharing.map(|s| (s.3, s.4)).unwrap_or_default();
-        let allow = |what: &'static str| move |on: bool| Action::Tell(format!("allow {what} {}", if on { "on" } else { "off" }));
-        let ctrl = self.ctrl.clone();
-        let switch_to = move |what: &'static str| {
-            let ctrl = ctrl.clone();
-            move |on: bool, window: &mut Window, _: &mut gpui::App| {
-                ctrl.act(allow(what)(on));
-                window.refresh();
-            }
-        };
-        c.row(
-            "Share the clipboard with devices",
-            Some("Text and pictures copied on either side can be pasted on the other"),
-            Some(ui::switch("clipboard", "Share the clipboard with devices", clipboard, sharing.is_some(), p, switch_to("clipboard"))),
-        );
-        c.row("Receive files from devices", Some("Into Downloads, never over an existing file"), Some(ui::switch("files", "Receive files from devices", files, sharing.is_some(), p, switch_to("files"))));
-
-        c.heading("When this computer is locked");
-        let unlock = sharing.map(|s| UNLOCKS.iter().position(|u| u.0 == s.5).unwrap_or(0)).unwrap_or(0);
-        let words = UNLOCKS.iter().map(|u| format!("allow unlock {}", u.0)).collect();
-        c.row(
-            "A paired device",
-            Some("Unlocked for a device, this computer's own screens stay off unless the device mirrors them, and it locks again when the device leaves"),
-            Some(self.dropdown("unlock", "A paired device", &UNLOCKS.map(|u| u.1), unlock, sharing.is_some(), words, p, cx)),
-        );
-
-        c.heading("Address and key");
-        match sharing {
-            Some((fingerprint, port, ..)) => {
-                let (name, ip) = host::reach(port);
-                c.row("Address", Some(&if ip.is_empty() { name } else { format!("{name}  ·  also {ip}") }), None);
-                c.row("Key fingerprint", Some(&format!("{}\nA device shows the same fingerprint once it is paired", host::short_key(fingerprint))), None);
-            }
-            None => {
-                c.row("Address", Some("Shown while sharing is on"), None);
-                c.row("Key fingerprint", Some("Shown while sharing is on"), None);
-            }
-        }
-        c.done()
-    }
-
-    fn about(&self, core: &Core, p: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut c = Cards::new("About", p);
-        c.row(
-            "remoteman host",
-            Some(&format!("Version {}. Shares this computer's screen with your paired devices. The host runs on its own: closing this window leaves it sharing as it is.", env!("CARGO_PKG_VERSION"))),
-            None,
-        );
-        let host = match &core.state {
-            None => "Not asked yet".to_owned(),
-            Some(State::Sharing { port, .. }) => format!("Running, listening on port {port}"),
-            Some(State::Paused) => "Not sharing: no device can connect".to_owned(),
-            Some(State::Failed(why)) => sentence(why),
-        };
-        c.row("Host", Some(&host), None);
-        {
-            use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES};
-            c.heading("Appearance");
-            c.row("Theme", None, Some(self.look_dropdown(0, "Theme", &LOOK_THEMES, p, cx)));
-            c.row("Backdrop", Some("What shows behind the window: the desktop blurred, less of it, or nothing"), Some(self.look_dropdown(1, "Backdrop", &LOOK_BACKDROPS, p, cx)));
-            c.row("Accent colour", None, Some(self.look_dropdown(2, "Accent colour", &LOOK_ACCENTS, p, cx)));
-        }
-        // The whole-computer host's updates where its daemon says how they stand; otherwise this
-        // AppImage's own; with neither (not an AppImage), nothing.
-        let Some(u) = &core.update else {
-            if let Some(own) = &core.own {
-                self.own_updates(own, &mut c, p);
-            }
-            return c.done();
-        };
-        c.heading("Updates");
-        self.update_notice(u, &mut c, p);
-        let mut said = sentence(&u.words);
-        if u.mode == "off" {
-            said.push_str(" The host doesn't look for updates by itself.");
-        }
-        c.row(&format!("Version {}", u.version), Some(&said), Some(ui::button("check", "Check now", BtnKind::Secondary, !u.busy(), p, self.tell("update check"))));
-        let auto = u.mode == "install";
-        let about = if u.said {
-            format!("Set by the host's command line (--updates {}).", u.mode)
-        } else if !u.can_install {
-            sentence(&u.why_not)
+    fn whole_dialog(&self, core: &Core, p: &Palette) -> AnyElement {
+        let outdated = matches!(core.whole, Whole::Outdated(_));
+        let (title, said, yes) = if outdated {
+            (
+                "Update the whole-computer host?",
+                "The host in /usr/local/lib/remoteman is replaced with this version and restarted. A device connected now is disconnected for a moment. You are asked for an administrator's password.",
+                "Update",
+            )
         } else {
-            "When there is a new version and no device is connected. The host restarts for a minute or two while it installs, and this app with it.".to_owned()
+            (
+                "Install for the whole computer?",
+                "The host is copied to /usr/local/lib/remoteman and starts with the computer from now on, as a system service. Your paired devices stay paired. You are asked for an administrator's password.\n\nTo undo it: run this AppImage in a terminal with sudo and the word remove.",
+                "Install",
+            )
         };
-        let ctrl = self.ctrl.clone();
-        let toggled = move |now: bool, window: &mut Window, _: &mut gpui::App| {
-            if now != auto {
-                ctrl.act(Action::Tell(format!("set updates {}", if now { "install" } else { "check" })));
-            }
-            window.refresh();
-        };
-        c.row("Install updates by themselves", Some(&about), Some(ui::switch("auto-update", "Install updates by themselves", auto, !u.said && u.can_install, p, toggled)));
-        c.done()
+        ui::dialog(
+            title,
+            vec![shared::dialog_words(said, p)],
+            vec![ui::button("whole-no", "Cancel", BtnKind::Secondary, true, p, self.on(Action::WholeYes(false))), ui::button("whole-yes", yes, BtnKind::Primary, true, p, self.on(Action::WholeYes(true)))],
+            p,
+        )
     }
 
     /// This AppImage's own updates (crates/remoteman-update/src/appimage.rs): what is ready or
     /// available, Check now, and the switch to install them by themselves.
-    fn own_updates(&self, own: &Status, c: &mut Cards, p: &Palette) {
-        c.heading("Updates");
+    fn own_updates(&self, own: &Status, p: &Palette) -> Card {
+        let mut c = Card::new(Some("Updates"));
         if let Some(ready) = &own.ready {
             c.row(
                 &format!("remoteman host {ready} is ready"),
@@ -602,108 +488,6 @@ impl HostWindow {
             window.refresh();
         };
         c.row("Install updates by themselves", Some(&about), Some(ui::switch("own-auto", "Install updates by themselves", auto, own.can_install(), p, toggled)));
+        c
     }
-
-    /// The row that says a newer host is out, with Install (or why it can't be, or how it goes).
-    /// Nothing while there is nothing newer.
-    fn update_notice(&self, u: &Update, c: &mut Cards, p: &Palette) {
-        let Some(newer) = u.newer.as_deref() else { return };
-        let title = format!("remoteman host {newer} is available");
-        let (said, button) = match u.state.as_str() {
-            "downloading" => (format!("Downloading {newer}…"), None),
-            "installing" => (format!("Installing {newer}: the host restarts, and this app closes and comes back in a minute or two."), None),
-            _ if !u.can_install => (format!("This computer has {}. {}", u.version, sentence(&u.why_not)), None),
-            "failed" => (format!("This computer has {}. {}", u.version, sentence(&u.words)), Some("Try again")),
-            _ => (format!("This computer has {}, and installing gets {newer} from remoteman.ruxn.com. It takes a minute or two, while no device can connect.", u.version), Some("Install")),
-        };
-        let button = button.map(|text| ui::button("install", text, BtnKind::Primary, true, p, self.on(Action::Install)));
-        c.row(&title, Some(&said), button);
-    }
-
-    /// The question put to the owner when a new device wants to pair.
-    fn pair_dialog(&self, pending: &Pending, p: &Palette) -> AnyElement {
-        let name = if pending.name.is_empty() { "a device" } else { pending.name.as_str() };
-        drive::text(&pending.code);
-        ui::dialog(
-            &format!("Pair with {name}?"),
-            vec![
-                dialog_words("It wants to use this computer. It should be showing this code:", p),
-                div()
-                    .w_full()
-                    .py(px(6.0))
-                    .rounded(px(10.0))
-                    .bg(p.well_bg)
-                    .flex()
-                    .justify_center()
-                    .text_size(px(40.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(pending.code.clone())
-                    .into_any_element(),
-                dialog_words("Decline if it shows another code, or if you didn't start this.", p),
-            ],
-            vec![
-                ui::button("pair-refuse", "Decline", BtnKind::Secondary, true, p, self.on(Action::Answer(false))),
-                ui::button("pair-accept", "Pair", BtnKind::Primary, true, p, self.on(Action::Answer(true))),
-            ],
-            p,
-        )
-    }
-
-    fn dialog(&self, dialog: &Dialog, core: &Core, p: &Palette) -> AnyElement {
-        match dialog {
-            Dialog::Revoke(device) => self.revoke_dialog(device, p),
-            Dialog::InstallUpdate { newer, device } => ui::dialog(
-                &format!("Install remoteman host {newer} now?"),
-                vec![dialog_words(&format!("{device} is connected. Installing disconnects it, and no device can connect for a minute or two while the host restarts."), p)],
-                vec![
-                    ui::button("install-no", "Not now", BtnKind::Secondary, true, p, self.on(Action::Installed(false))),
-                    ui::button("install-yes", "Disconnect and install", BtnKind::Primary, true, p, self.on(Action::Installed(true))),
-                ],
-                p,
-            ),
-            Dialog::Whole => {
-                let outdated = matches!(core.whole, Whole::Outdated(_));
-                let (title, said, yes) = if outdated {
-                    (
-                        "Update the whole-computer host?",
-                        "The host in /usr/local/lib/remoteman is replaced with this version and restarted. A device connected now is disconnected for a moment. You are asked for an administrator's password.",
-                        "Update",
-                    )
-                } else {
-                    (
-                        "Install for the whole computer?",
-                        "The host is copied to /usr/local/lib/remoteman and starts with the computer from now on, as a system service. Your paired devices stay paired. You are asked for an administrator's password.\n\nTo undo it: run this AppImage in a terminal with sudo and the word remove.",
-                        "Install",
-                    )
-                };
-                ui::dialog(
-                    title,
-                    vec![dialog_words(said, p)],
-                    vec![ui::button("whole-no", "Cancel", BtnKind::Secondary, true, p, self.on(Action::WholeYes(false))), ui::button("whole-yes", yes, BtnKind::Primary, true, p, self.on(Action::WholeYes(true)))],
-                    p,
-                )
-            }
-            Dialog::WholeDone { title, body } => ui::dialog(title, vec![dialog_words(body, p)], vec![ui::button("whole-ok", "OK", BtnKind::Primary, true, p, self.on(Action::CloseDialog))], p),
-        }
-    }
-
-    fn revoke_dialog(&self, device: &Device, p: &Palette) -> AnyElement {
-        ui::dialog(
-            &format!("Revoke {}?", device.name),
-            vec![dialog_words("It is disconnected if it is connected now, and has to be paired again before it can connect.", p)],
-            vec![
-                ui::button("revoke-cancel", "Cancel", BtnKind::Secondary, true, p, self.on(Action::Revoked(false))),
-                ui::button("revoke-yes", "Revoke", BtnKind::Danger, true, p, self.on(Action::Revoked(true))),
-            ],
-            p,
-        )
-    }
-}
-
-fn dialog_words(text: &str, p: &Palette) -> AnyElement {
-    for line in text.lines() {
-        drive::text(line);
-    }
-    div().text_size(px(13.0)).line_height(px(19.0)).text_color(p.subtext).child(text.to_string()).into_any_element()
 }

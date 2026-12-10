@@ -18,31 +18,7 @@ use crate::notify::Notifier;
 use crate::system::{self, say, say_err};
 use crate::tray;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Sharing,
-    Devices,
-    About,
-}
-
-impl Page {
-    pub fn tag(self) -> &'static str {
-        match self {
-            Page::Sharing => "sharing",
-            Page::Devices => "devices",
-            Page::About => "about",
-        }
-    }
-
-    pub fn from_tag(tag: &str) -> Option<Page> {
-        match tag {
-            "sharing" => Some(Page::Sharing),
-            "devices" => Some(Page::Devices),
-            "about" => Some(Page::About),
-            _ => None,
-        }
-    }
-}
+pub use remoteman_host_ui::Page;
 
 /// The whole-computer host, as this AppImage can offer it.
 #[derive(Clone, Debug, PartialEq, Eq)]

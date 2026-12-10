@@ -161,33 +161,8 @@ pub struct Pending {
     pub seconds: u32,
 }
 
-/// How the host's looking for updates stands (its `updater.rs`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Update {
-    /// The host's own version.
-    pub version: String,
-    /// `off`, `check` or `install` (installs by itself).
-    pub mode: String,
-    /// The host's command line decides it (`--updates`), not the owner's switch.
-    pub said: bool,
-    /// `not-yet`, `checking`, `up-to-date`, `available`, `downloading`, `installing`, `updated`
-    /// or `failed`.
-    pub state: String,
-    /// The state as the host says it: "0.1.8 available", "failed: why".
-    pub words: String,
-    /// The newer version found.
-    pub newer: Option<String>,
-    /// This host can install it; if not, why not.
-    pub can_install: bool,
-    pub why_not: String,
-}
-
-impl Update {
-    /// Busy looking, downloading or installing: nothing more to ask meanwhile.
-    pub fn busy(&self) -> bool {
-        matches!(self.state.as_str(), "checking" | "downloading" | "installing")
-    }
-}
+/// How the host's looking for updates stands (its `updater.rs`), as every host's window shows it.
+pub use remoteman_host_ui::Update;
 
 /// One answer to `status`. Read leniently: a field the host doesn't send is empty or off, so
 /// a host that says more (or less) is still understood.
@@ -341,17 +316,8 @@ pub fn placement_phrase(placement: &str) -> &'static str {
     }
 }
 
-/// The fingerprint as people compare it: its first 16 characters in fours.
-pub fn short_key(fingerprint: &str) -> String {
-    let s: Vec<char> = fingerprint.to_uppercase().chars().take(16).collect();
-    s.chunks(4).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>().join(" ")
-}
-
 /// A six-digit code in two threes.
-pub fn code(code: &str) -> String {
-    let digits: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() == 6 { format!("{} {}", &digits[..3], &digits[3..]) } else { code.to_string() }
-}
+pub use remoteman_host_ui::code;
 
 /// How long ago something happened, in words: "just now", "2 min", "1 h 5 min".
 pub fn ago(since: u64) -> String {
@@ -430,11 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_codes_and_times() {
-        assert_eq!(short_key("c41e77a09b2d5f36aa"), "C41E 77A0 9B2D 5F36");
-        assert_eq!(short_key("abc"), "ABC");
-        assert_eq!(code("482913"), "482 913");
-        assert_eq!(code("12"), "12");
+    fn times() {
         assert_eq!(ago_at(100, 130), "just now");
         assert_eq!(ago_at(100, 100 + 14 * 60 + 5), "14 min");
         assert_eq!(ago_at(0, 3600 + 5 * 60), "1 h 5 min");

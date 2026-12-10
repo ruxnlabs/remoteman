@@ -1,0 +1,21 @@
+[package]
+name = "remoteman-host-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Remoteman Host's window, the same on Windows, Linux and macOS: the sidebar (Sharing, Devices,
+# About), its pages, the news line and the dialogs, drawn with remoteman-ui's parts in
+# Guesthouse's look. Each system's app (crates/remoteman-host-app-windows, crates/remoteman-tray,
+# the Mac host) fills in what its host says (`Host`), adds what only it has, and turns what its
+# owner does (`Do`) into words for its host.
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+remoteman-ui = { path = "../remoteman-ui" }
+
+# `cargo run -p remoteman-host-ui --example preview -- [sharing|devices|about]`: the window with
+# a made-up host, to look at the shared pages on this computer.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
