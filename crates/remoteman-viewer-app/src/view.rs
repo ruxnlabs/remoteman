@@ -652,6 +652,35 @@ impl Viewer {
         remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &layout, on_close, &self.palette)
     }
 
+    /// The window's own buttons, for the session's pill (which stands in for the title bar): all
+    /// of the desktop's layout, in its order.
+    #[cfg(target_os = "linux")]
+    pub fn window_buttons(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        use gpui::StatefulInteractiveElement as _;
+        use remoteman_ui::window_buttons::WindowButton;
+        let layout = self.buttons.clone().unwrap_or_default();
+        let buttons: Vec<WindowButton> = layout.left.iter().chain(layout.right.iter()).copied().collect();
+        if buttons.is_empty() {
+            return None;
+        }
+        let view = cx.entity().downgrade();
+        let hook = move |button: WindowButton, el: gpui::Stateful<gpui::Div>| {
+            let view = view.clone();
+            el.on_click(move |_, window, cx| match button {
+                WindowButton::Minimize => window.minimize_window(),
+                WindowButton::Maximize => window.zoom_window(),
+                WindowButton::Close => {
+                    let _ = view.update(cx, |v, _| v.close(window));
+                    window.remove_window();
+                    cx.quit();
+                }
+            })
+            // A press on a button is not the start of a move.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        Some(remoteman_ui::window_buttons::window_buttons(&buttons, window.is_maximized(), &self.palette, &hook))
+    }
+
     #[cfg(windows)]
     fn frame(&mut self, root: gpui::Stateful<gpui::Div>, _window: &mut Window) -> gpui::AnyElement {
         root.into_any_element()

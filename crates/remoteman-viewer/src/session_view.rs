@@ -1,10 +1,11 @@
-//! The session's layer, over the picture: a bar at the top with the computer's name, the figures
-//! if they are wanted, and what can be done in a session (sound, clipboard, keys the system takes
-//! for itself, full screen, disconnect). The rest of the window is left clear: the picture is a
-//! surface of its own under this one (`present`), so anything drawn there would lie over it.
+//! The session's layer, over the picture: a pill floating at the top with the window's own
+//! buttons, the computer's name, and what can be done in a session (sound, clipboard, keys the
+//! system takes for itself, full screen, disconnect), and under it the figures if they are
+//! wanted. The rest of the window is left clear: the picture is a surface of its own under this
+//! one (`present`) and has the whole window, so anything drawn there would lie over it.
 //!
-//! With "Show the bar on hover" the bar is drawn only while the pointer is near the window's top
-//! edge, or while one of its menus is open.
+//! With "Show when the pointer is at the top" (and in full screen) the pill is drawn only while
+//! the pointer is near the window's top edge, or while one of its menus is open.
 
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Styled, Window, div, px};
 use remoteman_ui::components::BtnKind;
@@ -12,28 +13,31 @@ use remoteman_ui::app_window::{MenuItem, button, icon_button, menu, menu_button,
 use remoteman_viewer_app::{J, Viewer, cmd};
 use serde_json::{Value, json};
 
-/// How close to the top the pointer must come for a hidden bar to come out, in the app's units.
+/// How close to the top the pointer must come for a hidden pill to come out, in the app's units.
 const REACH: f32 = 6.0;
-pub const BAR: f32 = 44.0;
+/// The pill: how far below the window's top edge it floats, and how tall it is.
+const TOP: f32 = 8.0;
+const PILL: f32 = 44.0;
+/// A pill that came out stays while the pointer is above this.
+const STAYS: f32 = TOP + PILL + 14.0;
 
 /// What the layer keeps between frames.
 #[derive(Default)]
 struct Kept {
-    /// The pointer is over the bar's place (or has just reached the top edge).
+    /// The pointer is over the pill's place (or has just reached the top edge).
     near: bool,
 }
 
-pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> AnyElement {
+pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> AnyElement {
     let p = v.palette;
     let s = v.state.o("session").clone();
-    // In full screen the bar hides as with "Show the bar on hover".
+    // In full screen the pill hides as with "Show when the pointer is at the top".
     let hover = v.state.o("settings").b("hover_bar") || v.state.b("fullscreen");
     let near = v.session_data.get_or_insert_with(|| Box::new(Kept::default())).downcast_ref::<Kept>().is_some_and(|k| k.near);
     let menu_open = v.open_menu.as_deref().is_some_and(|m| m.starts_with("session."));
     let shown = !hover || near || menu_open;
     // Input goes to the computer while nothing of the app's own is in front of the session.
     let forwarding = !menu_open && v.state.o("dialog").is_null();
-    let bar_over = hover && shown;
     {
         let mut input = crate::input::STATE.lock().unwrap();
         if input.forwarding != forwarding {
@@ -51,7 +55,7 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
             let y = f32::from(e.position.y);
             let kept = v.session_data.get_or_insert_with(|| Box::new(Kept::default())).downcast_mut::<Kept>();
             if let Some(k) = kept {
-                let now = if k.near { y < BAR + 8.0 } else { y < REACH };
+                let now = if k.near { y < STAYS } else { y < REACH };
                 if now != k.near {
                     k.near = now;
                     cx.notify();
@@ -64,25 +68,19 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
         gpui::canvas(
             |bounds, _, _| bounds,
             move |_, bounds: gpui::Bounds<gpui::Pixels>, _, _| {
-                // Where the bar covers the picture: nothing goes to the computer there.
-                crate::input::STATE.lock().unwrap().bar = bar_over.then(|| crate::input::Rect { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), width: f32::from(bounds.size.width), height: BAR });
+                // (The pill, painted after this, says where it covers the picture.)
+                crate::input::STATE.lock().unwrap().bar = None;
                 if let Some(p) = crate::present::SCREEN.lock().unwrap().as_mut() {
                     p.place(crate::present::Place { x: f32::from(bounds.origin.x), y: f32::from(bounds.origin.y), width: f32::from(bounds.size.width), height: f32::from(bounds.size.height) });
                 }
             },
         )
         .absolute()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        // With the title bar, the picture is under it, not behind it.
-        .top(px(if hover { 0.0 } else { BAR })),
+        .inset_0(),
     );
     // Over the picture the pointer is the computer's: worn by this one (`input`), or drawn in
     // the picture.
-    {
-        root = root.child(div().absolute().left_0().right_0().bottom_0().top(px(if hover { 0.0 } else { BAR })).cursor(gpui::CursorStyle::None));
-    }
+    root = root.child(div().absolute().inset_0().cursor(gpui::CursorStyle::None));
     if !s.b("shown") {
         // Nothing shown yet: say so, in the middle of the dark window.
         root = root.bg(gpui::rgb(0x101010)).child(
@@ -93,43 +91,50 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
         return root.into_any_element();
     }
 
-    let figures = v.state.o("settings").b("figures");
+    let divider = || div().flex_shrink_0().w(px(1.0)).h(px(20.0)).mx(px(2.0)).bg(p.border_strong);
     let mut bar = div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .h(px(BAR))
-        .px(px(10.0))
+        .id("session-pill")
+        .relative()
+        .flex_shrink_0()
+        .h(px(PILL))
+        .px(px(8.0))
         .flex()
         .items_center()
-        .gap(px(8.0))
-        .bg(gpui::Rgba { a: 0.92, ..p.modal_bg })
-        .border_b_1()
+        .gap(px(6.0))
+        .rounded_full()
+        .bg(gpui::Rgba { a: 0.94, ..p.modal_bg })
+        .border_1()
         .border_color(p.border_strong)
-        // The name and the empty middle move the window, as a title bar would.
-        .child(moves_window(div().h_full().flex().items_center()).text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(p.text).child(s.s("name").to_owned()));
-    if figures {
-        let f = s.o("figures");
-        let text = format!(
-            "{}{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
-            f.s("decoder"),
-            if f.b("hdr") { " HDR" } else { "" },
-            f.n("shown"),
-            f.n("refresh"),
-            if f.s("timing") == "immediate" { "vsync off" } else { "vsync" },
-            f.n("latency_ms"),
-            if f.b("zero_copy") { " (direct scanout)" } else { "" },
-            f.n("age_ms"),
-            f.n("decode_ms"),
-            f.n("megabits"),
-            f.n("round_trip_ms"),
-            f.n("lost")
+        .shadow_lg()
+        .cursor(gpui::CursorStyle::Arrow)
+        .occlude()
+        // Where the pill covers the picture: nothing goes to the computer there.
+        .child(
+            gpui::canvas(
+                |bounds, _, _| bounds,
+                |_, b: gpui::Bounds<gpui::Pixels>, _, _| {
+                    crate::input::STATE.lock().unwrap().bar = Some(crate::input::Rect { x: f32::from(b.origin.x), y: f32::from(b.origin.y), width: f32::from(b.size.width), height: f32::from(b.size.height) });
+                },
+            )
+            .absolute()
+            .inset_0(),
         );
-        // As much of them as there is room for: the buttons come first.
-        bar = bar.child(moves_window(div().flex_1().min_w_0().h_full().flex().items_center()).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.5)).text_color(p.subtext).child(text));
+    // The window's own buttons: there is no title bar in a session.
+    if let Some(buttons) = v.window_buttons(window, cx) {
+        bar = bar.child(buttons).child(divider());
     }
-    bar = bar.child(moves_window(div().flex_1().h_full()));
+    // The computer's name over the picture's size and rate; it moves the window, as a title bar would.
+    let mut name = div().flex().flex_col().justify_center().child(div().text_size(px(13.0)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(p.text).whitespace_nowrap().child(s.s("name").to_owned()));
+    if let Some([w, h, r]) = s.get("format").and_then(Value::as_array).map(Vec::as_slice)
+        && w.as_u64().is_some_and(|w| w > 0)
+    {
+        let hdr = if s.o("figures").b("hdr") { " · HDR" } else { "" };
+        name = name.child(div().text_size(px(10.5)).text_color(p.subtext).whitespace_nowrap().child(format!("{w} × {h} at {r} Hz{hdr}")));
+    }
+    bar = bar.child(moves_window(div().h_full().px(px(6.0)).flex().items_center().gap(px(7.0))).child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(p.green)).child(name));
+    bar = bar.child(divider());
+
+    let figures = v.state.o("settings").b("figures");
 
     // Where this display sits among the computer's: a change starts the session again.
     let placement = s.s("placement").to_owned();
@@ -176,7 +181,32 @@ pub fn render(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
 
     let full = v.state.b("fullscreen");
     bar = bar.child(button("session-full", if full { "Leave Full Screen" } else { "Full Screen" }, BtnKind::Secondary, true, &p, Viewer::act(cx, "fullscreen", Value::Null)));
+    bar = bar.child(divider());
     bar = bar.child(button("session-disconnect", "Disconnect", BtnKind::Danger, true, &p, Viewer::act(cx, "disconnect", Value::Null)));
     let _ = cmd;
-    root.child(bar).into_any_element()
+
+    // The pill in the middle of the top, as wide as its controls; the figures under it.
+    let mut top = div().absolute().top(px(TOP)).left_0().right_0().flex().flex_col().items_center().gap(px(6.0)).child(bar);
+    if figures {
+        let f = s.o("figures");
+        let text = format!(
+            "{}{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
+            f.s("decoder"),
+            if f.b("hdr") { " HDR" } else { "" },
+            f.n("shown"),
+            f.n("refresh"),
+            if f.s("timing") == "immediate" { "vsync off" } else { "vsync" },
+            f.n("latency_ms"),
+            if f.b("zero_copy") { " (direct scanout)" } else { "" },
+            f.n("age_ms"),
+            f.n("decode_ms"),
+            f.n("megabits"),
+            f.n("round_trip_ms"),
+            f.n("lost")
+        );
+        top = top.child(
+            div().max_w_full().px(px(10.0)).py(px(3.0)).rounded(px(8.0)).bg(gpui::Rgba { a: 0.8, ..p.modal_bg }).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(text),
+        );
+    }
+    root.child(top).into_any_element()
 }
