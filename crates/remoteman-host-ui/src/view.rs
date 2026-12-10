@@ -8,7 +8,7 @@ use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES};
 use remoteman_ui::{Palette, drive};
 
 use crate::words::{code, sentence, short_key};
-use crate::{Act, Device, Dialog, Do, Host, Look, Page, Reach, Update};
+use crate::{Act, Device, Dialog, Do, Host, Look, Page, Permit, Reach, Update};
 
 /// A button's handler that does `what`.
 pub fn on(act: &Act, what: Do) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -266,6 +266,9 @@ fn devices(frame: &mut Frame, act: &Act, p: &Palette) -> Vec<AnyElement> {
                 }
                 actions.push(ui::button_named(&format!("revoke-{i}"), "Revoke…", &format!("Revoke {}", d.name), BtnKind::Danger, true, p, on(act, Do::Revoke(d.fingerprint.clone()))));
                 c.row(&d.name, Some(&device_state(d)), Some(div().flex().gap(px(8.0)).children(actions).into_any_element()));
+                if d.permissions.is_some() {
+                    c.add(permissions(d, machine, answers, act, p));
+                }
                 if let Some(at) = frame.extras.device.iter().position(|(fp, _)| *fp == d.fingerprint) {
                     c.add(frame.extras.device.swap_remove(at).1);
                 }
@@ -336,6 +339,37 @@ fn devices(frame: &mut Frame, act: &Act, p: &Palette) -> Vec<AnyElement> {
     let key = host.fingerprint.as_ref().map(|fp| format!("{}\nA device shows the same fingerprint once it is paired", short_key(fp)));
     c.row("Key fingerprint", Some(key.as_deref().unwrap_or("Shown while the host is running")), None);
     c.done(p)
+}
+
+/// What one paired device may do: a switch for each, in an inset under its row.
+fn permissions(d: &Device, machine: &str, enabled: bool, act: &Act, p: &Palette) -> AnyElement {
+    let Some(perms) = d.permissions else { return div().into_any_element() };
+    let line = |permit: Permit, label: String, on_now: bool| -> AnyElement {
+        let name = format!("{} for {}", label.split(" (").next().unwrap_or(&label), d.name);
+        let (act, fp) = (act.clone(), d.fingerprint.clone());
+        let toggled = move |now: bool, window: &mut Window, cx: &mut App| act(Do::Permit(fp.clone(), permit, now), window, cx);
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.text).child(label))
+            .child(ui::switch(&format!("{}-{}", permit.word(), d.fingerprint), &name, on_now, enabled, p, toggled))
+            .into_any_element()
+    };
+    // "View only" is the opposite of the device's right to control this computer.
+    ui::inset(
+        vec![
+            line(Permit::ViewOnly, format!("View only (it sees the screen but can't control this {machine})"), !perms.input),
+            line(Permit::Clipboard, "Clipboard".into(), perms.clipboard),
+            line(Permit::Files, "Files".into(), perms.files),
+            line(Permit::Sound, "Sound".into(), perms.sound),
+            line(Permit::Mic, "Microphone".into(), perms.mic),
+            line(Permit::Camera, "Camera".into(), perms.camera),
+        ],
+        p,
+    )
 }
 
 /// A paired device's state, under its name.

@@ -14,7 +14,7 @@ mod preview {
     use std::rc::Rc;
 
     use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, size};
-    use remoteman_host_ui::{self as shared, Act, Device, Do, Extras, Frame, Host, Look, Page, Reach, Update, look_of};
+    use remoteman_host_ui::{self as shared, Act, Device, Do, Extras, Frame, Host, Look, Page, Permissions, Reach, Update, look_of};
     use remoteman_ui::{CustomThemeColors, Palette, drive};
 
     struct Preview {
@@ -33,8 +33,8 @@ mod preview {
         h.can_send_file = true;
         h.status = Some(("A device is connected".into(), vec!["iPad Pro · connected 14 min".into(), "2732 × 2048 at 120 Hz · Extra display".into()]));
         h.devices = Some(vec![
-            Device { name: "iPad Pro".into(), fingerprint: "c41e77a09b2d5f36".into(), connected: true, joined: false, view_only: false },
-            Device { name: "Den PC".into(), fingerprint: "9b2d5f36c41e77a0".into(), connected: false, joined: false, view_only: true },
+            Device { name: "iPad Pro".into(), fingerprint: "c41e77a09b2d5f36".into(), connected: true, joined: false, view_only: false, permissions: Some(Permissions { input: true, clipboard: true, files: false, sound: true, mic: false, camera: false }) },
+            Device { name: "Den PC".into(), fingerprint: "9b2d5f36c41e77a0".into(), connected: false, joined: false, view_only: true, permissions: Some(Permissions { input: false, clipboard: false, files: false, sound: true, mic: false, camera: false }) },
         ]);
         h.clipboard = Some(true);
         h.files = Some(false);

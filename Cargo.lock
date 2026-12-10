@@ -5016,6 +5016,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoteman-host-mac"
+version = "0.1.22"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "remoteman-core",
+ "remoteman-host-ui",
+ "remoteman-ui",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "remoteman-host-ui"
 version = "0.1.22"
 dependencies = [

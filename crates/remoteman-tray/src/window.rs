@@ -251,7 +251,7 @@ impl HostWindow {
             Do::Files(on) => switch("files", on),
             Do::Notify(on) => Action::Notify(on),
             // Not settings this host has: their rows aren't shown.
-            Do::SecondDevice(_) | Do::LockOnLeave(_) | Do::Speakers(_) => return,
+            Do::SecondDevice(_) | Do::LockOnLeave(_) | Do::Speakers(_) | Do::Permit(..) => return,
         };
         self.ctrl.act(action);
         window.refresh();
@@ -328,7 +328,7 @@ fn host_of(core: &Core) -> Host {
             h.connected = client.is_some();
             h.pairing = *pairing;
             h.can_send_file = *files;
-            h.devices = Some(devices.iter().map(|d| shared::Device { name: d.name.clone(), fingerprint: d.fingerprint.clone(), connected: d.connected, joined: false, view_only: false }).collect());
+            h.devices = Some(devices.iter().map(|d| shared::Device { name: d.name.clone(), fingerprint: d.fingerprint.clone(), connected: d.connected, joined: false, view_only: false, permissions: None }).collect());
             h.clipboard = Some(*clipboard);
             h.files = Some(*files);
             let (name, ip) = host::reach(*port);

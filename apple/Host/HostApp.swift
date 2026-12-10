@@ -622,26 +622,34 @@ final class HostController: ObservableObject {
     }
 }
 
-final class HostAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+/// The menu-bar item and its panel, and the app's start and end. The app itself is GPUI's (see
+/// main.swift): it calls `launched()` once the app has started, and its delegate is GPUI's.
+final class HostAppDelegate: NSObject {
     private let controller: HostController
     private var statusItem: NSStatusItem?
     private var menuPanel: MenuPanel?
 
     private func closePanel() { menuPanel?.close(statusItem?.button) }
-    private var windows: [String: NSWindow] = [:]
     private var sinks: Set<AnyCancellable> = []
+    private var terminating: NSObjectProtocol?
     static let firstRunKey = "firstRunDone"
 
     init(controller: HostController) {
         self.controller = controller
     }
 
-    func applicationDidFinishLaunching(_ note: Notification) {
+    func launched() {
+        terminating = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) {
+            [controller] _ in
+            hostLog("host: stopping")
+            controller.shutdown()
+        }
         if controller.options.loginWindow {
             // At the login window there is no menu bar to sit in: only the host.
             controller.launch()
             return
         }
+        HostWindow.connect(controller)
         buildMenu()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.target = self
@@ -668,13 +676,6 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         {
             showFirstRun()
         }
-    }
-
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-
-    func applicationWillTerminate(_ note: Notification) {
-        hostLog("host: stopping")
-        controller.shutdown()
     }
 
     /// ⌘, and ⌘Q work while one of the app's windows has the keyboard.
@@ -762,65 +763,23 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // MARK: Windows
-
-    private func show<V: View>(
-        _ key: String, title: String, size: NSSize, resizable: Bool = false, plain: Bool = false, _ view: () -> V
-    ) {
-        closePanel()
-        if windows[key] == nil {
-            var style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable]
-            if resizable { style.insert(.resizable) }
-            if plain { style.insert(.fullSizeContentView) }
-            let visible = NSScreen.main?.visibleFrame.size ?? size
-            let w = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: size.width, height: min(size.height, visible.height - 60)),
-                styleMask: style, backing: .buffered, defer: false)
-            w.title = title
-            w.isReleasedWhenClosed = false
-            w.identifier = NSUserInterfaceItemIdentifier(key)
-            w.delegate = self
-            if plain {
-                w.titlebarAppearsTransparent = true
-                w.titleVisibility = .hidden
-            }
-            w.contentView = NSHostingView(rootView: view().tint(Tokens.tint))
-            if resizable {
-                w.contentMinSize = NSSize(width: size.width, height: 400)
-                w.contentMaxSize = NSSize(width: size.width, height: 4000)
-            }
-            w.center()
-            windows[key] = w
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        windows[key]?.makeKeyAndOrderFront(nil)
-    }
+    // MARK: The window (HostWindow.swift)
 
     @objc func showSettings() {
-        show("settings", title: "remoteman Settings", size: NSSize(width: 760, height: 1200), resizable: true) {
-            HostSettings(controller: controller, pair: { [weak self] in self?.showPairing() })
-        }
+        closePanel()
+        HostWindow.show()
     }
 
+    /// Pairing opens, and its code is shown on Sharing.
     func showPairing() {
-        show("pair", title: "Pair a Device", size: NSSize(width: 520, height: 700)) {
-            PairDevice(controller: controller, close: { [weak self] in self?.windows["pair"]?.performClose(nil) })
-        }
+        closePanel()
         controller.beginPairing()
+        HostWindow.show("sharing")
     }
 
+    /// Sharing, with what macOS has still to allow: shown once, on a first start by hand.
     func showFirstRun() {
-        show("firstRun", title: "remoteman", size: NSSize(width: 700, height: 640), plain: true) {
-            FirstRun(controller: controller, close: { [weak self] in self?.windows["firstRun"]?.performClose(nil) })
-        }
-    }
-
-    func windowWillClose(_ note: Notification) {
-        guard let w = note.object as? NSWindow else { return }
-        switch w.identifier?.rawValue {
-        case "pair": controller.endPairing()
-        case "firstRun": UserDefaults.standard.set(true, forKey: Self.firstRunKey)
-        default: break
-        }
+        UserDefaults.standard.set(true, forKey: Self.firstRunKey)
+        HostWindow.show("sharing")
     }
 }

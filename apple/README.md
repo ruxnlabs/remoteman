@@ -8,6 +8,7 @@ Needs Xcode, XcodeGen and Rust with the targets `aarch64-apple-darwin`, `aarch64
 
 ```sh
 ./build-core.sh        # the core as build/RemotemanCore.xcframework (./build-core.sh mac for macOS only)
+./build-core.sh host   # the host's: the core with its window (crates/remoteman-host-mac), as build/RemotemanHostCore.xcframework
 xcodegen generate
 xcodebuild -project Remoteman.xcodeproj -scheme RemotemanMac -derivedDataPath build/dd build
 xcodebuild -project Remoteman.xcodeproj -scheme Remoteman -destination generic/platform=iOS \
