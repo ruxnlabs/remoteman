@@ -274,6 +274,22 @@ added before it adds the new one; otherwise the kept package would stay signed b
 certificate the new install just replaced, which Windows no longer trusts. (That deletion did not run in the VM, where the package was
 Guesthouse's, not ours.)
 
+**An update with the same driver leaves it alone.** Putting a driver on the display device
+restarts that display adapter, and Windows and the graphics card's driver then look at every
+screen again: the whole PC stalled for a few seconds on every update, the driver's source
+unchanged since 2026-11-19 (Windows' log: `ROOT\DISPLAY\0000` configured and started, then AMD's
+`atieclxx.exe` reacting). Signed again with a new certificate, the same driver counts as a new
+one. So `scripts\win-host-setup.ps1` writes `driver\fingerprint.txt` into the payload, a SHA-256
+over the path and SHA-256 of each source file under `windows\display-driver` (the ones git has or
+would add, not the build output: the built INF carries the day it was built), and `setup.ps1`
+records it in `installed.json` once the driver is on the device. The next install leaves the
+driver package, the device and the certificate as they are (`display driver: unchanged ...` in
+`setup.log`) when its fingerprint is the recorded one, that package is still in the driver store
+and on the display device, the device works and its certificate is still in Root and
+TrustedPublisher; otherwise, or with no fingerprint in the payload (one gathered by hand with
+`-Payload`), it installs the driver as above. The first update from a release before this one
+records no fingerprint yet, so it still installs the driver once.
+
 **Not tested: what a person sees.** Every install and uninstall here was silent
 (`/VERYSILENT`), started from a task that was already elevated. The wizard's pages, the one UAC
 prompt, uninstalling from Settings > Apps, and the failure path (the message, exit code 1) have

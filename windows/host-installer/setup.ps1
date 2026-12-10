@@ -118,18 +118,44 @@ function Remove-Certificates {
     ForEach-Object { Remove-Item "Cert:\LocalMachine\My\$($_.Thumbprint)" -DeleteKey }
 }
 
+# An update whose driver was built from the same source as the installed one leaves the driver
+# alone. Putting a driver on the display device restarts that display adapter, and Windows and the
+# graphics card's driver then look at every screen again: the whole PC stalls for a few seconds.
+# Signed again here (a new certificate each install), the same driver would still count as a new
+# one. Unchanged means: the payload's driver\fingerprint.txt (a hash of windows\display-driver's
+# source, written by scripts\win-host-setup.ps1) is the one the last install recorded, that
+# install's package is still in the driver store and on the display device, the device works,
+# and its certificate is still trusted. A payload without a fingerprint always installs the driver.
+function Driver-Unchanged($made, [string]$fingerprint) {
+  if (-not $fingerprint -or $fingerprint -ne $made.driverFingerprint) { return $false }
+  $infs = @($made.driverInfs | Where-Object { $_ })
+  if ($infs.Count -eq 0) { return $false }
+  $store = @(Driver-Packages)
+  if (@($infs | Where-Object { $store -notcontains $_ }).Count -gt 0) { return $false }
+  $device = @(Our-Devices) | Select-Object -First 1
+  if (-not $device -or $device.Status -ne 'OK') { return $false }
+  $onDevice = (Get-PnpDeviceProperty -InstanceId $device.InstanceId -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data
+  if ($infs -notcontains $onDevice) { return $false }
+  foreach ($storeName in 'Root', 'TrustedPublisher') {
+    if (-not (Get-ChildItem "Cert:\LocalMachine\$storeName" | Where-Object Subject -like $ours)) { return $false }
+  }
+  $true
+}
+
 function Driver-Packages { (& pnputil.exe /enum-drivers) -join "`n" | Select-String -Pattern 'oem\d+\.inf' -AllMatches | ForEach-Object { $_.Matches.Value } }
 
 # What install made, kept across installs over an earlier one: written after each step, so that a
 # failure part way still leaves uninstall knowing what to take away.
 function Load-Record {
-  $r = [ordered]@{ driverInfs = @(); deviceMade = $false; settingsMade = $false; sasSet = $false; sasBefore = $null; vcamMade = $false; steamInfs = @(); steamDevices = @() }
+  $r = [ordered]@{ driverInfs = @(); driverFingerprint = ''; deviceMade = $false; settingsMade = $false; sasSet = $false; sasBefore = $null; vcamMade = $false; steamInfs = @(); steamDevices = @() }
   if (Test-Path $record) {
     $old = Get-Content $record -Raw | ConvertFrom-Json
     if ($old.PSObject.Properties.Name -contains 'vcamMade') { $r.vcamMade = [bool]$old.vcamMade }
     # What the steam step installed (Steam's sound devices): only recorded, uninstall leaves them.
     if ($old.PSObject.Properties.Name -contains 'steamInfs') { $r.steamInfs = @($old.steamInfs | Where-Object { $_ }); $r.steamDevices = @($old.steamDevices | Where-Object { $_ }) }
     $r.driverInfs = @($old.driverInfs | Where-Object { $_ })
+    # The source the installed driver was built from (see Driver-Unchanged).
+    if ($old.PSObject.Properties.Name -contains 'driverFingerprint' -and $old.driverFingerprint) { $r.driverFingerprint = [string]$old.driverFingerprint }
     $r.deviceMade = [bool]$old.deviceMade
     $r.settingsMade = [bool]$old.settingsMade
     # What SoftwareSASGeneration was before the first install set it (null: not set).
@@ -188,28 +214,13 @@ function Write-Trust([string]$file) {
   Say "trust list from ${file}: $($lines.Count) device(s), $(($lines | ForEach-Object { $_.Substring(0, 12) }) -join ', ')"
 }
 
-function Install {
-  Say "install from $app"
-  $made = Load-Record
-
-  # The host's state: its identity key and the paired devices. Administrators and SYSTEM only.
-  New-Item -ItemType Directory -Force $state | Out-Null
-  & icacls.exe $state /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
-
-  # The driver's settings, unless an earlier install left some (the owner may have changed them).
-  # The driver runs as LOCAL SERVICE, which may change them (its toggle commands write them back);
-  # other users may only read them.
-  if (-not (Test-Path (Join-Path $settingsFolder 'vdd_settings.xml'))) {
-    New-Item -ItemType Directory -Force $settingsFolder | Out-Null
-    & icacls.exe $settingsFolder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
-    Copy-Item (Join-Path $app 'driver\vdd_settings.xml') $settingsFolder -Force
-    $made.settingsMade = $true
-    Save-Record $made
-  }
-
-  # Installed over an earlier install: its driver package goes first. pnputil keeps a package
-  # it already has (same INF and files) whatever its catalog says, so the old one would stay,
-  # signed by the certificate removed just below, and Windows would no longer trust it.
+# The driver signed here and put on the display device (made first if there is none). Installed
+# over an earlier install, its driver package goes first: pnputil keeps a package it already has
+# (same INF and files) whatever its catalog says, so the old one would stay, signed by the
+# certificate removed just below, and Windows would no longer trust it.
+function Install-Driver($made, [string]$fingerprint) {
+  # Until the new driver is on the device, no driver is known to be unchanged.
+  $made.driverFingerprint = ''
   foreach ($inf in @($made.driverInfs | Where-Object { $_ })) {
     $out = & pnputil.exe /delete-driver $inf /force
     Say "earlier driver package ${inf}: $($out | Select-Object -Last 1)"
@@ -256,6 +267,36 @@ function Install {
   }
   Say "display device: $result"
   if ($result -notlike 'ok*') { throw "the display device: $result" }
+  $made.driverFingerprint = $fingerprint
+  Save-Record $made
+}
+
+function Install {
+  Say "install from $app"
+  $made = Load-Record
+
+  # The host's state: its identity key and the paired devices. Administrators and SYSTEM only.
+  New-Item -ItemType Directory -Force $state | Out-Null
+  & icacls.exe $state /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
+
+  # The driver's settings, unless an earlier install left some (the owner may have changed them).
+  # The driver runs as LOCAL SERVICE, which may change them (its toggle commands write them back);
+  # other users may only read them.
+  if (-not (Test-Path (Join-Path $settingsFolder 'vdd_settings.xml'))) {
+    New-Item -ItemType Directory -Force $settingsFolder | Out-Null
+    & icacls.exe $settingsFolder /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+    Copy-Item (Join-Path $app 'driver\vdd_settings.xml') $settingsFolder -Force
+    $made.settingsMade = $true
+    Save-Record $made
+  }
+
+  $fingerprintFile = Join-Path $app 'driver\fingerprint.txt'
+  $fingerprint = if (Test-Path $fingerprintFile) { (Get-Content $fingerprintFile -Raw).Trim() } else { '' }
+  if (Driver-Unchanged $made $fingerprint) {
+    Say "display driver: unchanged ($($fingerprint.Substring(0, [Math]::Min(12, $fingerprint.Length))), $(@($made.driverInfs) -join ', ')), left as it is"
+  } else {
+    Install-Driver $made $fingerprint
+  }
 
   # Other computers reach the host on its port; nobody has to answer Windows' question.
   Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule

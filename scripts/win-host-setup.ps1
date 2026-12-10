@@ -9,8 +9,9 @@
 #    is here and -NoApp isn't given;
 # 4. gathers the files to install (the payload) in the out folder's payload\:
 #      remoteman-host.exe, setup.ps1 (windows\host-installer), driver\pkg\RemotemanDisplay.dll
-#      and .inf, driver\vdd_settings.xml and the driver's two licences, and app\ (the app, one
-#      exe: it is GPUI's and needs no runtime);
+#      and .inf, driver\vdd_settings.xml and the driver's two licences, driver\fingerprint.txt
+#      (a hash of the driver's source, so that an update with the same driver leaves it alone:
+#      setup.ps1's Driver-Unchanged), and app\ (the app, one exe: it is GPUI's and needs no runtime);
 # 5. builds the installer (crates\remoteman-host-installer-windows) and packs the payload into it
 #    (remoteman-host-setup --pack); its pages are GPUI's and need no runtime.
 # -Payload FOLDER packs that folder as the payload instead of steps 1 to 4 (it must have
@@ -54,6 +55,20 @@ try {
     Copy-Item (Join-Path $root 'target\release\remoteman_vcam_windows.dll') "$Payload\vcam"
     Copy-Item (Join-Path $driverOut 'RemotemanDisplay.dll'), (Join-Path $driverOut 'RemotemanDisplay.inf') "$Payload\driver\pkg"
     foreach ($f in 'vdd_settings.xml', 'LICENSE', 'LICENSE-MS-PL') { Copy-Item (Join-Path $driverOut $f) "$Payload\driver" }
+    # The driver's fingerprint: SHA-256 over each source file's path and SHA-256 (the files git has
+    # or would add under windows\display-driver, so not its build output), in path order. The
+    # same source gives the same fingerprint from build to build, where the built files differ
+    # (the INF carries the day it was built).
+    $sources = [string[]]@(& git -C $root ls-files --cached --others --exclude-standard -- windows/display-driver)
+    if ($LASTEXITCODE -ne 0 -or $sources.Count -eq 0) { throw "git could not list the driver's source ($LASTEXITCODE)" }
+    [Array]::Sort($sources, [StringComparer]::Ordinal)
+    $listing = ($sources | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) } | ForEach-Object {
+      "$_`t$((Get-FileHash -LiteralPath (Join-Path $root $_) -Algorithm SHA256).Hash.ToLowerInvariant())"
+    }) -join "`n"
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $fingerprint = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($listing)) | ForEach-Object { $_.ToString('x2') })
+    Set-Content -LiteralPath "$Payload\driver\fingerprint.txt" -Value $fingerprint -Encoding ascii
+    Write-Host "driver fingerprint: $fingerprint ($($sources.Count) source files)"
     if ($withApp) { Copy-Item -Recurse $appOut "$Payload\app" }
   }
   if (-not (Test-Path (Join-Path $Payload 'setup.ps1'))) { throw "$Payload has no setup.ps1" }
