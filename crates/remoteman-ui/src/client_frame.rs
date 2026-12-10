@@ -126,6 +126,7 @@ fn shadow_pieces(size: Size<Pixels>, inset: Pixels, radius: Pixels) -> Vec<Div> 
             blur_radius: inset / 2.0,
             spread_radius: px(0.0),
             offset: point(px(0.0), px(0.0)),
+            inset: false,
         }]))
     };
     // Each piece reaches a pixel into the frame, under its border: GPUI draws nothing of an

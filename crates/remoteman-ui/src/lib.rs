@@ -64,8 +64,8 @@ pub enum NoWindow {
     NoDisplay,
     /// The display named doesn't answer.
     NoCompositor(String),
-    /// No Vulkan device that can draw to a window: no driver, or none for this GPU.
-    NoVulkan(String),
+    /// No graphics device to draw the window with: no Vulkan or OpenGL driver, or none for this GPU.
+    NoGpu(String),
 }
 
 impl std::fmt::Display for NoWindow {
@@ -73,9 +73,9 @@ impl std::fmt::Display for NoWindow {
         match self {
             Self::NoDisplay => write!(f, "no display to open the window on (neither WAYLAND_DISPLAY nor DISPLAY is set)"),
             Self::NoCompositor(why) => write!(f, "can't reach the display: {why}"),
-            Self::NoVulkan(why) => write!(
+            Self::NoGpu(why) => write!(
                 f,
-                "no Vulkan device can draw the window ({why}); the window draws with Vulkan, so this computer needs a Vulkan driver for its GPU (Mesa's, or the GPU maker's)"
+                "no graphics device can draw the window ({why}); the window draws with Vulkan or OpenGL, so this computer needs a driver for its GPU (Mesa's, or the GPU maker's)"
             ),
         }
     }
@@ -83,9 +83,9 @@ impl std::fmt::Display for NoWindow {
 
 impl std::error::Error for NoWindow {}
 
-/// Whether GPUI can open a window here. Call it first: where it can't, GPUI panics, and this says
-/// why instead. On Linux it asks for the display and a Vulkan device as GPUI will (about 0.2 s);
-/// elsewhere it is always `Ok`.
+/// Whether GPUI can open a window here. Call it first: where it can't, the window doesn't open, and
+/// this says why before GPUI starts. On Linux it asks for the display and a graphics device as GPUI
+/// will; elsewhere it is always `Ok`.
 pub fn check_window() -> Result<(), NoWindow> {
     #[cfg(target_os = "linux")]
     return window_check::check();

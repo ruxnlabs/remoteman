@@ -1,6 +1,7 @@
-//! On Windows: each program's icon, version information and manifest (per-monitor DPI awareness,
-//! as GPUI draws in real pixels, and Common Controls 6 for the message boxes). Elsewhere the crate
-//! is a stub and this does nothing.
+//! On Windows: each program's icon and version information. Their manifest (per-monitor DPI
+//! awareness, Common Controls 6 for the message boxes, as the invoker: the host's asks for
+//! elevation itself) is GPUI's, which `gpui_platform` embeds. Elsewhere the crate is a stub and
+//! this does nothing.
 //!
 //! The build dependencies are Windows-only, so the code that uses them is compiled only when the
 //! build itself runs on Windows (a build script is compiled for the machine that builds).
@@ -28,24 +29,6 @@ fn windows_only() {
         res.set("CompanyName", "remoteman");
         res.set("OriginalFilename", &format!("{bin}.exe"));
         res.set("InternalName", bin);
-        res.set_manifest(MANIFEST);
         res.compile_for(bin).expect("embed the installer's icon");
     }
 }
-
-#[cfg(windows)]
-const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-    <asmv3:application>
-        <asmv3:windowsSettings>
-            <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
-            <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-        </asmv3:windowsSettings>
-    </asmv3:application>
-    <dependency>
-        <dependentAssembly>
-            <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0"
-                processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*" />
-        </dependentAssembly>
-    </dependency>
-</assembly>"#;

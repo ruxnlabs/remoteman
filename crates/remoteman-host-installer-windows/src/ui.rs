@@ -18,7 +18,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, Application, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds,
+    AnyElement, AppContext, Context, IntoElement, Render, TitlebarOptions, Window, WindowBounds,
     WindowOptions, px,
 };
 use remoteman_ui::setup::{self, NoticeKind, Row, State, badge, button, caption, card, check_box, heading, notice_banner, row};
@@ -90,7 +90,7 @@ fn window_title(start: &Start) -> String {
 }
 
 fn open_window(start: Start) {
-    Application::new().run(move |cx| {
+    gpui_platform::application().run(move |cx| {
         let title = window_title(&start);
         let (display_id, bounds) = window_placement::centered_window_bounds(gpui::Size::new(px(SIZE.0), px(SIZE.1)), cx);
         let opened = cx.open_window(
@@ -102,7 +102,7 @@ fn open_window(start: Start) {
                 window_min_size: Some(gpui::Size::new(px(MIN_SIZE.0), px(MIN_SIZE.1))),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title(&title);
                 window_placement::place_window_centered_on_cursor_monitor(window, SIZE.0, SIZE.1);
                 let view = cx.new(|_| Installer::new(start.clone()));
@@ -122,13 +122,19 @@ fn open_window(start: Start) {
                 view
             },
         );
-        if let Err(e) = opened {
-            log::say(&format!("pages: the window couldn't open: {e}"));
-            EXIT.store(EXIT_FAILED, Ordering::SeqCst);
-            cx.quit();
-            return;
-        }
-        cx.activate(true);
+        cx.spawn(async move |cx| {
+            let opened = opened.await;
+            cx.update(|cx| {
+                if let Err(e) = opened {
+                    log::say(&format!("pages: the window couldn't open: {e}"));
+                    EXIT.store(EXIT_FAILED, Ordering::SeqCst);
+                    cx.quit();
+                    return;
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
 }
 
