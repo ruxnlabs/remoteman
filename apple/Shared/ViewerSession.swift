@@ -14,6 +14,21 @@ import RemotemanCore
 import VideoToolbox
 
 final class ViewerSession: ObservableObject {
+    /// Device permission and capture startup. Routing and sending always belong to this session.
+    struct Capture<Sender> {
+        let allowed: (@escaping (Bool) -> Void) -> Void
+        let start: (Sender) -> ViewerText?
+    }
+
+    private let microphoneCapture: Capture<MicSender>
+    private let cameraCapture: Capture<CameraSender>
+
+    init(microphoneCapture: Capture<MicSender> = .init(allowed: MicSender.allowed, start: { $0.start() }),
+         cameraCapture: Capture<CameraSender> = .init(allowed: CameraSender.allowed, start: { $0.start() })) {
+        self.microphoneCapture = microphoneCapture
+        self.cameraCapture = cameraCapture
+    }
+
     enum State: Equatable {
         case idle
         case connecting(String)
@@ -634,7 +649,7 @@ final class ViewerSession: ObservableObject {
             micOn = false
             return
         }
-        route.requestPermission(grant, using: MicSender.allowed) { [weak self, weak client] ok in
+        route.requestPermission(grant, using: microphoneCapture.allowed) { [weak self, weak client] ok in
             guard let self, let client else { return }
             guard ok else {
                 route.wanted = false
@@ -650,7 +665,7 @@ final class ViewerSession: ObservableObject {
                 route.whileGranted(grant) { client?.sendMic(data, start: start, seq: seq, timeUs: timeUs) }
             }
             client.send(["t": "mic", "on": true, "codec": "opus", "rate": 48000, "channels": 1, "frame_us": 10000])
-            if let why = m.start() {
+            if let why = self.microphoneCapture.start(m) {
                 client.send(["t": "mic", "on": false])
                 route.wanted = false
                 self.updateMedia()
@@ -679,7 +694,7 @@ final class ViewerSession: ObservableObject {
             cameraOn = false
             return
         }
-        route.requestPermission(grant, using: CameraSender.allowed) { [weak self, weak client] ok in
+        route.requestPermission(grant, using: cameraCapture.allowed) { [weak self, weak client] ok in
             guard let self, let client else { return }
             guard ok else {
                 route.wanted = false
@@ -695,7 +710,7 @@ final class ViewerSession: ObservableObject {
                 route.whileGranted(grant) { client?.sendCamera(data, key: key, timeUs: timeUs) }
             }
             client.send(["t": "camera", "on": true, "codec": "h264", "width": 1280, "height": 720, "fps": 30])
-            if let why = c.start() {
+            if let why = self.cameraCapture.start(c) {
                 client.send(["t": "camera", "on": false])
                 route.wanted = false
                 self.updateMedia()

@@ -17,6 +17,23 @@ xcodebuild -project Remoteman.xcodeproj -scheme Remoteman -destination generic/p
 
 The macOS app lands in `build/dd/Build/Products/Debug/remoteman.app`.
 
+## Test camera and microphone forwarding
+
+Run these commands from the repository root on an Apple silicon Mac with full Xcode
+selected and the Rust target `aarch64-apple-darwin` installed.
+
+```sh
+apple/build-core.sh mac
+tools/test-macos-media-loopback.sh
+```
+
+The test pairs a viewer and host using temporary identities and an ephemeral loopback
+port. It checks a generated 44.1 kHz tone after resampling, Opus transport and decoding,
+and reads numbered cells from decoded H.264 pictures, including a requested keyframe.
+It also checks the independent media switches and late samples after capture stops.
+Capture and virtual driver output are in memory, so the test needs no camera,
+microphone, installed drivers, or existing pairings.
+
 ## Run unattended
 
 The app takes arguments, so it can be driven from a shell and checked without looking at it:

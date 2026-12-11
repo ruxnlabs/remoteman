@@ -14,11 +14,11 @@ final class HostCamera {
 
     /// Frames taken, shown, refused by the decoder, and keyframes, since the camera went on.
     private(set) var totals = (frames: 0, shown: 0, undecodable: 0, keyframes: 0)
+    private var write: ((CVPixelBuffer) -> Void)?
     private var sink: Sink?
     private var decoder: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private var parameterSets: [Data] = []
-    private let ci = CIContext()
     /// Asked when a frame can't be decoded: the device then sends a keyframe.
     var wantKeyframe: (() -> Void)?
     private var lastAsk = Date.distantPast
@@ -31,11 +31,18 @@ final class HostCamera {
         guard let device = Self.findDevice() else { return "remoteman's camera isn't installed on this Mac yet." }
         guard let s = Sink(device: device) else { return "remoteman's camera couldn't be opened." }
         sink = s
-        totals = (0, 0, 0, 0)
+        let ci = CIContext()
+        start { image in s.write(CIImage(cvPixelBuffer: image), ci: ci) }
         return nil
     }
 
+    func start(write: @escaping (CVPixelBuffer) -> Void) {
+        self.write = write
+        totals = (0, 0, 0, 0)
+    }
+
     func stop() {
+        write = nil
         sink?.stop()
         sink = nil
         if let d = decoder { VTDecompressionSessionInvalidate(d) }
@@ -46,7 +53,7 @@ final class HostCamera {
 
     /// One whole frame from the device (the core's thread).
     func frame(_ data: UnsafeRawBufferPointer, key: Bool) {
-        guard sink != nil else { return }
+        guard write != nil else { return }
         totals.frames += 1
         if key { totals.keyframes += 1 }
         var sets: [Data] = []
@@ -81,7 +88,7 @@ final class HostCamera {
             guard let self else { return }
             guard status == noErr, let image else { return self.undecodable() }
             self.totals.shown += 1
-            self.sink?.write(CIImage(cvPixelBuffer: image), ci: self.ci)
+            self.write?(image)
         }
         if status != noErr { undecodable() }
     }
