@@ -36,6 +36,7 @@
 
 mod broker;
 mod gdm;
+mod greetd;
 mod plasma;
 mod standin;
 mod updater;
@@ -159,6 +160,25 @@ fn main() -> Result<()> {
                     Some(uid) => uid,
                     None => uid_of(plasma::GREETER_USER).context("Plasma Login is the login manager, but its user plasmalogin is missing")?,
                 };
+                broker::Way::Plasma(runtime.block_on(plasma::Plasma::connect(greeter))?)
+            } else if greetd::in_use() {
+                // greetd's login screen works as Plasma Login's, but its agent is the daemon's to
+                // start (greetd.rs).
+                anyhow::ensure!(how == "screen", "--login key: greetd can't let a device in without the password; use --login screen");
+                // (For tests: REMOTEMAN_TEST_GREETER_UID takes another user for the login screen's,
+                // whose Hyprland is then taken for the login screen while it runs.)
+                let (user, greeter) = match std::env::var("REMOTEMAN_TEST_GREETER_UID").ok().and_then(|u| u.parse::<u32>().ok()) {
+                    Some(uid) => (users::name_of(uid).context("REMOTEMAN_TEST_GREETER_UID: no such user")?, uid),
+                    None => {
+                        let user = greetd::greeter_user();
+                        let uid = uid_of(&user).with_context(|| format!("greetd is the login manager, but its user {user} is missing"))?;
+                        (user, uid)
+                    }
+                };
+                let agent = std::env::current_exe()?.with_file_name("remoteman-agent");
+                let socket = std::path::absolute(&socket)?;
+                let keeper = runtime.block_on(plasma::Plasma::connect(greeter))?;
+                runtime.spawn(async move { greetd::keep_agent(&keeper, user, agent, socket).await });
                 broker::Way::Plasma(runtime.block_on(plasma::Plasma::connect(greeter))?)
             } else {
                 broker::Way::Gdm(runtime.block_on(gdm::Gdm::connect())?)

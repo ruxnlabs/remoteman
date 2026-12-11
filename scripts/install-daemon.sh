@@ -41,6 +41,10 @@ WANTS=/etc/systemd/user/gnome-session.target.wants
 # Plasma Login (KDE): the agent starts on its login screen (plasma-login-wayland.target, as the
 # user plasmalogin) and in every Plasma session (graphical-session.target).
 PLASMA_WANTS="/etc/systemd/user/plasma-login-wayland.target.wants /etc/systemd/user/graphical-session.target.wants"
+# greetd (with a Hyprland login screen): the daemon starts the login screen's agent itself
+# (crates/remoteman-daemon/src/greetd.rs); the agent starts in every session that reaches
+# graphical-session.target, Hyprland's included.
+GREETD_WANTS=/etc/systemd/user/graphical-session.target.wants
 # The portal lets a program in as dev.remoteman.Host only if that app is installed where the
 # login screen's user can see it, with an Exec that exists.
 DESKTOP_FILE=/usr/local/share/applications/dev.remoteman.Host.desktop
@@ -77,6 +81,10 @@ place() {
         done
         install -d -m 755 "$DEST$(dirname "$DESKTOP_FILE")"
         printf '[Desktop Entry]\nType=Application\nName=Remoteman Host\nExec=%s/remoteman-agent --daemon\nIcon=dev.remoteman.Host\nNoDisplay=true\n' "$LIB" > "$DEST$DESKTOP_FILE"
+    fi
+    if [ "$dm" = greetd ]; then
+        install -d -m 755 "$DEST$GREETD_WANTS"
+        ln -sf "$AGENT" "$DEST$GREETD_WANTS/remoteman-agent.service"
     fi
 }
 if [ -n "$DEST" ]; then
@@ -131,15 +139,18 @@ install)
     case "$how" in screen|key) ;; *) echo "install [screen|key]"; exit 1 ;; esac
     for b in remotemand remoteman-agent; do [ -x "$PAYLOAD/$b" ] || { echo "build first, as yourself: cargo build --release -p remoteman-daemon -p remoteman-agent"; exit 1; }; done
     [ -e /run/remoteman/password ] && { echo "the remote-login test is still installed: sudo scripts/remote-login-test.sh stop first"; exit 1; }
-    # A device logs in through GDM (a login screen of its own) or Plasma Login (the
+    # A device logs in through GDM (a login screen of its own), or Plasma Login or greetd (the
     # computer's own login screen). Elsewhere (SDDM, say) no agent would start on the login
     # screen, and the user's own host would be off.
     case "$dm" in
     gdm) ;;
     plasmalogin)
         [ "$how" = key ] && { echo "Plasma Login can't let a device in without the password: install screen"; exit 1; } ;;
+    greetd)
+        [ "$how" = key ] && { echo "greetd can't let a device in without the password: install screen"; exit 1; }
+        grep -qs Hyprland /etc/greetd/config.toml || echo "note: a device is shown greetd's login screen only when it runs in Hyprland (its default_session command); otherwise it can reach only sessions already logged in" ;;
     *)
-        echo "The whole-computer host needs GDM or Plasma Login as the login screen, and this computer's is ${dm:-none that systemd starts}."
+        echo "The whole-computer host needs GDM, Plasma Login or greetd as the login screen, and this computer's is ${dm:-none that systemd starts}."
         [ "$dm" = sddm ] && echo "To switch to Plasma Login, install it (on Arch, the package plasma-login-manager), then run sudo systemctl disable sddm and sudo systemctl enable plasmalogin, and restart the computer."
         echo "Share it as your own user instead: open Remoteman Host and turn sharing on. A locked session can still be unlocked from a device."
         exit 1 ;;
@@ -189,6 +200,8 @@ remove)
     as_user systemctl --user stop remoteman-agent.service 2>/dev/null || true
     systemctl disable --now remotemand.service 2>/dev/null || true
     firewall deny
+    # The login screen's agent under greetd, if one runs (the daemon started it).
+    systemctl stop remoteman-login-screen.service 2>/dev/null || true
     rm -f "$WANTS/remoteman-agent.service" "$AGENT" "$UNIT" "$DESKTOP_FILE"
     rmdir "$WANTS" 2>/dev/null || true
     for w in $PLASMA_WANTS; do

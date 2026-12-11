@@ -44,14 +44,14 @@ pub fn installed() -> bool {
 pub const SWITCH_TO_PLASMA_LOGIN: &str = "To switch to Plasma Login, install it (on Arch, the package plasma-login-manager), then run sudo systemctl disable sddm and sudo systemctl enable plasmalogin, and restart the computer.";
 
 /// What this computer's login manager is, when the whole-computer host can't work with it: it
-/// needs GDM or Plasma Login (scripts/install-daemon.sh), and anything else (SDDM, say) is said.
+/// needs GDM, Plasma Login or greetd (scripts/install-daemon.sh), and anything else (SDDM, say) is said.
 pub fn unsupported_login_manager() -> Option<String> {
     let name = match std::fs::read_link("/etc/systemd/system/display-manager.service") {
         Ok(target) => target.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         Err(_) => String::new(),
     };
     match name.as_str() {
-        "gdm" | "plasmalogin" => None,
+        "gdm" | "plasmalogin" | "greetd" => None,
         "" => Some("this computer has none that systemd starts.".to_owned()),
         // KDE's own login screen replaces SDDM: how to switch is said too.
         "sddm" => Some(format!("this computer's is SDDM. {SWITCH_TO_PLASMA_LOGIN}")),
