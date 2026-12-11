@@ -26,7 +26,20 @@ fn main() -> anyhow::Result<()> {
                 println!("frame {frames} at {:.2}s fd {} stride {}", start.elapsed().as_secs_f32(), f.fd, f.stride);
             }
         }
-        remoteman_capture::Event::Cursor(c) => println!("cursor on {} at {},{}{}", c.on_screen, c.x, c.y, c.shape.map(|s| format!(" shape {}x{} hot {},{} alpha-sum {}", s.width, s.height, s.hot_x, s.hot_y, s.rgba.chunks(4).map(|p| p[3] as u64).sum::<u64>())).unwrap_or_default()),
+        remoteman_capture::Event::Cursor(c) => println!(
+            "{:.3} cursor on {} at {},{}{}",
+            start.elapsed().as_secs_f32(),
+            c.on_screen,
+            c.x,
+            c.y,
+            c.shape
+                .map(|s| {
+                    let px = s.rgba.chunks(4);
+                    let (a, rgb, clear) = px.fold((0u64, 0u64, 0u32), |(a, rgb, clear), p| (a + p[3] as u64, rgb + p[0] as u64 + p[1] as u64 + p[2] as u64, clear + (p[3] == 0) as u32));
+                    format!(" shape {}x{} hot {},{} alpha-sum {a} rgb-sum {rgb} clear-pixels {clear}", s.width, s.height, s.hot_x, s.hot_y)
+                })
+                .unwrap_or_default()
+        ),
         _ => {}
     });
     let cursor = std::env::var_os("CURSOR").is_some();

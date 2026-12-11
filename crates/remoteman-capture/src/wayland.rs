@@ -191,6 +191,13 @@ impl ShmBuf {
     }
 }
 
+/// Whether every pixel of an RGBA image is the same.
+fn uniform(rgba: &[u8]) -> bool {
+    let mut px = rgba.chunks_exact(4);
+    let Some(first) = px.next() else { return true };
+    px.all(|p| p == first)
+}
+
 /// The cursor, reported apart from the picture: where it is (its own session) and what it looks
 /// like (a capture session of its image).
 struct Cur {
@@ -205,6 +212,8 @@ struct Cur {
     /// The last image, to send again when only its hotspot changes.
     rgba: Option<(u32, u32, Vec<u8>)>,
     in_flight: bool,
+    /// Said once that the compositor's images were unusable.
+    told_uniform: bool,
 }
 
 impl Cur {
@@ -384,7 +393,7 @@ pub fn run(output: &str, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMu
         let pointer = seat.get_pointer(&qh, ());
         let session = copy.create_pointer_cursor_session(&source, &pointer, &qh, ());
         let capture = session.get_capture_session(&qh, Kind::Cursor);
-        Some(Cur { session, capture, shm, pending: None, buf: None, on: false, at: (0, 0), hotspot: (0, 0), rgba: None, in_flight: false })
+        Some(Cur { session, capture, shm, pending: None, buf: None, on: false, at: (0, 0), hotspot: (0, 0), rgba: None, in_flight: false, told_uniform: false })
     } else {
         None
     };
@@ -531,9 +540,22 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, (Kind, u32, usize)> for St {
                     frame.destroy();
                     c.in_flight = false;
                     if let Some(b) = &c.buf {
-                        c.rgba = Some((b.size.0, b.size.1, b.rgba()));
-                        let report = c.report(true);
-                        (st.on_event)(report);
+                        let rgba = b.rgba();
+                        // Hyprland 0.57.2 (NVIDIA) hands back the cursor's image as one colour
+                        // throughout, all black or all clear, whatever the cursor looks like, and
+                        // paints the cursor into the picture anyway. A cursor is never one
+                        // colour, so such an image is not passed on: the device shows the cursor
+                        // in the picture, not a black square drawn over it.
+                        if uniform(&rgba) {
+                            if !c.told_uniform {
+                                c.told_uniform = true;
+                                eprintln!("the compositor's cursor image is one colour throughout: not passed on");
+                            }
+                        } else {
+                            c.rgba = Some((b.size.0, b.size.1, rgba));
+                            let report = c.report(true);
+                            (st.on_event)(report);
+                        }
                     }
                     // The next image comes when the cursor changes.
                     c.capture(qh);
