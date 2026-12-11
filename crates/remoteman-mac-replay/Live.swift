@@ -495,8 +495,9 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(windowResigned(_:)),
                                                name: NSWindow.didResignKeyNotification, object: window)
         for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(modeChanged), name: name, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(fullScreenSettled), name: name, object: window)
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(fullScreenResized), name: NSWindow.didResizeNotification, object: window)
         for name in [NSWindow.willExitFullScreenNotification, NSWindow.willCloseNotification] {
             NotificationCenter.default.addObserver(self, selector: #selector(windowLeavingFullScreen), name: name, object: window)
         }
@@ -563,14 +564,14 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         return false
     }
 
-    func updateDisplay() {
-        guard canSizeDisplay, picture.window?.inLiveResize == false, let last = session.display else { return }
+    func updateDisplay(finalFullScreenSize: Bool = false) {
+        guard canSizeDisplay, finalFullScreenSize || picture.window?.inLiveResize == false, let last = session.display else { return }
         let d = display
         if d != pendingSize { pendingSize = d; pendingSince = Date() }
         if pictureSize != appliedPictureSize {
             applyDisplay(d)
         } else if pictureSize == .window {
-            if d != last, Date().timeIntervalSince(pendingSince) >= 1 { applyDisplay(d) }
+            if d != last, finalFullScreenSize || Date().timeIntervalSince(pendingSince) >= 1 { applyDisplay(d) }
         } else if d.refresh != last.refresh {
             var fixed = last
             fixed.refresh = d.refresh
@@ -960,7 +961,23 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         hostView?.window?.makeFirstResponder(hostView)
     }
 
-    @objc private func modeChanged() {
+    @objc private func fullScreenResized() {
+        guard !clip.isHidden, let window = picture.window,
+              window.styleMask.contains(.fullScreen), let screen = window.screen,
+              window.frame == screen.frame else { return }
+        window.contentView?.layoutSubtreeIfNeeded()
+        guard picture.bounds.size == window.contentView?.bounds.size else { return }
+        updateDisplay(finalFullScreenSize: true)
+    }
+
+    @objc private func fullScreenSettled() {
+        modeChanged()
+        guard !clip.isHidden else { return }
+        picture.window?.contentView?.layoutSubtreeIfNeeded()
+        updateDisplay(finalFullScreenSize: true)
+    }
+
+    private func modeChanged() {
         guard let chrome, let window = picture.window, !clip.isHidden else { return }
         volumePopover?.close()
         resetHover()
