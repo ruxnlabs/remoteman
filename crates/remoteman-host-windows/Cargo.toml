@@ -12,15 +12,18 @@ publish.workspace = true
 name = "remoteman-host"
 path = "src/main.rs"
 
+[features]
+default = ["c-opus"]
+c-opus = ["remoteman-audio/c-opus"]
+ropus = ["remoteman-audio/ropus"]
+
 [target.'cfg(windows)'.dependencies]
+remoteman-audio = { path = "../remoteman-audio", default-features = false }
 remoteman-core = { path = "../remoteman-core" }
 remoteman-encode = { path = "../remoteman-encode" }
 remoteman-vcam-windows = { path = "../remoteman-vcam-windows" }
 anyhow = "1"
 serde_json = "1"
-# Opus as the Linux host sends it. The default features build libopus from the copy the crate
-# carries (with cmake, which cargo-xwin points at clang-cl), since Windows has no system libopus.
-opusic-c = "1.6"
 # Pictures on the clipboard travel as PNG.
 png = "0.18"
 # An update's installer is checked against the SHA-256 published beside it (src/updater.rs).

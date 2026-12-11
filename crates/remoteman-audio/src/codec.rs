@@ -1,6 +1,7 @@
 //! Opus, set up one way for everything remoteman sends: 48 kHz, 10 ms frames, low delay.
 
 use anyhow::{Result, anyhow, ensure};
+#[cfg(not(feature = "ropus"))]
 use opusic_c::{Application, Bitrate, InbandFec, SampleRate};
 
 use crate::{Channels, FRAME_SAMPLES};
@@ -12,6 +13,7 @@ const MAX_PACKET: usize = 1275;
 /// the one before, so the decoder recovers faster after a concealed frame.
 const EXPECTED_LOSS_PERCENT: u8 = 5;
 
+#[cfg(not(feature = "ropus"))]
 fn opus_channels(channels: Channels) -> opusic_c::Channels {
     match channels {
         Channels::Mono => opusic_c::Channels::Mono,
@@ -19,7 +21,7 @@ fn opus_channels(channels: Channels) -> opusic_c::Channels {
     }
 }
 
-fn opus_error(what: &str, e: opusic_c::ErrorCode) -> anyhow::Error {
+fn opus_error(what: &str, e: impl std::fmt::Debug) -> anyhow::Error {
     anyhow!("opus {what}: {e:?}")
 }
 
@@ -30,17 +32,32 @@ fn opus_error(what: &str, e: opusic_c::ErrorCode) -> anyhow::Error {
 /// feature of the SILK layer, so in this mode the packets carry no redundancy: a lost packet is
 /// covered by the decoder's concealment alone ([`Decoder::conceal`]).
 pub struct Encoder {
+    #[cfg(not(feature = "ropus"))]
     inner: opusic_c::Encoder,
+    #[cfg(feature = "ropus")]
+    inner: ropus::OpusEncoder,
     channels: Channels,
 }
 
 impl Encoder {
     /// An encoder at the default bitrate for `channels` ([`Channels::default_bitrate`]).
     pub fn new(channels: Channels) -> Result<Self> {
-        let mut inner = opusic_c::Encoder::new(opus_channels(channels), SampleRate::Hz48000, Application::LowDelay)
-            .map_err(|e| opus_error("encoder", e))?;
-        inner.set_inband_fec(InbandFec::Mode1).map_err(|e| opus_error("set FEC", e))?;
-        inner.set_packet_loss(EXPECTED_LOSS_PERCENT).map_err(|e| opus_error("set expected loss", e))?;
+        #[cfg(not(feature = "ropus"))]
+        let inner = {
+            let mut enc = opusic_c::Encoder::new(opus_channels(channels), SampleRate::Hz48000, Application::LowDelay)
+                .map_err(|e| opus_error("encoder", e))?;
+            enc.set_inband_fec(InbandFec::Mode1).map_err(|e| opus_error("set FEC", e))?;
+            enc.set_packet_loss(EXPECTED_LOSS_PERCENT).map_err(|e| opus_error("set expected loss", e))?;
+            enc
+        };
+        #[cfg(feature = "ropus")]
+        let inner = {
+            let mut enc = ropus::OpusEncoder::new(crate::SAMPLE_RATE as i32, channels.count() as i32, ropus::OPUS_APPLICATION_RESTRICTED_LOWDELAY)
+                .map_err(|e| opus_error("encoder", e))?;
+            ensure!(enc.set_inband_fec(1) == ropus::OPUS_OK, "opus set FEC");
+            ensure!(enc.set_packet_loss_perc(EXPECTED_LOSS_PERCENT.into()) == ropus::OPUS_OK, "opus set expected loss");
+            enc
+        };
         let mut encoder = Self { inner, channels };
         encoder.set_bitrate(channels.default_bitrate())?;
         Ok(encoder)
@@ -53,10 +70,21 @@ impl Encoder {
     /// The target in bits per second. The rate is variable: a packet is as large as its 10 ms
     /// of sound needs, and this is the average over busy sound.
     pub fn set_bitrate(&mut self, bits_per_second: u32) -> Result<()> {
+        #[cfg(feature = "ropus")]
+        {
+            ensure!(self.inner.set_bitrate(i32::try_from(bits_per_second)?) == ropus::OPUS_OK, "opus set bitrate");
+            Ok(())
+        }
+        #[cfg(not(feature = "ropus"))]
         self.inner.set_bitrate(Bitrate::Value(bits_per_second)).map_err(|e| opus_error("set bitrate", e))
     }
 
     pub fn bitrate(&mut self) -> Result<u32> {
+        #[cfg(feature = "ropus")]
+        {
+            Ok(u32::try_from(self.inner.get_bitrate())?)
+        }
+        #[cfg(not(feature = "ropus"))]
         match self.inner.get_bitrate().map_err(|e| opus_error("get bitrate", e))? {
             Bitrate::Value(v) => Ok(v),
             other => Err(anyhow!("opus bitrate is {other:?}")),
@@ -65,21 +93,40 @@ impl Encoder {
 
     /// One packet from one frame: `FRAME_SAMPLES` samples for each channel, interleaved.
     pub fn encode(&mut self, frame: &[f32]) -> Result<Vec<u8>> {
-        ensure!(frame.len() == FRAME_SAMPLES * self.channels.count(), "a frame is {} samples, got {}", FRAME_SAMPLES * self.channels.count(), frame.len());
         let mut out = [0u8; MAX_PACKET];
-        let n = self.inner.encode_float_to_slice(frame, &mut out).map_err(|e| opus_error("encode", e))?;
+        let n = self.encode_to_slice(frame, &mut out)?;
         Ok(out[..n].to_vec())
+    }
+
+    /// Encode one frame into a caller-owned packet buffer.
+    pub fn encode_to_slice(&mut self, frame: &[f32], out: &mut [u8]) -> Result<usize> {
+        ensure!(frame.len() == FRAME_SAMPLES * self.channels.count(), "a frame is {} samples, got {}", FRAME_SAMPLES * self.channels.count(), frame.len());
+        #[cfg(feature = "ropus")]
+        {
+            let capacity = i32::try_from(out.len())?;
+            let n = self.inner.encode_float(frame, FRAME_SAMPLES as i32, out, capacity)
+                .map_err(|e| opus_error("encode", e))?;
+            Ok(usize::try_from(n)?)
+        }
+        #[cfg(not(feature = "ropus"))]
+        self.inner.encode_float_to_slice(frame, out).map_err(|e| opus_error("encode", e))
     }
 }
 
 /// Decodes the packets of an [`Encoder`], and fills in for the ones that never came.
 pub struct Decoder {
+    #[cfg(not(feature = "ropus"))]
     inner: opusic_c::Decoder,
+    #[cfg(feature = "ropus")]
+    inner: ropus::OpusDecoder,
     channels: Channels,
 }
 
 impl Decoder {
     pub fn new(channels: Channels) -> Result<Self> {
+        #[cfg(feature = "ropus")]
+        let inner = ropus::OpusDecoder::new(crate::SAMPLE_RATE as i32, channels.count() as i32).map_err(|e| opus_error("decoder", e))?;
+        #[cfg(not(feature = "ropus"))]
         let inner = opusic_c::Decoder::new(opus_channels(channels), SampleRate::Hz48000).map_err(|e| opus_error("decoder", e))?;
         Ok(Self { inner, channels })
     }
@@ -98,10 +145,33 @@ impl Decoder {
     pub fn decode(&mut self, packet: &[u8], out: &mut [f32]) -> Result<()> {
         self.check(out)?;
         ensure!(!packet.is_empty(), "empty packet");
-        let samples = self.inner.get_nb_samples(packet).map_err(|e| opus_error("packet", e))?;
+        let samples = self.packet_samples(packet)?;
         ensure!(samples == FRAME_SAMPLES, "packet holds {samples} samples, not {FRAME_SAMPLES}");
-        self.inner.decode_float_to_slice(packet, out, false).map_err(|e| opus_error("decode", e))?;
-        Ok(())
+        self.decode_to_slice(packet, out, false).map(|_| ())
+    }
+
+    fn packet_samples(&self, packet: &[u8]) -> Result<usize> {
+        #[cfg(not(feature = "ropus"))]
+        let n = self.inner.get_nb_samples(packet).map_err(|e| opus_error("packet", e))?;
+        #[cfg(feature = "ropus")]
+        let n = ropus::opus::decoder::opus_packet_get_nb_samples(packet, crate::SAMPLE_RATE as i32).map_err(|e| opus_error("packet", e))? as usize;
+        Ok(n)
+    }
+
+    /// Decode into interleaved PCM and return the samples written per channel.
+    /// For loss concealment, size the output to the missing frame and pass an empty
+    /// packet, or the next packet with `fec` enabled to use its in-band redundancy.
+    pub fn decode_to_slice(&mut self, packet: &[u8], out: &mut [f32], fec: bool) -> Result<usize> {
+        ensure!(!out.is_empty() && out.len().is_multiple_of(self.channels.count()), "expected whole interleaved samples");
+        #[cfg(feature = "ropus")]
+        {
+            let capacity = i32::try_from(out.len() / self.channels.count())?;
+            let data = (!packet.is_empty()).then_some(packet);
+            let n = self.inner.decode_float(data, out, capacity, fec).map_err(|e| opus_error("decode", e))?;
+            Ok(usize::try_from(n)?)
+        }
+        #[cfg(not(feature = "ropus"))]
+        self.inner.decode_float_to_slice(packet, out, fec).map_err(|e| opus_error("decode", e))
     }
 
     /// Make up the frame of a packet that is missing, continuing the sound before it and fading
@@ -110,17 +180,18 @@ impl Decoder {
     /// voice layer), that copy is decoded instead. Decode `next` itself afterwards as usual.
     pub fn conceal(&mut self, next: Option<&[u8]>, out: &mut [f32]) -> Result<()> {
         self.check(out)?;
-        match next {
-            Some(next) if !next.is_empty() => self.inner.decode_float_to_slice(next, out, true),
-            // An empty input is how libopus is told the packet was lost.
-            _ => self.inner.decode_float_to_slice(&[], out, false),
-        }
-        .map_err(|e| opus_error("conceal", e))?;
-        Ok(())
+        let packet = next.unwrap_or_default();
+        self.decode_to_slice(packet, out, !packet.is_empty()).map(|_| ())
     }
 
     /// Forget the sound so far, as before the first packet.
     pub fn reset(&mut self) -> Result<()> {
+        #[cfg(feature = "ropus")]
+        {
+            self.inner.reset();
+            Ok(())
+        }
+        #[cfg(not(feature = "ropus"))]
         self.inner.reset().map_err(|e| opus_error("reset", e))
     }
 }
@@ -192,10 +263,18 @@ mod tests {
         for (channels, bitrate) in [(Channels::Stereo, 128_000), (Channels::Mono, 48_000)] {
             let mut encoder = Encoder::new(channels).unwrap();
             assert_eq!(encoder.bitrate().unwrap(), bitrate);
-            assert_eq!(encoder.inner.get_application().unwrap(), Application::LowDelay);
-            assert_eq!(encoder.inner.get_inband_fec().unwrap(), InbandFec::Mode1);
-            // Restricted-lowdelay looks ahead 2.5 ms; the other applications 6.5 ms.
-            assert_eq!(encoder.inner.get_look_ahead().unwrap(), 120);
+            #[cfg(not(feature = "ropus"))]
+            {
+                assert_eq!(encoder.inner.get_application().unwrap(), Application::LowDelay);
+                assert_eq!(encoder.inner.get_inband_fec().unwrap(), InbandFec::Mode1);
+                assert_eq!(encoder.inner.get_look_ahead().unwrap(), 120);
+            }
+            #[cfg(feature = "ropus")]
+            {
+                assert_eq!(encoder.inner.get_application(), ropus::OPUS_APPLICATION_RESTRICTED_LOWDELAY);
+                assert_eq!(encoder.inner.get_inband_fec(), 1);
+                assert_eq!(encoder.inner.get_lookahead(), 120);
+            }
 
             // Noise fills the bitrate, where a pure tone needs far less.
             let mut seed = 1u32;
@@ -209,7 +288,7 @@ mod tests {
             let mut bytes = 0;
             for frame in noise.chunks(FRAME_SAMPLES * channels.count()) {
                 let packet = encoder.encode(frame).unwrap();
-                assert_eq!(decoder.inner.get_nb_samples(&packet).unwrap(), FRAME_SAMPLES);
+                assert_eq!(decoder.packet_samples(&packet).unwrap(), FRAME_SAMPLES);
                 // The top five bits of a packet name its mode: 16 and up are CELT only.
                 assert!(packet[0] >> 3 >= 16, "packet mode {}", packet[0] >> 3);
                 bytes += packet.len();
@@ -230,9 +309,19 @@ mod tests {
         let mut out = [0.0; FRAME_SAMPLES * 2];
         assert!(decoder.decode(&[], &mut out).is_err());
         // A 20 ms packet, from an encoder set up some other way.
+        #[cfg(not(feature = "ropus"))]
         let mut other = opusic_c::Encoder::new(opusic_c::Channels::Stereo, SampleRate::Hz48000, Application::Audio).unwrap();
         let mut packet = [0u8; MAX_PACKET];
+        #[cfg(feature = "ropus")]
+        let mut other = ropus::OpusEncoder::new(48_000, 2, ropus::OPUS_APPLICATION_AUDIO).unwrap();
+        #[cfg(feature = "ropus")]
+        let n = other.encode_float(&[0.1; FRAME_SAMPLES * 4], (2 * FRAME_SAMPLES) as i32, &mut packet, MAX_PACKET as i32).unwrap() as usize;
+        #[cfg(not(feature = "ropus"))]
         let n = other.encode_float_to_slice(&[0.1; FRAME_SAMPLES * 4], &mut packet).unwrap();
         assert!(decoder.decode(&packet[..n], &mut out).is_err());
+        // The Windows viewer also accepts variable-duration packets.
+        let mut pcm = [0.0; FRAME_SAMPLES * 4];
+        assert_eq!(decoder.decode_to_slice(&packet[..n], &mut pcm, false).unwrap(), FRAME_SAMPLES * 2);
+        assert_eq!(decoder.decode_to_slice(&[], &mut pcm, false).unwrap(), FRAME_SAMPLES * 2);
     }
 }

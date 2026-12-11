@@ -273,7 +273,7 @@ fn microphone_path(checks: &mut Checks, clock: impl Fn() -> u64 + Clone + Send +
     played_all(checks, "microphone: the source", mic.stats());
 }
 
-fn main() {
+pub(super) fn run() {
     std::thread::spawn(|| {
         std::thread::sleep(WATCHDOG);
         println!("FAIL still running after {WATCHDOG:?}: giving up");

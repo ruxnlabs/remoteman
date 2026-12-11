@@ -1,5 +1,4 @@
-//! The computer's sound played here: Opus packets decoded with libopus (the copy the microphone
-//! already links) and written to Windows' default output through WASAPI, which converts to
+//! The computer's sound played here: Opus packets decoded with the shared audio codec and written to Windows' default output through WASAPI, which converts to
 //! whatever the device runs at.
 //!
 //! One thread does all of it. It keeps a little sound ahead of the device (60 ms before it
@@ -107,9 +106,9 @@ fn gap(last: Option<u32>, seq: u32, start: bool, frame_us: u64) -> Gap {
 /// The longest packet Opus makes: 120 ms.
 const MAX_FRAME: usize = RATE as usize * 120 / 1000;
 
-/// libopus's decoder, which conceals what never came (FFmpeg's does not).
+/// The Opus decoder and the state used to conceal missing packets.
 struct Opus {
-    decoder: opusic_c::Decoder,
+    decoder: remoteman_audio::Decoder,
     /// The number of the last packet that was taken, and how many samples of each channel it held.
     last: Option<u32>,
     frame: usize,
@@ -119,7 +118,7 @@ struct Opus {
 
 impl Opus {
     fn new() -> Result<Self> {
-        let decoder = opusic_c::Decoder::new(opusic_c::Channels::Stereo, opusic_c::SampleRate::Hz48000).map_err(|e| anyhow::anyhow!("open the Opus decoder ({e:?})"))?;
+        let decoder = remoteman_audio::Decoder::new(remoteman_audio::Channels::Stereo)?;
         Ok(Self { decoder, last: None, frame: RATE as usize / 100, scratch: vec![0.0; MAX_FRAME * CHANNELS], concealed: 0 })
     }
 
@@ -141,11 +140,11 @@ impl Opus {
             // there); the others, and that one without it, are guessed from the sound before.
             let fec = i + 1 == missing && !packet.data.is_empty();
             let samples = self.frame * CHANNELS;
-            let made = if fec { self.decoder.decode_float_to_slice(&packet.data, &mut self.scratch[..samples], true) } else { self.decoder.decode_float_to_slice(&[], &mut self.scratch[..samples], false) };
+            let made = if fec { self.decoder.decode_to_slice(&packet.data, &mut self.scratch[..samples], true) } else { self.decoder.decode_to_slice(&[], &mut self.scratch[..samples], false) };
             let made = match made {
                 Ok(n) => n,
                 // The copy isn't there (or this packet is not one): guess instead.
-                Err(_) if fec => self.decoder.decode_float_to_slice(&[], &mut self.scratch[..samples], false).unwrap_or(0),
+                Err(_) if fec => self.decoder.decode_to_slice(&[], &mut self.scratch[..samples], false).unwrap_or(0),
                 Err(_) => 0,
             };
             out.extend(self.scratch[..made * CHANNELS].iter().copied());
@@ -155,7 +154,7 @@ impl Opus {
         if packet.data.is_empty() {
             return;
         }
-        if let Ok(n) = self.decoder.decode_float_to_slice(&packet.data, &mut self.scratch, false) {
+        if let Ok(n) = self.decoder.decode_to_slice(&packet.data, &mut self.scratch, false) {
             if n > 0 {
                 self.frame = n;
             }
@@ -303,9 +302,7 @@ mod tests {
     /// long as what went in, the made-up frames carry on with the tone, and a duplicate adds nothing.
     #[test]
     fn lost_packets_are_made_up_with_the_tone() {
-        let mut enc = opusic_c::Encoder::new(opusic_c::Channels::Stereo, opusic_c::SampleRate::Hz48000, opusic_c::Application::LowDelay).unwrap();
-        enc.set_inband_fec(opusic_c::InbandFec::Mode1).unwrap();
-        enc.set_packet_loss(10).unwrap();
+        let mut enc = remoteman_audio::Encoder::new(remoteman_audio::Channels::Stereo).unwrap();
         let packets: Vec<Vec<u8>> = (0..100)
             .map(|p| {
                 let frame: Vec<f32> = (0..480)
@@ -315,7 +312,7 @@ mod tests {
                     })
                     .collect();
                 let mut out = [0u8; 1275];
-                let n = enc.encode_float_to_slice(&frame, &mut out).unwrap();
+                let n = enc.encode_to_slice(&frame, &mut out).unwrap();
                 out[..n].to_vec()
             })
             .collect();
@@ -346,10 +343,10 @@ mod tests {
 
     #[test]
     fn a_long_hole_starts_afresh() {
-        let mut enc = opusic_c::Encoder::new(opusic_c::Channels::Stereo, opusic_c::SampleRate::Hz48000, opusic_c::Application::LowDelay).unwrap();
+        let mut enc = remoteman_audio::Encoder::new(remoteman_audio::Channels::Stereo).unwrap();
         let frame = vec![0.1f32; 960];
         let mut buf = [0u8; 1275];
-        let n = enc.encode_float_to_slice(&frame, &mut buf).unwrap();
+        let n = enc.encode_to_slice(&frame, &mut buf).unwrap();
         let data = buf[..n].to_vec();
         let mut opus = Opus::new().unwrap();
         let mut out = VecDeque::new();

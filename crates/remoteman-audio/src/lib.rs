@@ -2,9 +2,9 @@
 //! other.
 //!
 //! The host's speaker is a sink node that desktop sound is sent to and that hands it on as
-//! packets ([`SpeakerSink`]); its microphone is a source node fed from packets
-//! ([`MicSource`]). A viewer plays packets on its own output ([`Player`]) and turns its own
-//! microphone into packets ([`MicCapture`]). [`DefaultSink`] makes the host's sink the one the
+//! packets (`SpeakerSink`); its microphone is a source node fed from packets
+//! (`MicSource`). A viewer plays packets on its own output (`Player`) and turns its own
+//! microphone into packets (`MicCapture`). `DefaultSink` makes the host's sink the one the
 //! desktop plays to while a client is connected.
 //!
 //! Everything is 48 kHz in 10 ms frames: stereo for the speaker, mono for the microphone. Each
@@ -15,22 +15,31 @@
 //! [`Decoder`], [`Framer`], [`JitterBuffer`]), which the Windows viewer feeds from WASAPI and
 //! the Android viewer plays through AAudio.
 
+#[cfg(not(any(feature = "c-opus", feature = "ropus")))]
+compile_error!("remoteman-audio requires an Opus backend: enable the c-opus or ropus feature");
+
+#[cfg(any(feature = "c-opus", feature = "ropus"))]
 mod codec;
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(all(feature = "pipewire", any(feature = "c-opus", feature = "ropus"), not(any(windows, target_os = "android"))))]
 mod default;
+#[cfg(any(feature = "c-opus", feature = "ropus"))]
 mod frame;
+#[cfg(any(feature = "c-opus", feature = "ropus"))]
 mod jitter;
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(all(feature = "pipewire", any(feature = "c-opus", feature = "ropus"), not(any(windows, target_os = "android"))))]
 mod node;
 #[doc(hidden)]
 pub mod testing;
 
-pub use codec::{Decoder, Encoder};
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(any(feature = "c-opus", feature = "ropus"))]
+pub use {
+    codec::{Decoder, Encoder},
+    frame::Framer,
+    jitter::{JITTER_FRAMES, JitterBuffer, JitterStats},
+};
+#[cfg(all(feature = "pipewire", any(feature = "c-opus", feature = "ropus"), not(any(windows, target_os = "android"))))]
 pub use default::{DefaultSink, default_sink};
-pub use frame::Framer;
-pub use jitter::{JITTER_FRAMES, JitterBuffer, JitterStats};
-#[cfg(not(any(windows, target_os = "android")))]
+#[cfg(all(feature = "pipewire", any(feature = "c-opus", feature = "ropus"), not(any(windows, target_os = "android"))))]
 pub use node::{MicCapture, MicSource, Node, Player, SpeakerSink};
 
 /// Samples per second, the only rate used.
