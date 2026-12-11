@@ -4906,6 +4906,8 @@ dependencies = [
  "anyhow",
  "libc",
  "pipewire",
+ "wayland-client",
+ "wayland-protocols",
 ]
 
 [[package]]
@@ -4959,6 +4961,7 @@ version = "0.1.22"
 dependencies = [
  "anyhow",
  "futures-util",
+ "libc",
  "mdns-sd",
  "reis",
  "remoteman-proto",
@@ -4966,6 +4969,11 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+ "xkbcommon",
  "zbus 5.19.0",
 ]
 
@@ -6627,6 +6635,19 @@ dependencies = [
  "bitflags",
  "wayland-backend",
  "wayland-client",
+ "wayland-scanner",
+]
+
+[[package]]
+name = "wayland-protocols-misc"
+version = "0.3.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
+dependencies = [
+ "bitflags",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
 ]
 

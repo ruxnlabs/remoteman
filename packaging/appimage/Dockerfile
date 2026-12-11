@@ -7,7 +7,7 @@ FROM ubuntu:25.10
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config nasm clang libclang-dev ca-certificates curl xz-utils file patchelf squashfs-tools desktop-file-utils \
-    libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfreetype-dev libfontconfig-dev libpipewire-0.3-dev libopus-dev libpam0g-dev \
+    libwayland-dev libgbm-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libfreetype-dev libfontconfig-dev libpipewire-0.3-dev libopus-dev libpam0g-dev \
     libva-dev libdrm-dev libvulkan-dev libdav1d-dev libopenh264-dev \
     && rm -rf /var/lib/apt/lists/*
 # NVIDIA's codec headers as FFmpeg looks for them (the repository carries them; nothing is

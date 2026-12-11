@@ -8,6 +8,7 @@ use pipewire as pw;
 use pw::spa;
 
 mod syncobj;
+pub mod wayland;
 
 // PipeWire 1.6 explicit-sync SPA constants, written out so builds against older libpipewire
 // headers (such as the Ubuntu 25.10 AppImage container) still compile and speak explicit sync

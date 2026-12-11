@@ -45,17 +45,25 @@ use crate::VirtualDisplay;
 /// interface for a portal session (KDE). The portal's calls are Mutter's with the session
 /// handle first, its option names have `_` where Mutter's have `-`, and it has no turning on
 /// and off: the clipboard is asked for when the session is made.
+///
+/// On wlroots-style compositors (Hyprland) the same calls go to a thread speaking
+/// `ext-data-control-v1` (`wl_clipboard.rs`).
 #[derive(Clone)]
 enum Bus {
     Mutter(Proxy<'static>),
     Portal { clip: Proxy<'static>, session: OwnedObjectPath },
+    Wayland(Arc<crate::wl_clipboard::WlClip>),
+}
+
+fn failed(e: anyhow::Error) -> zbus::Error {
+    zbus::Error::Failure(format!("{e:#}"))
 }
 
 impl Bus {
     async fn enable(&self) -> zbus::Result<()> {
         match self {
             Self::Mutter(p) => p.call("EnableClipboard", &(HashMap::<&str, Value>::new(),)).await,
-            Self::Portal { .. } => Ok(()),
+            Self::Portal { .. } | Self::Wayland(_) => Ok(()),
         }
     }
 
@@ -67,6 +75,8 @@ impl Bus {
             Self::Mutter(p) => p.call("DisableClipboard", &()).await,
             Self::Portal { clip, session } if ours => clip.call("SetSelection", &(session, HashMap::from([("mime_types", Value::from(Vec::<&str>::new()))]))).await,
             Self::Portal { .. } => Ok(()),
+            Self::Wayland(w) if ours => w.clear().map_err(failed),
+            Self::Wayland(_) => Ok(()),
         }
     }
 
@@ -74,6 +84,7 @@ impl Bus {
         match self {
             Self::Mutter(p) => p.call("SelectionRead", &(mime,)).await,
             Self::Portal { clip, session } => clip.call("SelectionRead", &(session, mime)).await,
+            Self::Wayland(w) => w.read(mime).map(zvariant::OwnedFd::from).map_err(failed),
         }
     }
 
@@ -88,6 +99,7 @@ impl Bus {
                 options.insert("mime_types", Value::from(types));
                 clip.call("SetSelection", &(session, options)).await
             }
+            Self::Wayland(w) => w.set(types.into_iter().map(str::to_owned).collect()).map_err(failed),
         }
     }
 
@@ -95,6 +107,7 @@ impl Bus {
         match self {
             Self::Mutter(p) => p.call("SelectionWrite", &(serial,)).await,
             Self::Portal { clip, session } => clip.call("SelectionWrite", &(session, serial)).await,
+            Self::Wayland(w) => w.take_pipe(serial).map(zvariant::OwnedFd::from).ok_or_else(|| zbus::Error::Failure("no such paste".into())),
         }
     }
 
@@ -102,6 +115,8 @@ impl Bus {
         match self {
             Self::Mutter(p) => p.call("SelectionWriteDone", &(serial, ok)).await,
             Self::Portal { clip, session } => clip.call("SelectionWriteDone", &(session, serial, ok)).await,
+            // The pipe's closing says it.
+            Self::Wayland(_) => Ok(()),
         }
     }
 
@@ -128,6 +143,27 @@ impl Bus {
                 let s = Proxy::new(clip.connection(), "org.freedesktop.portal.Desktop", session.clone(), "org.freedesktop.portal.Session").await?;
                 let closed = s.receive_signal("Closed").await?.map(|_| Signal::Closed);
                 Box::pin(stream::select(stream::select(owner, transfer), closed))
+            }
+            Self::Wayland(w) => {
+                use crate::wl_clipboard::Note;
+                let notes = w.notes().context("the clipboard's notes were already taken")?;
+                Box::pin(stream::unfold(notes, |mut notes| async move {
+                    let signal = match notes.recv().await? {
+                        Note::Owner { types, ours } => {
+                            let mut options = HashMap::new();
+                            if let Ok(t) = OwnedValue::try_from(Value::from(types)) {
+                                options.insert("mime-types".to_owned(), t);
+                            }
+                            if let Ok(o) = OwnedValue::try_from(Value::from(ours)) {
+                                options.insert("session-is-owner".to_owned(), o);
+                            }
+                            Signal::Owner(options)
+                        }
+                        Note::Transfer(mime, serial) => Signal::Transfer(mime, serial),
+                        Note::Closed => Signal::Closed,
+                    };
+                    Some((signal, notes))
+                }))
             }
         })
     }
@@ -255,6 +291,7 @@ impl Clipboard {
                 let (conn, session) = d.session();
                 Bus::Portal { clip: Proxy::new(conn, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", crate::kde::CLIPBOARD).await?, session: session.clone() }
             }
+            VirtualDisplay::Wlroots(_) => Bus::Wayland(crate::wl_clipboard::WlClip::start()?),
         };
         // Listening before turning it on, so the first announcement isn't missed.
         let events = session.signals().await?;

@@ -14,7 +14,8 @@ use remoteman_core::host::Link;
 use remoteman_core::{self as control, CursorShape, Message};
 
 pub struct Settings {
-    pub node: u32,
+    /// Where the picture comes from.
+    pub picture: remoteman_desktop::Picture,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -50,12 +51,12 @@ struct Converted {
 }
 
 impl Pipeline {
-    /// Start streaming `settings.node` to `link`. When the network can't take frames, the encoder
+    /// Start streaming `settings.picture` to `link`. When the network can't take frames, the encoder
     /// waits and frames are skipped before encoding (never after, since every frame refers to
     /// the one before).
     pub fn start(settings: Settings, link: Link) -> Result<Self> {
         const SLOTS: usize = 4;
-        let Settings { node, width, height, fps, scale, mode, bitrate, cursor, refs } = settings;
+        let Settings { picture, width, height, fps, scale, mode, bitrate, cursor, refs } = settings;
         let chroma = match mode.chroma {
             control::Chroma::C420 => Chroma::C420,
             control::Chroma::C444 => Chroma::C444,
@@ -314,7 +315,11 @@ impl Pipeline {
                     }
                 }
             });
-            if let Err(e) = capture::run(node, (width, height), fps, Some(scale), cursor_meta, &modifiers, on_event, quit_rx) {
+            let ran = match &picture {
+                remoteman_desktop::Picture::Node(node) => capture::run(*node, (width, height), fps, Some(scale), cursor_meta, &modifiers, on_event, quit_rx),
+                remoteman_desktop::Picture::Output(name) => capture::wayland::run(name, cursor_meta, &modifiers, on_event, quit_rx),
+            };
+            if let Err(e) = ran {
                 tracing::error!("capture: {e:#}");
             }
             tracing::info!(convert = %converts.borrow().summary(), "the capture ended");
