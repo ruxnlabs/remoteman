@@ -14,7 +14,7 @@ final class HostMicrophone {
 
     /// Packets taken, concealed, and samples handed over, since the microphone went on.
     private(set) var totals = (packets: 0, concealed: 0, frames: 0, refused: 0)
-    private let device: AudioObjectID
+    private let write: (Data) -> OSStatus
     private let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false)!
     private var opus: AVAudioFormat?
     private var decoder: AVAudioConverter?
@@ -35,9 +35,13 @@ final class HostMicrophone {
 
     static var installed: Bool { device != nil }
 
-    init?() {
-        guard let d = Self.device else { return nil }
-        device = d
+    convenience init?() {
+        guard let device = Self.device else { return nil }
+        self.init { Self.write($0, to: device) }
+    }
+
+    init?(write: @escaping (Data) -> OSStatus) {
+        self.write = write
         var desc = AudioStreamBasicDescription(
             mSampleRate: 48000, mFormatID: kAudioFormatOpus, mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 480, mBytesPerFrame: 0,
             mChannelsPerFrame: 1, mBitsPerChannel: 0, mReserved: 0)
@@ -94,12 +98,15 @@ final class HostMicrophone {
 
     /// Samples for the driver (empty: the microphone went off, let go of what waits).
     private func hand(_ samples: Data) {
+        if write(samples) != noErr { totals.refused += 1 }
+    }
+
+    private static func write(_ samples: Data, to device: AudioObjectID) -> OSStatus {
         var address = AudioObjectPropertyAddress(mSelector: Self.feed, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
         var value = samples as CFData
-        let status = withUnsafePointer(to: &value) {
+        return withUnsafePointer(to: &value) {
             AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(MemoryLayout<CFData>.size), $0)
         }
-        if status != noErr { totals.refused += 1 }
     }
 
     func stop() { hand(Data()) }

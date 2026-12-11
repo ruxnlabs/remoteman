@@ -5,9 +5,9 @@ import AVFoundation
 import VideoToolbox
 
 final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    private let session = AVCaptureSession()
+    private var session: AVCaptureSession?
     // Finish relinquishing the previous session's camera before starting its successor.
-    private static let queue = DispatchQueue(label: "remoteman.camera")
+    static let queue = DispatchQueue(label: "remoteman.camera")
     private var encoder: VTCompressionSession?
     private var encodedSize = (width: 0, height: 0)
     private var wantKeyframe = true
@@ -47,6 +47,7 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         guard let device, let input = try? AVCaptureDeviceInput(device: device) else {
             return ViewerText("This device has no camera to use.", "Auf diesem Gerät ist keine Kamera verfügbar.")
         }
+        let session = AVCaptureSession()
         session.beginConfiguration()
         session.inputs.forEach { session.removeInput($0) }
         session.outputs.forEach { session.removeOutput($0) }
@@ -83,6 +84,12 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
             turn()
             turnTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.turn() }
         #endif
+        self.session = session
+        startEncoding { session.startRunning() }
+        return nil
+    }
+
+    func startEncoding(startInput: @escaping () -> Void = {}) {
         began = DispatchTime.now().uptimeNanoseconds
         totals = (0, 0, 0, 0, 0)
         forced = 0
@@ -90,11 +97,10 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         asked = 0
         wantKeyframe = true
         startRequested = true
-        Self.queue.async { [self] in
-            running = true
-            session.startRunning()
+        Self.queue.async {
+            self.running = true
+            startInput()
         }
-        return nil
     }
 
     #if os(iOS)
@@ -111,9 +117,11 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
         startRequested = false
         turnTimer?.invalidate()
         turnTimer = nil
+        let session = self.session
+        self.session = nil
         Self.queue.async { [self] in
             running = false
-            session.stopRunning()
+            session?.stopRunning()
             if let e = encoder { VTCompressionSessionInvalidate(e) }
             encoder = nil
             encodedSize = (0, 0)
@@ -131,7 +139,17 @@ final class CameraSender: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
     // MARK: Camera queue
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard running, let image = CMSampleBufferGetImageBuffer(sample) else { return }
+        guard let image = CMSampleBufferGetImageBuffer(sample) else { return }
+        encode(image)
+    }
+
+    /// Flush a finite sequence on the camera queue. Encoded callbacks follow on that queue.
+    func completeFrames() {
+        if let encoder { VTCompressionSessionCompleteFrames(encoder, untilPresentationTimeStamp: .invalid) }
+    }
+
+    func encode(_ image: CVPixelBuffer) {
+        guard running else { return }
         let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
         if encoder == nil || encodedSize != (w, h) {
             // A new size (the device was turned): a new encoder, which starts with a keyframe.

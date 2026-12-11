@@ -299,7 +299,7 @@ enum TestTone {
 
 /// Sends this device's microphone: mono Opus, 10 ms packets.
 final class MicSender {
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?
     private var resampler: AVAudioConverter?
     private var encoder: AVAudioConverter?
     private var mono: AVAudioFormat?
@@ -329,8 +329,28 @@ final class MicSender {
         #if os(iOS)
             AudioSession.set(recording: true)
         #endif
+        let engine = AVAudioEngine()
         let input = engine.inputNode
         let native = input.outputFormat(forBus: 0)
+        return startEncoding(format: native) {
+            input.installTap(onBus: 0, bufferSize: 480, format: native) { [weak self] buffer, _ in
+                self?.submit(buffer)
+            }
+            do { try engine.start() } catch {
+                input.removeTap(onBus: 0)
+                #if os(iOS)
+                    AudioSession.set(recording: false)
+                #endif
+                let detail = error.localizedDescription
+                return ViewerText("The microphone couldn't be started: \(detail)", "Das Mikrofon konnte nicht gestartet werden. \(detail)")
+            }
+            self.engine = engine
+            return nil
+        }
+    }
+
+    /// Set up conversion before capture starts, then accept buffers once the source is ready.
+    func startEncoding(format native: AVAudioFormat, startInput: () -> ViewerText? = { nil }) -> ViewerText? {
         guard native.sampleRate > 0, native.channelCount > 0,
             let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false),
             let opus = opusFormat(channels: 1, framesPerPacket: 480), let resampler = AVAudioConverter(from: native, to: mono),
@@ -343,17 +363,7 @@ final class MicSender {
         self.encoder = encoder
         first = true
         pending.removeAll()
-        input.installTap(onBus: 0, bufferSize: 480, format: native) { [weak self] buffer, _ in
-            self?.queue.async { self?.take(buffer) }
-        }
-        do { try engine.start() } catch {
-            input.removeTap(onBus: 0)
-            #if os(iOS)
-                AudioSession.set(recording: false)
-            #endif
-            let detail = error.localizedDescription
-            return ViewerText("The microphone couldn't be started: \(detail)", "Das Mikrofon konnte nicht gestartet werden. \(detail)")
-        }
+        if let why = startInput() { return why }
         queue.sync { running = true }
         return nil
     }
@@ -364,12 +374,17 @@ final class MicSender {
             running = false
             return previous
         }
-        guard wasRunning else { return }
+        guard wasRunning, let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        self.engine = nil
         #if os(iOS)
             AudioSession.set(recording: false)
         #endif
+    }
+
+    func submit(_ buffer: AVAudioPCMBuffer) {
+        queue.async { self.take(buffer) }
     }
 
     private func take(_ buffer: AVAudioPCMBuffer) {
