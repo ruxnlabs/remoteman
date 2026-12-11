@@ -76,6 +76,8 @@ typedef struct rm_nvenc {
     char err[256];
 } rm_nvenc;
 
+void rm_nvenc_close(rm_nvenc *e);
+
 #ifndef _WIN32
 static int cuda_fail(rm_cuda *c, CUresult r, const char *what, char *err, int errlen) {
     const char *name = NULL;
@@ -357,8 +359,7 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
              cap(e, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) ? "supported" : "NOT supported", e->long_term);
     return e;
 fail:
-    if (e->enc) e->f.nvEncDestroyEncoder(e->enc);
-    free(e);
+    rm_nvenc_close(e);
     return NULL;
 #undef FAIL
 }
@@ -585,6 +586,7 @@ void rm_nvenc_close(rm_nvenc *e) {
     for (i = 0; i < e->n_inputs; i++) e->f.nvEncUnregisterResource(e->enc, e->inputs[i]);
     if (e->bitstream) e->f.nvEncDestroyBitstreamBuffer(e->enc, e->bitstream);
     if (e->enc) e->f.nvEncDestroyEncoder(e->enc);
+    nvenc_free_functions(&e->nv);
     free(e->out);
     free(e);
 }
