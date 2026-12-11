@@ -16,3 +16,37 @@
 - The C fixture in `crates/remoteman-core/tests/fakehost.c` also accepts `LISTEN STATE FRAME444.hevc FRAME420.hevc`. Supply two self-contained 640×360 HEVC 10-bit Annex-B keyframes. This mode approves the test pairing after five seconds, selects the requested chroma, and sends that picture at 30 Hz until stopped. On a second display request it sends a separate 4:2:0 stream and logs the requested geometry and input display. Use a loopback address and separate host/client state directories.
 
 - With a streaming session in the foreground and the window toolbar set to slide in, run `python3 tools/check-viewer-hover.py PID`. The check reveals and dismisses all four menus in windowed and fullscreen mode, verifies native menu items via Accessibility, and restores the original window mode. It needs Accessibility and Screen Recording access for the test tools. Temporary images are deleted when it exits.
+
+## First decoded picture on macOS
+
+From the repository root, build the client core and the probe with the macOS SDK from Xcode.
+
+```sh
+sh apple/build-core.sh mac
+core=apple/build/RemotemanCore.xcframework/macos-arm64
+xcrun swiftc -O -I "$core/Headers" "$core/libremoteman_core.a" \
+    -framework Security -framework SystemConfiguration \
+    apple/Shared/Bitstream.swift apple/Shared/VideoDecoder.swift \
+    tools/first-picture.swift -o /tmp/first-picture
+/tmp/first-picture HOST:PORT PAIRED_STATE only 1920 1080 60
+```
+
+Supply the endpoint and state directory of a previously paired client. Use `only` for a dedicated virtual desktop or `mirror` for the host's main display. The tool opens an attach-only session and requests 10-bit HEVC, preferring 4:4:4. It reports monotonic times from the connection call to QUIC readiness, the host hello, stream description, first complete video frame, first VideoToolbox output and first decoded output with broad contrast. The contrast frame number links its decode-input time to its output time.
+
+A frame qualifies when the 1st-to-99th percentile range over an 80 × 45 grid of 10-bit luma samples reaches 64 codes. A placeholder can qualify and a low-contrast desktop can miss the threshold. This measures decoder output. Use a visible marker in the actual viewer when measuring presentation. The exit code is 0 for a qualifying picture, 1 for connection failure, or 2 if the stream closes or the eight-second observation ends without a qualifying picture.
+
+## Text quality after a window switch
+
+Use the synthetic [ClearType reference](fixtures/cleartype-reference.png) as both the target image and the expected pixels. Show it unscaled in the remote desktop, with one source pixel per displayed pixel. It contains a registration stripe and five text lines in four color groups. The tool scores absolute RGB channel error on the stripe and on the reference glyphs in 8-bit sRGB.
+
+```sh
+xcrun swiftc -O -parse-as-library tools/display-patch.swift -o /tmp/display-patch
+ref=tools/fixtures/cleartype-reference.png
+/tmp/display-patch --score "$ref" REGISTERED_CROP.png
+/tmp/display-patch --text "$ref" X Y W H SECONDS > text.csv
+python3 tools/read-live-text.py text.csv START_NS
+```
+
+The offline crop is 380 × 122 pixels. For live capture, specify its rectangle on the Mac main display in points. On a display at 1× use 380 × 122 points. Check registration against a stationary target. ScreenCaptureKit requests 240 samples per second and writes a timestamp and five errors for each complete display sample. An idle display can supply fewer samples.
+
+Capture the previous scene first. Record the Mac host-clock time in nanoseconds immediately before triggering the switch and hold the target through the final sample. The analyzer uses the first sample at or beyond the default 1000 ms endpoint as its final check and reports missing coverage. The provisional limits are a mean absolute error of 32 for the marker and 5 for each glyph group. Output includes the first observed marker, the onset of a pass sustained through the final sample, its preceding failing sample or trigger, and the largest sampling gap. Options `--duration-ms`, `--marker-limit` and `--glyph-limit` adjust these criteria.
