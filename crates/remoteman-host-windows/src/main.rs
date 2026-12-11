@@ -132,6 +132,8 @@ mod mf;
 #[cfg(windows)]
 mod mirror;
 #[cfg(windows)]
+mod desktop_copy;
+#[cfg(windows)]
 mod pipeline;
 #[cfg(windows)]
 mod probe;

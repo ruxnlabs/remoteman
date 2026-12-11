@@ -159,24 +159,33 @@ fn hz(r: DISPLAYCONFIG_RATIONAL) -> u32 {
     if r.Denominator == 0 { 0 } else { (r.Numerator as f64 / r.Denominator as f64).round() as u32 }
 }
 
+fn shown_path(c: &Config, p: &DISPLAYCONFIG_PATH_INFO) -> Option<Shown> {
+    let s = source_mode(c, p)?;
+    Some(Shown {
+        device: source_name(p.sourceInfo.adapterId, p.sourceInfo.id)?,
+        monitor: monitor_path(p.targetInfo.adapterId, p.targetInfo.id).unwrap_or_default(),
+        left: s.position.x,
+        top: s.position.y,
+        width: s.width,
+        height: s.height,
+        refresh: hz(p.targetInfo.refreshRate),
+    })
+}
+
 /// The screens on the desktop now.
 pub fn shown() -> Result<Vec<Shown>> {
     let c = query(QDC_ONLY_ACTIVE_PATHS)?;
-    Ok(c.paths
-        .iter()
-        .filter_map(|p| {
-            let s = source_mode(&c, p)?;
-            Some(Shown {
-                device: source_name(p.sourceInfo.adapterId, p.sourceInfo.id)?,
-                monitor: monitor_path(p.targetInfo.adapterId, p.targetInfo.id).unwrap_or_default(),
-                left: s.position.x,
-                top: s.position.y,
-                width: s.width,
-                height: s.height,
-                refresh: hz(p.targetInfo.refreshRate),
-            })
-        })
-        .collect())
+    Ok(c.paths.iter().filter_map(|p| shown_path(&c, p)).collect())
+}
+
+/// A fully identified display when Windows reports exactly one active path. An unresolved
+/// path must still count, since it might be a clone or another display.
+pub fn sole_display() -> Result<Option<Shown>> {
+    let c = query(QDC_ONLY_ACTIVE_PATHS)?;
+    Ok(match c.paths.as_slice() {
+        [path] => shown_path(&c, path),
+        _ => None,
+    })
 }
 
 /// The active sources: output name, the source's adapter and id, and its monitor's device path (lower case).
@@ -272,16 +281,46 @@ fn driver_want(w: &Want) -> bool {
     crate::vdd::MONITOR_HINTS.iter().any(|h| w.monitor.contains(h))
 }
 
+fn target_size(c: &Config, p: &DISPLAYCONFIG_PATH_INFO) -> Option<(u32, u32)> {
+    // SAFETY: as in `source_mode`, read the union only for the corresponding mode type.
+    unsafe {
+        let t = c.modes.get(p.targetInfo.Anonymous.modeInfoIdx as usize)?;
+        (t.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET).then(|| {
+            let size = t.Anonymous.targetMode.targetVideoSignalInfo.activeSize;
+            (size.cx, size.cy)
+        })
+    }
+}
+
+/// A complete readback for starting the stream while late arrivals are still being watched.
+/// Count raw active paths (including unreadable ones) and read driver signals from the same
+/// snapshot as their desktop modes. Missing information keeps the synchronous settling path.
+pub fn confirmed(wants: &[Want]) -> bool {
+    let Ok(c) = query(QDC_ONLY_ACTIVE_PATHS) else { return false };
+    let paths: Option<Vec<_>> = c.paths.iter().map(|p| Some((shown_path(&c, p)?, target_size(&c, p)))).collect();
+    paths.is_some_and(|paths| confirmed_layout(wants, &paths))
+}
+
+fn confirmed_layout(wants: &[Want], paths: &[(Shown, Option<(u32, u32)>)]) -> bool {
+    // `supplied` selected a distinct source and target for each want.
+    wants.len() == paths.len() && wants.iter().all(|w| paths.iter().any(|(s, signal)| confirmed_path(w, s, *signal)))
+}
+
+fn confirmed_path(w: &Want, s: &Shown, signal: Option<(u32, u32)>) -> bool {
+    !w.monitor.is_empty() && s.device.eq_ignore_ascii_case(&w.device) && matches(&s.monitor, &w.monitor)
+        && (s.left, s.top, s.width, s.height) == (w.left, w.top, w.width, w.height)
+        && (w.refresh == 0 || w.refresh == s.refresh)
+        && (!driver_want(w) || signal == Some((w.width, w.height)))
+}
+
 /// The driver's monitors in `wants` whose signal isn't their desktop's size, with that signal.
 fn scaled(wants: &[Want]) -> Result<Vec<(&Want, (u32, u32))>> {
     let c = query(QDC_ONLY_ACTIVE_PATHS)?;
     let mut out = Vec::new();
     for w in wants.iter().filter(|w| driver_want(w)) {
         for p in c.paths.iter().filter(|p| source_name(p.sourceInfo.adapterId, p.sourceInfo.id).is_some_and(|n| n.eq_ignore_ascii_case(&w.device))) {
-            // SAFETY: as in `source_mode`.
-            let signal = unsafe { c.modes.get(p.targetInfo.Anonymous.modeInfoIdx as usize).filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET).map(|m| m.Anonymous.targetMode.targetVideoSignalInfo.activeSize) };
-            if let Some(t) = signal.filter(|t| (t.cx, t.cy) != (w.width, w.height)) {
-                out.push((w, (t.cx, t.cy)));
+            if let Some(size) = target_size(&c, p).filter(|size| *size != (w.width, w.height)) {
+                out.push((w, size));
             }
         }
     }
@@ -436,6 +475,32 @@ pub fn drop_driver(main: Option<&str>) -> Result<bool> {
 mod tests {
     use super::*;
     use windows::Win32::Devices::Display::DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+
+    #[test]
+    fn early_release_needs_every_active_path_and_the_actual_driver_signal() {
+        let own = Want { device: "DISPLAY3".into(), monitor: driver_monitor(1), width: 1920, height: 1080, refresh: 60, left: 0, top: 0 };
+        let shown = Shown { device: "display3".into(), monitor: "display#rmn0001#uid257#test".into(), width: 1920, height: 1080, refresh: 60, left: 0, top: 0 };
+        let signal = Some((1920, 1080));
+        let wants = std::slice::from_ref(&own);
+        assert!(confirmed_layout(wants, &[(shown.clone(), signal)]));
+        for other in [
+            Shown { device: "DISPLAY2".into(), ..shown.clone() },
+            Shown { monitor: "display#rmn0001#uid256#test".into(), ..shown.clone() },
+            Shown { monitor: "display#other#uid257#test".into(), ..shown.clone() },
+            Shown { left: 1920, ..shown.clone() },
+            Shown { width: 1280, ..shown.clone() },
+            Shown { refresh: 30, ..shown.clone() },
+        ] {
+            assert!(!confirmed_layout(wants, &[(other, signal)]));
+        }
+        let unknown = Want { monitor: String::new(), ..own.clone() };
+        assert!(!confirmed_layout(&[unknown], &[(shown.clone(), signal)]));
+        assert!(!confirmed_layout(wants, &[(shown.clone(), None)]));
+        assert!(!confirmed_layout(wants, &[(shown.clone(), Some((3840, 2160)))]));
+        assert!(!confirmed_layout(wants, &[]));
+        let late = Shown { device: "DISPLAY4".into(), monitor: "display#rmn0001#uid258#test".into(), ..shown.clone() };
+        assert!(!confirmed_layout(wants, &[(shown, signal), (late, signal)]));
+    }
 
     #[test]
     fn patterns_match_in_order() {

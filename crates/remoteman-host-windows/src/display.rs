@@ -135,6 +135,13 @@ pub fn attached(device: &str) -> bool {
     outputs().iter().any(|o| o.device == device)
 }
 
+/// CCD identifies the active target even when GDI does not publish driver_index. A cloned
+/// source would change another monitor too.
+fn single_driver_target(shown: &[ccd::Shown], device: &str, monitor: u32) -> bool {
+    let mut targets = shown.iter().filter(|s| s.device.eq_ignore_ascii_case(device));
+    targets.next().is_some_and(|s| ccd::matches(&s.monitor, &ccd::driver_monitor(monitor))) && targets.next().is_none()
+}
+
 /// Write down where an output is to be on the desktop, with what mode, or (`None`) that it is
 /// to be no part of it. Nothing changes until [`apply`].
 fn stage(device: &str, to: Option<(Mode, i32, i32, bool)>) -> Result<()> {
@@ -603,18 +610,74 @@ pub fn layout_test(state: &std::path::Path, step: &str, output: &str, index: u32
 /// size, after it had been arranged): watched for two seconds.
 fn arrange_settled(wants: &[ccd::Want]) -> Result<()> {
     ccd::arrange(wants)?;
+    settle_layout(wants, None)
+}
+
+fn settle_layout(wants: &[ccd::Want], stopped: Option<&std::sync::mpsc::Receiver<()>>) -> Result<()> {
+    watch_for_changes(stopped, || ccd::check(wants), || ccd::arrange(wants))
+}
+
+fn watch_for_changes(
+    stopped: Option<&std::sync::mpsc::Receiver<()>>,
+    mut check: impl FnMut() -> Result<()>,
+    mut arrange: impl FnMut() -> Result<()>,
+) -> Result<()> {
     let since = Instant::now();
     let mut again = 0;
     while since.elapsed() < Duration::from_secs(2) {
-        std::thread::sleep(Duration::from_millis(250));
-        if let Err(e) = ccd::check(wants) {
+        let interval = Duration::from_millis(250);
+        if let Some(stopped) = stopped {
+            if stopped.recv_timeout(interval) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
+        } else {
+            std::thread::sleep(interval);
+        }
+        if let Err(e) = check() {
             anyhow::ensure!(again < 3, "the desktop won't stay as arranged: {e:#}");
             tracing::info!("the desktop changed after it was arranged ({e:#}): arranging it again");
-            ccd::arrange(wants)?;
+            arrange()?;
             again += 1;
         }
     }
     Ok(())
+}
+
+/// The confirmed desktop can already stream. A replacement or release wakes and joins its
+/// observer before changing anything. An incremental change builds on the settled layout.
+struct LayoutWatch {
+    cancel: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<Result<()>>,
+}
+
+impl LayoutWatch {
+    fn start(wants: Vec<ccd::Want>) -> std::io::Result<Self> {
+        let (cancel, stopped) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().name("layout".into()).spawn(move || {
+            let _alone = arranging();
+            crate::desk::follow();
+            let result = settle_layout(&wants, Some(&stopped));
+            if let Err(e) = &result {
+                tracing::warn!("the session layout didn't stay as arranged: {e:#}");
+            }
+            result
+        })?;
+        Ok(Self { cancel, thread })
+    }
+
+    fn finish(self, cancel: bool) -> Result<()> {
+        if cancel {
+            drop(self.cancel);
+        }
+        self.thread.join().map_err(|_| anyhow::anyhow!("the layout observer panicked"))?
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Plug {
+    Listed,
+    CreatedAll,
+    Missing,
 }
 
 /// The output assigned to the client and the driver channel that was requested for it.
@@ -638,6 +701,7 @@ pub struct Screen {
     switched: bool,
     /// The device's virtual monitor, while assigned. A PC can use the driver's monitor 0 or 1.
     own: Option<GivenMonitor>,
+    layout_watch: Option<LayoutWatch>,
     /// What the first monitor was before a device's monitor took its place as the main
     /// display or the only one: put back when the device leaves.
     first_was: Option<Mode>,
@@ -740,11 +804,16 @@ impl Screen {
             // (A driver that unplugs its monitors between devices may list none now.)
             let first = driver_output(0).map(|o| o.device).unwrap_or_default();
             tracing::info!(driver = %driver.path, first = %first, "display driver; this PC has screens of its own, so the driver's monitors are plugged in only while a device is here");
-            return Ok(Self { driver: Arc::new(driver), pc, layout, device: first, switched: false, own: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false });
+            return Ok(Self { driver: Arc::new(driver), pc, layout, device: first, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false });
         }
         let (output, sure) = find_output()?;
         tracing::info!(driver = %driver.path, output = %output.device, adapter = %output.description, recognised = sure, "display driver");
-        Ok(Self { driver: Arc::new(driver), pc, layout, device: output.device, switched: false, own: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false })
+        Ok(Self { driver: Arc::new(driver), pc, layout, device: output.device, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false })
+    }
+
+    // Join outside ARRANGING: the observer can be waiting to acquire it.
+    fn finish_layout_watch(&mut self, cancel: bool) -> Result<()> {
+        self.layout_watch.take().map_or(Ok(()), |watch| watch.finish(cancel))
     }
 
     /// Has this PC screens of its own, so that the driver's monitors are there only for devices?
@@ -762,6 +831,7 @@ impl Screen {
             device: String::new(),
             switched: false,
             own: None,
+            layout_watch: None,
             first_was: None,
             second: None,
             busy: Arc::default(),
@@ -818,12 +888,44 @@ impl Screen {
 
     /// The driver's number for the monitor the client is shown.
     pub fn monitor(&self) -> u32 {
-        self.own.as_ref().map_or(0, |own| driver_index(&own.device).unwrap_or(own.index))
+        // CCD on a PC assigned and checked the exact target. A later GDI read during
+        // enumeration must not redirect the frame channel to a different monitor.
+        self.own.as_ref().map_or(0, |own| if self.pc { own.index } else { driver_index(&own.device).unwrap_or(own.index) })
     }
 
     /// The mode and place on the desktop, now, of the monitor the client is shown.
     pub fn now(&self) -> Result<(Mode, Area)> {
         current(self.device())
+    }
+
+    /// Change just the mode on the active driver output. Leave unplugging monitors, adding
+    /// modes and moving neighbouring screens to the full arrangement path.
+    pub fn resize_listed(&mut self, monitor: u32, target: Mode, main: bool) -> Result<Option<Area>> {
+        self.finish_layout_watch(false)?;
+        let _alone = arranging();
+        crate::desk::follow();
+        let device = self.device().to_owned();
+        let shown = ccd::shown()?;
+        if !single_driver_target(&shown, &device, monitor) {
+            return Ok(None);
+        }
+        // In the driver-only Main layout the first monitor sits at the old width of the
+        // device's monitor. It must move along with the new right edge.
+        if main && !self.pc && shown.len() > 1 {
+            return Ok(None);
+        }
+        let (was, origin) = self.now()?;
+        if was.refresh != target.refresh || was == target || !modes(&device).contains(&target) {
+            return Ok(None);
+        }
+        switch(&device, target)?;
+        if self.own.is_none() {
+            self.switched = true;
+        }
+        let (actual, area) = self.now()?;
+        anyhow::ensure!(actual == target, "Windows selected {actual:?} instead of {target:?}");
+        anyhow::ensure!((area.left, area.top) == (origin.left, origin.top) && single_driver_target(&ccd::shown()?, &device, monitor), "the monitor's placement changed during the mode switch");
+        Ok(Some(area))
     }
 
     /// Has this driver a second monitor to give a device? Asked once, when the host starts: the
@@ -906,23 +1008,24 @@ impl Screen {
     /// driver's `PLUGMONITOR`; a driver that never unplugged it has nothing to do, and one that
     /// doesn't know the command is asked to make all its monitors, as before). Joins the
     /// desktop on its own, which the arrangement that follows deals with.
-    fn plug(&self, index: u32) -> bool {
+    fn plug(&self, index: u32) -> Plug {
         if Self::plugged(index) {
-            return true;
+            return Plug::Listed;
         }
         let _ = self.driver.command(&format!("PLUGMONITOR {index}"));
         let asked = Instant::now();
         while !Self::plugged(index) && asked.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if !Self::plugged(index) {
+        let create_all = !Self::plugged(index);
+        if create_all {
             let _ = self.driver.command("CREATEMONITOR");
             while !Self::plugged(index) && asked.elapsed() < Duration::from_secs(7) {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
         tracing::info!(index, took_ms = asked.elapsed().as_millis() as u64, "plugged in the driver's monitor");
-        Self::plugged(index)
+        if !Self::plugged(index) { Plug::Missing } else if create_all { Plug::CreatedAll } else { Plug::Listed }
     }
 
     /// Unplug the driver's monitors `indices` (the driver's `DESTROYMONITOR`), for those that
@@ -959,6 +1062,7 @@ impl Screen {
     pub fn give_second(&mut self, want: Mode, side: remoteman_core::Side) -> Result<(Mode, Area, u32)> {
         use remoteman_core::Side;
         anyhow::ensure!(self.own.is_some(), "a second display goes beside a monitor of the device's own, which it hasn't got");
+        self.finish_layout_watch(false)?;
         // Of the driver's monitors 1 and 2, the one the device's own monitor isn't.
         let own_index = self.monitor();
         let other = if own_index == 2 { 1 } else { 2 };
@@ -1050,6 +1154,7 @@ impl Screen {
     pub fn take_second(&mut self) {
         if self.pc {
             let Some(second) = self.second.take() else { return };
+            let _ = self.finish_layout_watch(true);
             let index = driver_index(&second);
             {
                 let _alone = arranging();
@@ -1158,6 +1263,7 @@ impl Screen {
     /// the main screen's top; or as the main display, the PC's screens kept where they are
     /// beside it; or as the only one, the PC's screens off while the device is here.
     fn give_pc(&mut self, want: Mode, place: Place) -> Result<Mode> {
+        let _ = self.finish_layout_watch(true);
         self.busy.store(true, std::sync::atomic::Ordering::Relaxed);
         let _alone = arranging();
         crate::desk::follow();
@@ -1186,12 +1292,14 @@ impl Screen {
         let screens = load_layout(&self.layout)?;
         // The device's monitor: plugged in now (it was unplugged when the last device left).
         let mut index = if self.second_monitor { 1 } else { 0 };
-        if !self.plug(index) && index == 1 {
+        let plug = self.plug(index);
+        if plug == Plug::Missing && index == 1 {
             index = 0;
             self.plug(0);
         }
         let mut own = driver_output(index).context("the display driver lists no monitor")?;
-        if !modes(&own.device).contains(&want) {
+        let recreated = !modes(&own.device).contains(&want);
+        if recreated {
             let offered = modes(&own.device);
             if let Err(e) = self.add_mode(want, &offered) {
                 tracing::warn!("couldn't add {}x{} at {} Hz to the driver's modes: {e:#}", want.width, want.height, want.refresh);
@@ -1216,14 +1324,39 @@ impl Screen {
         // As the main display, it joins as an extra one first: its rate is set while one of the
         // PC's screens is the main display (seen: with one of the driver's monitors the main
         // display, Windows refused to set anything with ChangeDisplaySettingsEx).
-        let showing = ccd::shown().unwrap_or_default().iter().any(|s| s.device.eq_ignore_ascii_case(&own.device) && (s.width, s.height, s.refresh) == (mode.width, mode.height, mode.refresh));
-        if place == Place::Main && !showing {
-            arrange_settled(&arrangement(Place::Beside))?;
+        let individual = plug == Plug::Listed && !recreated;
+        if place == Place::Main {
+            let shown = ccd::shown().unwrap_or_default();
+            let showing = single_driver_target(&shown, &own.device, index)
+                && shown.iter().any(|s| s.device.eq_ignore_ascii_case(&own.device) && (s.width, s.height, s.refresh) == (mode.width, mode.height, mode.refresh));
+            if !showing {
+                let beside = arrangement(Place::Beside);
+                ccd::arrange(&beside)?;
+                if !individual || !ccd::confirmed(&beside) {
+                    settle_layout(&beside, None)?;
+                }
+            }
         }
-        arrange_settled(&arrangement(place))?;
+        let wants = arrangement(place);
+        ccd::arrange(&wants)?;
+        // A bulk create or mode addition can re-enumerate several monitors. Keep its
+        // repairs and failures on the assigning thread. On the ordinary path, both the
+        // mode/area handed to the stream and the complete CCD layout must agree.
+        let ready = current(&own.device).ok().filter(|(now, area)| {
+            individual && *now == mode
+                && wants.iter().any(|w| w.device.eq_ignore_ascii_case(&own.device) && (w.left, w.top) == (area.left, area.top))
+                && ccd::confirmed(&wants)
+        });
+        let (now, area) = if let Some(ready) = ready
+            && let Ok(watch) = LayoutWatch::start(wants.clone()) {
+            self.layout_watch = Some(watch);
+            ready
+        } else {
+            settle_layout(&wants, None)?;
+            current(&own.device)?
+        };
         self.own = Some(GivenMonitor { device: own.device.clone(), index });
-        let (now, area) = current(&own.device)?;
-        tracing::info!(?want, ?now, ?place, output = %own.device, left = area.left, top = area.top, "the device has a monitor of its own");
+        tracing::info!(?want, ?now, ?place, output = %own.device, left = area.left, top = area.top, watching = self.layout_watch.is_some(), "the device has a monitor of its own");
         // As an extra display it starts empty: none of the owner's windows on it. (As the main or
         // only display it is where the desktop is, windows and all, as the device asked.)
         if place == Place::Beside {
@@ -1235,6 +1368,7 @@ impl Screen {
     /// The device's own monitor leaves the desktop, and the first monitor is as it was.
     fn take_back(&mut self) {
         if self.pc {
+            let _ = self.finish_layout_watch(true);
             // Whatever is on the device's displays goes to the main screen before they leave
             // (Windows may leave it off-screen otherwise).
             for device in [self.second.take(), self.own.take().map(|own| own.device)].into_iter().flatten() {
@@ -1412,6 +1546,92 @@ pub fn channel(driver: &Driver, monitor: u32) -> Result<Option<Channel>> {
 impl Drop for Screen {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+#[cfg(test)]
+mod settling_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    // Exercise the same polling, cancellation and join as a live assignment, with simulated
+    // display changes. These tests never change the desktop on the machine running them.
+    fn watch(
+        check: impl FnMut() -> Result<()> + Send + 'static,
+        arrange: impl FnMut() -> Result<()> + Send + 'static,
+    ) -> LayoutWatch {
+        let (cancel, stopped) = mpsc::channel();
+        let thread = std::thread::spawn(move || watch_for_changes(Some(&stopped), check, arrange));
+        LayoutWatch { cancel, thread }
+    }
+
+    #[test]
+    fn late_monitor_repair_finishes_before_release_or_reconnect() {
+        let (entered, repairing) = mpsc::channel();
+        let (cancel_seen, cancelling) = mpsc::channel();
+        let (proceed, resume) = mpsc::channel();
+        let (record, events) = mpsc::channel();
+        let repaired = record.clone();
+        let (cancel, stopped) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut checks = 0;
+            watch_for_changes(Some(&stopped), || {
+                checks += 1;
+                anyhow::ensure!(checks != 2, "another driver monitor joined");
+                Ok(())
+            }, || {
+                entered.send(())?;
+                assert_eq!(stopped.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
+                cancel_seen.send(())?;
+                resume.recv()?;
+                repaired.send("repaired")?;
+                Ok(())
+            })
+        });
+        let watch = LayoutWatch { cancel, thread };
+        repairing.recv_timeout(Duration::from_secs(5)).unwrap();
+        let releasing = std::thread::spawn(move || {
+            watch.finish(true).unwrap();
+            record.send("restored").unwrap();
+            record.send("new assignment").unwrap();
+        });
+        cancelling.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+        proceed.send(()).unwrap();
+        releasing.join().unwrap();
+        assert_eq!(events.iter().collect::<Vec<_>>(), ["repaired", "restored", "new assignment"]);
+    }
+
+    #[test]
+    fn cancelled_observer_skips_checks_even_if_it_has_not_started() {
+        let (cancel, stopped) = mpsc::channel();
+        drop(cancel);
+        watch_for_changes(Some(&stopped), || panic!("stale check"), || panic!("stale write")).unwrap();
+    }
+
+    #[test]
+    fn incremental_change_waits_for_settling_and_sees_persistent_drift() {
+        let (repaired, repairs) = mpsc::channel();
+        let watch = watch(|| bail!("layout changed"), move || { repaired.send(())?; Ok(()) });
+        assert!(watch.finish(false).is_err());
+        assert_eq!(repairs.iter().count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn resize_requires_one_active_target_with_the_streams_driver_index() {
+        let virtual_screen = ccd::Shown { device: "DISPLAY3".into(), monitor: "display#rmn0001#uid257#test".into(), left: 1920, top: -100, width: 1280, height: 720, refresh: 60 };
+        let physical = ccd::Shown { device: "DISPLAY1".into(), monitor: "display#other#uid257#test".into(), ..virtual_screen.clone() };
+        let extended = [physical.clone(), virtual_screen.clone()];
+        assert!(single_driver_target(&extended, "display3", 1));
+        assert!(!single_driver_target(&extended, "display3", 0));
+        assert!(!single_driver_target(&extended, "display1", 1));
+        let cloned = [virtual_screen, ccd::Shown { device: "DISPLAY3".into(), ..physical }];
+        assert!(!single_driver_target(&cloned, "display3", 1));
     }
 }
 
