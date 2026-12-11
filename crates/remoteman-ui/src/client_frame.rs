@@ -3,10 +3,9 @@
 //! no frame for a window, and GPUI's `WindowControlArea` is a Windows hit test that does nothing here, so the
 //! window does it all itself, as GPUI's `window_shadow` example does.
 
-use crate::blur::{BlurRequest, Shape};
 use crate::theme::Palette;
 use gpui::{
-    Bounds, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
+    Bounds, Corners, CursorStyle, Decorations, Div, HitboxBehavior, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Pixels, Point, ResizeEdge, Size, Styled, Window, canvas, div, point, px,
 };
 
@@ -40,32 +39,23 @@ pub fn corner_radius(window: &Window) -> Pixels {
 /// Puts the window's content inside the frame. With server decorations (an X11 session without a
 /// compositor) the content is the whole window, as on Windows.
 ///
-/// Also asks the compositor to blur behind the window when its backdrop is see-through (`blur.rs`).
-pub fn framed(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurRequest) -> Div {
-    framed_with(content, p, window, blur, true)
+/// GPUI asks the compositor to blur behind a see-through window itself (`ext-background-effect-v1`,
+/// else KDE's blur), inside the client inset set here and with the corners given here.
+pub fn framed(content: Div, p: &Palette, window: &mut Window) -> Div {
+    framed_with(content, p, window, true)
 }
 
 /// As [`framed`]; without the shadow where the content leaves the window see-through to a
 /// surface under it (a remote picture): GPUI draws a shadow as a whole blurred rectangle, its
 /// inside meant to be covered by the content, so over such a surface it would darken all of it.
-pub fn framed_with(content: Div, p: &Palette, window: &mut Window, blur: &mut BlurRequest, shadow: bool) -> Div {
+pub fn framed_with(content: Div, p: &Palette, window: &mut Window, shadow: bool) -> Div {
     let see_through = p.main_bg.a < 1.0;
     let size = window.viewport_size();
     let Decorations::Client { tiling } = window.window_decorations() else {
-        let whole = Bounds::new(point(px(0.0), px(0.0)), size);
-        blur.update(window, see_through.then(|| Shape::new(whole, px(0.0))));
         return content;
     };
     let inset = px(INSET);
-    let edge = |tiled: bool| if tiled { px(0.0) } else { inset };
-    let inner = Bounds::new(
-        point(edge(tiling.left), edge(tiling.top)),
-        Size::new(
-            size.width - edge(tiling.left) - edge(tiling.right),
-            size.height - edge(tiling.top) - edge(tiling.bottom),
-        ),
-    );
-    blur.update(window, see_through.then(|| Shape::new(inner, corner_radius(window))));
+    window.set_client_corner_radii(Corners::all(corner_radius(window)));
     window.set_client_inset(inset);
     let border = p.border;
     let floating = !tiling.is_tiled();

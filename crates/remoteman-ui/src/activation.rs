@@ -2,7 +2,7 @@
 //! starts. GPUI 0.2.2 asks `xdg_activation_v1` only for its own window and gives the app no token,
 //! so a screen the app starts or asks forward could only say it is ready.
 //!
-//! As `blur.rs` does, this talks on GPUI's own Wayland connection through a second connection object
+//! This talks on GPUI's own Wayland connection through a second connection object
 //! with its own event queue. It binds the seat itself, so that its own pointer and keyboard hear the
 //! same clicks and keys GPUI does, each with the serial the compositor wants as proof that the user
 //! asked: a token made with the serial of the click on Open Screen lets the screen come forward.
@@ -40,7 +40,9 @@ struct Activation {
 /// The window's tokens, kept with its view. Empty until the first frame; then `None` inside where
 /// there is no `xdg_activation_v1` (X11, or a compositor without it).
 ///
-/// Never dropped as it is, for the reason `BlurRequest` isn't: GPUI's display may be gone first.
+/// Never dropped as it is: GPUI's display may be gone by the time the view is (the Linux app runs
+/// a new GPUI application for each window it opens), and dropping a connection object touches its
+/// display. Its few objects are left to the connection, which frees them as it closes.
 #[derive(Default)]
 pub struct ActivationAsk(Option<Option<Activation>>);
 
@@ -79,7 +81,7 @@ impl Activation {
         let RawWindowHandle::Wayland(surface) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
             return None;
         };
-        // SAFETY: GPUI's `wl_display`, which outlives the window and so this (see `blur.rs`).
+        // SAFETY: GPUI's `wl_display`, which outlives the window and so this (see `ActivationAsk`).
         let backend = unsafe {
             wayland_backend::client::Backend::from_foreign_display(display.display.as_ptr().cast())
         };

@@ -22,8 +22,6 @@ pub mod activation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod app_window;
 #[cfg(target_os = "linux")]
-mod blur;
-#[cfg(target_os = "linux")]
 mod client_frame;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod components;
@@ -52,7 +50,6 @@ pub use theme::{Palette, resolve_flavor};
 /// The window's frame on Linux, which the window draws itself.
 #[cfg(target_os = "linux")]
 pub mod frame {
-    pub use crate::blur::BlurRequest;
     pub use crate::client_frame::{INSET, corner_radius, drag_to_move, framed, framed_with};
     pub use crate::desktop::{blur_offered, watch_button_layout};
 }
