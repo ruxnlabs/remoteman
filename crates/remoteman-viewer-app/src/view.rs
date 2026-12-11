@@ -213,7 +213,6 @@ pub struct Viewer {
     /// For the session's layer (Linux): whatever it keeps between frames.
     pub session_data: Option<Box<dyn std::any::Any>>,
     #[cfg(target_os = "linux")]
-    blur: remoteman_ui::frame::BlurRequest,
     #[cfg(target_os = "linux")]
     buttons: Option<remoteman_ui::window_buttons::ButtonLayout>,
 }
@@ -407,7 +406,6 @@ impl Viewer {
             session_view: options.session,
             session_data: None,
             #[cfg(target_os = "linux")]
-            blur: Default::default(),
             #[cfg(target_os = "linux")]
             buttons: None,
         }
@@ -833,6 +831,6 @@ impl Viewer {
         let p = self.palette;
         // In a session the window is clear over the picture's surface: no shadow across it.
         let shadow = self.state.o("screen").s("kind") != "session";
-        remoteman_ui::frame::framed_with(div().size_full().child(root), &p, window, &mut self.blur, shadow).into_any_element()
+        remoteman_ui::frame::framed_with(div().size_full().child(root), &p, window, shadow).into_any_element()
     }
 }

@@ -1,11 +1,12 @@
 //! What the Linux desktop says about how the window should look: the titlebar's button layout,
 //! and whether the compositor blurs what is behind a window.
 //!
-//! GPUI 0.2.2 reads neither for an app. It reads the colour scheme and the cursor from the Settings
-//! portal (`platform/linux/xdg_desktop_portal.rs`), with the same `ashpd` this uses; and it asks for
-//! blur on Wayland only through KDE's `org_kde_kwin_blur_manager`, and never on X11
-//! (`platform/linux/wayland/window.rs`). The window asks through the standard
-//! `ext-background-effect-v1` itself (`blur.rs`), which GNOME's Mutter 51 offers.
+//! GPUI reads neither for an app. It reads the colour scheme and the cursor from the Settings
+//! portal, with the same `ashpd` this uses; and on Wayland it asks for blur behind a see-through
+//! window itself, through the standard `ext-background-effect-v1` (KWin, GNOME's Mutter 51) or else
+//! KDE's `org_kde_kwin_blur_manager`, and never on X11 (gpui_platform_linux, `wayland/window.rs`).
+//! The window must not ask as well: a second blur object on the same surface is a protocol error,
+//! and the compositor closes the app's connection.
 
 mod compositor;
 
@@ -31,13 +32,13 @@ pub async fn watch_button_layout(mut apply: impl FnMut(String)) {
 }
 
 /// Whether the desktop says it blurs behind a see-through window: on Wayland, when the compositor
-/// offers KDE's blur protocol or the standard one (`blur.rs`), or when Hyprland or SwayFX are set
+/// offers KDE's blur protocol or the standard one (GPUI asks for either), or when Hyprland or SwayFX are set
 /// to blur every window (`compositor.rs`). On X11 GPUI asks for no blur, so only those two count.
 /// A desktop can blur without saying so; the window is drawn as chosen either way.
 pub fn blur_offered() -> bool {
     let protocol = gpui::guess_compositor() == "Wayland"
         && wayland_globals().is_some_and(|names| {
-            crate::blur::offered(&names) || names.iter().any(|n| n == crate::blur::KDE_BLUR)
+            names.iter().any(|n| n == "ext_background_effect_manager_v1" || n == "org_kde_kwin_blur_manager")
         });
     protocol || compositor::compositor_blurs()
 }

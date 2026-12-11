@@ -16,7 +16,7 @@ use gpui::{AnyElement, AppContext, Context, IntoElement, ParentElement, Render, 
 use remoteman_host_ui::{self as shared, Act, Card, Do, Extras, Frame, Host, Look, Reach, look_of};
 use remoteman_ui::app_window as ui;
 use remoteman_ui::components::BtnKind;
-use remoteman_ui::frame::{self, BlurRequest};
+use remoteman_ui::frame;
 use remoteman_ui::window_buttons::ButtonLayout;
 use remoteman_ui::{CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
 
@@ -37,7 +37,6 @@ pub struct HostWindow {
     theme: ThemeFlavor,
     /// The look chosen on the About page.
     look: Look,
-    blur: BlurRequest,
     /// The desktop's titlebar button layout, once the Settings portal has said it.
     buttons: Option<ButtonLayout>,
     /// The drop-down that is open, by its id.
@@ -70,7 +69,7 @@ pub fn run(ctrl: Controller, theme: ThemeFlavor) {
                 window.set_window_title(TITLE);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
-                    HostWindow { ctrl: ctrl.clone(), theme, look, blur: BlurRequest::default(), buttons: None, open_menu: None, seen: u64::MAX }
+                    HostWindow { ctrl: ctrl.clone(), theme, look, buttons: None, open_menu: None, seen: u64::MAX }
                 });
                 follow_button_layout(&view, cx);
                 drive::attach(&view, window, cx);
@@ -299,7 +298,7 @@ impl Render for HostWindow {
         // No background of its own: the sidebar and the page paint theirs over the backdrop (two
         // translucent layers stacked would hide its blur).
         let root = div().size_full().relative().text_color(p.text).flex().flex_col().child(titlebar).child(body).children(over);
-        frame::framed(root, &p, window, &mut self.blur)
+        frame::framed(root, &p, window)
     }
 }
 
