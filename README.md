@@ -86,6 +86,13 @@ One Rust core (`crates/remoteman-core`) shared across native apps for each platf
 - **macOS GPUI viewer (Apple silicon):** run `tools/build-viewer-app.sh --dmg` with a full Xcode installation. [Build and launch the GPUI viewer](crates/remoteman-mac-replay/README.md#remoteman-viewer-for-macos).
 - **Android &amp; Android TV:** see [android/README.md](android/README.md).
 
+The audio crate, Windows host, Win32 viewer and Windows GPUI viewer accept the
+`ropus` feature. They use libopus by default. To test the Rust codec on its
+own, run `cargo test --locked -p remoteman-audio --no-default-features --features ropus`.
+Use the same feature flags when building a Windows package. For Linux audio
+devices, also enable `remoteman-audio/pipewire`. If Cargo unifies both codec
+features, the audio crate uses ropus and Cargo also builds the C dependency.
+
 More design details in [docs/PROTOCOL.md](docs/PROTOCOL.md) and [docs/PLAN.md](docs/PLAN.md), and contributor guidelines in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Support &amp; bug reports
@@ -105,6 +112,7 @@ remoteman is free software: you can redistribute it and/or modify it under the t
 Some parts keep their own licences:
 
 - [windows/display-driver](windows/display-driver): MIT, a fork of zako-vdd, with what is left of Microsoft's indirect display sample under the Microsoft Public License ([its README](windows/display-driver/README.md)).
+- The optional [ropus codec](https://github.com/0x4D44/ropus) is distributed under the [BSD 3-Clause licence](https://github.com/0x4D44/ropus/blob/23a8b2885a01f1ce3e656249f3db0416fa904f30/ropus/LICENSE).
 - [vendor/](vendor): the vendored crates keep their own licences (windows-rs and windows-reactor: MIT or Apache-2.0; nv-codec-headers: MIT, in each header), in their folders.
 - Releases up to and including 0.1.2 were published under the MIT licence, and they stay under it.
 

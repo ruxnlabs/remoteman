@@ -20,8 +20,13 @@ publish.workspace = true
 name = "remoteman-app"
 path = "src/main.rs"
 
+[features]
+default = ["c-opus"]
+c-opus = ["remoteman-viewer-windows/c-opus"]
+ropus = ["remoteman-viewer-windows/ropus"]
+
 [target.'cfg(windows)'.dependencies]
-remoteman-viewer-windows = { path = "../remoteman-viewer-windows" }
+remoteman-viewer-windows = { path = "../remoteman-viewer-windows", default-features = false }
 remoteman-ui = { path = "../remoteman-ui" }
 remoteman-viewer-app = { path = "../remoteman-viewer-app" }
 gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }

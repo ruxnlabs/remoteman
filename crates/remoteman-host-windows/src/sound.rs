@@ -17,8 +17,9 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use opusic_c::{Application, Bitrate, InbandFec, SampleRate};
+use anyhow::{Context, Result};
+use remoteman_audio::{Channels, Decoder, Encoder, FRAME_SAMPLES};
+pub use remoteman_audio::{FRAME_US, SAMPLE_RATE};
 use remoteman_core::host::Link;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
@@ -27,15 +28,8 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
 use windows::core::BSTR;
 
-pub const SAMPLE_RATE: u32 = 48_000;
-/// Samples of one channel in a packet: 10 ms.
-pub const FRAME_SAMPLES: usize = 480;
-pub const FRAME_US: u64 = 10_000;
 /// The largest packet Opus makes for one frame.
 const MAX_PACKET: usize = 1275;
-/// As the Linux host: what the encoder is told to expect to lose.
-const EXPECTED_LOSS_PERCENT: u8 = 5;
-const STEREO_BITRATE: u32 = 128_000;
 /// This many silent frames in a row (half a second) and sending pauses.
 const SILENCE_FRAMES: u32 = 50;
 
@@ -163,10 +157,7 @@ fn open_loopback() -> Result<(IAudioClient, IAudioCaptureClient, String, String)
 /// bytes, and how many pauses.
 fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: String, link: &Link, stop: &AtomicBool) -> Result<(u64, u64, u32)> {
     let mut turns = 0u32;
-    let mut encoder = opusic_c::Encoder::new(opusic_c::Channels::Stereo, SampleRate::Hz48000, Application::LowDelay).map_err(|e| anyhow!("opus encoder: {e:?}"))?;
-    encoder.set_inband_fec(InbandFec::Mode1).map_err(|e| anyhow!("opus FEC: {e:?}"))?;
-    encoder.set_packet_loss(EXPECTED_LOSS_PERCENT).map_err(|e| anyhow!("opus expected loss: {e:?}"))?;
-    encoder.set_bitrate(Bitrate::Value(STEREO_BITRATE)).map_err(|e| anyhow!("opus bitrate: {e:?}"))?;
+    let mut encoder = Encoder::new(Channels::Stereo)?;
     let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2 * 8);
     let (mut seq, mut packets, mut bytes, mut pauses) = (0u32, 0u64, 0u64, 0u32);
     // When the next frame's first sample was captured, while the sound runs on unbroken.
@@ -223,7 +214,7 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
                 _ => (now, true),
             };
             next = Some(at + FRAME_US);
-            let n = encoder.encode_float_to_slice(&frame, &mut out).map_err(|e| anyhow!("opus encode: {e:?}"))?;
+            let n = encoder.encode_to_slice(&frame, &mut out)?;
             link.send_sound(start, seq, at, &out[..n]);
             seq = seq.wrapping_add(1);
             packets += 1;
@@ -440,7 +431,7 @@ impl Resampler {
 /// Play packets as they come until the sender is dropped. Says how many frames were played,
 /// left out because the device was more than 60 ms behind, and not decodable.
 fn play(client: &IAudioClient, render: &IAudioRenderClient, room: u32, sink: Sink, packets: mpsc::Receiver<Vec<u8>>) -> Result<(u64, u64, u64)> {
-    let mut decoder = opusic_c::Decoder::new(opusic_c::Channels::Mono, SampleRate::Hz48000).map_err(|e| anyhow!("opus decoder: {e:?}"))?;
+    let mut decoder = Decoder::new(Channels::Mono)?;
     let (mut played, mut dropped, mut bad) = (0u64, 0u64, 0u64);
     let mut frame = [0f32; FRAME_SAMPLES];
     let mut resampler = Resampler::new(sink.rate);
@@ -457,7 +448,7 @@ fn play(client: &IAudioClient, render: &IAudioRenderClient, room: u32, sink: Sin
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if let Some(packet) = packet {
-            if decoder.decode_float_to_slice(&packet, &mut frame, false).map_or(true, |n| n != FRAME_SAMPLES) {
+            if decoder.decode_to_slice(&packet, &mut frame, false).map_or(true, |n| n != FRAME_SAMPLES) {
                 bad += 1;
             } else {
                 mono.clear();
