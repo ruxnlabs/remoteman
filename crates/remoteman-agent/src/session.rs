@@ -327,13 +327,13 @@ impl Agent {
             }
             tracing::warn!("couldn't give the display its refresh rate and scale: {e:#}");
         }
-        let (node, bitrate, refs) = (desktop.node(), self.rate(ceiling), self.refs);
+        let (picture, bitrate, refs) = (desktop.picture(), self.rate(ceiling), self.refs);
         let opened = first_opened(&modes, |mode| {
             if tell {
                 link.restart(Accept { mode, width: screen.width, height: screen.height, refresh, colour: "bt709".into(), sdr_white: 0, peak: 0 });
             }
             let settings = Settings {
-                node,
+                picture: picture.clone(),
                 width: screen.width,
                 height: screen.height,
                 fps: refresh,
@@ -492,7 +492,7 @@ impl Agent {
         if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
             tracing::warn!("couldn't give the second display its refresh rate and scale: {e:#}");
         }
-        let settings = Settings { node: desktop.node(), width: screen.width, height: screen.height, fps: refresh, scale: screen.scale.clamp(1.0, 4.0), mode: l.mode, bitrate: self.bitrate.min(40_000_000), cursor: false, refs: self.refs };
+        let settings = Settings { picture: desktop.picture(), width: screen.width, height: screen.height, fps: refresh, scale: screen.scale.clamp(1.0, 4.0), mode: l.mode, bitrate: self.bitrate.min(40_000_000), cursor: false, refs: self.refs };
         let pipeline = match Pipeline::start(settings, second) {
             Ok(p) => p,
             Err(e) => {

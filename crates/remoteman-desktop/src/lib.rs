@@ -1,15 +1,19 @@
 //! The desktop side of a host: a virtual display for the client, a way to put its input in,
 //! and the clipboard shared with it.
-//! Two backends: GNOME, through Mutter's ScreenCast and RemoteDesktop D-Bus interfaces (marked
-//! private by Mutter, so every call to them lives in this crate), and KDE Plasma, through the
-//! desktop portals and KScreen. [`VirtualDisplay`] picks the one this session has.
+//! Three backends: GNOME, through Mutter's ScreenCast and RemoteDesktop D-Bus interfaces (marked
+//! private by Mutter, so every call to them lives in this crate); KDE Plasma, through the
+//! desktop portals and KScreen; and wlroots-style compositors (Hyprland), through their own
+//! Wayland protocols and control socket. [`VirtualDisplay`] picks the one this session has.
 
 pub mod advertise;
 pub mod clipboard;
 mod eis;
+pub mod hyprland;
 pub mod kde;
 pub mod logind;
 pub mod mutter;
+mod wl_clipboard;
+pub mod wlroots;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -24,6 +28,16 @@ use remoteman_proto::input::Event;
 pub enum VirtualDisplay {
     Gnome(mutter::VirtualDisplay),
     Kde(kde::VirtualDisplay),
+    Wlroots(wlroots::VirtualDisplay),
+}
+
+/// Where the display's picture comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Picture {
+    /// A PipeWire node (Mutter's or the portal's screen cast).
+    Node(u32),
+    /// A Wayland output of this name, captured by the compositor's own protocol.
+    Output(String),
 }
 
 type Placing = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
@@ -31,19 +45,32 @@ type Placing = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
 impl VirtualDisplay {
     /// Make a virtual monitor (see [`mutter::VirtualDisplay::create`]).
     pub async fn create(cursor_apart: bool, mirror: bool) -> Result<Self> {
-        Ok(if kde::present().await { Self::Kde(kde::VirtualDisplay::create(cursor_apart, mirror).await?) } else { Self::Gnome(mutter::VirtualDisplay::create(cursor_apart, mirror).await?) })
+        Ok(if kde::present().await {
+            Self::Kde(kde::VirtualDisplay::create(cursor_apart, mirror).await?)
+        } else if wlroots::present() {
+            Self::Wlroots(wlroots::VirtualDisplay::create(cursor_apart, mirror).await?)
+        } else {
+            Self::Gnome(mutter::VirtualDisplay::create(cursor_apart, mirror).await?)
+        })
     }
 
     /// A second virtual monitor for the same client, beside its first.
     pub async fn create_beside(cursor_apart: bool) -> Result<Self> {
-        Ok(if kde::present().await { Self::Kde(kde::VirtualDisplay::create_beside(cursor_apart).await?) } else { Self::Gnome(mutter::VirtualDisplay::create_beside(cursor_apart).await?) })
+        Ok(if kde::present().await {
+            Self::Kde(kde::VirtualDisplay::create_beside(cursor_apart).await?)
+        } else if wlroots::present() {
+            Self::Wlroots(wlroots::VirtualDisplay::create_beside(cursor_apart).await?)
+        } else {
+            Self::Gnome(mutter::VirtualDisplay::create_beside(cursor_apart).await?)
+        })
     }
 
-    /// The PipeWire node carrying the monitor's picture.
-    pub fn node(&self) -> u32 {
+    /// Where the monitor's picture comes from.
+    pub fn picture(&self) -> Picture {
         match self {
-            Self::Gnome(d) => d.node,
-            Self::Kde(d) => d.node,
+            Self::Gnome(d) => Picture::Node(d.node),
+            Self::Kde(d) => Picture::Node(d.node),
+            Self::Wlroots(d) => Picture::Output(d.output.clone()),
         }
     }
 
@@ -52,6 +79,7 @@ impl VirtualDisplay {
         match self {
             Self::Gnome(d) => d.mirrored,
             Self::Kde(d) => d.mirrored,
+            Self::Wlroots(d) => d.mirrored,
         }
     }
 
@@ -61,6 +89,7 @@ impl VirtualDisplay {
         match self {
             Self::Gnome(_) => Ok(()),
             Self::Kde(d) => d.prepare(width, height, scale, refresh).await,
+            Self::Wlroots(d) => d.prepare(width, height, scale, refresh).await,
         }
     }
 
@@ -69,6 +98,7 @@ impl VirtualDisplay {
         match self {
             Self::Gnome(d) => Box::pin(d.place(placement)),
             Self::Kde(d) => Box::pin(d.place(placement)),
+            Self::Wlroots(d) => Box::pin(d.place(placement)),
         }
     }
 
@@ -77,6 +107,7 @@ impl VirtualDisplay {
         match self {
             Self::Gnome(d) => Box::pin(d.place_on(side)),
             Self::Kde(d) => Box::pin(d.place_on(side)),
+            Self::Wlroots(d) => Box::pin(d.place_on(side)),
         }
     }
 
@@ -85,6 +116,7 @@ impl VirtualDisplay {
         match self {
             Self::Gnome(d) => d.inject(event, size, scale).await,
             Self::Kde(d) => d.inject(event, size, scale).await,
+            Self::Wlroots(d) => d.inject(event, size, scale).await,
         }
     }
 
@@ -93,6 +125,7 @@ impl VirtualDisplay {
         match self {
             Self::Gnome(d) => d.close().await,
             Self::Kde(d) => d.close().await,
+            Self::Wlroots(d) => d.close().await,
         }
     }
 }
@@ -101,6 +134,9 @@ impl VirtualDisplay {
 pub async fn mirror_target() -> Result<Mirrored> {
     if kde::present().await {
         return kde::mirror_target().await;
+    }
+    if wlroots::present() {
+        return wlroots::mirror_target().await;
     }
     mutter::mirror_target().await
 }

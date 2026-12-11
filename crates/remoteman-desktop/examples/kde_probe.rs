@@ -13,7 +13,7 @@ async fn main() -> anyhow::Result<()> {
     let secs: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(3);
     let display = VirtualDisplay::create(false, false).await?;
     let VirtualDisplay::Kde(_) = &display else { anyhow::bail!("not a KDE session") };
-    println!("node {}", display.node());
+    println!("picture {:?}", display.picture());
     display.prepare(2752, 2064, 2.0, 120).await?;
     match display.place(Placement::Extend).await {
         Ok(()) => println!("placed"),
