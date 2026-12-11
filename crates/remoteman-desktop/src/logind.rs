@@ -29,15 +29,19 @@ impl SessionKind {
 /// asked about.
 pub async fn session_kind() -> Result<SessionKind> {
     let system = Connection::system().await.context("the system bus")?;
-    let user = Proxy::new(&system, LOGIND, "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User").await?;
-    let (_id, path): (String, OwnedObjectPath) = user.get_property("Display").await.context("this user has no graphical session")?;
-    let session = Proxy::new(&system, LOGIND, path, "org.freedesktop.login1.Session").await?;
+    let session = own_session(&system).await?;
     Ok(SessionKind { class: session.get_property("Class").await?, remote: session.get_property("Remote").await? })
 }
 
-/// This user's graphical session, as logind knows it.
+/// This user's graphical session, as logind knows it. The user is found by number, not as
+/// `user/self`: logind knows "self" by the caller's place in the user's slice, and an agent
+/// that a system unit runs for greetd's login screen has none (greetd.rs in remoteman-daemon).
 async fn own_session(system: &Connection) -> Result<Proxy<'static>> {
-    let user = Proxy::new(system, LOGIND, "/org/freedesktop/login1/user/self", "org.freedesktop.login1.User").await?;
+    let manager = Proxy::new(system, LOGIND, "/org/freedesktop/login1", "org.freedesktop.login1.Manager").await?;
+    // SAFETY: no arguments, can't fail.
+    let uid = unsafe { libc::geteuid() };
+    let user: OwnedObjectPath = manager.call("GetUser", &(uid,)).await.context("this user isn't logged in")?;
+    let user = Proxy::new(system, LOGIND, user, "org.freedesktop.login1.User").await?;
     let (_id, path): (String, OwnedObjectPath) = user.get_property("Display").await.context("this user has no graphical session")?;
     Ok(Proxy::new(system, LOGIND, path, "org.freedesktop.login1.Session").await?)
 }

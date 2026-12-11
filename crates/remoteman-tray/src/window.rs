@@ -420,7 +420,7 @@ impl HostWindow {
             }
             Whole::Unsupported(manager) => {
                 let mut card = Card::new(Some("Before anyone has signed in"));
-                card.row("Sharing before anyone has signed in", Some(&format!("Devices reach this computer while you are signed in and it is unlocked or may be unlocked for them. Sharing before anyone has signed in needs GDM or Plasma Login as the login screen, and {manager}")), None);
+                card.row("Sharing before anyone has signed in", Some(&format!("Devices reach this computer while you are signed in and it is unlocked or may be unlocked for them. Sharing before anyone has signed in needs GDM, Plasma Login or greetd as the login screen, and {manager}")), None);
                 Some(card)
             }
         }
