@@ -9,7 +9,7 @@
 //! and nothing on the desktop has changed.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,8 @@ pub struct Settings {
     /// Stream this screen of the PC (Windows' name for it, `\.\DISPLAY1`) as it is, through
     /// Desktop Duplication, instead of the driver's monitor.
     pub duplicate: Option<String>,
+    /// A named Only display that may be read back if IddCx publishes no channel.
+    pub only_output: Option<String>,
     /// The driver's number for the monitor to stream.
     pub monitor: u32,
     /// The modes the client decodes and this host encodes, the client's favourite first. The
@@ -73,6 +75,8 @@ pub struct Settings {
 /// What the picture turned out to be.
 #[derive(Debug, Clone, Copy)]
 pub struct Started {
+    pub fps: u32,
+    pub desktop_copy: bool,
     pub mode: Mode,
     pub width: u32,
     pub height: u32,
@@ -82,12 +86,12 @@ pub struct Started {
 
 impl Started {
     /// What the client is told of this picture.
-    pub fn accept(&self, refresh: u32) -> Accept {
+    pub fn accept(&self) -> Accept {
         let (colour, (sdr_white, peak)) = match self.hdr {
             Some(light) => ("bt2020-pq", light),
             None => ("bt709", (0, 0)),
         };
-        Accept { mode: self.mode, width: self.width, height: self.height, refresh, colour: colour.into(), sdr_white, peak }
+        Accept { mode: self.mode, width: self.width, height: self.height, refresh: self.fps, colour: colour.into(), sdr_white, peak }
     }
 }
 
@@ -113,6 +117,71 @@ struct Control {
     /// The bitrate wanted, in bits a second; the encoder follows it at its next turn.
     bitrate: AtomicU32,
     wake: Wake,
+    check_channel: AtomicBool,
+    stream: Mutex<StreamProgress>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct StreamProgress {
+    epoch: u64,
+    key_size: Option<(u32, u32)>,
+    stopped: bool,
+}
+
+impl StreamProgress {
+    fn restarted(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.key_size = None;
+    }
+
+    fn confirms(&self, previous: u64, size: (u32, u32)) -> bool {
+        !self.stopped && self.epoch != previous && self.key_size == Some(size)
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+
+    #[test]
+    fn resize_closes_the_encoder_before_its_texture_and_the_next_session() {
+        use std::cell::RefCell;
+
+        struct Resource<'a>(&'a RefCell<Vec<&'static str>>, &'static str);
+        impl Drop for Resource<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(self.1);
+            }
+        }
+
+        let events = RefCell::new(Vec::new());
+        let old = EncoderInput { encoder: Resource(&events, "encoder"), converter: Resource(&events, "texture") };
+        let result = old.rebuild(|| {
+            events.borrow_mut().push("open");
+            Err::<(), _>("open failed")
+        });
+        assert_eq!(events.into_inner(), ["encoder", "texture", "open"]);
+        assert_eq!(result, Err("open failed"));
+    }
+
+    #[test]
+    fn resize_needs_a_keyframe_at_the_requested_size_in_a_later_stream() {
+        let wanted = (1920, 1080);
+        let mut stream = StreamProgress { key_size: Some(wanted), ..Default::default() };
+        let before = stream.epoch;
+        assert!(!stream.confirms(before, wanted));
+        stream.restarted();
+        assert!(!stream.confirms(before, wanted));
+        stream.key_size = Some((1280, 720));
+        assert!(!stream.confirms(before, wanted));
+        stream.restarted();
+        stream.key_size = Some(wanted);
+        assert!(stream.confirms(before, wanted));
+        assert!(!stream.confirms(stream.epoch, wanted));
+        stream.stopped = true;
+        assert!(!stream.confirms(before, wanted));
+    }
 }
 
 impl Control {
@@ -130,10 +199,10 @@ pub struct Pipeline {
 impl Pipeline {
     /// Start streaming the driver's monitor to `link`. Returns once the first picture's size
     /// and mode are known (or it is clear there will be none).
-    pub fn start(settings: Settings, link: Link) -> Result<(Self, Started)> {
+    pub fn start(mut settings: Settings, link: Link) -> Result<(Self, Started)> {
         // SAFETY: an unnamed event that resets itself.
         let wake = Wake(unsafe { CreateEventW(None, false, false, None) }.context("CreateEvent")?);
-        let control = Arc::new(Control { stop: AtomicBool::new(false), held: AtomicBool::new(settings.held), keyframe: AtomicBool::new(true), lost: Mutex::new(None), bitrate: AtomicU32::new(settings.bitrate), wake });
+        let control = Arc::new(Control { stop: AtomicBool::new(false), held: AtomicBool::new(settings.held), keyframe: AtomicBool::new(true), lost: Mutex::new(None), bitrate: AtomicU32::new(settings.bitrate), wake, check_channel: AtomicBool::new(false), stream: Mutex::default(), changed: Condvar::new() });
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Started>>();
         if let Some(drawn) = &settings.pointer {
             let c = control.clone();
@@ -141,9 +210,9 @@ impl Pipeline {
         }
         let c = control.clone();
         let thread = std::thread::Builder::new().name("picture".into()).spawn(move || {
-            let picture = match Picture::open(&settings) {
+            let picture = match Picture::open(&mut settings) {
                 Ok(p) => {
-                    let _ = ready_tx.send(Ok(Started { mode: p.mode, width: p.width, height: p.height, hdr: p.hdr }));
+                    let _ = ready_tx.send(Ok(Started { fps: settings.fps, desktop_copy: matches!(p.source, Frames::Desktop(_)), mode: p.mode, width: p.width, height: p.height, hdr: p.hdr }));
                     p
                 }
                 Err(e) => {
@@ -154,9 +223,38 @@ impl Pipeline {
             if let Err(e) = run(picture, &settings, &link, &c) {
                 tracing::error!("the picture stopped: {e:#}");
             }
+            c.stream.lock().unwrap().stopped = true;
+            c.changed.notify_all();
         })?;
         let started = ready_rx.recv().context("the picture's thread died")??;
         Ok((Self { control, thread: Some(thread) }, started))
+    }
+
+    /// Ask the picture thread to pick up the changed channel promptly. Windows accepting
+    /// the mode alone doesn't prove the encoder can produce a picture at that size.
+    pub fn follow_resize(&self, change: impl FnOnce() -> Result<Option<display::Area>>) -> Result<Option<display::Area>> {
+        let c = &self.control;
+        // Snapshot before changing the mode: the worker can reopen and send its first frame
+        // before the Windows display call returns.
+        let previous = c.stream.lock().unwrap().epoch;
+        let Some(at) = change()? else { return Ok(None) };
+        let size = (at.width, at.height);
+        c.check_channel.store(true, Ordering::Relaxed);
+        c.wake();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut progress = c.stream.lock().unwrap();
+        while !progress.stopped && !progress.confirms(previous, size) && Instant::now() < deadline {
+            drop(progress);
+            // The driver publishes its channel at the next draw after being asked. The
+            // first draw can still land on the old channel while Windows switches.
+            display::nudge((at.left, at.top));
+            let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(300));
+            (progress, _) = c.changed.wait_timeout_while(c.stream.lock().unwrap(), wait, |p| !p.stopped && !p.confirms(previous, size)).unwrap();
+        }
+        c.check_channel.store(false, Ordering::Relaxed);
+        ensure!(!progress.stopped, "the picture thread stopped during the resize");
+        ensure!(progress.confirms(previous, size), "no keyframe at {size:?} in a new stream");
+        Ok(Some(at))
     }
 
     /// Let a pipeline that was started held back send.
@@ -203,6 +301,7 @@ impl Drop for Pipeline {
 enum Frames {
     Driver(Source),
     Screen(Duplication),
+    Desktop(crate::desktop_copy::DesktopCopy),
 }
 
 impl Frames {
@@ -210,6 +309,7 @@ impl Frames {
         match self {
             Frames::Driver(s) => s.meta,
             Frames::Screen(d) => d.meta,
+            Frames::Desktop(d) => d.meta,
         }
     }
 
@@ -219,6 +319,7 @@ impl Frames {
             // (Waits for the desktop to change, a few milliseconds at most, so that the
             // thread's other business is seen to soon.)
             Frames::Screen(d) => d.take(gpu, again, Duration::from_millis(8), read),
+            Frames::Desktop(d) => d.take(gpu, again, read),
         }
     }
 
@@ -227,16 +328,30 @@ impl Frames {
         match self {
             Frames::Driver(s) => s.counts(),
             Frames::Screen(d) => Some((d.frames(), 0, 0, 0)),
+            Frames::Desktop(d) => Some((d.meta.frame_counter, 0, 0, 0)),
         }
+    }
+}
+
+/// An encoder owns a registration of the converter's output texture. Release the
+/// registration before the texture, and close the session before opening its replacement.
+struct EncoderInput<E, C> {
+    encoder: E,
+    converter: C,
+}
+
+impl<E, C> EncoderInput<E, C> {
+    fn rebuild<R>(self, open: impl FnOnce() -> R) -> R {
+        drop(self);
+        open()
     }
 }
 
 /// Everything one picture is made with. In this order because they are dropped in it: the
 /// encoder before the texture it reads, and all of them before the device.
 struct Picture {
-    encoder: Box<dyn FrameEncoder>,
+    encoding: EncoderInput<Box<dyn FrameEncoder>, Converter>,
     recovery: Recovery,
-    converter: Converter,
     source: Frames,
     gpu: Gpu,
     mode: Mode,
@@ -252,7 +367,7 @@ struct Picture {
 
 /// The driver's frame channel, waiting for it if it isn't there yet: the driver makes it at
 /// the first frame after it was first asked about, so the desktop is made to draw something.
-fn wait_for_channel(s: &Settings, patience: Duration) -> Result<crate::vdd::Channel> {
+fn wait_for_channel(s: &Settings, patience: Duration) -> Result<Option<crate::vdd::Channel>> {
     let began = Instant::now();
     let mut tries = 0u32;
     loop {
@@ -266,13 +381,15 @@ fn wait_for_channel(s: &Settings, patience: Duration) -> Result<crate::vdd::Chan
                 } else if tries > 0 {
                     tracing::info!(after_ms = began.elapsed().as_millis() as u64, tries, ?size, "the frame channel is there");
                 }
-                return Ok(channel);
+                return Ok(Some(channel));
             }
         }
         if tries == 0 {
             tracing::info!(monitor = s.monitor, expected = ?s.expect, origin = ?s.nudge_at, "the driver has no frame channel yet (it makes one at the next frame Windows shows); making the desktop draw");
         }
-        ensure!(began.elapsed() < patience, "the driver's frame channel didn't appear in {} s: no frame was shown on its monitor (is the monitor part of the desktop, and is this process in the desktop's session?)", patience.as_secs());
+        if began.elapsed() >= patience {
+            return Ok(None);
+        }
         tries += 1;
         display::nudge(s.nudge_at);
         std::thread::sleep(Duration::from_millis(100));
@@ -281,7 +398,7 @@ fn wait_for_channel(s: &Settings, patience: Duration) -> Result<crate::vdd::Chan
 
 /// A converter and an encoder for the picture `meta` describes, in the first of `modes` the
 /// encoder opens for, and HDR if asked and the encoder can say so.
-fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, bitrate: u32) -> Result<(Converter, Box<dyn FrameEncoder>, Mode, Option<(u32, u32)>)> {
+fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, modes: &[Mode], bitrate: u32) -> Result<(EncoderInput<Box<dyn FrameEncoder>, Converter>, Mode, Option<(u32, u32)>)> {
     let (width, height) = (meta.width, meta.height);
     ensure!(width % 2 == 0 && height % 2 == 0 && width >= 64 && height >= 64, "the monitor is {width}x{height}; sizes must be even and at least 64");
     let (input, note) = convert::input_for(meta.format, meta.is_hdr != 0, s.sdr_white)?;
@@ -302,12 +419,12 @@ fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, bitrate: u32) -> Result<(Conv
     // REMOTEMAN_AV1_HDR_METADATA=1 sends them.
     let av1_light = std::env::var("REMOTEMAN_AV1_HDR_METADATA").as_deref() == Ok("1");
     let mut refused = Vec::new();
-    for &mode in &s.modes {
+    for &mode in modes {
         let converter = Converter::new(gpu, width, height, input, output, mode.chroma == Chroma::C444)?;
         match encode::open(gpu, &converter.output, &encode::Settings { mode, width, height, fps: s.fps, bitrate, hdr, light: if mode.codec == Codec::Av1 && !av1_light { None } else { light_sei } }) {
             Ok(encoder) => {
                 tracing::info!(?mode, width, height, fps = s.fps, bitrate, rate_buffer_fps = remoteman_encode::RATE_BUFFER_FPS.load(Ordering::Relaxed), format = meta.format, hdr = meta.is_hdr, ?input, ?output, "encoder ready ({})", encoder.note());
-                return Ok((converter, encoder, mode, light));
+                return Ok((EncoderInput { encoder, converter }, mode, light));
             }
             Err(e) => {
                 tracing::warn!(?mode, "{e:#}");
@@ -319,16 +436,41 @@ fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, bitrate: u32) -> Result<(Conv
 }
 
 impl Picture {
-    fn open(s: &Settings) -> Result<Self> {
+    fn open(s: &mut Settings) -> Result<Self> {
         if let Some(device) = &s.duplicate {
             let gpu = Gpu::on_adapter(crate::mirror::adapter_of(device)?)?;
             let screen = Duplication::open(&gpu, device)?;
             let meta = screen.meta;
-            let (converter, encoder, mode, hdr) = build(&gpu, &meta, s, s.bitrate)?;
-            let recovery = Recovery::new(encoder.short_term(), encoder.long_term(), s.fps);
-            return Ok(Self { encoder, recovery, converter, gpu, mode, width: meta.width, height: meta.height, hdr, source: Frames::Screen(screen), have: false, again: true });
+            let (encoding, mode, hdr) = build(&gpu, &meta, s, &s.modes, s.bitrate)?;
+            let recovery = Recovery::new(encoding.encoder.short_term(), encoding.encoder.long_term(), s.fps);
+            return Ok(Self { encoding, recovery, gpu, mode, width: meta.width, height: meta.height, hdr, source: Frames::Screen(screen), have: false, again: true });
         }
-        let channel = wait_for_channel(s, Duration::from_secs(6))?;
+        let Some(channel) = wait_for_channel(s, Duration::from_secs(6))? else {
+            let device = s.only_output.as_deref().context("the driver still has no frame channel after 6 seconds")?;
+            s.fps = s.fps.min(crate::desktop_copy::MAX_FPS);
+            s.hdr = false;
+            let mut errors = Vec::new();
+            for luid in crate::desktop_copy::adapters()? {
+                let attempt = (|| -> Result<Self> {
+                    let gpu = Gpu::on_adapter(luid)?;
+                    let mut desktop = crate::desktop_copy::DesktopCopy::open(&gpu, device, s.monitor, s.fps)?;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !matches!(desktop.take(&gpu, true, |_, _| ())?, Take::Frame(())) {
+                        ensure!(Instant::now() < deadline, "could not read the confirmed desktop on {device}");
+                    }
+                    let meta = desktop.meta;
+                    let (encoding, mode, hdr) = build(&gpu, &meta, s, &s.modes, s.bitrate)?;
+                    let recovery = Recovery::new(encoding.encoder.short_term(), encoding.encoder.long_term(), s.fps);
+                    tracing::warn!(device, width = meta.width, height = meta.height, fps = s.fps, "no IddCx frame channel after 6 seconds; capturing the Only desktop through GDI");
+                    Ok(Self { encoding, recovery, gpu, mode, width: meta.width, height: meta.height, hdr, source: Frames::Desktop(desktop), have: false, again: true })
+                })();
+                match attempt {
+                    Ok(picture) => return Ok(picture),
+                    Err(e) => errors.push(format!("{luid:?}: {e:#}")),
+                }
+            }
+            bail!("no driver frame channel or usable desktop capture on {device}: {}", errors.join(", "));
+        };
         let meta = channel.snapshot().context("the frame channel's metadata isn't readable (never whole, or not this driver's)")?;
         tracing::info!(
             width = meta.width,
@@ -343,49 +485,69 @@ impl Picture {
         );
         let gpu = Gpu::on_adapter((meta.luid_low, meta.luid_high))?;
         let source = Source::open(&gpu, channel)?;
-        let (converter, encoder, mode, hdr) = build(&gpu, &source.meta, s, s.bitrate)?;
-        let recovery = Recovery::new(encoder.short_term(), encoder.long_term(), s.fps);
-        Ok(Self { encoder, recovery, converter, gpu, mode, width: source.meta.width, height: source.meta.height, hdr, source: Frames::Driver(source), have: false, again: true })
+        let (encoding, mode, hdr) = build(&gpu, &source.meta, s, &s.modes, s.bitrate)?;
+        let recovery = Recovery::new(encoding.encoder.short_term(), encoding.encoder.long_term(), s.fps);
+        Ok(Self { encoding, recovery, gpu, mode, width: source.meta.width, height: source.meta.height, hdr, source: Frames::Driver(source), have: false, again: true })
     }
 
     /// The channel in hand is dead (or may be): take the driver's current one. If the picture
     /// is another size or format now, the stream starts afresh as that. False: the driver has
     /// no channel at the moment (between two modes); try again later.
-    fn reopen(&mut self, s: &Settings, link: &Link, bitrate: u32) -> Result<bool> {
+    fn reopen(mut self, s: &Settings, link: &Link, control: &Control, bitrate: u32, current: Option<crate::vdd::Channel>) -> Result<(Self, bool)> {
+        let mut next_gpu = None;
         let source = match &s.duplicate {
             Some(device) => match Duplication::open(&self.gpu, device) {
                 Ok(d) => Frames::Screen(d),
                 Err(e) => {
                     tracing::debug!("the screen can't be duplicated yet: {e:#}");
-                    return Ok(false);
+                    return Ok((self, false));
                 }
             },
+            None if matches!(self.source, Frames::Desktop(_)) => {
+                let device = s.only_output.as_deref().context("no Only display for desktop capture")?;
+                match crate::desktop_copy::DesktopCopy::open(&self.gpu, device, s.monitor, s.fps) {
+                    Ok(d) => Frames::Desktop(d),
+                    Err(_) => return Ok((self, false)),
+                }
+            }
             None => {
-                let Some(channel) = display::channel(&s.driver, s.monitor)? else { return Ok(false) };
-                Frames::Driver(Source::open(&self.gpu, channel)?)
+                let current = match current {
+                    Some(channel) => Some(channel),
+                    None => display::channel(&s.driver, s.monitor)?,
+                };
+                let Some(channel) = current else { return Ok((self, false)) };
+                let meta = channel.snapshot().context("the replacement frame channel's metadata isn't readable")?;
+                let luid = (meta.luid_low, meta.luid_high);
+                if luid != self.gpu.luid {
+                    next_gpu = Some(Gpu::on_adapter(luid)?);
+                }
+                Frames::Driver(Source::open(next_gpu.as_ref().unwrap_or(&self.gpu), channel)?)
             }
         };
         let (old, new) = (self.source.meta(), source.meta());
-        if (old.width, old.height, old.format, old.is_hdr) != (new.width, new.height, new.format, new.is_hdr) {
+        self.source = source;
+        if next_gpu.is_some() || (old.width, old.height, old.format, old.is_hdr) != (new.width, new.height, new.format, new.is_hdr) {
             tracing::info!(from = format!("{}x{}", old.width, old.height), to = format!("{}x{}", new.width, new.height), format = new.format, hdr = new.is_hdr, "the monitor changed; the picture starts afresh");
             // Only this mode: the client has its decoder set up for it.
-            let only = Settings { driver: s.driver.clone(), duplicate: s.duplicate.clone(), monitor: s.monitor, modes: vec![self.mode], fps: s.fps, source_fps: s.source_fps, bitrate, nudge_at: s.nudge_at, expect: None, held: false, status: false, hdr: s.hdr, pointer: None, sdr_white: s.sdr_white, resized: Box::new(|_, _| {}) };
-            let (converter, encoder, mode, hdr) = build(&self.gpu, &new, &only, bitrate)?;
-            // The old encoder goes before the texture it reads from.
-            self.encoder = encoder;
-            self.converter = converter;
-            self.recovery = Recovery::new(self.encoder.short_term(), self.encoder.long_term(), s.fps);
+            let (encoding, mode, hdr) = self.encoding.rebuild(|| {
+                if let Some(gpu) = next_gpu {
+                    self.gpu = gpu;
+                }
+                build(&self.gpu, &new, s, std::slice::from_ref(&self.mode), bitrate)
+            })?;
+            self.encoding = encoding;
+            self.recovery = Recovery::new(self.encoding.encoder.short_term(), self.encoding.encoder.long_term(), s.fps);
             (self.width, self.height, self.have, self.hdr) = (new.width, new.height, false, hdr);
-            if !link.restart(Started { mode, width: new.width, height: new.height, hdr }.accept(s.fps)) {
+            if !link.restart(Started { fps: s.fps, desktop_copy: matches!(self.source, Frames::Desktop(_)), mode, width: new.width, height: new.height, hdr }.accept()) {
                 bail!("the client is gone");
             }
+            control.stream.lock().unwrap().restarted();
             (s.resized)(new.width, new.height);
         } else {
             tracing::info!("the driver's frame channel was replaced; carrying on with the new one");
         }
-        self.source = source;
         self.again = true;
-        Ok(true)
+        Ok((self, true))
     }
 
     /// Open the encoder again at `bitrate`, on the same converter, for the same picture and
@@ -397,10 +559,10 @@ impl Picture {
         let av1_light = std::env::var("REMOTEMAN_AV1_HDR_METADATA").as_deref() == Ok("1");
         let light = (hdr && (self.mode.codec != Codec::Av1 || av1_light)).then(|| encode::hdr_light(&meta, s.sdr_white));
         let settings = encode::Settings { mode: self.mode, width: self.width, height: self.height, fps: s.fps, bitrate, hdr, light };
-        let encoder = encode::open(&self.gpu, &self.converter.output, &settings)?;
+        let encoder = encode::open(&self.gpu, &self.encoding.converter.output, &settings)?;
         tracing::info!(bitrate, "encoder opened again at the new rate ({})", encoder.note());
-        self.encoder = encoder;
-        self.recovery.renewed(self.encoder.short_term(), self.encoder.long_term(), s.fps);
+        self.encoding.encoder = encoder;
+        self.recovery.renewed(self.encoding.encoder.short_term(), self.encoding.encoder.long_term(), s.fps);
         Ok(())
     }
 }
@@ -566,7 +728,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             // Held back: wait for the word only, and leave the driver's frames where they are.
             let ready = match &p.source {
                 Frames::Driver(source) => Some(source.channel().ready),
-                Frames::Screen(_) => None,
+                Frames::Screen(_) | Frames::Desktop(_) => None,
             };
             let handles = [control.wake.0, ready.unwrap_or_default()];
             // SAFETY: live events. The timeout is for the housekeeping below.
@@ -599,7 +761,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             asked = (want, Instant::now());
         }
         if want != rate {
-            match p.encoder.set_bitrate(want) {
+            match p.encoding.encoder.set_bitrate(want) {
                 Ok(()) => {
                     tracing::info!(from = rate, to = want, "bitrate");
                     rate = want;
@@ -633,7 +795,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             let now = drawn.now.lock().unwrap();
             if now.serial != pointer_seen {
                 pointer_seen = now.serial;
-                p.converter.set_pointer(&p.gpu, &now);
+                p.encoding.converter.set_pointer(&p.gpu, &now);
                 if p.have {
                     p.again = true;
                 }
@@ -642,9 +804,9 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         let again = std::mem::take(&mut p.again);
         let before = Instant::now();
         let taken = {
-            let Picture { source, converter, gpu, .. } = &mut p;
+            let Picture { source, encoding, gpu, .. } = &mut p;
             source.take(gpu, again, |view, meta| {
-                converter.convert(gpu, view);
+                encoding.converter.convert(gpu, view);
                 link.now_us().saturating_sub(age_us(meta))
             })?
         };
@@ -671,7 +833,9 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             }
             Take::Nothing => None,
             Take::Stale => {
-                afresh |= p.reopen(s, link, rate)?;
+                let reopened;
+                (p, reopened) = p.reopen(s, link, control, rate, None)?;
+                afresh |= reopened;
                 checked = Instant::now();
                 // A new converter: the pointer goes into it afresh.
                 pointer_seen = u64::MAX;
@@ -680,13 +844,17 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         };
         // Windows gives the monitor a new swap chain on a mode change and at other times of its
         // own choosing, and the driver then makes a new channel without a word in the old one.
-        // So when frames stop, ask now and then whether the channel is still the driver's.
-        if stamp.is_none() && matches!(p.source, Frames::Driver(_)) && quiet_since.elapsed() > Duration::from_secs(1) && checked.elapsed() > Duration::from_secs(1) {
+        // Check when the desktop goes quiet, and more often during a requested mode change.
+        let changing = control.check_channel.load(Ordering::Relaxed) && checked.elapsed() >= Duration::from_millis(100);
+        let idle = stamp.is_none() && quiet_since.elapsed() > Duration::from_secs(1) && checked.elapsed() > Duration::from_secs(1);
+        if matches!(p.source, Frames::Driver(_)) && (changing || idle) {
             checked = Instant::now();
             match display::channel(&s.driver, s.monitor) {
                 Ok(Some(current)) if !matches!(&p.source, Frames::Driver(d) if current.same_as(d.channel())) => {
-                    drop(current);
-                    afresh |= p.reopen(s, link, rate)?;
+                    let reopened;
+                    (p, reopened) = p.reopen(s, link, control, rate, Some(current))?;
+                    afresh |= reopened;
+                    pointer_seen = u64::MAX;
                 }
                 Ok(_) => {}
                 Err(e) => tracing::debug!("asking after the frame channel: {e:#}"),
@@ -723,7 +891,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         };
         // Still for a moment, nobody asking for anything, no frame waiting its turn: the last
         // picture once more, finer. Once per still period.
-        let refining = stamp.is_none() && !asked && !refined && held_back.is_none() && REFINE.load(Ordering::Relaxed) && quiet_since.elapsed() >= REFINE_AFTER && p.encoder.can_refine();
+        let refining = stamp.is_none() && !asked && !refined && held_back.is_none() && REFINE.load(Ordering::Relaxed) && quiet_since.elapsed() >= REFINE_AFTER && p.encoding.encoder.can_refine();
         let capture_us = match stamp {
             Some(us) => us,
             None if asked => {
@@ -739,7 +907,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         let idr = control.keyframe.swap(false, Ordering::Relaxed);
         let reported = control.lost.lock().unwrap().take();
         let (p_mode, p_hdr, p_size) = (p.mode, p.hdr.is_some(), (p.width, p.height));
-        let Picture { encoder, recovery, source, .. } = &mut p;
+        let Picture { encoding: EncoderInput { encoder, .. }, recovery, source, .. } = &mut p;
         let n = recovery.number();
         let plan = recovery.plan(idr, reported, &mut |t| encoder.invalidate(t).inspect_err(|e| tracing::debug!(t, "invalidate: {e:#}")));
         if reported.is_some() {
@@ -809,6 +977,10 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         beat = if turn > beat + interval { turn + interval } else { beat + interval };
         if !delivered {
             break;
+        }
+        if sent == Sent::Key {
+            control.stream.lock().unwrap().key_size = Some(p_size);
+            control.changed.notify_all();
         }
         // What the picture is encoded at, said once it has begun (viewers show it) and again
         // whenever it changes.

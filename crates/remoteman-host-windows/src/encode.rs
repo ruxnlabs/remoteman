@@ -195,6 +195,19 @@ mod nvidia {
     /// driver's files are only in the host's driver store, where the loader doesn't look, so
     /// it is looked for there; once it is loaded, the encoder wrapper finds it by name.
     pub fn load() -> Result<String> {
+        // Keep one process-wide DLL reference so the shim can load it by name even on GPU-PV.
+        // A failed lookup can be tried again after a driver becomes available.
+        static LOADED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some(from) = loaded.as_ref() {
+            return Ok(from.clone());
+        }
+        let from = load_library()?;
+        *loaded = Some(from.clone());
+        Ok(from)
+    }
+
+    fn load_library() -> Result<String> {
         // SAFETY: loading a library by name, and then by full path.
         unsafe {
             if LoadLibraryW(w!("nvEncodeAPI64.dll")).is_ok() {

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use remoteman_core::host::{Accept, ClientInfo, HostHandler, Link};
 use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader};
-use remoteman_core::{BlobEvent, Chroma, Codec, Display, Event, Message, Mode, Packet, Placement};
+use remoteman_core::{BlobEvent, Chroma, Codec, Display, Event, Message, Mode, Packet, Placement, Side};
 
 use crate::clipboard::Clipboard;
 use crate::control::{Allowed, Now};
@@ -35,6 +35,10 @@ struct Live {
     /// Reporting the cursor, if the client draws it itself.
     cursor: Option<Cursor>,
     injector: Injector,
+    monitor: u32,
+    /// An in-place resize keeps the negotiated source and stream rates. If the monitor
+    /// didn't give us the requested rate, negotiate it again at the new size.
+    resize_refresh: Option<u32>,
     /// What the client asked for, to start the picture afresh from when it changes its mind.
     link: Link,
     screen: Display,
@@ -56,12 +60,31 @@ struct Live {
     /// What the picture is encoded as: a second display's picture is the same.
     mode: Mode,
     /// The client's second display, while it has one: its picture, and its pointer's way in.
-    second: Option<(Pipeline, Injector, Option<Cursor>)>,
+    second: Option<Second>,
     /// Which of its displays the client's pointer is on (0, or 1 for the second).
     target: u8,
     /// HDR switched on for the client's monitor, put back as it was when this goes (held for
     /// that alone).
     _hdr: Option<crate::hdr::Switched>,
+}
+
+struct Second {
+    pipeline: Pipeline,
+    injector: Injector,
+    _cursor: Option<Cursor>,
+    screen: Display,
+    side: Side,
+}
+
+fn input_to<'a>(primary: &'a mut Injector, second: Option<&'a mut Injector>, target: u8, event: &Event) -> &'a mut Injector {
+    let Some(second) = second else { return primary };
+    let on_second = match event {
+        // A button is global to the desktop. Its release may arrive on another display.
+        Event::Button { button, .. } => !primary.holds_button(*button) && (target == 1 || second.holds_button(*button)),
+        Event::PointerTo { .. } | Event::PointerBy { .. } | Event::Scroll { .. } | Event::Touch { .. } => target == 1,
+        _ => false,
+    };
+    if on_second { second } else { primary }
 }
 
 /// Give the device's own monitor a faster mode than the device asked for (`fast_refresh`), and
@@ -79,6 +102,19 @@ pub static FAST_DISPLAY: AtomicBool = AtomicBool::new(false);
 pub fn fast_refresh(asked: u32) -> u32 {
     let asked = asked.clamp(1, 240);
     asked * (240 / asked)
+}
+
+fn valid_size(screen: Display) -> bool {
+    [screen.width, screen.height].into_iter().all(|n| n % 2 == 0 && (64..=8192).contains(&n))
+}
+
+fn resolution_changed(old: Display, new: Display) -> bool {
+    old.placement == new.placement && (old.width, old.height) != (new.width, new.height)
+}
+
+fn size_only(old: Display, new: Display) -> bool {
+    let resized = Display { width: new.width, height: new.height, ..old };
+    valid_size(new) && new.placement != Placement::Mirror && old != resized && resized == new
 }
 
 pub struct Host {
@@ -178,7 +214,7 @@ impl Host {
         if modes.is_empty() {
             return Err("no video mode in common".into());
         }
-        if screen.width % 2 != 0 || screen.height % 2 != 0 || screen.width < 64 || screen.height < 64 || screen.width > 8192 || screen.height > 8192 {
+        if !valid_size(screen) {
             return Err("display sizes must be even, from 64 to 8192".into());
         }
         // The client's scale (how large the desktop is drawn) is given to the device's monitor
@@ -221,11 +257,15 @@ impl Host {
         let (got, at) = match &mirrored {
             Some((_, mode, at)) => (*mode, *at),
             None => {
-                let got = match own {
-                    Some(mode) => mode,
-                    None => self.screen.fit(want, if mirror { Fit::Keep } else { self.fit }).map_err(|e| format!("{e:#}"))?,
+                let mode = match own {
+                    Some(mode) => Ok(mode),
+                    None => self.screen.fit(want, if mirror { Fit::Keep } else { self.fit }),
                 };
-                (got, self.screen.now().map_err(|e| format!("{e:#}"))?.1)
+                mode.and_then(|got| self.screen.now().map(|(_, area)| (got, area))).map_err(|e| {
+                    // The layout may already have changed, but there is no live session to restore it yet.
+                    self.screen.release();
+                    format!("{e:#}")
+                })?
             }
         };
         // The output the picture, the pointer and the input are of.
@@ -259,10 +299,12 @@ impl Host {
         // faster on purpose (`FAST_DISPLAY`); its own rate goes to the pipeline as `source_fps`.
         let refresh = if mirror || (fast && own.is_some()) { got.refresh.min(want.refresh) } else { got.refresh }.clamp(1, 240);
         let (device, shared) = (output.clone(), area.clone());
+        let monitor = self.screen.monitor();
         let settings = pipeline::Settings {
             driver: self.screen.driver(),
             duplicate: mirrored.as_ref().map(|m| m.0.clone()),
-            monitor: self.screen.monitor(),
+            only_output: (screen.placement == Placement::Only).then(|| output.clone()),
+            monitor,
             modes: modes.clone(),
             fps: refresh,
             source_fps: got.refresh,
@@ -298,9 +340,11 @@ impl Host {
         if !cursor_apart {
             tracing::info!("this client doesn't draw the pointer: it is drawn into the picture");
         }
-        let mut injector = Injector::new(area);
-        injector.wake_pointer();
-        self.live = Some(Live { mixer: Default::default(), pipeline, cursor, injector, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
+        let injector = Injector::new(area);
+        let wanted_refresh = if own.is_some() { given.refresh } else { want.refresh };
+        let refresh = started.fps;
+        let resize_refresh = (!started.desktop_copy && got.refresh == wanted_refresh).then_some(got.refresh);
+        self.live = Some(Live { mixer: Default::default(), pipeline, cursor, injector, monitor, resize_refresh, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
         // A new picture shares the clipboard anew.
         self.share_clipboard(self.clipboard_wanted);
         {
@@ -322,16 +366,16 @@ impl Host {
         if let Some((white, peak)) = started.hdr {
             tracing::info!(sdr_white = white, peak, "the picture is HDR: BT.2020 PQ");
         }
-        Ok(started.accept(refresh))
+        Ok(started.accept())
     }
 
     /// Stop the picture, let go of the client's keys, and put the monitor back.
     fn stop(&mut self) -> Option<Live> {
         let mut l = self.live.take()?;
         // The second display goes with the first.
-        if let Some((pipeline, mut injector, _)) = l.second.take() {
-            injector.release_all();
-            drop(pipeline);
+        if let Some(mut second) = l.second.take() {
+            second.injector.release_all();
+            drop(second);
             self.screen.take_second();
         }
         l.injector.release_all();
@@ -345,11 +389,16 @@ impl Host {
     /// Give the client a second display beside everything else, or take it away. It gets a
     /// monitor of its own (the driver's third) and a picture of its own in the codec of the
     /// first, with the pointer drawn into it, as the protocol asks.
-    fn second_display(&mut self, on: bool, display: Option<Display>, side: remoteman_core::Side) {
+    fn second_display(&mut self, on: bool, display: Option<Display>, side: Side) {
         let Some(l) = self.live.as_mut() else { return };
-        if let Some((pipeline, mut injector, _)) = l.second.take() {
-            injector.release_all();
-            drop(pipeline);
+        let target = l.target;
+        let mut pressed = None;
+        if let Some(mut second) = l.second.take() {
+            if on && side == second.side && display.is_some_and(|screen| resolution_changed(second.screen, screen)) {
+                pressed = Some(second.injector.take_pressed());
+            }
+            second.injector.release_all();
+            drop(second);
             self.screen.take_second();
             l.target = 0;
         }
@@ -362,7 +411,7 @@ impl Host {
         if self.screen.mirrored() {
             return gone("no second display while the device mirrors the PC's screen".into());
         }
-        if screen.width % 2 != 0 || screen.height % 2 != 0 || screen.width < 64 || screen.height < 64 || screen.width > 8192 || screen.height > 8192 {
+        if !valid_size(screen) {
             return gone("display sizes must be even, from 64 to 8192".into());
         }
         let want = display::Mode { width: screen.width, height: screen.height, refresh: screen.refresh.clamp(1, 240) };
@@ -373,13 +422,17 @@ impl Host {
         let refresh = mode.refresh.clamp(1, 240);
         let second = l.link.second();
         // Said before its first frame can be sent.
-        second.restart(Accept { mode: l.mode, width: mode.width, height: mode.height, refresh, colour: "bt709".into(), sdr_white: 0, peak: 0 });
+        if !second.restart(Accept { mode: l.mode, width: mode.width, height: mode.height, refresh, colour: "bt709".into(), sdr_white: 0, peak: 0 }) {
+            self.screen.take_second();
+            return;
+        }
         let area = Arc::new(Mutex::new(at));
         let drawn = Arc::new(crate::cursor::Drawn::default());
         let settings = pipeline::Settings {
             driver: self.screen.driver(),
             monitor,
             duplicate: None,
+            only_output: None,
             modes: vec![l.mode],
             fps: refresh,
             source_fps: refresh,
@@ -397,7 +450,12 @@ impl Host {
         match Pipeline::start(settings, second) {
             Ok((pipeline, _)) => {
                 let cursor = Cursor::start(None, area.clone(), Some(drawn)).inspect_err(|e| tracing::warn!("couldn't follow the cursor for the second display: {e}")).ok();
-                l.second = Some((pipeline, Injector::new(area), cursor));
+                let mut injector = Injector::new(area);
+                if let Some(mut pressed) = pressed {
+                    injector.move_pressed_from(&mut pressed);
+                    l.target = target;
+                }
+                l.second = Some(Second { pipeline, injector, _cursor: cursor, screen, side });
             }
             Err(e) => {
                 self.screen.take_second();
@@ -507,22 +565,54 @@ impl Host {
         let screen = display.unwrap_or(l.screen);
         let decoders = decoders.unwrap_or_else(|| l.decoders.clone());
         // Another picture only if the display differs, or the modes to choose from do.
-        if screen == l.screen && Self::common(&decoders) == l.common {
+        let same_modes = Self::common(&decoders) == l.common;
+        if screen == l.screen && same_modes {
             l.decoders = decoders;
             return;
         }
         tracing::info!(?screen, ?decoders, "the client asked for another picture");
+        if same_modes && l.second.is_none() && self.fit != Fit::Keep && size_only(l.screen, screen) && let Some(refresh) = l.resize_refresh {
+            let target = display::Mode { width: screen.width, height: screen.height, refresh };
+            let resized = l.pipeline.follow_resize(|| {
+                let area = self.screen.resize_listed(l.monitor, target, screen.placement == Placement::Main)?;
+                if area.is_some() {
+                    crate::dpi::apply(self.screen.device(), screen.scale);
+                }
+                Ok(area)
+            });
+            match resized {
+                Ok(Some(at)) => {
+                    l.screen = screen;
+                    l.decoders = decoders;
+                    if let Some(now) = self.allowed.now.lock().unwrap().as_mut() {
+                        (now.width, now.height) = (at.width, at.height);
+                    }
+                    tracing::info!(?target, monitor = l.monitor, "resized the running picture on the same monitor");
+                    return;
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("couldn't resize the running picture ({e:#}); starting it afresh"),
+            }
+        }
         // The old picture goes first; then the monitor changes, the client is told, and the
-        // new picture starts.
+        // new picture starts. A resolution change keeps the desktop's pressed inputs live
+        // through either restart attempt, even if the second picture also goes away.
+        let mut pressed = resolution_changed(l.screen, screen).then(|| {
+            let mut pressed = l.injector.take_pressed();
+            if let Some(second) = &mut l.second {
+                pressed.move_pressed_from(&mut second.injector);
+            }
+            pressed
+        });
         let Some(old) = self.stop() else { return };
         let (link, cursor_apart, ceiling, name) = (old.link.clone(), old.cursor_apart, old.ceiling, old.name.clone());
         let (was_screen, was_decoders) = (old.screen, old.decoders.clone());
         drop(old);
-        if let Err(e) = self.restart(name.clone(), screen, decoders, cursor_apart, ceiling, link.clone()) {
+        if let Err(e) = self.restart(name.clone(), screen, decoders, cursor_apart, ceiling, link.clone(), &mut pressed) {
             // Back to what worked, rather than leave the client with nothing.
             tracing::warn!("couldn't start that picture ({e}); going back to the one before");
             self.screen.release();
-            if let Err(e) = self.restart(name, was_screen, was_decoders, cursor_apart, ceiling, link) {
+            if let Err(e) = self.restart(name, was_screen, was_decoders, cursor_apart, ceiling, link, &mut pressed) {
                 tracing::error!("couldn't restore the picture: {e}");
             }
         }
@@ -532,10 +622,18 @@ impl Host {
     /// when the client is told of the new picture, and what the picture is (its real size) is
     /// only known once it has started; so it starts held back, the client is told, and then
     /// it is let go.
-    fn restart(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor_apart: bool, ceiling: u32, link: Link) -> Result<(), String> {
+    fn restart(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor_apart: bool, ceiling: u32, link: Link, pressed: &mut Option<Injector>) -> Result<(), String> {
         let accept = self.start(name, screen, decoders, cursor_apart, ceiling, link.clone(), true)?;
-        link.restart(accept);
-        if let Some(l) = &self.live {
+        if !link.restart(accept) {
+            drop(pressed.take());
+            self.end(true);
+            return Ok(());
+        }
+        if let Some(l) = &mut self.live {
+            if let Some(mut pressed) = pressed.take() {
+                l.injector.move_pressed_from(&mut pressed);
+            }
+            l.injector.wake_pointer();
             l.pipeline.release();
         }
         Ok(())
@@ -584,6 +682,9 @@ impl HostHandler for Host {
             tracing::error!("couldn't start the picture: {e}");
             self.awake = None;
         })?;
+        if let Some(l) = &mut self.live {
+            l.injector.wake_pointer();
+        }
         Ok(accepted)
     }
 
@@ -622,8 +723,8 @@ impl HostHandler for Host {
             }
             Message::Display { index: 1, on, display, side, .. } => self.second_display(*on, *display, *side),
             Message::DisplayKeyframe { index: 1 } => {
-                if let Some((pipeline, ..)) = self.live.as_ref().and_then(|l| l.second.as_ref()) {
-                    pipeline.request_keyframe();
+                if let Some(second) = self.live.as_ref().and_then(|l| l.second.as_ref()) {
+                    second.pipeline.request_keyframe();
                 }
             }
             _ => {}
@@ -686,12 +787,8 @@ impl HostHandler for Host {
             l.target = index;
             return;
         }
-        // The pointer and touches go to the display they are on; keys to the desktop.
-        let pointing = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. } | Event::Button { .. } | Event::Scroll { .. } | Event::Touch { .. });
-        match &mut l.second {
-            Some((_, injector, _)) if l.target == 1 && pointing => injector.inject(&event),
-            _ => l.injector.inject(&event),
-        }
+        let second = l.second.as_mut().map(|second| &mut second.injector);
+        input_to(&mut l.injector, second, l.target, &event).inject(&event);
     }
 
     fn left(&mut self) {
@@ -725,6 +822,75 @@ impl Host {
             let locked = crate::desk::lock_now();
             tracing::info!(locked, "the device has gone: this computer is locked (the owner's setting)");
         }
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+    use remoteman_core::Button;
+
+    #[test]
+    fn only_a_valid_size_change_on_a_virtual_display_qualifies() {
+        let old = Display { width: 1280, height: 720, refresh: 60, scale: 2.0, placement: Placement::Only, hdr: false, headroom: 0.0 };
+        let new = Display { width: 1920, height: 1080, ..old };
+        assert!(size_only(old, new));
+        assert!(size_only(new, old));
+        assert!(size_only(old, Display { width: 64, height: 8192, ..old }));
+        for other in [old, Display { width: 1921, ..new }, Display { width: 62, ..new }, Display { height: 8194, ..new },
+            Display { refresh: 120, ..new }, Display { scale: 1.0, ..new }, Display { placement: Placement::Main, ..new },
+            Display { hdr: true, ..new }, Display { headroom: 1.5, ..new }] {
+            assert!(!size_only(old, other), "{other:?}");
+        }
+        assert!(!size_only(Display { placement: Placement::Mirror, ..old }, Display { placement: Placement::Mirror, ..new }));
+        // A size the host rejects still takes the existing picture's rollback path.
+        assert!(resolution_changed(old, Display { width: 1921, ..new }));
+        assert!(resolution_changed(old, Display { refresh: 120, scale: 1.0, ..new }));
+        assert!(!resolution_changed(old, Display { refresh: 120, ..old }));
+        assert!(!resolution_changed(old, Display { placement: Placement::Main, ..new }));
+    }
+
+    #[test]
+    fn a_mouse_button_can_be_released_on_either_display() {
+        let area = Area { left: 0, top: 0, width: 1280, height: 720 };
+        let (mut primary, main_packets) = Injector::recording(area);
+        let (mut second, second_packets) = Injector::recording(Area { left: -1920, width: 1920, ..area });
+        for (button, from, to) in [(Button::Back, 1, 0), (Button::Forward, 0, 1)] {
+            let down = Event::Button { button, down: true };
+            let up = Event::Button { button, down: false };
+            input_to(&mut primary, Some(&mut second), from, &down).inject(&down);
+            input_to(&mut primary, Some(&mut second), to, &up).inject(&up);
+        }
+        primary.release_all();
+        second.release_all();
+        assert_eq!(main_packets.lock().unwrap().len(), 2);
+        assert_eq!(second_packets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn primary_picture_restart_keeps_inputs_from_both_displays() {
+        let area = Area { left: 0, top: 0, width: 1280, height: 720 };
+        let (mut primary, main_packets) = Injector::recording(area);
+        let (mut second, second_packets) = Injector::recording(Area { left: -1920, width: 1920, ..area });
+        let key = Event::Key { usage: 0xe1, down: true };
+        let button = Event::Button { button: Button::Back, down: true };
+        input_to(&mut primary, Some(&mut second), 1, &key).inject(&key);
+        input_to(&mut primary, Some(&mut second), 1, &button).inject(&button);
+        let mut pressed = primary.take_pressed();
+        pressed.move_pressed_from(&mut second);
+        drop(primary);
+        drop(second);
+
+        let (mut new, new_packets) = Injector::recording(Area { width: 1920, height: 1080, ..area });
+        new.move_pressed_from(&mut pressed);
+        drop(pressed);
+        assert!(new.holds_button(Button::Back));
+        assert!(new_packets.lock().unwrap().is_empty());
+        new.release_all();
+        drop(new);
+        assert_eq!(new_packets.lock().unwrap().len(), 2);
+        assert_eq!(main_packets.lock().unwrap().len(), 1);
+        assert_eq!(second_packets.lock().unwrap().len(), 1);
     }
 }
 

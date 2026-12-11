@@ -19,14 +19,14 @@ use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_PAUSE,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY, VK_PAUSE,
 };
 use windows::Win32::UI::Input::Pointer::{
     InitializeTouchInjection, InjectSyntheticPointerInput, InjectTouchInput, POINTER_FLAG_FIRSTBUTTON, POINTER_FLAG_NEW, POINTER_FLAG_SECONDBUTTON, POINTER_PEN_INFO, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_TOUCH_INFO,
     TOUCH_FEEDBACK_NONE,
 };
 use windows::Win32::UI::Controls::{CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE, POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO};
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, XBUTTON1, XBUTTON2};
 
 use crate::display::Area;
 
@@ -183,7 +183,10 @@ pub struct Injector {
     area: Arc<Mutex<Area>>,
     /// What the client holds down, to let go of when it leaves.
     keys: BTreeSet<u16>,
-    buttons: BTreeSet<u8>,
+    buttons: Vec<Button>,
+    /// Tests can inspect the Win32 packets without injecting into the desktop.
+    #[cfg(test)]
+    recorded_inputs: Option<Arc<Mutex<Vec<INPUT>>>>,
     /// Parts of a pixel and of a wheel unit not yet passed on.
     moved: (f32, f32),
     scrolled: (f32, f32),
@@ -206,7 +209,23 @@ pub struct Injector {
 
 impl Injector {
     pub fn new(area: Arc<Mutex<Area>>) -> Self {
-        Self { area, keys: BTreeSet::new(), buttons: BTreeSet::new(), moved: (0.0, 0.0), scrolled: (0.0, 0.0), touches: BTreeMap::new(), touch: None, pen_device: None, pen_failed: false, pen_state: PenState::Away, gamepad: Default::default(), refused: 0, moves: (0, 0.0, std::time::Instant::now(), None) }
+        Self {
+            area,
+            keys: BTreeSet::new(),
+            buttons: Vec::new(),
+            #[cfg(test)]
+            recorded_inputs: None,
+            moved: (0.0, 0.0),
+            scrolled: (0.0, 0.0),
+            touches: BTreeMap::new(),
+            touch: None,
+            pen_device: None,
+            pen_failed: false,
+            pen_state: PenState::Away,
+            gamepad: Default::default(),
+            refused: 0,
+            moves: (0, 0.0, std::time::Instant::now(), None),
+        }
     }
 
     /// Show the pointer if Windows has hidden it (after typing, or after touch or pen input,
@@ -214,9 +233,18 @@ impl Injector {
     /// draws the pointer itself is told it's hidden while it is, so without this a session
     /// could start with no pointer until someone moved the PC's own mouse.
     pub fn wake_pointer(&mut self) {
+        // Moving the mouse to show it would also move whatever the client is dragging.
+        if !self.buttons.is_empty() {
+            return;
+        }
         self.send(&[mouse_input(MOUSEEVENTF_MOVE, 1, 0, 0), mouse_input(MOUSEEVENTF_MOVE, -1, 0, 0)]);
     }
     fn send(&mut self, inputs: &[INPUT]) {
+        #[cfg(test)]
+        if let Some(recorded) = &self.recorded_inputs {
+            recorded.lock().unwrap().extend_from_slice(inputs);
+            return;
+        }
         // Started by the service: onto the desktop that takes input now (the sign-in or lock
         // screen's, or the user's).
         crate::desk::follow();
@@ -235,6 +263,58 @@ impl Injector {
         let a = *self.area.lock().unwrap();
         let on = |f: f32, size: u32| ((f.clamp(0.0, 1.0) * size as f32) as i32).min(size as i32 - 1);
         POINT { x: a.left + on(x, a.width), y: a.top + on(y, a.height) }
+    }
+
+    pub fn holds_button(&self, button: Button) -> bool {
+        self.buttons.contains(&button)
+    }
+
+    /// Keep the desktop's pressed keys and buttons live while their picture is being replaced.
+    /// The temporary owner releases them on drop if the picture cannot be restarted.
+    pub fn take_pressed(&mut self) -> Self {
+        let mut pressed = Self::new(self.area.clone());
+        #[cfg(test)]
+        {
+            pressed.recorded_inputs = self.recorded_inputs.clone();
+        }
+        pressed.move_pressed_from(self);
+        pressed
+    }
+
+    /// Move only presses. The new injector keeps its own coordinate space and device state.
+    pub fn move_pressed_from(&mut self, previous: &mut Self) {
+        self.keys.append(&mut previous.keys);
+        for button in std::mem::take(&mut previous.buttons) {
+            if !self.holds_button(button) {
+                self.buttons.push(button);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording(area: Area) -> (Self, Arc<Mutex<Vec<INPUT>>>) {
+        let mut injector = Self::new(Arc::new(Mutex::new(area)));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        injector.recorded_inputs = Some(recorded.clone());
+        (injector, recorded)
+    }
+
+    fn button(&mut self, button: Button, down: bool) {
+        let (press, release, data) = match button {
+            Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            Button::Back => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, i32::from(XBUTTON1)),
+            Button::Forward => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, i32::from(XBUTTON2)),
+        };
+        if down {
+            if !self.buttons.contains(&button) {
+                self.buttons.push(button);
+            }
+        } else {
+            self.buttons.retain(|&held| held != button);
+        }
+        self.send(&[mouse_input(if down { press } else { release }, 0, 0, data)]);
     }
 
     pub fn inject(&mut self, event: &Event) {
@@ -269,24 +349,7 @@ impl Injector {
                     self.send(&[mouse_input(MOUSEEVENTF_MOVE, x as i32, y as i32, 0)]);
                 }
             }
-            Event::Button { button, down } => {
-                let flags = match (button, down) {
-                    (Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
-                    (Button::Left, false) => MOUSEEVENTF_LEFTUP,
-                    (Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-                    (Button::Right, false) => MOUSEEVENTF_RIGHTUP,
-                    (Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-                    (Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-                    // The side buttons aren't injected here yet (ruxnlabs/remoteman#44).
-                    (Button::Back | Button::Forward, _) => return,
-                };
-                if *down {
-                    self.buttons.insert(*button as u8);
-                } else {
-                    self.buttons.remove(&(*button as u8));
-                }
-                self.send(&[mouse_input(flags, 0, 0, 0)]);
-            }
+            Event::Button { button, down } => self.button(*button, *down),
             Event::Scroll { dx, dy } => {
                 // Towards the end of a document is a negative wheel turn; to the right is a
                 // positive one on the other wheel.
@@ -502,8 +565,7 @@ impl Injector {
         for usage in std::mem::take(&mut self.keys) {
             self.inject(&Event::Key { usage, down: false });
         }
-        for b in std::mem::take(&mut self.buttons) {
-            let button = [Button::Left, Button::Right, Button::Middle][b as usize % 3];
+        for button in std::mem::take(&mut self.buttons) {
             self.inject(&Event::Button { button, down: false });
         }
         for slot in self.touches.keys().copied().collect::<Vec<_>>() {
@@ -527,6 +589,142 @@ impl Drop for Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SHIFT: u16 = 0xe1;
+
+    fn shift_and_back(injector: &mut Injector) {
+        injector.inject(&Event::Key { usage: SHIFT, down: true });
+        injector.inject(&Event::Button { button: Button::Back, down: true });
+    }
+
+    fn assert_shift(input: INPUT, down: bool) {
+        assert_eq!(input.r#type, INPUT_KEYBOARD);
+        // SAFETY: the keyboard tag selects the ki union field.
+        let key = unsafe { input.Anonymous.ki };
+        assert_eq!(key.wScan, 0x2a);
+        assert_eq!(key.dwFlags, if down { KEYEVENTF_SCANCODE } else { KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP });
+    }
+
+    fn assert_back(input: INPUT, down: bool) {
+        assert_eq!(input.r#type, INPUT_MOUSE);
+        // SAFETY: the mouse tag selects the mi union field.
+        let mouse = unsafe { input.Anonymous.mi };
+        assert_eq!(mouse.mouseData, u32::from(XBUTTON1));
+        assert_eq!(mouse.dwFlags, if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP });
+    }
+
+    #[test]
+    fn pressed_inputs_survive_picture_replacement_without_injected_transitions() {
+        let old_area = Area { left: 0, top: 0, width: 1280, height: 720 };
+        let new_area = Area { left: -1920, top: -50, width: 1920, height: 1080 };
+        let (mut old, sent_before) = Injector::recording(old_area);
+        shift_and_back(&mut old);
+        let mut pressed = old.take_pressed();
+        old.release_all();
+        drop(old);
+        let before = sent_before.lock().unwrap();
+        assert_eq!(before.len(), 2);
+        assert_shift(before[0], true);
+        assert_back(before[1], true);
+        drop(before);
+
+        let (mut new, sent_after) = Injector::recording(new_area);
+        new.move_pressed_from(&mut pressed);
+        drop(pressed);
+        new.wake_pointer();
+        assert!(sent_after.lock().unwrap().is_empty());
+        assert_eq!((new.pixel(0.0, 0.0).x, new.pixel(1.0, 1.0).y), (-1920, 1029));
+
+        // A genuine repeat and the client's explicit releases still reach Windows.
+        new.inject(&Event::Key { usage: SHIFT, down: true });
+        new.inject(&Event::Key { usage: SHIFT, down: false });
+        new.inject(&Event::Button { button: Button::Back, down: false });
+        new.release_all();
+        drop(new);
+        let after = sent_after.lock().unwrap();
+        assert_eq!(after.len(), 3);
+        assert_shift(after[0], true);
+        assert_shift(after[1], false);
+        assert_back(after[2], false);
+        assert_eq!(sent_before.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn picture_rollback_then_disconnect_releases_each_press_once() {
+        let area = Area { left: 0, top: 0, width: 1280, height: 720 };
+        let (mut old, sent_before) = Injector::recording(area);
+        shift_and_back(&mut old);
+        let mut pressed = old.take_pressed();
+        drop(old);
+        // The requested picture failed before creating its injector. The original size returns.
+        let (mut restored, sent_after) = Injector::recording(area);
+        restored.move_pressed_from(&mut pressed);
+        drop(pressed);
+        assert!(sent_after.lock().unwrap().is_empty());
+        restored.release_all();
+        drop(restored);
+        let after = sent_after.lock().unwrap();
+        assert_eq!(after.len(), 2);
+        assert_shift(after[0], false);
+        assert_back(after[1], false);
+        assert_eq!(sent_before.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn abandoning_picture_restart_releases_pending_presses() {
+        let (mut old, sent) = Injector::recording(Area { left: 0, top: 0, width: 1280, height: 720 });
+        shift_and_back(&mut old);
+        let pressed = old.take_pressed();
+        drop(old);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        drop(pressed);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_shift(sent[2], false);
+        assert_back(sent[3], false);
+    }
+
+    #[test]
+    fn mouse_buttons_send_their_own_press_and_release() {
+        let area = Area { left: 0, top: 0, width: 1, height: 1 };
+        let (mut injector, recorded) = Injector::recording(area);
+        let buttons = [
+            (Button::Left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+            (Button::Right, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+            (Button::Middle, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+            (Button::Back, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(XBUTTON1)),
+            (Button::Forward, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+        ];
+        for (button, press, release, data) in buttons {
+            injector.inject(&Event::Button { button, down: true });
+            injector.inject(&Event::Button { button, down: false });
+            injector.release_all();
+            assert_eq!(mouse_packets(&recorded), [(press, data), (release, data)]);
+        }
+
+        // All five held together, with a repeated Back press and an explicit Middle release.
+        for (button, ..) in buttons {
+            injector.inject(&Event::Button { button, down: true });
+        }
+        injector.inject(&Event::Button { button: Button::Back, down: true });
+        injector.inject(&Event::Button { button: Button::Middle, down: false });
+        recorded.lock().unwrap().clear();
+        injector.release_all();
+        injector.release_all();
+        assert_eq!(mouse_packets(&recorded), [
+            (MOUSEEVENTF_LEFTUP, 0), (MOUSEEVENTF_RIGHTUP, 0),
+            (MOUSEEVENTF_XUP, u32::from(XBUTTON1)), (MOUSEEVENTF_XUP, u32::from(XBUTTON2)),
+        ]);
+    }
+
+    fn mouse_packets(recorded: &Mutex<Vec<INPUT>>) -> Vec<(MOUSE_EVENT_FLAGS, u32)> {
+        recorded.lock().unwrap().drain(..).map(|input| {
+            assert_eq!(input.r#type, INPUT_MOUSE);
+            // SAFETY: the mouse tag selects the mi union field.
+            let mouse = unsafe { input.Anonymous.mi };
+            (mouse.dwFlags, mouse.mouseData)
+        }).collect()
+    }
 
     /// A device's fractions land in the rectangle of the screen it is shown (a mirrored screen
     /// that isn't at the desktop's origin included), and never outside it.
