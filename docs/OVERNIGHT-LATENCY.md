@@ -198,6 +198,13 @@ in a worktree; I read it, rebased it and ran its tests again myself).
   DMA-BUF. In a headless Mutter at 120 Hz a picture is on screen 9 to 10 ms after arriving
   (`--quit-after` prints it now), which is decode plus the compositor's refresh; with no
   monitor on tonight there was no real display to measure against.
+- **The transport was looked at and left alone.** Loopback hides what QUIC's pacing does to a
+  large frame on a link with a real round trip, so I ran the Linux host and the test client in
+  a private network namespace with a delay on its own loopback (measured; nothing on the real
+  network was touched). AV1 2560×1440 at 120, 75 Mbit/s: capture to received 2.76 ms median
+  with no delay, 4.02 / 4.19 / 4.44 (median / p95 / p99) with 1.5 ms each way: the link's
+  delay and nothing more. 3840×2160 at 120 with 10 ms each way: 12.8 / 15.4 / 17.9, nothing
+  lost. A frame's pieces are not held back on a LAN.
 - **The Linux host was looked at and left alone:** NVENC is on its fastest preset with the
   ultra-low-latency tuning, no lookahead, no reordering; a frame leaves 2 ms after it arrives
   from the compositor at any size up to 3840×2160.
