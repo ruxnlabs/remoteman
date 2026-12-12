@@ -163,11 +163,13 @@ pub struct Input {
     pub capture: bool,
     /// Touchscreen touches are sent as touches, not as a pointer.
     pub touch: bool,
+    /// Game controllers held here go to the computer while its session has the keyboard.
+    pub gamepad: bool,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Self { super_key: Stand::Own, ctrl_key: Stand::Own, ctrl_as_command: false, scroll_reversed: false, draw_pointer: true, capture: false, touch: false }
+        Self { super_key: Stand::Own, ctrl_key: Stand::Own, ctrl_as_command: false, scroll_reversed: false, draw_pointer: true, capture: false, touch: false, gamepad: true }
     }
 }
 
@@ -304,6 +306,7 @@ impl Store {
                 draw_pointer: yes("draw-pointer", true),
                 capture: yes("capture-pointer", false),
                 touch: yes("touch", false),
+                gamepad: yes("game-controllers", true),
             },
         };
         let mut store = Self { dir: dir.to_owned(), computers: Vec::new(), settings };
@@ -475,7 +478,7 @@ impl Store {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
         let out = format!(
-            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\ntheme={}\nbackdrop={}\naccent={}\nfolder={}\n",
+            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\ngame-controllers={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\ntheme={}\nbackdrop={}\naccent={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
             yes(s.figures),
@@ -490,6 +493,7 @@ impl Store {
             yes(s.input.draw_pointer),
             yes(s.input.capture),
             yes(s.input.touch),
+            yes(s.input.gamepad),
             yes(s.match_refresh),
             s.graphics.key(),
             s.timing.key(),
@@ -655,7 +659,7 @@ mod tests {
         let mut store = Store::load(&dir);
         assert_eq!((store.settings.media, store.settings.input), (Media::default(), Input::default()));
         store.settings.media = Media { sound: true, microphone: false, camera: false, clipboard: true };
-        store.settings.input = Input { super_key: Stand::CapsLock, ctrl_key: Stand::RightCtrl, ctrl_as_command: true, scroll_reversed: true, draw_pointer: false, capture: true, touch: true };
+        store.settings.input = Input { super_key: Stand::CapsLock, ctrl_key: Stand::RightCtrl, ctrl_as_command: true, scroll_reversed: true, draw_pointer: false, capture: true, touch: true, gamepad: false };
         store.save_settings();
         // A computer paired from here on starts with the defaults of that moment.
         store.used("desk:7791", "desk", "linux");

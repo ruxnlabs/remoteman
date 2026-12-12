@@ -60,7 +60,7 @@ pub struct Features {
     pub scroll_direction: bool,
     /// Touchscreen touches sent as touches (`touch.rs`, `engine::touch`).
     pub touch: bool,
-    /// Game controllers held here sent to the computer (pads.rs).
+    /// Game controllers held here sent to the computer (crates/remoteman-gamepad).
     pub gamepad: bool,
     /// Alt+Tab, the Windows key and the like sent to the other computer.
     pub system_shortcuts: bool,

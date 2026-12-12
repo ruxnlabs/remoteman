@@ -58,8 +58,6 @@ mod mic;
 #[cfg(windows)]
 mod nearby;
 #[cfg(windows)]
-mod pads;
-#[cfg(windows)]
 mod pages;
 #[cfg(windows)]
 mod session;
