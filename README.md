@@ -40,7 +40,7 @@ Grab installers and packages for every platform at **[remoteman.ruxn.com/#downlo
 
 ### Linux (`x86_64`)
 
-- Host and Viewer AppImages (`0.1.24`) for GNOME or KDE Plasma 6.8; the host also runs on Hyprland 0.57 (output capture, input and the clipboard through its own Wayland protocols; signing in remotely is not supported there). GTK 4 and libadwaita come inside the AppImage for systems without GTK 4.20 / libadwaita 1.6.
+- Host and Viewer AppImages (`0.1.25`) for GNOME or KDE Plasma 6.8; the host also runs on Hyprland 0.57 (output capture, input and the clipboard through its own Wayland protocols; signing in remotely is not supported there). GTK 4 and libadwaita come inside the AppImage for systems without GTK 4.20 / libadwaita 1.6.
 - Sharing before anyone has signed in needs GDM, Plasma Login (`plasma-login-manager` instead of SDDM on KDE) or greetd with a Hyprland login screen.
 
 ### macOS (`Apple silicon`)
