@@ -252,7 +252,7 @@ lost:
   3840×2160, where the Linux host on the same card stays at 2.3 to 2.7 at every size. That
   is about 0.6 ms a megapixel on top of the encoder: a copy or conversion of the whole frame
   somewhere between the display driver and NVENC. This is 0.1.13, in a VM whose card is
-  shared; whether today's host still has it is the next thing to measure (below). It is the
+  shared; today's host has it too (below). It is the
   one clear place left to take time out on Windows.
 - **A full 240 frames a second** at 1920×1080 and 2560×1440 (the Linux test content only
   draws 212 to 215).
@@ -269,15 +269,40 @@ lost:
   own" and "The window's size" were each asked for and sent in the same session (1920×1080,
   2560×1440, 1160×652).
 
+### This branch's Windows host in the VM (measured, 09:07)
+
+With the owner's word, a folder shared into a second throwaway (Guesthouse's `share`), the
+host built here for `x86_64-pc-windows-gnu` put in place of the installed 0.1.13 and the
+service started again. It runs, Guesthouse's screen and input go on working through it, and
+it says how long a frame takes it (`status.host_us`), so the viewer's "computer / network"
+split works against a Windows host.
+
+| Stream | Frames a second | Capture to received, ms (median / p95 / p99) | At the computer, ms |
+|---|---|---|---|
+| AV1 1920×1080 at 120 | 120 | 2.48 / 2.74 / 3.79 | 2.31 |
+| AV1 1920×1080 at 240 | 240 | 2.45 / 2.63 / 2.79 | 2.27 |
+| AV1 2560×1440 at 120 | 120 | 3.91 / 4.12 / 4.94 | 3.71 |
+| AV1 2560×1440 at 240 | 239 | 3.79 / 3.99 / 4.22 | 3.64 |
+| AV1 3840×2160 at 120 | 118 | 7.18 / 8.45 / 16.09 | 6.97 |
+| AV1 3840×2160 at 60 | 60 | 7.32 / 7.54 / 9.28 | 7.04 |
+| HEVC 1920×1080 at 120 | 120 | 2.34 / 2.56 / 4.20 | 2.15 |
+| HEVC 3840×2160 at 120 | 120 | 6.75 / 6.98 / 7.97 | 6.54 |
+| HEVC 4:4:4 3840×2160 at 120 | 91 | 11.06 / 11.83 / 12.31 | 10.87 |
+
+- **The same as 0.1.13**, so nothing of the night slowed or sped the Windows host.
+- **Where its time goes** (the host's own log): taking the frame 0.09 ms; the NVENC call
+  2.2 ms at 1920×1080, 3.6 at 2560×1440, 6.9 at 3840×2160. It is the same NVENC wrapper,
+  preset and tuning as the Linux host, which on this card encodes 3840×2160 in 2.2 ms, and
+  it is about three times slower in HEVC and 4:4:4 as well as AV1. So it is not a codec
+  setting. What is left: the card shared into a VM, or the Direct3D conversion whose work
+  lands inside that call. An earlier night on the real Windows PC read 3.0 to 3.8 ms for
+  convert and encode (docs/HANDOFF.md). **Not settled:** it needs the same table on Windows
+  itself, not in a VM.
+- HEVC 4:4:4 at 3840×2160 doesn't hold 120 in the VM (91 a second, 10.9 ms a frame): the
+  case the Mac host's smaller picture is for, which the Windows host doesn't have.
+
 ### Not run
 
-- **Tonight's Windows host in the VM.** The host of this branch builds for
-  `x86_64-pc-windows-gnu` and needs only Windows' own DLLs, but I had no way to put it in the
-  guest: Guesthouse keeps a guest off this PC's loopback, and serving the file on the PC's
-  network address was refused by the session's permission check, rightly without the
-  owner's word. With a folder shared into the guest (Guesthouse's `share`) it is a short
-  job: swap the installed host for the branch's, measure the same table, and find the
-  per-megapixel time above.
 - **The Windows viewer** (#97): still type-checked only. It needs a Windows build (MSVC and
   FFmpeg), which this PC doesn't have; the VM would run it once built.
 - The VM and tools of the earlier Windows nights (`/mnt/data/vms/remoteman-win`,
@@ -340,6 +365,10 @@ pid, and the scratch results are in a session folder under `/tmp` that a restart
 
 ## For the owner
 
+- **Merged and released on the owner's word (2026-12-12, morning):** all four pull requests
+  are in main as 0.1.25, and the Linux host and viewer 0.1.25 are on the site. The Mac
+  builds wait for the owner (the Mac unlocked, and his word in the Mac session); Windows
+  builds need this PC started in Windows. What follows was written before that.
 - Four draft pull requests, none merged, nothing released: **#95** (this branch), **#96**
   (game controllers, on top of #95), **#97** (the Windows viewer, on top of #95, never run),
   **#98** (the iPhone and iPad viewer's figures and smaller-picture switch, on top of #95,
@@ -351,7 +380,6 @@ pid, and the scratch results are in a session folder under `/tmp` that a restart
 - Look at the Picture menu on the Mac viewer; nobody has.
 - The tick "Smaller while the computer can't keep up" is on by default: say if it should be off.
 - Try #97 on the Windows PC before it goes anywhere, and a real controller with #96.
-- Say whether I may share a folder into a throwaway Guesthouse VM to run this branch's Windows
-  host there (the Windows section says why it stopped), and look at the Windows host's
-  per-megapixel time: 7.2 ms at 3840×2160 against 2.4 at 1920×1080 on release 0.1.13.
+- The Windows host's encode time at 3840×2160 (6.9 ms in a VM against 2.2 on Linux on the
+  same card): measure it on Windows itself before anyone works on it.
 - Test hosts on the Mac should not be able to unlock it (above).
