@@ -27,6 +27,7 @@
 //!                        bitrate; change the display's size. What comes back is printed;
 //!                        with RM_TESTCLIENT_SAVE=DIR, pictures copied on the host and files
 //!                        it sends are saved there too (files are answered with file_result).
+//!     --adapt on|off     say at once whether the host may send a picture smaller than the display
 //!     --cursor           draw the cursor ourselves: ask for its shape and position apart
 //!     --pointer-delay N  with --cursor's channel: move the pointer N times between two places
 //!                        and time each move until the host reports the pointer there (the
@@ -247,6 +248,7 @@ fn main() -> Result<()> {
     let mut circle = false;
     let mut pointer_delay = None::<u32>;
     let mut script = None::<PathBuf>;
+    let mut adapt = None::<bool>;
     let mut drop_one_in = None::<u32>;
     let mut delay_lost = None::<u32>;
     let mut placement = Placement::Extend;
@@ -270,6 +272,7 @@ fn main() -> Result<()> {
             "--input-demo" => demo = true,
             "--pointer-demo" => circle = true,
             "--script" => script = Some(value()?.into()),
+            "--adapt" => adapt = Some(value()? == "on"),
             "--cursor" => cursor = true,
             "--pointer-delay" => {
                 pointer_delay = Some(value()?.parse()?);
@@ -321,6 +324,9 @@ fn main() -> Result<()> {
     let client = Client::connect(options, watcher)?;
     println!("host: {} ({}), features {:?}, fingerprint {}", client.host_name, client.host_os, client.host_features, &client.host_fingerprint[..12]);
 
+    if let Some(on) = adapt {
+        client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+    }
     let end = Instant::now() + Duration::from_secs(secs);
     if let Some(path) = &script {
         let steps = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;

@@ -814,7 +814,13 @@ impl Engine {
             decode_ms: s.decode_us_max.swap(0, Ordering::Relaxed) as f64 / 1000.0,
             age_ms: s.age_us.load(Ordering::Relaxed) as f64 / 1000.0,
             host_ms: s.host_us.load(Ordering::Relaxed) as f64 / 1000.0,
-            network_ms: s.arrival_age_us.load(Ordering::Relaxed).saturating_sub(s.host_us.load(Ordering::Relaxed) as u64) as f64 / 1000.0,
+            network_ms: {
+                // The second's median age on arrival, less the computer's median.
+                let mut ages = std::mem::take(&mut *s.arrival_ages.lock().unwrap());
+                let middle = ages.len() / 2;
+                let age = if ages.is_empty() { s.arrival_age_us.load(Ordering::Relaxed) as u32 } else { *ages.select_nth_unstable(middle).1 };
+                age.saturating_sub(s.host_us.load(Ordering::Relaxed)) as f64 / 1000.0
+            },
             round_trip_ms: stats.round_trip_us as f64 / 1000.0,
             megabits: s.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / 1e6,
             lost: stats.lost as u64,

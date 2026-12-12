@@ -54,6 +54,9 @@ pub struct Shared {
     /// (0: it doesn't say). The difference is the network's share.
     pub arrival_age_us: AtomicU64,
     pub host_us: AtomicU32,
+    /// Every frame's age on arrival since they were last read, for the second's median: the
+    /// computer's figure is a median too, and one frame's age says little.
+    pub arrival_ages: Mutex<Vec<u32>>,
     /// The longest decode (with the copy from the GPU) since it was last read, in microseconds.
     pub decode_us_max: AtomicU32,
     /// Set by the window when GTK refuses a DMA-BUF picture: copy them down from now on.
@@ -280,6 +283,10 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
                                 s.age_us.store((a.max(0) as u64) + took as u64, Ordering::Relaxed);
                                 if main {
                                     s.arrival_age_us.store(a.max(0) as u64, Ordering::Relaxed);
+                                    let mut ages = s.arrival_ages.lock().unwrap();
+                                    if ages.len() < 1024 {
+                                        ages.push(a.clamp(0, u32::MAX as i64) as u32);
+                                    }
                                 }
                             }
                             *s.picture_at.lock().unwrap() = Some(std::time::Instant::now());
