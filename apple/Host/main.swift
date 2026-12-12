@@ -90,9 +90,21 @@ while !args.isEmpty {
     case "--dump-source": _ = value()
     case "--refine-factor": HostEncoder.refineFactor = Int(value()) ?? 8
     case "--follow-loss": options.followLoss = yes()
-    case "--test-bursts": TestWindow.bursts = yes()
+    case "--test-bursts":
+        // yes: 0.4 s moving in every 1.5 s; a number: that many seconds moving, then as many still.
+        let v = value()
+        if let n = Double(v), n > 0 {
+            TestWindow.bursts = true
+            TestWindow.burstOn = n
+            TestWindow.burstPeriod = 2 * n
+        } else {
+            TestWindow.bursts = v == "yes" || v == "true"
+        }
     case "--encoder": HostEncoder.testMode = value()
     case "--pace": options.pace = yes()
+    case "--adapt": options.adapt = yes()
+    // Read in MacHost (a locked Mac is not unlocked for the device); listed so it isn't called unknown.
+    case "--no-unlock": _ = value()
     case "--log": _ = value()
     case "--dump": _ = value()
     case "--whole-every": HostEncoder.wholeEvery = Int(value()) ?? 2000
