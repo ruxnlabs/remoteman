@@ -32,7 +32,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 | **Mac host** · menu-bar sharing panel, 10-bit HEVC extra display | **iPhone** · full desktop in landscape |
 
 > [!NOTE]
-> **Current releases.** Linux and Windows are on `0.1.25`, and macOS on `0.1.24`. The iPhone, iPad, Android, and Android TV viewers are in beta.
+> **Current releases.** Linux, Windows and macOS are on `0.1.25`. The iPhone, iPad, Android, and Android TV viewers are in beta.
 
 ## Install
 
@@ -45,7 +45,7 @@ Grab installers and packages for every platform at **[remoteman.ruxn.com/#downlo
 
 ### macOS (`Apple silicon`)
 
-- Host and Viewer `.dmg` disk images (`0.1.14`).
+- Host and Viewer `.dmg` disk images (`0.1.25`).
 
 ### Windows 11 (`x64`)
 
