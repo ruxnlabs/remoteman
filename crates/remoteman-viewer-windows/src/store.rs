@@ -134,6 +134,10 @@ pub struct Computer {
     pub bitrate: u32,
     /// The most lines of picture to ask for (0: this screen's own; [`WINDOW`]: the window's).
     pub max_height: u32,
+    /// "Smaller while the computer can't keep up": a computer that offers it may send a smaller
+    /// picture than asked for while its encoder is too slow for the rate. The Linux viewer's
+    /// key, `smaller-picture`.
+    pub adapt: bool,
     /// What a session with it starts with: its sound played here, one clipboard for both.
     pub sound: bool,
     pub clipboard: bool,
@@ -153,11 +157,30 @@ pub struct Computer {
     pub other: Vec<(String, String)>,
 }
 
+/// A computer's `picture-lines`, as the Linux viewer reads it. `0` is what a computer paired
+/// before new ones were given the window's size was saved with, without anyone choosing it:
+/// it follows the window now. "This screen's own", once chosen, is saved as `screen`.
+fn picture_lines(value: &str) -> u32 {
+    match value {
+        "window" | "0" => WINDOW,
+        "screen" => 0,
+        lines => lines.parse().unwrap_or(WINDOW),
+    }
+}
+
+fn picture_lines_key(most: u32) -> String {
+    match most {
+        0 => "screen".to_owned(),
+        WINDOW => "window".to_owned(),
+        lines => lines.to_string(),
+    }
+}
+
 impl Computer {
     fn new(name: &str, address: &str, os: &str, now: i64, settings: &Settings) -> Self {
         // A new computer's display follows the window: as large as the picture's place, and
         // asked for again when the window changes size (full screen included).
-        Self { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: None, bitrate: 0, max_height: WINDOW, sound: settings.sound, clipboard: settings.clipboard, second_side: Side::Right, cards: String::new(), wake: true, attach_only: false, other: Vec::new() }
+        Self { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: None, bitrate: 0, max_height: WINDOW, adapt: true, sound: settings.sound, clipboard: settings.clipboard, second_side: Side::Right, cards: String::new(), wake: true, attach_only: false, other: Vec::new() }
     }
 
     /// The network cards it can be woken through.
@@ -346,7 +369,8 @@ impl Store {
                     "placement" => c.placement = placement_from_key(value).unwrap_or(Placement::Extend),
                     "quality" => c.quality = (value != "same").then(|| Quality::from_key(value)),
                     "bitrate" => c.bitrate = value.parse().unwrap_or(0),
-                    "picture-lines" => c.max_height = if value == "window" { WINDOW } else { value.parse().unwrap_or(0) },
+                    "picture-lines" => c.max_height = picture_lines(value),
+                    "smaller-picture" => c.adapt = value != "no",
                     "sound" => c.sound = value == "yes",
                     "clipboard" => c.clipboard = value == "yes",
                     "second-side" => c.second_side = SIDES.iter().find(|s| s.1 == value).map_or(Side::Right, |s| s.0),
@@ -465,7 +489,7 @@ impl Store {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         for c in &self.computers {
             out += &format!(
-                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\nbitrate={}\npicture-lines={}\nsound={}\nclipboard={}\nsecond-side={}\ncards={}\nwake={}\nway-in={}\n",
+                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\nbitrate={}\npicture-lines={}\nsmaller-picture={}\nsound={}\nclipboard={}\nsecond-side={}\ncards={}\nwake={}\nway-in={}\n",
                 clean(&c.name),
                 clean(&c.address),
                 clean(&c.os),
@@ -474,7 +498,8 @@ impl Store {
                 placement_key(c.placement),
                 c.quality.map_or("same", |q| q.key()),
                 c.bitrate,
-                if c.max_height == WINDOW { "window".to_owned() } else { c.max_height.to_string() },
+                picture_lines_key(c.max_height),
+                if c.adapt { "yes" } else { "no" },
                 if c.sound { "yes" } else { "no" },
                 if c.clipboard { "yes" } else { "no" },
                 SIDES.iter().find(|s| s.0 == c.second_side).map_or("right", |s| s.1),
@@ -774,5 +799,16 @@ mod tests {
         assert!(again.settings.figures);
         assert_eq!(again.settings.other, vec![("picture-lines".to_owned(), "1080".to_owned())]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_computer_follows_the_window() {
+        assert_eq!(picture_lines("0"), WINDOW);
+        assert_eq!(picture_lines("window"), WINDOW);
+        assert_eq!(picture_lines("screen"), 0);
+        assert_eq!(picture_lines("1080"), 1080);
+        for most in [0, WINDOW, 1440, 1080] {
+            assert_eq!(picture_lines(&picture_lines_key(most)), most);
+        }
     }
 }

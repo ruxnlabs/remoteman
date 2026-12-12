@@ -125,6 +125,11 @@ pub struct Shared {
     pub features: Mutex<Option<Vec<String>>>,
     /// What the host says the picture is being encoded at, in bits a second (0: it hasn't said).
     pub bitrate: AtomicU32,
+    /// How long a frame takes at the computer from its capture to the network, in microseconds,
+    /// as the computer last said (0: it doesn't say), and every frame's age on arrival since
+    /// they were last read: the difference of the medians is the network's share.
+    pub host_us: AtomicU32,
+    pub arrival_ages: Mutex<Vec<u32>>,
     /// The computer is asking its owner about this PC: the code both sides show, and the
     /// seconds its owner has.
     pub pairing: Mutex<Option<(String, u32)>>,
@@ -205,6 +210,8 @@ impl Shared {
             refresh: AtomicU32::default(),
             features: Mutex::default(),
             bitrate: AtomicU32::default(),
+            host_us: AtomicU32::default(),
+            arrival_ages: Mutex::default(),
             pairing: Mutex::default(),
             second_factor: Mutex::default(),
             copies: Mutex::default(),
@@ -292,6 +299,12 @@ impl Handler for Feed {
         // Every frame leans on the one before, so none may be skipped here: if the decoder
         // falls behind, this waits, and the loss shows up upstream as a keyframe request.
         self.shared.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+        if let Some(a) = age_us {
+            let mut ages = self.shared.arrival_ages.lock().unwrap();
+            if ages.len() < 1024 {
+                ages.push(a.clamp(0, u32::MAX as i64) as u32);
+            }
+        }
         let _ = self.tx.send(Msg::Frame(frame.data.clone(), age_us, std::time::Instant::now()));
     }
 
@@ -315,7 +328,14 @@ impl Handler for Feed {
 
     fn message(&mut self, message: &Message) {
         match message {
-            Message::Status { bitrate: Some(bits), .. } => self.shared.bitrate.store(*bits, Ordering::Relaxed),
+            Message::Status { bitrate, host_us } => {
+                if let Some(bits) = bitrate {
+                    self.shared.bitrate.store(*bits, Ordering::Relaxed);
+                }
+                if let Some(us) = host_us {
+                    self.shared.host_us.store(*us, Ordering::Relaxed);
+                }
+            }
             Message::Features { features } => {
                 *self.shared.features.lock().unwrap() = Some(features.clone());
                 self.wake_window();
