@@ -10,10 +10,12 @@
 //! https://remoteman.ruxn.com/ links (`update::newest_on_page`, as there is no manifest), from
 //! https://files.ruxn.com/, with the `.sha256` published beside it. Both are fetched with
 //! Windows' own curl.exe (System32's, with fixed arguments and no shell), over HTTPS only, on
-//! redirects too. The installer isn't code-signed (docs/WINDOWS-PACKAGING.md): trust rests on TLS
-//! to RUXN's two domains and on the file matching the SHA-256 published beside it, checked when
-//! it has been downloaded and again just before it runs, and, once remoteman's releases are
-//! signed (`update::RELEASE_KEY`), on the signature published beside that SHA-256. It
+//! redirects too. Trust rests on the signature published beside the file's SHA-256
+//! (`NAME.sha256.sig`, made with remoteman's release key by scripts/sign-release.sh and checked
+//! against `update::RELEASE_KEY`): a release without a good one isn't installed. Under that, TLS
+//! to RUXN's two domains, and the file matching that SHA-256, checked when it has been
+//! downloaded and again just before it runs. The installer's own code signature
+//! (docs/WINDOWS-PACKAGING.md) is not what the updater goes by. It
 //! is kept in the host's state folder (`STATE\updates`, which only Administrators and SYSTEM
 //! can write), and older ones are deleted.
 //!

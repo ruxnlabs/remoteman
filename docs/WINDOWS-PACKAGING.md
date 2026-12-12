@@ -211,7 +211,10 @@ jrsoftware.org, its signature checked) and leaves `C:\rm\installer\remoteman-hos
 `windows/host-installer/setup.ps1`):
 
 1. the files into `C:\Program Files\remoteman host`;
-2. the display driver: a catalog over its two files, signed with a certificate made on this
+2. the display driver. From a signed release (below) the catalog comes signed in the installer:
+   its publisher's certificate alone goes into the machine's TrustedPublisher store, no root is
+   added and no key is made, and uninstalling takes that publisher out again if this install
+   put it there. Otherwise: a catalog over its two files, signed with a certificate made on this
    machine (`CN=remoteman display driver, this machine only`), put in the machine's Root and
    TrustedPublisher stores, its private key deleted at once so nothing else can ever be signed
    with it; the driver package added, the display device (`Root\RemotemanDisplay`) made (or, if
@@ -333,7 +336,8 @@ only; a JSON index with each file's SHA-256, checked as each file is written and
 after. The uninstaller, `uninstall.exe` in the install folder, is the program and the first
 stream (16.8 MB), so installed the runtime is there twice: unpacked in `app\` (64 MB) and packed
 in `uninstall.exe`. The archive ends 8-byte aligned before a trailer that is found before an
-appended code signature, so the file can still be signed (not tried).
+appended code signature, so the file can still be signed: a signed installer installs, and a
+signed uninstaller it carries runs (below, "A signed release").
 
 **A run is three processes of the one exe** (`src/main.rs`, `src/launch.rs`): what the user
 opened asks Windows to run the same file elevated (the one UAC prompt, before the first page),
@@ -532,7 +536,7 @@ From one run and one version: `remoteman-host-setup-X.Y.Z.exe` (`scripts\win-hos
 `FILE.sha256` beside it (`<lower-case hex>  <name>` and a line end, as `sha256sum` writes and
 `sha256sum -c` reads). The zip and the viewer's installer are made from **one folder, staged
 once**, so they can't differ: `scripts\win-viewer-app.ps1`'s folder plus `version.txt` and
-`licences\` (remoteman's `LICENSE`, MIT; FFmpeg's licence text from `-Ffmpeg`'s `LICENSE.txt`;
+`licences\` (remoteman's `LICENSE`, GPL-3.0-or-later; FFmpeg's licence text from `-Ffmpeg`'s `LICENSE.txt`;
 `FFmpeg-SOURCE.txt`, which says the DLLs are FFmpeg's, unchanged, where its source is, and which
 build they are, from that folder's `ffmpeg.exe -version`). The zip holds it as
 `remoteman-viewer-windows-X.Y.Z\`; the installer installs its files.
@@ -543,6 +547,39 @@ it is then in the files' names, in each installer's archive (its pages, Settings
 `version.txt`. What the build needs and this PC lacks (FFmpeg's DLLs, its licence or ffmpeg.exe,
 libclang, Build Tools, CMake, the driver kit) is said before anything is built. The work folder is
 `target\windows-release-work`.
+
+### A signed release
+
+Two more runs of the same script, with the signing between them, wherever the certificate is:
+
+    scripts\win-release.ps1 -Version X.Y.Z -Stop inner
+    (sign every file under target\windows-release-work\to-sign, in place)
+    scripts\win-release.ps1 -Version X.Y.Z -From inner [-Signed FOLDER]
+    (sign the two installers in target\windows-release)
+    scripts/sign-release.sh sign KEY.pem the three files
+
+`-Stop inner` builds and stages everything and packs nothing. `to-sign` then holds what is ours
+and runs: the host, Remoteman Host, the camera's DLL, the display driver's DLL and its catalog
+(made here, over the DLL and the INF; it holds the DLL's hash without its signature, so signing
+the DLL afterwards doesn't change it), the viewer, and each installer's uninstaller, made ahead
+so that it is signed too. FFmpeg's DLLs aren't ours and stay as they came. `-From inner` takes
+the signed files back (it stops at one that is missing or unsigned, and at a catalog that no
+longer covers the driver), packs the installers around them and writes no `.sha256`:
+`scripts/sign-release.sh` writes each one and its `.sha256.sig` once the installers are signed,
+with the release key (`-` reads it from standard input, so it can come straight from a password
+manager). From then on every release needs its `.sha256.sig`: a copy that knows the key
+(`RELEASE_KEY` in `crates/remoteman-update/src/lib.rs`) installs no update without a good one.
+
+**Tested in a VM** (Windows 11, with a throwaway publisher under a throwaway root that the VM was
+told to trust, and a throwaway release key): Windows reads both installers and every signed file
+as Valid; the host installed over 0.1.22 and fresh, both silently, with the publisher alone in
+TrustedPublisher, the earlier per-machine certificate gone from Root and TrustedPublisher, the
+driver package signed by the publisher (setupapi: signer score Authenticode) and the service
+running; the uninstaller in the folder is the signed one, byte for byte, and uninstalling took
+the publisher out. The updater, against a stand-in for the site inside the VM: it refused a
+release with no signature, one signed with another key and a good signature over a changed
+`.sha256`, each before downloading anything, and installed the one signed with the key. Not
+tried: a PC with Secure Boot on, and a PC that has never seen the certificate's root.
 
 ## What an unsigned download shows a user
 

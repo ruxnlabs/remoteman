@@ -235,7 +235,7 @@ pub fn plan(ctx: &Ctx, facts: &Facts) -> Vec<StepInfo> {
                     },
                 ),
                 step(StepId::Files, "Files", &format!("Into {dir}")),
-                step(StepId::Setup, "Driver, firewall and service", "setup.ps1 signs remoteman's display driver with a certificate made on this PC, lets in UDP port 7791, and starts the service"),
+                step(StepId::Setup, "Driver, firewall and service", "setup.ps1 installs remoteman's display driver, lets in UDP port 7791, and starts the service"),
                 step(StepId::Steam, "Steam's sound devices", "Looks for Steam's Streaming Microphone and Streaming Speakers, which a device's microphone and a quiet PC speaker need; if Steam is here without them and you chose it, they are installed from your Steam folder"),
             ];
             if facts.has_app {
@@ -247,7 +247,7 @@ pub fn plan(ctx: &Ctx, facts: &Facts) -> Vec<StepInfo> {
         }
         Mode::Uninstall => vec![
             step(StepId::CloseApp, "Remoteman Host", "Closed, if it is open"),
-            step(StepId::Unsetup, "Service, driver and firewall", "setup.ps1 removes the service, the display driver and its certificate, the firewall rule, and this PC's key and paired devices"),
+            step(StepId::Unsetup, "Service, driver and firewall", "setup.ps1 removes the service, the display driver and what was trusted for it, the firewall rule, and this PC's key and paired devices"),
             step(StepId::Delete, "Files", &format!("{dir}, deleted")),
             step(StepId::Entries, "Settings > Apps", "The entry, the start at sign-in and the shortcut in Start, removed"),
         ],
@@ -502,10 +502,17 @@ impl Run<'_> {
         log::also(Some(dir.join("setup.log")));
         self.setup_log = true;
         log::say(&format!("{} {} into {}", product().setup_name(), archive.index.version, dir.display()));
-        let written = dir.join("uninstall.exe");
-        archive.write_uninstaller(&written).map_err(|e| format!("{}: {e}", written.display()))?;
+        // A release that signs its files carries the uninstaller among them, signed: that one
+        // is unpacked here, ahead of the rest. Otherwise it is written from this installer.
+        let written = dir.join(crate::archive::UNINSTALLER);
+        if archive.carries_uninstaller() {
+            let carried: Vec<_> = archive.index.payload.iter().filter(|e| e.path.eq_ignore_ascii_case(crate::archive::UNINSTALLER)).cloned().collect();
+            archive.unpack(&carried, &dir, &mut |_| {}).map_err(|e| format!("{}: {e}", written.display()))?;
+        } else {
+            archive.write_uninstaller(&written).map_err(|e| format!("{}: {e}", written.display()))?;
+        }
         let check = Archive::open(&written).map_err(|e| format!("the uninstaller: {e}"))?;
-        if check.index.ui.len() != archive.index.ui.len() {
+        if check.index.ui.len() != archive.index.ui.len() || !check.index.payload.is_empty() {
             return Err("the uninstaller is incomplete".into());
         }
 
@@ -1084,6 +1091,45 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(r"app\a.dll")).unwrap(), b"runtime dll");
         assert!(!dir.join(r"app\old.dll").exists());
         std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&build).unwrap();
+    }
+
+    /// An installer that carries its uninstaller puts that one in the folder at the first
+    /// change, before the files, as it is, and one that carries none writes its own.
+    #[test]
+    fn a_carried_uninstaller_is_there_from_the_first_change() {
+        let _serial = SERIAL.lock().unwrap();
+        let build = folder("carried-build");
+        let write = |root: &Path, rel: &str, bytes: &[u8]| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        };
+        write(&build, r"payload\setup.ps1", b"param()");
+        write(&build, r"payload\remoteman-host.exe", b"host");
+        write(&build, "stub.exe", b"MZ stub");
+        for carried in [true, false] {
+            let dir = folder(if carried { "carried" } else { "written" });
+            let own = build.join("payload").join(crate::archive::UNINSTALLER);
+            if carried {
+                crate::archive::pack_uninstaller(&build.join("stub.exe"), "9.9.9", &own).unwrap();
+            } else {
+                let _ = std::fs::remove_file(&own);
+            }
+            let source = build.join("setup.exe");
+            crate::archive::pack(&build.join("stub.exe"), None, &build.join("payload"), "9.9.9", &source).unwrap();
+            let (mut ctx, facts) = (real_in(&dir, source), facts());
+            ctx.dry_run = true;
+            let mut emit = |_: Event| {};
+            let mut run = Run { ctx: &ctx, facts: &facts, emit: &mut emit, at_restart: 0, setup_log: false };
+            let done = run.register();
+            assert!(done.is_ok(), "carried {carried}: {done:?}");
+            let there = std::fs::read(dir.join(crate::archive::UNINSTALLER)).unwrap();
+            assert_eq!(carried, std::fs::read(&own).is_ok_and(|bytes| bytes == there));
+            assert!(Archive::open(&dir.join(crate::archive::UNINSTALLER)).unwrap().index.payload.is_empty());
+            crate::log::also(None);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         std::fs::remove_dir_all(&build).unwrap();
     }
 

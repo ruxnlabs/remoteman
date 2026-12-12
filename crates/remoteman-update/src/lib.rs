@@ -23,12 +23,13 @@ pub const PAGE: &str = "https://remoteman.ruxn.com/";
 /// Where the files are, each with `NAME.sha256` beside it.
 pub const FILES: &str = "https://files.ruxn.com/p/remoteman/";
 
-/// The key remoteman's releases are signed with: Ed25519, its 32 bytes in base64. While it is
-/// empty, nothing is signed, and a download is trusted for TLS to RUXN's two domains and the
-/// SHA-256 published beside it. Once it is set, every `NAME.sha256` is published with
-/// `NAME.sha256.sig` beside it (`scripts/sign-release.sh`), and an update without a good one is
-/// refused: see [`signed`].
-pub const RELEASE_KEY: &str = "";
+/// The key remoteman's releases are signed with: Ed25519, its 32 bytes in base64. Every
+/// `NAME.sha256` is published with `NAME.sha256.sig` beside it (`scripts/sign-release.sh`), and
+/// an update without a good one is refused: see [`signed`]. Were it empty, nothing would be
+/// checked but TLS to RUXN's two domains and the SHA-256 published beside the file, as before
+/// 0.1.25's Windows release. Its private half is not in this repository or on the web server; a
+/// new key has to be in a release that the old one signed before it signs anything.
+pub const RELEASE_KEY: &str = "+rAo3KNsfOeY365tZ1hpJDQ4KK8+MQRowPEOmCPit74=";
 
 /// A host's downloads: `PREFIX` + `X.Y.Z` + `SUFFIX`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,7 +157,7 @@ impl Release {
         format!("{}.sha256", self.url)
     }
 
-    /// The signature over that file, beside it (once releases are signed: [`RELEASE_KEY`]).
+    /// The signature over that file, beside it ([`RELEASE_KEY`]'s).
     pub fn signature_url(&self) -> String {
         format!("{}.sha256.sig", self.url)
     }
@@ -442,6 +443,16 @@ mod tests {
         assert!(signed(TEST_SUMS, TEST_SIG, "PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=", file).unwrap_err().contains("isn't signed"));
         assert!(signed(TEST_SUMS, "<html>not found</html>", TEST_KEY, file).unwrap_err().contains("isn't an Ed25519 signature"));
         assert!(signed(TEST_SUMS, TEST_SIG, "short", file).unwrap_err().contains("release key"));
+    }
+
+    /// The key in this build is the one releases are signed with: a line signed with it by
+    /// scripts/sign-release.sh, which names no file a host would install.
+    #[test]
+    fn the_release_key_is_the_one_that_signs() {
+        let sums = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08  remoteman-release-key-check.txt\n";
+        let signature = "VryJu1+34ArgUWK12r4hnqnv5FJvgNjvmGIQmMr0oymwsqxGTzAZSpU/pNxIVVB46PaNE/IcQR/4tVEIBTvBBg==";
+        assert_eq!(signed(sums, signature, RELEASE_KEY, "remoteman-release-key-check.txt"), Ok(()));
+        assert!(signed(sums, signature, TEST_KEY, "remoteman-release-key-check.txt").is_err());
     }
 
     #[test]

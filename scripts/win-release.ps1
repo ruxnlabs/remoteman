@@ -13,6 +13,19 @@
 # can't differ: the zip holds that folder as remoteman-viewer-windows-X.Y.Z\, the installer
 # installs its files into %LOCALAPPDATA%\Programs\remoteman.
 #
+# A signed release is made in two runs, with the signing between them, as the certificate isn't
+# on the PC that builds (docs/WINDOWS-PACKAGING.md, "A signed release"):
+#   -Stop inner               builds and stages everything, packs nothing, and leaves in
+#                             target\windows-release-work\to-sign a copy of each file to sign:
+#                             our programs and DLLs, the driver's catalog, and the two
+#                             uninstallers (FFmpeg's DLLs are not ours and stay as they are);
+#   -From inner [-Signed F]   takes the signed files back from F (by default that folder, signed
+#                             in place), each to where it was staged, and packs the zip and the
+#                             two installers from them. It builds nothing new. The installers
+#                             are then signed themselves, and scripts/sign-release.sh writes
+#                             each file's .sha256 and its signature, so this run writes no
+#                             .sha256: one written here would be of the file before it was signed.
+#
 # -Version must be the workspace's version ([workspace.package] in Cargo.toml), which every
 # program's own version information is built from: bump it there first. The version is then in
 # the files' names, in each installer's archive (what its pages and Settings > Apps show) and in
@@ -21,12 +34,13 @@
 # The viewer's folder carries remoteman's LICENSE (GPL-3.0-or-later) and FFmpeg's: FFmpeg is LGPL, as shared
 # DLLs taken from -Ffmpeg (avcodec, avutil, swresample), so its licence text (-Ffmpeg's
 # LICENSE.txt) goes beside them in licences\, with where its source is and which build it is (from
-# that folder's ffmpeg.exe -version). Nothing is signed. Needs what the two scripts it runs need:
+# that folder's ffmpeg.exe -version). One run signs nothing. Needs what the two scripts it runs need:
 # Rust (MSVC), Build Tools with C++ and CMake, the driver kit's NuGet packages ($env:REMOTEMAN_WDK
 # or C:\rm\wdk\packages), FFmpeg 9 LGPL shared in -Ffmpeg, libclang in -Libclang. What is missing
 # is said before anything is built. docs/WINDOWS-PACKAGING.md has the rest.
 param([Parameter(Mandatory)][string]$Version, [string]$Out = '', [string]$Ffmpeg = 'C:\ffmpeg',
-      [string]$Libclang = 'C:\rm\llvm\bin')
+      [string]$Libclang = 'C:\rm\llvm\bin',
+      [ValidateSet('', 'inner')][string]$Stop = '', [ValidateSet('', 'inner')][string]$From = '', [string]$Signed = '')
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $Out) { $Out = Join-Path $root 'target\windows-release' }
@@ -63,15 +77,38 @@ function Hash-Beside([string]$file) {
   [pscustomobject]@{ File = $name; Bytes = (Get-Item -LiteralPath $file).Length; SHA256 = $hex }
 }
 
-if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+if ($Stop -and $From) { throw '-Stop and -From are two runs: -Stop inner first, -From inner after the signing' }
+$folderName = "remoteman-viewer-windows-$Version"
+$viewer = Join-Path $work $folderName
+$hostWork = Join-Path $work 'host'
+$hostPayload = Join-Path $hostWork 'payload'
+$viewerUninstaller = Join-Path $work 'viewer-uninstaller\uninstall.exe'
+$toSign = Join-Path $work 'to-sign'
+
+# What a signed release signs before it packs: each staged file and its name in to-sign.
+function Signable {
+  $kinds = '.exe', '.dll', '.cat'
+  foreach ($file in Get-ChildItem -Recurse -File $hostPayload | Where-Object { $kinds -contains $_.Extension.ToLowerInvariant() } | Sort-Object FullName) {
+    [pscustomobject]@{ File = $file.FullName; As = 'host\' + $file.FullName.Substring($hostPayload.Length + 1) }
+  }
+  foreach ($file in Get-ChildItem -Recurse -File $viewer | Where-Object { $kinds -contains $_.Extension.ToLowerInvariant() -and $ffmpegDlls -notcontains $_.Name } | Sort-Object FullName) {
+    [pscustomobject]@{ File = $file.FullName; As = 'viewer\' + $file.FullName.Substring($viewer.Length + 1) }
+  }
+  [pscustomobject]@{ File = $viewerUninstaller; As = 'viewer-uninstaller\uninstall.exe' }
+}
+
+if ($From) {
+  foreach ($need in $viewer, $hostPayload, $viewerUninstaller) { if (-not (Test-Path $need)) { throw "nothing is staged in $work ($need isn't there): run with -Stop inner first" } }
+} else {
+  if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+}
 New-Item -ItemType Directory -Force $work, $Out | Out-Null
 foreach ($old in 'remoteman-host-setup', 'remoteman-viewer-setup', 'remoteman-viewer-windows') {
   Get-ChildItem $Out -File -Filter "$old-$Version.*" -ErrorAction SilentlyContinue | Remove-Item -Force
 }
 
+if (-not $From) {
 # ---- 1. The viewer's folder, staged once ----
-$folderName = "remoteman-viewer-windows-$Version"
-$viewer = Join-Path $work $folderName
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\win-viewer-app.ps1') -Out $viewer -Ffmpeg $Ffmpeg -Libclang $Libclang
 if ($LASTEXITCODE -ne 0) { throw "the viewer's build failed ($LASTEXITCODE)" }
 if (-not (Test-Path (Join-Path $viewer 'remoteman.exe'))) { throw "the viewer's build left no remoteman.exe in $viewer" }
@@ -104,6 +141,51 @@ if ($commit) { $source += "  (git commit $commit of FFmpeg's repository)" }
 if ($configuration) { $source += "  $configuration" }
 [IO.File]::WriteAllText((Join-Path $licences 'FFmpeg-SOURCE.txt'), (($source -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding $false))
 [IO.File]::WriteAllText((Join-Path $viewer 'version.txt'), "remoteman $Version`r`n", (New-Object Text.UTF8Encoding $false))
+}
+
+$meta = & cargo metadata --format-version 1 --locked --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
+$viewerSetupProgram = Join-Path $meta.target_directory 'release\remoteman-viewer-setup.exe'
+
+# ---- A signed release, first run: everything staged, nothing packed ----
+if ($Stop) {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\win-host-setup.ps1') -Version $Version -Out $hostWork -Stage
+  if ($LASTEXITCODE -ne 0) { throw "staging the host's files failed ($LASTEXITCODE)" }
+  New-Item -ItemType Directory -Force (Split-Path $viewerUninstaller) | Out-Null
+  $report = Join-Path $work 'viewer-uninstaller.txt'
+  $p = Start-Process -FilePath $viewerSetupProgram -ArgumentList @('--pack', '--uninstaller', '--version', $Version, '--out', "`"$viewerUninstaller`"") `
+    -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
+  Get-Content $report
+  if ($p.ExitCode -ne 0) { throw "making the viewer's uninstaller failed ($($p.ExitCode))" }
+  $files = @(Signable)
+  foreach ($one in $files) {
+    $to = Join-Path $toSign $one.As
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    Copy-Item -LiteralPath $one.File -Destination $to
+  }
+  "`nremoteman $Version for Windows is staged. To sign, in ${toSign}:"
+  $files | ForEach-Object { "  $($_.As)" }
+  "Sign each of them, then run this again with -From inner (and -Signed FOLDER if they come back in another folder)."
+  exit 0
+}
+
+# ---- A signed release, second run: the signed files back where they were staged ----
+if ($From) {
+  if (-not $Signed) { $Signed = $toSign }
+  $read = foreach ($one in Signable) {
+    $back = Join-Path $Signed $one.As
+    if (-not (Test-Path -LiteralPath $back)) { throw "$back isn't there: every file of to-sign comes back, signed" }
+    $signature = Get-AuthenticodeSignature -LiteralPath $back
+    if (-not $signature.SignerCertificate) { throw "$back carries no signature ($($signature.Status))" }
+    Copy-Item -LiteralPath $back -Destination $one.File -Force
+    [pscustomobject]@{ File = $one.As; Status = "$($signature.Status)"; Signer = $signature.SignerCertificate.Subject; Timestamp = [bool]$signature.TimeStamperCertificate }
+  }
+  $read | Format-Table -AutoSize | Out-String -Width 200
+  # The catalog was made before the DLL was signed and has to name it still.
+  $package = Join-Path $hostPayload 'driver\pkg'
+  $covered = Test-FileCatalog -Path $package -CatalogFilePath (Join-Path $package 'RemotemanDisplay.cat') -FilesToSkip 'RemotemanDisplay.cat'
+  if ("$covered" -ne 'Valid') { throw "the driver's catalog doesn't cover the signed driver ($covered)" }
+  "the driver's catalog covers the signed DLL and its INF"
+}
 
 # ---- 2. The zip of that folder ----
 # Entry by entry, named with forward slashes as ZIP wants them (Windows PowerShell's
@@ -120,24 +202,39 @@ try {
 } finally { $archive.Dispose(); $stream.Dispose() }
 
 # ---- 3. The host's installer ----
-$hostWork = Join-Path $work 'host'
-& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\win-host-setup.ps1') -Version $Version -Out $hostWork
+if ($From) {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\win-host-setup.ps1') -Version $Version -Out $hostWork -Payload $hostPayload
+} else {
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\win-host-setup.ps1') -Version $Version -Out $hostWork
+}
 if ($LASTEXITCODE -ne 0) { throw "the host's installer failed ($LASTEXITCODE)" }
 $hostSetup = Join-Path $Out "remoteman-host-setup-$Version.exe"
 Copy-Item (Join-Path $hostWork "remoteman-host-setup-$Version.exe") $hostSetup
 
 # ---- 4. The viewer's installer, the same folder packed ----
-# win-host-setup.ps1 built both installers; their pages are GPUI's and need no runtime.
-$meta = & cargo metadata --format-version 1 --locked --manifest-path (Join-Path $root 'Cargo.toml') | ConvertFrom-Json
+# win-host-setup.ps1 built both installers; their pages are GPUI's and need no runtime. A signed
+# release's carries its uninstaller, signed, which the zip has no use for.
 $viewerSetup = Join-Path $Out "remoteman-viewer-setup-$Version.exe"
-$exe = Join-Path $meta.target_directory 'release\remoteman-viewer-setup.exe'
+$viewerPayload = $viewer
+if ($From) {
+  $viewerPayload = Join-Path $work 'viewer-payload'
+  if (Test-Path $viewerPayload) { Remove-Item -Recurse -Force $viewerPayload }
+  Copy-Item -Recurse $viewer $viewerPayload
+  Copy-Item -LiteralPath $viewerUninstaller -Destination (Join-Path $viewerPayload 'uninstall.exe')
+}
 $report = Join-Path $work 'viewer-pack.txt'
-$p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--payload', "`"$viewer`"", '--version', $Version, '--out', "`"$viewerSetup`"") `
+$p = Start-Process -FilePath $viewerSetupProgram -ArgumentList @('--pack', '--payload', "`"$viewerPayload`"", '--version', $Version, '--out', "`"$viewerSetup`"") `
   -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
 Get-Content $report
 if ($p.ExitCode -ne 0) { throw "packing the viewer's installer failed ($($p.ExitCode))" }
 
 # ---- 5. The hashes ----
+if ($From) {
+  "`nremoteman $Version for Windows, packed from signed files, in ${Out}:"
+  Get-Item $hostSetup, $viewerSetup, $zip | ForEach-Object { "  {0}  {1:N0} bytes" -f $_.Name, $_.Length }
+  "Sign the two installers, then scripts/sign-release.sh sign KEY on the three files writes each .sha256 and its signature."
+  exit 0
+}
 $made = foreach ($file in $hostSetup, $viewerSetup, $zip) { Hash-Beside $file }
 "`nremoteman $Version for Windows, in ${Out}:"
 $made | Format-Table -AutoSize | Out-String -Width 200

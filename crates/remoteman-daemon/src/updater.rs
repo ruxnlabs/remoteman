@@ -11,10 +11,10 @@
 //! Where from: remoteman's own downloads. The newest `remoteman-host-X.Y.Z-x86_64.AppImage` that
 //! https://remoteman.ruxn.com/ links (`update::newest_on_page`), from https://files.ruxn.com/,
 //! with the `.sha256` published beside it, fetched with the system's curl over HTTPS only, on
-//! redirects too. Trust rests on TLS to RUXN's two domains and on the file matching that SHA-256,
-//! and, once remoteman's releases are signed (`update::RELEASE_KEY`), on the signature published
-//! beside the SHA-256 (`NAME.sha256.sig`, made by scripts/sign-release.sh): with the key set, a
-//! release without a good one isn't installed. The AppImage is kept in `/var/lib/remoteman/
+//! redirects too. Trust rests on the signature published beside the SHA-256 (`NAME.sha256.sig`,
+//! made with remoteman's release key by scripts/sign-release.sh and checked against
+//! `update::RELEASE_KEY`): a release without a good one isn't installed. Under that, TLS to
+//! RUXN's two domains and the file matching that SHA-256. The AppImage is kept in `/var/lib/remoteman/
 //! updates`, which only root can read, and older ones are deleted.
 //!
 //! How: only the daemon of the whole-computer install can install one (`installable`): root,

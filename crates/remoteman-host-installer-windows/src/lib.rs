@@ -64,6 +64,10 @@
 //!
 //!     remoteman-host-setup --pack --runtime DIR --payload DIR --version V --out FILE
 //!     remoteman-viewer-setup --pack --runtime DIR --payload DIR --version V --out FILE
+//!     remoteman-host-setup --pack --uninstaller --version V --out FILE   (and the viewer's)
+//!
+//! The last makes the uninstaller ahead of the install, for a release that signs its files: put
+//! in the payload as `uninstall.exe`, signed, it is the one an install leaves in place.
 //!
 //! Everything here is Windows-only; elsewhere the library is empty and the programs say so.
 
@@ -153,6 +157,8 @@ pub struct Args {
     /// it deletes when it is done.
     pub temp_copy: bool,
     pub pack: bool,
+    /// With `--pack`: make the uninstaller, not the installer.
+    pub uninstaller: bool,
     pub runtime: Option<std::path::PathBuf>,
     pub payload: Option<std::path::PathBuf>,
     pub version: Option<String>,
@@ -214,6 +220,7 @@ impl Args {
                 "--source" => a.source = value(&mut a).map(Into::into),
                 "--temp-copy" => a.temp_copy = true,
                 "--pack" => a.pack = true,
+                "--uninstaller" => a.uninstaller = true,
                 "--runtime" => a.runtime = value(&mut a).map(Into::into),
                 "--payload" => a.payload = value(&mut a).map(Into::into),
                 "--version" => a.version = value(&mut a),
