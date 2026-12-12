@@ -28,6 +28,7 @@ mod decode;
 mod engine;
 mod features;
 mod gpu;
+mod hyprland;
 mod input;
 mod keyring;
 mod nearby;

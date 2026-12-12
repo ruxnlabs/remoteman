@@ -17,7 +17,39 @@ layout(push_constant) uniform Shape {
     // 2-byte samples (P010) or 1-byte (NV12).
     uint wide;
     uint bt2020;
+    // An HDR stream's SDR white and brightest, and this screen's, in nits, for a desktop that
+    // shows a PQ picture's light as it is (Hyprland): the light is put where the screen has it
+    // here. here_white 0: left as it is.
+    float white;
+    float peak;
+    float here_white;
+    float here_peak;
 } p;
+
+// PQ (SMPTE ST 2084) to nits and back: the same numbers as the Windows viewer's shader.
+vec3 pq_nits(vec3 e) {
+    vec3 q = pow(clamp(e, 0.0, 1.0), vec3(1.0 / 78.84375));
+    return 10000.0 * pow(max(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q), vec3(1.0 / 0.1593017578125));
+}
+
+vec3 nits_pq(vec3 n) {
+    vec3 y = pow(clamp(n / 10000.0, 0.0, 1.0), vec3(0.1593017578125));
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), vec3(78.84375));
+}
+
+// Light with SDR white at 1, whose brightest is `top`, fitted under `room`: unchanged up to
+// `knee`, and above it brought down along a curve that leaves the knee smoothly and puts `top`
+// on `room` (extended Reinhard, on the largest channel, which keeps hues). As the Windows
+// viewer fits it.
+vec3 fit(vec3 lin, float top, float room, float knee) {
+    float m = max(max(lin.r, lin.g), lin.b);
+    if (top <= room || m <= knee) return min(lin, vec3(room));
+    if (room - knee < 1e-3) return lin * (room / m);
+    float x = (m - knee) / (room - knee);
+    float xmax = (top - knee) / (room - knee);
+    float y = x * (1.0 + x / (xmax * xmax)) / (1.0 + x);
+    return lin * ((knee + (room - knee) * min(y, 1.0)) / m);
+}
 
 // A sample at byte `at`, on the 8-bit scale (P010 keeps its 10 bits in the high bits).
 float sample_at(uint at) {
@@ -42,5 +74,13 @@ void main() {
     vec3 rgb = p.bt2020 != 0u
         ? vec3(y + 1.4746 * cr, y - 0.16455 * cb - 0.57135 * cr, y + 1.8814 * cb)
         : vec3(y + 1.5748 * cr, y - 0.1873 * cb - 0.4681 * cr, y + 1.8556 * cb);
-    imageStore(dst, ivec2(g), vec4(clamp(rgb, 0.0, 1.0), 1.0));
+    rgb = clamp(rgb, 0.0, 1.0);
+    if (p.here_white > 0.0) {
+        // The stream's SDR white onto this screen's, its highlights fitted under this screen's
+        // brightest; everything up to white is kept exactly (the knee is never below it).
+        float room = max(p.here_peak / p.here_white, 1.0);
+        vec3 rel = fit(pq_nits(rgb) / p.white, p.peak / p.white, room, max(1.0, 0.75 * room));
+        rgb = nits_pq(rel * p.here_white);
+    }
+    imageStore(dst, ivec2(g), vec4(rgb, 1.0));
 }

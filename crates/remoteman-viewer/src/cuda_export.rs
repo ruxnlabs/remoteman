@@ -148,6 +148,8 @@ struct Shape {
     rgb: u32,
     modifier: u64,
     bt2020: bool,
+    /// An HDR stream's light put where this screen shows it, in the same pass (RGB only).
+    place: Option<crate::present::Fit>,
 }
 
 impl Shape {
@@ -182,6 +184,12 @@ struct Push {
     luma: u32,
     wide: u32,
     bt2020: u32,
+    /// An HDR stream's SDR white and brightest, and this screen's, in nits; `here_white` 0
+    /// leaves the light as it is.
+    white: f32,
+    peak: f32,
+    here_white: f32,
+    here_peak: f32,
 }
 
 /// The compute shader, as SPIR-V words.
@@ -625,10 +633,14 @@ impl Exporter {
                     luma: shape.luma() as u32,
                     wide: (shape.sample == 2) as u32,
                     bt2020: shape.bt2020 as u32,
+                    white: shape.place.map_or(1.0, |p| p.white as f32),
+                    peak: shape.place.map_or(1.0, |p| p.peak as f32),
+                    here_white: shape.place.map_or(0.0, |p| p.here_white as f32),
+                    here_peak: shape.place.map_or(0.0, |p| p.here_peak as f32),
                 };
                 d.cmd_bind_pipeline(copy, vk::PipelineBindPoint::COMPUTE, c.pipeline);
                 d.cmd_bind_descriptor_sets(copy, vk::PipelineBindPoint::COMPUTE, c.layout, 0, &[s], &[]);
-                // SAFETY: `Push` is plain u32s.
+                // SAFETY: `Push` is plain u32s and f32s, with no padding.
                 let bytes = std::slice::from_raw_parts((&push as *const Push).cast::<u8>(), std::mem::size_of::<Push>());
                 d.cmd_push_constants(copy, c.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
                 d.cmd_dispatch(copy, shape.width.div_ceil(16), shape.height.div_ceil(16), 1);
@@ -732,8 +744,11 @@ impl Exporter {
         // P010 or NV12 wrong (a 4K picture comes out red, luma only) and can crash the
         // compositor (KWin did), though the buffer holds the right values.
         let mut rgb = crate::present::RGB.load(Ordering::Relaxed);
-        let yuv = Shape { width, height, sample, rgb: 0, modifier: 0, bt2020: false };
-        let too_big = rgb == 0 && yuv.size() > YUV_AT_MOST;
+        let yuv = Shape { width, height, sample, rgb: 0, modifier: 0, bt2020: false, place: None };
+        // RGB too for an HDR stream whose light is to be placed (`present::FIT`): the pass
+        // that converts it is where that is done.
+        let place = (*crate::present::FIT.lock().unwrap()).filter(|_| crate::present::LIGHT.lock().unwrap().is_some());
+        let too_big = rgb == 0 && (yuv.size() > YUV_AT_MOST || place.is_some());
         if too_big {
             rgb = u32::from_le_bytes(*b"XB30");
         }
@@ -754,7 +769,7 @@ impl Exporter {
             };
             match tiling {
                 Some(m) => m,
-                // Only too big, with no tiling for RGB: YUV as before.
+                // Only too big or to be placed, with no tiling for RGB: YUV as before.
                 None if too_big => {
                     rgb = 0;
                     0
@@ -763,7 +778,9 @@ impl Exporter {
             }
         };
         let bt2020 = rgb != 0 && crate::present::LIGHT.lock().unwrap().is_some();
-        let shape = Shape { width, height, sample, rgb, modifier, bt2020 };
+        let place = place.filter(|_| bt2020);
+        crate::present::FITTED.store(place.is_some(), Ordering::Relaxed);
+        let shape = Shape { width, height, sample, rgb, modifier, bt2020, place };
         if self.shape != Some(shape) {
             self.clear();
             self.staging = Some(self.staging(shape)?);
