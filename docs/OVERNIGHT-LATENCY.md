@@ -146,14 +146,61 @@ itself (the default) the hand never waits for it.
 
 ## Feature 4: game controllers in the Linux and Windows viewers
 
-In a worktree of its own; not merged or reported yet as this is written.
+Branch `gamepad-viewers`, draft pull request #96 on top of this branch (written by a subagent
+in a worktree; I read it, rebased it and ran its tests again myself).
+
+- The Windows viewer already sent controllers; the Linux viewer did not. A new shared crate,
+  `remoteman-gamepad`, holds what both need (which controller is which pad, the protocol's
+  buttons, sticks and triggers, the 100 ms repeat, "gone"); Linux reads evdev itself and
+  Windows reads XInput, so no dependency came with it.
+- **Measured** (by me, after the rebase): the crate's 20 tests pass; `sh
+  scripts/e2e-viewer-gamepad.sh` passes: the real viewer in a headless Mutter, two virtual
+  controllers through `/dev/uinput`, and a host that prints what it gets. A host that doesn't
+  list `gamepad` got nothing.
+- **Done on this PC for it:** virtual input devices named "remoteman test pad" and "remoteman
+  test pad 2" existed for a few seconds each, about a dozen times in all; none is left.
+- **Not tried:** a real controller, and anything on Windows (its part is type-checked; its
+  pads are now numbered lowest free first, not by XInput's slot).
+- The Linux host still takes no controllers from a viewer (the Windows and Mac hosts do). Not
+  asked for tonight; it would be the other half for games on this PC.
 
 ## Windows
 
-Not measured yet as this is written. What I found: the VM and tools of the earlier Windows
-nights (`/mnt/data/vms/remoteman-win`, `cargo-xwin`) are gone from this PC. The Windows host
-compiles and links here for `x86_64-pc-windows-gnu` (which is installed), so tonight's changes
-to it are at least compiled; the Windows viewer is not (no Windows FFmpeg here).
+**Nothing of Windows was run tonight.** What happened:
+
+- The VM and tools of the earlier Windows nights (`/mnt/data/vms/remoteman-win`, `cargo-xwin`)
+  are gone from this PC.
+- Guesthouse's Windows VMs: I made a throwaway copy of `win-nvidia` (`rm-latency`) through the
+  ruxn tools and looked inside (an elevated PowerShell, typed through ruxn). It has no
+  remoteman host and no remoteman display driver, only Guesthouse's own; Guesthouse's "remote
+  view" was off for it, which its tools say a person turns on, so I left that alone. While I
+  was reading, the throwaway's folder was deleted under the running VM (not by me; other
+  sessions were working on Guesthouse). I stopped its orphaned process by pid. `agent-try`,
+  which was running for someone else, was not touched.
+- What could be done from here: the Windows host compiles and links for
+  `x86_64-pc-windows-gnu`, and the Windows viewer type-checks for it with Linux FFmpeg headers
+  standing in. So tonight's protocol changes are compiled for both.
+- **Draft pull request #97** (`windows-viewer-night`, on top of this branch): the Windows
+  viewer's share of the size fix (the same trap: `most != WINDOW` returned early, and
+  `picture-lines=0` stayed "This screen's own"), a size picked in a session asked for at once,
+  and AT THE COMPUTER / ON THE NETWORK in its figures. **Type-checked, never linked or run.**
+  It has no tick for the smaller picture.
+
+## Smaller things
+
+- **The Linux viewer asked for 1280×800 and then again** (`5c95b4f`): the hello assumed a
+  window "about to be" 1280×800 (left from when the window was grown for a session), so a
+  session from a smaller window made the computer build its display twice in the first two
+  seconds. It asks for the window's real size now (seen in the size test: one stream at
+  1160×740, none behind it).
+- **The Linux viewer's way to the screen was looked at and left alone.** It commits a picture
+  from the decoding thread the moment it is decoded, on a desynchronized subsurface, as a
+  DMA-BUF. In a headless Mutter at 120 Hz a picture is on screen 9 to 10 ms after arriving
+  (`--quit-after` prints it now), which is decode plus the compositor's refresh; with no
+  monitor on tonight there was no real display to measure against.
+- **The Linux host was looked at and left alone:** NVENC is on its fastest preset with the
+  ultra-low-latency tuning, no lookahead, no reordering; a frame leaves 2 ms after it arrives
+  from the compositor at any size up to 3840×2160.
 
 ## The Mac was unlocked by a test (00:32, until its idle lock)
 
@@ -170,6 +217,10 @@ keychain item will unlock the Mac for whatever it trusts; test hosts should star
 
 ## For the owner
 
+- Three draft pull requests, none merged, nothing released: **#95** (this branch), **#96**
+  (game controllers, on top of #95), **#97** (the Windows viewer, on top of #95, never run).
 - The size setting flips once for a computer saved with "This screen's own" (above).
 - Look at the Picture menu on the Mac viewer; nobody has.
 - The tick "Smaller while the computer can't keep up" is on by default: say if it should be off.
+- Try #97 on the Windows PC before it goes anywhere, and a real controller with #96.
+- Test hosts on the Mac should not be able to unlock it (above).
