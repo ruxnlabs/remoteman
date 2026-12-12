@@ -96,7 +96,7 @@ What the joiner gets, in the order it arrives:
 
 What a joiner sends: `ping`, `keyframe`, `lost` and `sound` are used. With `watch` its input is read and thrown away; with `control` it is used exactly like the lead's, and the host doesn't arbitrate between them. Everything else is ignored: clipboard and file blobs, microphone and camera datagrams, `configure`, display messages.
 
-A joiner whose decoders (from its hello) can't decode the lead's codec, chroma or depth is refused after the hello with `{"t":"error","code":"busy","message":"Another device is using this computer in a way this device can't show"}`.
+A decoder listed at a depth decodes the lower depths of its codec and chroma too (a host may send an 8-bit stream to a device that lists 10). A joiner whose decoders (from its hello) can't decode the lead's codec, chroma or depth is refused after the hello with `{"t":"error","code":"busy","message":"Another device is using this computer in a way this device can't show"}`.
 
 When the lead leaves, the session ends for the joiners too: each gets `{"t":"error","code":"failed","message":"The device that was using this computer left"}` and the connection is closed. A joiner that wants the computer connects again, and is then the lead. When a joiner leaves, only it is gone.
 

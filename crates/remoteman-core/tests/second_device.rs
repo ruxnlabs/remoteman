@@ -266,6 +266,21 @@ fn a_device_that_cannot_show_the_picture_is_refused() {
     assert_eq!(rig.connected.load(Ordering::SeqCst), 1);
 }
 
+/// The lead's picture is 8-bit and every viewer lists its decoders at 10: a decoder shows the
+/// lower depths of its codec and chroma too.
+#[test]
+fn a_device_whose_decoder_is_deeper_than_the_picture_joins() {
+    let rig = start("deeper", SecondDevice::Watch);
+    let first = connect(&rig, "first");
+    let _link = rig.links.recv_timeout(WAIT).unwrap();
+    let _ = first.streams.recv_timeout(WAIT).unwrap();
+    let second = try_connect(&rig, "second", vec![Mode { depth: 10, ..MODE }]).expect("refused");
+    assert!(second.streams.recv_timeout(WAIT).is_ok(), "no stream for the joiner");
+    assert!(second.closed.recv_timeout(Duration::from_millis(300)).is_err());
+    // A shallower decoder doesn't show a deeper picture: that is the test above's refusal.
+    assert_eq!(rig.connected.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn a_device_that_may_control_has_its_input_used() {
     let rig = start("control", SecondDevice::Control);
