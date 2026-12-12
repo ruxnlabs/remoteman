@@ -294,6 +294,10 @@ pub struct Figures {
     pub decoded: u32,
     pub decode_ms: f64,
     pub age_ms: f64,
+    /// Of a frame's age when it arrives: the computer's share (capture to the network, as it
+    /// says once a second; 0 if it doesn't) and the network's.
+    pub host_ms: f64,
+    pub network_ms: f64,
     pub round_trip_ms: f64,
     pub megabits: f64,
     pub lost: u32,
@@ -613,16 +617,15 @@ impl App {
         Display { width: w & !1, height: h & !1, scale, refresh: self.args.refresh.unwrap_or(refresh), placement, hdr, headroom }
     }
 
-    /// While connected with "The window's size": when the window has changed size and been
-    /// still for a second, the computer is asked for a display of the new size. Looked at once
-    /// a second. Compared with what was last asked for, never with what came: a computer may
+    /// While connected: when the display wanted of the computer has changed (the window's size
+    /// with "The window's size", or another picture size picked for it) and been the same for a
+    /// second, the computer is asked for it. Looked at once a second. Compared with what was last asked for, never with what came: a computer may
     /// answer with another size, and that must not be asked for again and again.
     fn follow_window(&mut self) {
         let Some(s) = &self.session else { return };
         let (address, placement) = (s.target.address.clone(), s.display.placement);
-        let most = self.store.find(&address).map_or(0, |c| c.max_height);
         // (Not with a second display on: a display made afresh takes the second away.)
-        if most != WINDOW || self.args.size.is_some() || placement == Placement::Mirror || !s.offers("configure") || self.screen != Screen::Session || s.second_on {
+        if self.args.size.is_some() || placement == Placement::Mirror || !s.offers("configure") || self.screen != Screen::Session || s.second_on {
             return;
         }
         let display = self.display_for(Some(&address), placement);
@@ -633,7 +636,7 @@ impl App {
         if now != asked && std::mem::replace(&mut s.wanted, now) == now {
             s.asked = Some(now);
             if let Some(client) = &s.client {
-                say!("display: asked for {} x {}, the window's new size", now.0, now.1);
+                say!("display: asked for {} x {}", now.0, now.1);
                 client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
             }
         }
@@ -2283,6 +2286,14 @@ impl App {
             decoded: (decoded as f64 / seconds).round() as u32,
             decode_ms: decode_max as f64 / 1000.0,
             age_ms: ms(s.shared.age_presented_us.load(Ordering::Relaxed)),
+            host_ms: s.shared.host_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            network_ms: {
+                // The second's median age on arrival, less the computer's median.
+                let mut ages = std::mem::take(&mut *s.shared.arrival_ages.lock().unwrap());
+                let middle = ages.len() / 2;
+                let age = if ages.is_empty() { 0 } else { *ages.select_nth_unstable(middle).1 };
+                age.saturating_sub(s.shared.host_us.load(Ordering::Relaxed)) as f64 / 1000.0
+            },
             round_trip_ms: stats.round_trip_us as f64 / 1000.0,
             megabits,
             lost: stats.lost,

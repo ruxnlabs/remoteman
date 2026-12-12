@@ -1606,7 +1606,7 @@ fn state_of(app: &App) -> Value {
             "sound": s.sound_on, "clipboard": s.clipboard_on, "second": s.second_on,
             "format": app.format().map(|(w, h, hz)| json!([w, h, hz])),
             "shown": s.shared.presented_total.load(Ordering::Relaxed) > 0,
-            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
         })
     });
     // With this PC's microphone and camera as lent to the computer (`media.rs`): `mic`,
