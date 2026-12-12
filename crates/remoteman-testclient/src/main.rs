@@ -28,6 +28,10 @@
 //!                        with RM_TESTCLIENT_SAVE=DIR, pictures copied on the host and files
 //!                        it sends are saved there too (files are answered with file_result).
 //!     --cursor           draw the cursor ourselves: ask for its shape and position apart
+//!     --pointer-delay N  with --cursor's channel: move the pointer N times between two places
+//!                        and time each move until the host reports the pointer there (the
+//!                        way of a move without the picture: to the host, into its desktop,
+//!                        and back as a cursor position)
 //!     --drop-one-in N    throw away one video packet in N, as a lossy network would
 //!     --delay-lost MS    hold each loss report back this long, as a slow path to the host would
 //!     --placement P      extend (default), main or only: where the display sits on the host
@@ -68,6 +72,8 @@ struct Seen {
     shapes: Vec<(u32, u32, i32, i32)>,
     positions: u32,
     last_at: Option<(f32, f32, bool)>,
+    /// For --pointer-delay: every position reported, and when.
+    reported: Vec<(Instant, f32, f32)>,
     closed: Option<String>,
     /// Every frame handed over, the first two seconds' included (what --out has saved).
     saved: u32,
@@ -155,6 +161,7 @@ impl Handler for Watcher {
         let mut s = self.seen.lock().unwrap();
         s.positions += 1;
         s.last_at = Some((x, y, visible));
+        s.reported.push((Instant::now(), x, y));
     }
 
     fn message(&mut self, message: &Message) {
@@ -238,6 +245,7 @@ fn main() -> Result<()> {
     let mut attach_only = false;
     let (mut out, mut record, mut demo, mut cursor, mut decoders) = (None::<PathBuf>, None::<PathBuf>, false, false, "av1,hevc444,hevc".to_owned());
     let mut circle = false;
+    let mut pointer_delay = None::<u32>;
     let mut script = None::<PathBuf>;
     let mut drop_one_in = None::<u32>;
     let mut delay_lost = None::<u32>;
@@ -263,6 +271,10 @@ fn main() -> Result<()> {
             "--pointer-demo" => circle = true,
             "--script" => script = Some(value()?.into()),
             "--cursor" => cursor = true,
+            "--pointer-delay" => {
+                pointer_delay = Some(value()?.parse()?);
+                cursor = true;
+            }
             "--hdr" => headroom = value()?.parse().context("--hdr HEADROOM")?,
             // The host user's password, for a host that is locked (tests only: it shows in the process list).
             "--unlock" => unlock = Some(value()?),
@@ -480,6 +492,31 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_millis(if word == "move" { 12 } else { 60 }));
         }
         println!("script done");
+    }
+    if let Some(moves) = pointer_delay {
+        std::thread::sleep(Duration::from_secs(3));
+        let mut delays: Vec<f64> = Vec::new();
+        let mut unanswered = 0;
+        for i in 0..moves {
+            // Two places far apart, each a little further along every time, so that a report
+            // can only be this move's.
+            let (x, y) = (0.25 + (i % 2) as f32 * 0.5 + (i / 2) as f32 * 0.0004, 0.4 + (i % 2) as f32 * 0.2);
+            let sent = Instant::now();
+            client.send(Event::PointerTo { x, y });
+            let mut found = None;
+            while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
+                std::thread::sleep(Duration::from_micros(200));
+                found = seen.lock().unwrap().reported.iter().rev().take_while(|r| r.0 >= sent).find(|r| (r.1 - x).abs() < 0.0015 && (r.2 - y).abs() < 0.003).map(|r| r.0);
+            }
+            match found {
+                Some(at) => delays.push((at - sent).as_secs_f64() * 1000.0),
+                None => unanswered += 1,
+            }
+            // Not in step with anybody's refresh.
+            std::thread::sleep(Duration::from_millis(23 + (i as u64 * 7) % 19));
+        }
+        delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("pointer move to its position reported back ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered)", pct(&delays, 0.5), pct(&delays, 0.95), pct(&delays, 0.99), delays.last().copied().unwrap_or(0.0), delays.len());
     }
     if circle {
         std::thread::sleep(Duration::from_secs(3));
