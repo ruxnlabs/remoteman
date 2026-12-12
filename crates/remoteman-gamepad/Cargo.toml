@@ -1,0 +1,19 @@
+[package]
+name = "remoteman-gamepad"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Game controllers held at a viewer, as the protocol's states (docs/PROTOCOL.md, "Game
+# controllers"): which controller is which pad, when a state is sent, what is sent when one goes.
+# The Linux and Windows viewers share it; the Apple ones do the same in apple/Shared/Gamepads.swift.
+# Linux reads evdev itself (libc only) and Windows reads XInput, so nothing else comes with it.
+[dependencies]
+remoteman-proto = { path = "../remoteman-proto" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_UI_Input_XboxController"] }

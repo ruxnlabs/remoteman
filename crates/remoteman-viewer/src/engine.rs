@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Window};
-use remoteman_core::{Chroma, Codec, Display, Message, Mode, Placement, Side};
+use remoteman_core::{Chroma, Client, Codec, Display, Message, Mode, Placement, Side};
 use remoteman_core::update::appimage::Updater;
 use remoteman_core::update::{LINUX_VIEWER, Mode as UpdateMode, State as UpdateState};
+use remoteman_gamepad::Pads;
 use remoteman_viewer_app::{J, Notify, Platform};
 use serde_json::{Value, json};
 
@@ -277,6 +278,9 @@ pub struct Engine {
     /// The computer named on the command line, connected to at the first tick, once the
     /// monitor the window is on is known.
     first: Option<String>,
+    /// Game controllers, read on a thread of their own (crates/remoteman-gamepad) from the
+    /// first moment a session takes them until it ends.
+    pads: Option<Pads<Client>>,
 }
 
 impl Engine {
@@ -332,6 +336,7 @@ impl Engine {
             on_screen: Default::default(),
             presented: 0,
             first: None,
+            pads: None,
             args,
         }
     }
@@ -679,6 +684,10 @@ impl Engine {
     /// another session is about to start.
     fn end(&mut self, stay: bool) -> bool {
         let Some(live) = self.live.take() else { return false };
+        // Every controller the computer was shown is gone, said while the connection is there.
+        if let Some(pads) = self.pads.take() {
+            pads.leave();
+        }
         STATE_INPUT.lock().unwrap().target = None;
         *crate::present::LIGHT.lock().unwrap() = None;
         crate::input::wake();
@@ -1201,7 +1210,7 @@ impl Engine {
             "folder": self.store.receive_folder().display().to_string(),
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
-            "touch": st.input.touch, "gamepad": false, "allow_microphone": st.media.microphone, "allow_camera": st.media.camera,
+            "touch": st.input.touch, "gamepad": st.input.gamepad, "allow_microphone": st.media.microphone, "allow_camera": st.media.camera,
             "updates": self.updates(),
         });
         let address = match &self.screen {
@@ -1258,7 +1267,7 @@ impl Engine {
                 "files": FEATURES.files, "folder_choice": FEATURES.receive_files, "hdr": FEATURES.hdr, "variable_refresh": true,
                 "refresh_choice": FEATURES.refresh_choice, "follow_window": true, "sharp_text": true,
                 "pointer_capture": FEATURES.pointer_capture, "ctrl_as_command": true, "scroll_direction": FEATURES.scroll_direction,
-                "touch": FEATURES.touch, "gamepad": false, "system_shortcuts": true, "key_mapping": FEATURES.key_mapping,
+                "touch": FEATURES.touch, "gamepad": FEATURES.gamepad, "system_shortcuts": true, "key_mapping": FEATURES.key_mapping,
                 "release_shortcut": FEATURES.release_shortcut, "second_display": false, "mirror": FEATURES.mirror, "way_in": FEATURES.way_in,
             },
             "not_yet": NOT_YET,
@@ -1401,6 +1410,7 @@ impl Engine {
                 let st = &mut self.store.settings;
                 match v.s("what") {
                     "touch" => st.input.touch = !st.input.touch,
+                    "game-controllers" => st.input.gamepad = !st.input.gamepad,
                     "allow-microphone" => st.media.microphone = !st.media.microphone,
                     "allow-camera" => st.media.camera = !st.media.camera,
                     "wake" => return true,
@@ -1705,6 +1715,23 @@ impl Engine {
         }
         if crate::input::FULLSCREEN_ASKED.swap(false, Ordering::Relaxed) {
             self.want_fullscreen = Some(!self.fullscreen);
+        }
+        // Game controllers: the computer's while it lists `gamepad`, the setting is on, and its
+        // session has the keyboard with nothing of the app's own in front (docs/PROTOCOL.md,
+        // "Game controllers"). They are read from the first time that is so.
+        let forwarding = self.screen == Screen::Session && self.dialog.is_none() && window.is_window_active() && STATE_INPUT.lock().unwrap().forwarding;
+        let pads_to = self.live.as_ref().filter(|l| forwarding && FEATURES.gamepad && self.store.settings.input.gamepad && l.offers("gamepad")).map(|l| l.session.client.clone());
+        if pads_to.is_some() && self.pads.is_none() {
+            let send = |client: &Client, event| {
+                if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+                    eprintln!("input: {event:?}");
+                }
+                client.send(event);
+            };
+            self.pads = Some(Pads::start(send, |line| eprintln!("remoteman: {line}")));
+        }
+        if let Some(pads) = &self.pads {
+            pads.update(pads_to.as_ref());
         }
         // Answers to attempts.
         while let Ok((id, result)) = self.results.1.try_recv() {

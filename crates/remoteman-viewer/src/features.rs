@@ -45,6 +45,8 @@ pub struct Features {
     pub scroll_direction: bool,
     /// Touchscreen touches sent as touches.
     pub touch: bool,
+    /// Game controllers held here sent to the computer (crates/remoteman-gamepad).
+    pub gamepad: bool,
     /// Choosing which keys act as Super, Ctrl and Command.
     pub key_mapping: bool,
     /// A shortcut that gives the keyboard back to this computer.
@@ -78,6 +80,7 @@ pub const FEATURES: Features = Features {
     pointer_choice: true,
     scroll_direction: true,
     touch: true,
+    gamepad: true,
     key_mapping: true,
     release_shortcut: true,
     second_display: true,

@@ -79,8 +79,8 @@ pub(crate) struct Engine {
     pointer_on: Cell<u8>,
     own_copy: Cell<u32>,
     hook: Cell<isize>,
-    /// Game controllers, read on a thread of their own (pads.rs).
-    pads: crate::pads::Pads,
+    /// Game controllers, read on a thread of their own (crates/remoteman-gamepad).
+    pads: remoteman_gamepad::Pads<remoteman_core::Client>,
     second: RefCell<Option<(isize, JoinHandle<()>, Arc<Shared>)>>,
     /// The host's cursor, made into a Windows one (worn in full screen).
     pub(crate) cursor: Cell<Option<HCURSOR>>,
@@ -457,7 +457,7 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
         pointer_on: Cell::new(0),
         own_copy: Cell::new(0),
         hook: Cell::new(0),
-        pads: crate::pads::Pads::start(),
+        pads: remoteman_gamepad::Pads::start(|client: &remoteman_core::Client, event| client.send(event), |line| say!("{line}")),
         second: RefCell::new(None),
         cursor: Cell::new(None),
         got_shape: Cell::new(false),
@@ -1104,7 +1104,7 @@ impl Engine {
             let takes = front && FEATURES.gamepad && app.forwarding() && app.store.settings.gamepad && app.session.as_ref().is_some_and(|s| s.offers("gamepad"));
             app.client().cloned().filter(|_| takes)
         };
-        self.pads.update(pads_to);
+        self.pads.update(pads_to.as_ref());
         if self.deadline.get().is_some_and(|d| Instant::now() >= d) {
             self.deadline.set(None);
             self.app.borrow_mut().time_up();
