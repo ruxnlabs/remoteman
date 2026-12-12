@@ -519,8 +519,11 @@ impl Presenter {
             peak = peak.min(((white as f32 * h) as u32).max(white));
         }
         if s.cm_features.contains(&(Feature::SetLuminances as u32)) {
-            // 0.005 nits to PQ's 10000, SDR white where the stream has it.
-            creator.set_luminances(50, 10_000, white);
+            // From 0.005 nits to the brightest the picture goes, SDR white where the stream has
+            // it. The top is not PQ's own 10000: the protocol has a compositor ignore it for PQ,
+            // but Hyprland (0.57) reads it as how bright the picture goes, and told 10000 it
+            // tone-maps the whole picture down (SDR white came out at about half: a dim stream).
+            creator.set_luminances(50, peak.max(white), white);
         }
         if s.cm_features.contains(&(Feature::SetMasteringDisplayPrimaries as u32)) && peak > 1 {
             creator.set_mastering_luminance(50, peak);
