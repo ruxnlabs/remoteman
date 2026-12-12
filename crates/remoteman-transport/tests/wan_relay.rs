@@ -165,6 +165,7 @@ async fn quic_stream_datagrams_and_simultaneous_direct_through_in_process_relay(
                     &mut send,
                     &Message::Status {
                         bitrate: Some(42_000),
+                        host_us: None,
                     },
                 )
                 .await
@@ -206,7 +207,8 @@ async fn quic_stream_datagrams_and_simultaneous_direct_through_in_process_relay(
     assert!(matches!(
         reply,
         Message::Status {
-            bitrate: Some(42_000)
+            bitrate: Some(42_000),
+            ..
         }
     ));
     wan_conn
@@ -229,7 +231,8 @@ async fn quic_stream_datagrams_and_simultaneous_direct_through_in_process_relay(
     assert!(matches!(
         read_message(&mut lrecv).await.unwrap().unwrap(),
         Message::Status {
-            bitrate: Some(42_000)
+            bitrate: Some(42_000),
+            ..
         }
     ));
     lan_conn
@@ -513,6 +516,7 @@ async fn m3_udp_blocked_falls_back_to_tls_tcp_relay() {
             &mut send,
             &Message::Status {
                 bitrate: Some(12_345),
+                host_us: None,
             },
         )
         .await
@@ -540,7 +544,8 @@ async fn m3_udp_blocked_falls_back_to_tls_tcp_relay() {
     assert!(matches!(
         read_message(&mut recv).await.unwrap().unwrap(),
         Message::Status {
-            bitrate: Some(12_345)
+            bitrate: Some(12_345),
+            ..
         }
     ));
 

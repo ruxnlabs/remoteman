@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use gpui::{App, Window};
-use remoteman_core::{Chroma, Codec, Display, Message, Mode, Placement, Side};
+use remoteman_core::{Chroma, Client, Codec, Display, Message, Mode, Placement, Side};
 use remoteman_core::update::appimage::Updater;
 use remoteman_core::update::{LINUX_VIEWER, Mode as UpdateMode, State as UpdateState};
+use remoteman_gamepad::Pads;
 use remoteman_viewer_app::{J, Notify, Platform};
 use serde_json::{Value, json};
 
@@ -140,6 +141,10 @@ pub struct Figures {
     pub decoded: u32,
     pub decode_ms: f64,
     pub age_ms: f64,
+    /// Of a frame's age when it arrives: the computer's share (capture to the network, as it
+    /// says; 0 if it doesn't) and the network's.
+    pub host_ms: f64,
+    pub network_ms: f64,
     pub round_trip_ms: f64,
     pub megabits: f64,
     pub lost: u64,
@@ -273,6 +278,9 @@ pub struct Engine {
     /// The computer named on the command line, connected to at the first tick, once the
     /// monitor the window is on is known.
     first: Option<String>,
+    /// Game controllers, read on a thread of their own (crates/remoteman-gamepad) from the
+    /// first moment a session takes them until it ends.
+    pads: Option<Pads<Client>>,
 }
 
 impl Engine {
@@ -328,6 +336,7 @@ impl Engine {
             on_screen: Default::default(),
             presented: 0,
             first: None,
+            pads: None,
             args,
         }
     }
@@ -408,11 +417,10 @@ impl Engine {
     /// How many pixels the picture has to itself in the window, at this scale: all of it (the
     /// session's pill floats over the picture).
     fn picture_pixels(&self, scale: f32) -> (u32, u32) {
-        let (mut w, mut h) = self.window_size;
-        if self.live.is_none() && !self.fullscreen && (w < 1280.0 || h < 800.0) {
-            // Not connected yet: the size the window is about to have.
-            (w, h) = (1280.0, 800.0);
-        }
+        // The window as it is: nothing makes it another size for a session, and a display asked
+        // for at a size the window doesn't have is made twice (the second a moment later, when
+        // the window is followed).
+        let (w, h) = self.window_size;
         let pixels = |points: f32| (((points.max(1.0) * scale).round() as u32) & !1).clamp(320, 8192);
         (pixels(w), pixels(h))
     }
@@ -613,7 +621,11 @@ impl Engine {
         // The bitrate ceiling chosen for this computer, if one was.
         let bitrate = self.store.find(&target.address).map_or(0, |c| c.bitrate);
         if bitrate > 0 && session.offers("configure") {
-            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None });
+            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None });
+        }
+        // A computer that makes the picture smaller by itself is told if that isn't wanted.
+        if session.offers("adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
+            session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
         }
         let mut live = Live {
             session,
@@ -672,6 +684,10 @@ impl Engine {
     /// another session is about to start.
     fn end(&mut self, stay: bool) -> bool {
         let Some(live) = self.live.take() else { return false };
+        // Every controller the computer was shown is gone, said while the connection is there.
+        if let Some(pads) = self.pads.take() {
+            pads.leave();
+        }
         STATE_INPUT.lock().unwrap().target = None;
         *crate::present::LIGHT.lock().unwrap() = None;
         crate::input::wake();
@@ -805,6 +821,14 @@ impl Engine {
             decoded: s.decoded.swap(0, Ordering::Relaxed),
             decode_ms: s.decode_us_max.swap(0, Ordering::Relaxed) as f64 / 1000.0,
             age_ms: s.age_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            host_ms: s.host_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            network_ms: {
+                // The second's median age on arrival, less the computer's median.
+                let mut ages = std::mem::take(&mut *s.arrival_ages.lock().unwrap());
+                let middle = ages.len() / 2;
+                let age = if ages.is_empty() { s.arrival_age_us.load(Ordering::Relaxed) as u32 } else { *ages.select_nth_unstable(middle).1 };
+                age.saturating_sub(s.host_us.load(Ordering::Relaxed)) as f64 / 1000.0
+            },
             round_trip_ms: stats.round_trip_us as f64 / 1000.0,
             megabits: s.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / 1e6,
             lost: stats.lost as u64,
@@ -813,7 +837,8 @@ impl Engine {
         };
         if self.args.quit_after.is_some() {
             let f = &self.figures;
-            println!("{} | {} shown, {} decoded a second · {:.1} ms old · decode up to {:.1} ms | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, f.lost, f.replaced, f.round_trip_ms);
+            let split = if f.host_ms > 0.0 { format!(" (computer {:.1}, network {:.1})", f.host_ms, f.network_ms) } else { String::new() };
+            println!("{} | {} shown, {} decoded a second · {:.1} ms old{split} · decode up to {:.1} ms · on screen {:.1} ms after arriving | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, self.on_screen.latency_us as f64 / 1000.0, f.lost, f.replaced, f.round_trip_ms);
         }
         // Where the picture stops, if it does: said once when a stage has given nothing for three
         // seconds, and once when pictures are back. (A desktop where nothing moves sends nothing,
@@ -876,7 +901,7 @@ impl Engine {
         }
         self.say(&format!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom));
         if let Some(live) = self.live.as_ref() {
-            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
         }
     }
 
@@ -909,13 +934,15 @@ impl Engine {
         window.resize(gpui::size(gpui::px(to.0), gpui::px(to.1)));
     }
 
-    /// While connected with "The window's size": when the window has changed size and has
-    /// been still for a second, the computer is asked for a display of the new size.
+    /// While connected: when the display to ask this computer for is another than the one
+    /// asked for, and has been the same for a second, the computer is asked for it. With "The
+    /// window's size" that is a window that changed size and is still again; with the other
+    /// sizes, another size picked for this computer (in its settings or the session's Picture
+    /// menu), or the window taken to another screen.
     fn follow_window(&mut self) {
         let Some(live) = self.live.as_ref() else { return };
         let address = live.target.address.clone();
-        let most = self.store.find(&address).map_or(0, |c| c.max_height);
-        if most != WINDOW || self.args.size.is_some() || live.placement == Placement::Mirror || !live.offers("configure") {
+        if self.args.size.is_some() || live.placement == Placement::Mirror || !live.offers("configure") {
             return;
         }
         let display = self.display_for(Some(&address), live.placement);
@@ -928,7 +955,7 @@ impl Engine {
             self.asked = Some(now);
             self.say(&format!("asking for a display of {} x {}", now.0, now.1));
             if let Some(live) = self.live.as_ref() {
-                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
             }
         }
     }
@@ -1118,7 +1145,7 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         live.bitrate = megabits;
         if live.offers("configure") {
-            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None });
+            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
         }
         let address = live.target.address.clone();
         self.store.update(&address, |c| c.bitrate = megabits);
@@ -1183,7 +1210,7 @@ impl Engine {
             "folder": self.store.receive_folder().display().to_string(),
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
-            "touch": st.input.touch, "gamepad": false, "allow_microphone": st.media.microphone, "allow_camera": st.media.camera,
+            "touch": st.input.touch, "gamepad": st.input.gamepad, "allow_microphone": st.media.microphone, "allow_camera": st.media.camera,
             "updates": self.updates(),
         });
         let address = match &self.screen {
@@ -1206,12 +1233,15 @@ impl Engine {
                 "view_only": false, "draws_pointer": self.store.settings.input.draw_pointer,
                 "captured": crate::input::CAPTURED.load(Ordering::Relaxed), "released": crate::input::RELEASED.load(Ordering::Relaxed),
                 "placement": placement_key(l.placement), "quality": quality, "bitrate": l.bitrate,
+                "size": self.store.find(&l.target.address).and_then(|c| SIZES.iter().position(|s| s.0 == c.max_height)).unwrap_or(0),
+                "size_can": self.args.size.is_none() && l.placement != Placement::Mirror && l.offers("configure"),
+                "adapt": self.store.find(&l.target.address).is_none_or(|c| c.adapt), "adapt_can": l.offers("adapt"),
                 "bitrate_step": BITRATES.iter().position(|b| *b == l.bitrate).unwrap_or(BITRATES.len() - 1),
                 "sound": l.sound_on, "clipboard": l.clipboard_on, "second": false, "mic": l.mic_on, "camera": l.camera_on,
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
                 "format": *l.session.shared.format.lock().unwrap(),
                 "shown": self.shown_total != l.shown_before,
-                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
             })
         });
         let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);
@@ -1237,7 +1267,7 @@ impl Engine {
                 "files": FEATURES.files, "folder_choice": FEATURES.receive_files, "hdr": FEATURES.hdr, "variable_refresh": true,
                 "refresh_choice": FEATURES.refresh_choice, "follow_window": true, "sharp_text": true,
                 "pointer_capture": FEATURES.pointer_capture, "ctrl_as_command": true, "scroll_direction": FEATURES.scroll_direction,
-                "touch": FEATURES.touch, "gamepad": false, "system_shortcuts": true, "key_mapping": FEATURES.key_mapping,
+                "touch": FEATURES.touch, "gamepad": FEATURES.gamepad, "system_shortcuts": true, "key_mapping": FEATURES.key_mapping,
                 "release_shortcut": FEATURES.release_shortcut, "second_display": false, "mirror": FEATURES.mirror, "way_in": FEATURES.way_in,
             },
             "not_yet": NOT_YET,
@@ -1380,6 +1410,7 @@ impl Engine {
                 let st = &mut self.store.settings;
                 match v.s("what") {
                     "touch" => st.input.touch = !st.input.touch,
+                    "game-controllers" => st.input.gamepad = !st.input.gamepad,
                     "allow-microphone" => st.media.microphone = !st.media.microphone,
                     "allow-camera" => st.media.camera = !st.media.camera,
                     "wake" => return true,
@@ -1406,6 +1437,26 @@ impl Engine {
                 self.said_placement = None;
                 self.store.update(&a, |c| c.placement = p);
                 self.reconnect();
+            }
+            // The Picture menu's sizes: kept for this computer, and asked of it at the next
+            // look (`follow_window`), with no new session.
+            "picture-size" => {
+                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let most = SIZES[(v.n("n") as usize).min(SIZES.len() - 1)].0;
+                self.store.update(&a, |c| c.max_height = most);
+                self.say(&format!("picture size: {}", SIZES.iter().find(|s| s.0 == most).map_or("", |s| s.1)));
+            }
+            // The Picture menu's tick: whether this computer may send a smaller picture while
+            // its encoder can't keep up. Said to it at once.
+            "adapt" => {
+                let Some(live) = self.live.as_ref() else { return true };
+                let a = live.target.address.clone();
+                let on = !self.store.find(&a).is_none_or(|c| c.adapt);
+                if live.offers("adapt") {
+                    live.session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                }
+                self.store.update(&a, |c| c.adapt = on);
+                self.say(&format!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" }));
             }
             "pick" => {
                 let q = if v.s("quality") == "sharp" { Quality::Sharp } else { Quality::Automatic };
@@ -1664,6 +1715,23 @@ impl Engine {
         }
         if crate::input::FULLSCREEN_ASKED.swap(false, Ordering::Relaxed) {
             self.want_fullscreen = Some(!self.fullscreen);
+        }
+        // Game controllers: the computer's while it lists `gamepad`, the setting is on, and its
+        // session has the keyboard with nothing of the app's own in front (docs/PROTOCOL.md,
+        // "Game controllers"). They are read from the first time that is so.
+        let forwarding = self.screen == Screen::Session && self.dialog.is_none() && window.is_window_active() && STATE_INPUT.lock().unwrap().forwarding;
+        let pads_to = self.live.as_ref().filter(|l| forwarding && FEATURES.gamepad && self.store.settings.input.gamepad && l.offers("gamepad")).map(|l| l.session.client.clone());
+        if pads_to.is_some() && self.pads.is_none() {
+            let send = |client: &Client, event| {
+                if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+                    eprintln!("input: {event:?}");
+                }
+                client.send(event);
+            };
+            self.pads = Some(Pads::start(send, |line| eprintln!("remoteman: {line}")));
+        }
+        if let Some(pads) = &self.pads {
+            pads.update(pads_to.as_ref());
         }
         // Answers to attempts.
         while let Ok((id, result)) = self.results.1.try_recv() {

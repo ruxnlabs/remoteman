@@ -3,7 +3,7 @@
 Cairo), that redraws on every frame the compositor asks for and prints frames drawn per second. It also
 prints the input it receives (keys, text, clicks, pointer motion, scrolling, touches), so a test
 can check that a client's input arrived."""
-import math, time
+import math, sys, time
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Gdk, Graphene, Pango
@@ -42,7 +42,10 @@ class Anim(Gtk.Widget):
         if now - self.last >= 1:
             print(f"client drew {self.count} frames", flush=True)
             self.count = 0; self.last = now
-        self.queue_draw()
+        # --still: drawn once and left alone, for measuring what an input alone makes the
+        # compositor draw (the pointer, when the host draws it into the picture).
+        if "--still" not in sys.argv or self.n < 5:
+            self.queue_draw()
         return True
     def do_snapshot(self, snap):
         w, h = self.get_width(), self.get_height()
@@ -60,7 +63,15 @@ class Anim(Gtk.Widget):
         snap.append_layout(self.layout, white); snap.restore()
 
 def on_activate(app):
-    import sys
+    import os, sys
+    # Without a monitor GTK keeps a window that is never drawn, also once a monitor comes: leave,
+    # for whoever started this to try again (scripts/headless-host.sh does). The same when the
+    # last monitor goes, as a host's virtual one does with its client.
+    monitors = Gdk.Display.get_default().get_monitors()
+    if monitors.get_n_items() == 0:
+        print("no monitor yet", flush=True)
+        os._exit(1)
+    monitors.connect("items-changed", lambda m, *a: m.get_n_items() == 0 and os._exit(1))
     win = Gtk.ApplicationWindow(application=app)
     anim = Anim()
     win.set_child(anim)

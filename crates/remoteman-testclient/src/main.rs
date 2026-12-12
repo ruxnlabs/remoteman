@@ -17,6 +17,7 @@
 //!                          text WORDS | textfile PATH | mark NAME
 //!                          sound on|off | mic PACKETS | camera FRAMES | clip WORDS
 //!                          clippng PATH | file PATH | bitrate BITS | resize WxH | keyframe
+//!                          adapt on|off
 //!                        X and Y are fractions of the display. `textfile` types a file's
 //!                        contents without showing them. `mark` prints how many frames have
 //!                        arrived, to find that moment in a stream saved with --out.
@@ -26,7 +27,16 @@
 //!                        bitrate; change the display's size. What comes back is printed;
 //!                        with RM_TESTCLIENT_SAVE=DIR, pictures copied on the host and files
 //!                        it sends are saved there too (files are answered with file_result).
+//!     --adapt on|off     say at once whether the host may send a picture smaller than the display
 //!     --cursor           draw the cursor ourselves: ask for its shape and position apart
+//!     --pointer-picture N  on a still screen, with the pointer drawn into the picture by the
+//!                        host (no --cursor): move the pointer N times and time each move
+//!                        until the next frame arrives: a hand's way into the picture
+//!                        (the host's desktop, capture, encoder and the network)
+//!     --pointer-delay N  with --cursor's channel: move the pointer N times between two places
+//!                        and time each move until the host reports the pointer there (the
+//!                        way of a move without the picture: to the host, into its desktop,
+//!                        and back as a cursor position)
 //!     --drop-one-in N    throw away one video packet in N, as a lossy network would
 //!     --delay-lost MS    hold each loss report back this long, as a slow path to the host would
 //!     --placement P      extend (default), main or only: where the display sits on the host
@@ -67,6 +77,8 @@ struct Seen {
     shapes: Vec<(u32, u32, i32, i32)>,
     positions: u32,
     last_at: Option<(f32, f32, bool)>,
+    /// For --pointer-delay: every position reported, and when.
+    reported: Vec<(Instant, f32, f32)>,
     closed: Option<String>,
     /// Every frame handed over, the first two seconds' included (what --out has saved).
     saved: u32,
@@ -154,6 +166,7 @@ impl Handler for Watcher {
         let mut s = self.seen.lock().unwrap();
         s.positions += 1;
         s.last_at = Some((x, y, visible));
+        s.reported.push((Instant::now(), x, y));
     }
 
     fn message(&mut self, message: &Message) {
@@ -237,7 +250,10 @@ fn main() -> Result<()> {
     let mut attach_only = false;
     let (mut out, mut record, mut demo, mut cursor, mut decoders) = (None::<PathBuf>, None::<PathBuf>, false, false, "av1,hevc444,hevc".to_owned());
     let mut circle = false;
+    let mut pointer_delay = None::<u32>;
+    let mut pointer_picture = None::<u32>;
     let mut script = None::<PathBuf>;
+    let mut adapt = None::<bool>;
     let mut drop_one_in = None::<u32>;
     let mut delay_lost = None::<u32>;
     let mut placement = Placement::Extend;
@@ -261,7 +277,13 @@ fn main() -> Result<()> {
             "--input-demo" => demo = true,
             "--pointer-demo" => circle = true,
             "--script" => script = Some(value()?.into()),
+            "--adapt" => adapt = Some(value()? == "on"),
             "--cursor" => cursor = true,
+            "--pointer-picture" => pointer_picture = Some(value()?.parse()?),
+            "--pointer-delay" => {
+                pointer_delay = Some(value()?.parse()?);
+                cursor = true;
+            }
             "--hdr" => headroom = value()?.parse().context("--hdr HEADROOM")?,
             // The host user's password, for a host that is locked (tests only: it shows in the process list).
             "--unlock" => unlock = Some(value()?),
@@ -308,6 +330,9 @@ fn main() -> Result<()> {
     let client = Client::connect(options, watcher)?;
     println!("host: {} ({}), features {:?}, fingerprint {}", client.host_name, client.host_os, client.host_features, &client.host_fingerprint[..12]);
 
+    if let Some(on) = adapt {
+        client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+    }
     let end = Instant::now() + Duration::from_secs(secs);
     if let Some(path) = &script {
         let steps = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
@@ -466,11 +491,12 @@ fn main() -> Result<()> {
                     println!("keyframe asked for at {} frames", seen.lock().unwrap().saved);
                     client.send_message(Message::Keyframe);
                 }
-                "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None }),
+                "adapt" => client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(rest.trim() == "on") }),
+                "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None, adapt: None }),
                 "resize" => {
                     let (w, h) = rest.trim().split_once('x').with_context(|| format!("line {}: resize WxH", i + 1))?;
                     let display = Display { width: w.parse()?, height: h.parse()?, scale, refresh, placement, hdr: false, headroom: 0.0 };
-                    client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+                    client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
                 }
                 other => bail!("line {}: unknown step {other}", i + 1),
             }
@@ -478,6 +504,74 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_millis(if word == "move" { 12 } else { 60 }));
         }
         println!("script done");
+    }
+    if let Some(moves) = pointer_picture {
+        std::thread::sleep(Duration::from_secs(3));
+        // The newest frame's arrival, and its age then (capture to received, in ms).
+        let last = |seen: &Arc<Mutex<Seen>>| {
+            let s = seen.lock().unwrap();
+            s.arrivals.last().copied().map(|at| (at, s.ages.last().copied().unwrap_or(0.0)))
+        };
+        let mut delays: Vec<f64> = Vec::new();
+        let mut before: Vec<f64> = Vec::new();
+        let (mut unanswered, mut busy) = (0, 0);
+        for i in 0..moves {
+            // Only on a screen that is still: a frame in the last 30 ms means something else moves.
+            if last(&seen).is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(30)) {
+                busy += 1;
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            let (x, y) = (0.3 + (i % 2) as f32 * 0.4, 0.4 + (i % 3) as f32 * 0.1);
+            let sent = Instant::now();
+            client.send(Event::PointerTo { x, y });
+            let mut found = None;
+            while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
+                std::thread::sleep(Duration::from_micros(200));
+                found = last(&seen).filter(|(at, _)| *at > sent);
+            }
+            match found {
+                Some((at, age)) => {
+                    let whole = (at - sent).as_secs_f64() * 1000.0;
+                    delays.push(whole);
+                    // What is left when the frame's own way (capture to here) is taken off: the
+                    // move's way to the host and through its desktop until the frame is captured.
+                    before.push(whole - age);
+                }
+                None => unanswered += 1,
+            }
+            // Until the picture is still again, and not in step with anybody's refresh.
+            std::thread::sleep(Duration::from_millis(70 + (i as u64 * 7) % 19));
+        }
+        delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        before.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("pointer move to the next frame received ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered, {busy} skipped as the screen wasn't still)", pct(&delays, 0.5), pct(&delays, 0.95), pct(&delays, 0.99), delays.last().copied().unwrap_or(0.0), delays.len());
+        println!("  of that, until the frame was captured ms: median {:.2}  p95 {:.2}  p99 {:.2}", pct(&before, 0.5), pct(&before, 0.95), pct(&before, 0.99));
+    }
+    if let Some(moves) = pointer_delay {
+        std::thread::sleep(Duration::from_secs(3));
+        let mut delays: Vec<f64> = Vec::new();
+        let mut unanswered = 0;
+        for i in 0..moves {
+            // Two places far apart, each a little further along every time, so that a report
+            // can only be this move's.
+            let (x, y) = (0.25 + (i % 2) as f32 * 0.5 + (i / 2) as f32 * 0.0004, 0.4 + (i % 2) as f32 * 0.2);
+            let sent = Instant::now();
+            client.send(Event::PointerTo { x, y });
+            let mut found = None;
+            while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
+                std::thread::sleep(Duration::from_micros(200));
+                found = seen.lock().unwrap().reported.iter().rev().take_while(|r| r.0 >= sent).find(|r| (r.1 - x).abs() < 0.0015 && (r.2 - y).abs() < 0.003).map(|r| r.0);
+            }
+            match found {
+                Some(at) => delays.push((at - sent).as_secs_f64() * 1000.0),
+                None => unanswered += 1,
+            }
+            // Not in step with anybody's refresh.
+            std::thread::sleep(Duration::from_millis(23 + (i as u64 * 7) % 19));
+        }
+        delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("pointer move to its position reported back ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered)", pct(&delays, 0.5), pct(&delays, 0.95), pct(&delays, 0.99), delays.last().copied().unwrap_or(0.0), delays.len());
     }
     if circle {
         std::thread::sleep(Duration::from_secs(3));

@@ -7,6 +7,9 @@
 #   password: the viewer is asked for it, a wrong one is turned down, the right one gets in,
 #     as the only display; a device that asks to mirror gets the computer's own monitor.
 #   key: a paired device gets in with nothing asked.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 cat > "$RM_LOGS/tell.py" <<'PY'

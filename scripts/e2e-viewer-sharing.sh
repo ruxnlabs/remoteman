@@ -5,6 +5,9 @@
 # second one, driven by steps. A line copied in the viewer is pasted by the app on the host; a
 # line copied by the app arrives on the viewer's clipboard; a file sent from the viewer arrives
 # whole.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7795}"
 mkdir -p "$RM_LOGS/config" "$RM_LOGS/downloads"

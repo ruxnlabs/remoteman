@@ -107,7 +107,7 @@ impl HostHandler for StandIn {
                     link.restart(Accept { mode: Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 }, width: d.width, height: d.height, refresh: d.refresh, colour: "bt709".into(), sdr_white: 0, peak: 0 });
                 }
                 if let Some(b) = bitrate {
-                    link.send_message(Message::Status { bitrate: Some(*b) });
+                    link.send_message(Message::Status { bitrate: Some(*b), host_us: None });
                 }
             }
             other => println!("{}: {}", self.label, serde_line(other)),

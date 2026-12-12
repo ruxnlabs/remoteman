@@ -5,6 +5,9 @@
 # computer's network cards, and can't be connected to from them), and the viewer in a second
 # Mutter. The viewer must list it as nearby before pairing, and after pairing know it as online
 # and have its network cards remembered for waking. When the host is gone it must leave the list.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}" RM_NAME="remoteman test $$"
 systemctl is-active -q avahi-daemon || { echo "SKIP: no Avahi on this computer"; exit 0; }

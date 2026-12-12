@@ -296,6 +296,11 @@ pub enum Message {
         bitrate: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decoders: Option<Vec<Mode>>,
+        /// For a host that offers `adapt` (it makes the picture smaller than the display by
+        /// itself while its encoder can't keep up with the rate asked for): false keeps the
+        /// picture at the display's size, true lets the host choose again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adapt: Option<bool>,
     },
     /// Host to client: what the host can do changed while connected (its owner switched
     /// something on or off). It replaces the list in the hello.
@@ -305,6 +310,12 @@ pub enum Message {
         /// What the picture is being encoded at, in bits a second.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bitrate: Option<u32>,
+        /// How long a frame takes at the host, in microseconds: from its capture to its last
+        /// piece handed to the network (the last second's median). With a frame's age when it
+        /// arrives this tells the device how much of that age was the host's and how much
+        /// the network's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_us: Option<u32>,
     },
     /// Client to host: share the clipboard, both ways, or stop. While on, each side sends what
     /// is copied on it as a clipboard blob.
@@ -404,7 +415,7 @@ mod tests {
         let off = Message::Mic { on: false, codec: String::new(), rate: 0, channels: 0, frame_us: 0 };
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"t":"mic","on":false}"#);
         assert_eq!(Message::parse(br#"{"t":"mic","on":false}"#).unwrap(), off);
-        let c = Message::Configure { display: None, bitrate: Some(25_000_000), decoders: None };
+        let c = Message::Configure { display: None, bitrate: Some(25_000_000), decoders: None, adapt: None };
         assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"t":"configure","bitrate":25000000}"#);
         assert_eq!(Message::parse(br#"{"t":"configure","bitrate":25000000}"#).unwrap(), c);
         assert_eq!(Message::parse(br#"{"t":"camera_keyframe"}"#).unwrap(), Message::CameraKeyframe);

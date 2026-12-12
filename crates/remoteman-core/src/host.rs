@@ -450,7 +450,7 @@ impl Follow {
             _ => handler.bitrate(target),
         }
         if let Some(link) = link.lock().unwrap().as_ref() {
-            link.send_message(Message::Status { bitrate: Some(target) });
+            link.send_message(Message::Status { bitrate: Some(target), host_us: None });
         }
     }
 }
@@ -1314,6 +1314,10 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         let mut last: [Option<(Frame, u16, u32, tokio::time::Instant, usize)>; 2] = [None, None];
         // The size of the frame handed over last: the next waits until the queue is down to it.
         let mut behind = 0usize;
+        // How long each frame of the last second took here, from its capture to its last piece
+        // handed to the network; the client is told the median once a second (`Status`).
+        let mut took: Vec<u32> = Vec::new();
+        let mut took_said = tokio::time::Instant::now();
         loop {
             let due = last.iter().flatten().map(|l| l.3).min();
             let out = match due {
@@ -1396,6 +1400,16 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
             }
             if f.key || f.recovery {
                 answer.store(number.wrapping_add(1), std::sync::atomic::Ordering::Relaxed);
+            }
+            // (A host that stamps a frame with the time it will be on its own screen, as the
+            // Mac's does, can be a little ahead of this clock: that counts as nothing.)
+            took.push((clock.elapsed().as_micros() as u64).saturating_sub(f.capture_us).min(u32::MAX as u64) as u32);
+            if took_said.elapsed() >= Duration::from_secs(1) {
+                took_said = tokio::time::Instant::now();
+                let middle = took.len() / 2;
+                let (_, median, _) = took.select_nth_unstable(middle);
+                write_message(&mut *send.lock().await, &Message::Status { bitrate: None, host_us: Some(*median) }).await?;
+                took.clear();
             }
             last[0] = Some((f, now(), number, tokio::time::Instant::now() + REPEAT_AFTER, cut));
             number = number.wrapping_add(1);

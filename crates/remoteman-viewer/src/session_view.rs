@@ -149,11 +149,19 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     // The picture's quality: sharp text needs a decoder for 4:4:4.
     let quality = s.s("quality").to_owned();
     let sharp_can = v.state.o("decodes").b("hevc444");
-    let items = vec![
+    let mut items = vec![
         MenuItem::note("Picture quality"),
         MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "automatic"}))).checked(quality != "sharp"),
         MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(sharp_can),
+        MenuItem::note("Picture size"),
     ];
+    // How many pixels the computer is asked for: a change is asked of it in this session.
+    let (size, size_can) = (s.n("size") as usize, s.b("size_can"));
+    for (n, (_, label)) in crate::store::SIZES.iter().enumerate() {
+        items.push(MenuItem::new(*label, Viewer::act(cx, "picture-size", json!({"n": n}))).checked(size == n).enabled(size_can));
+    }
+    // A computer whose encoder can't keep up at this size may send fewer pixels, scaled up here.
+    items.push(MenuItem::new("Smaller while the computer can't keep up", Viewer::act(cx, "adapt", json!({}))).checked(s.b("adapt") && s.b("adapt_can")).enabled(s.b("adapt_can")));
     bar = bar.child(menu("session.picture", "Picture", menu_button("session-picture", "Picture", &p), items, v.is_open("session.picture"), true, &p, Viewer::menu_open(cx, "session.picture")));
 
     // Sound, clipboard and the rest: ticks in one menu.
@@ -189,17 +197,21 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     let mut top = div().absolute().top(px(TOP)).left_0().right_0().flex().flex_col().items_center().gap(px(6.0)).child(bar);
     if figures {
         let f = s.o("figures");
+        // Where a picture's time goes, in the order it is spent: at the computer (capture to
+        // the network, where the computer says), on the network, in the decoder, and from its
+        // arrival here to the screen.
+        let way = if f.n("host_ms") > 0.0 { format!("computer {:.1} ms · network {:.1} ms · ", f.n("host_ms"), f.n("network_ms")) } else { format!("{:.1} ms old · ", f.n("age_ms")) };
         let text = format!(
-            "{}{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
+            "{}{} · {:.0} fps of {:.0} Hz · {} · {}decode {:.1} ms · on screen {:.1} ms after arriving{} · {:.1} Mb/s · rtt {:.1} ms · {} lost",
             f.s("decoder"),
             if f.b("hdr") { " HDR" } else { "" },
             f.n("shown"),
             f.n("refresh"),
             if f.s("timing") == "immediate" { "vsync off" } else { "vsync" },
+            way,
+            f.n("decode_ms"),
             f.n("latency_ms"),
             if f.b("zero_copy") { " (direct scanout)" } else { "" },
-            f.n("age_ms"),
-            f.n("decode_ms"),
             f.n("megabits"),
             f.n("round_trip_ms"),
             f.n("lost")

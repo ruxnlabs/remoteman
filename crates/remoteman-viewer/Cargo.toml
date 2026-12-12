@@ -14,6 +14,7 @@ path = "src/main.rs"
 remoteman-core = { path = "../remoteman-core" }
 remoteman-audio = { path = "../remoteman-audio" }
 remoteman-camera = { path = "../remoteman-camera" }
+remoteman-gamepad = { path = "../remoteman-gamepad" }
 anyhow = "1"
 serde_json = "1"
 remoteman-ui = { path = "../remoteman-ui" }

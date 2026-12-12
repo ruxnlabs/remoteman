@@ -7,6 +7,9 @@
 # RM_LOGS (default a new temporary folder) holds the logs and the folders.
 # RM_KDE_AUTHORIZE=1 grants dev.remoteman.Host remote desktop without asking,
 # in the nested permission store only.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}"
 mkdir -p "$RM_LOGS/config" "$RM_LOGS/data/applications" "$RM_LOGS/cache"

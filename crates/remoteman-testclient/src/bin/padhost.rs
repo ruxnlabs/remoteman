@@ -3,7 +3,10 @@
 //! clock), and prints every controller state and other input it gets. It pairs with the first
 //! device that comes. No picture is sent.
 //!
-//!     padhost [--listen ADDR:PORT] [--state DIR] [--drop N] [--pause SECS:EVERY]
+//!     padhost [--listen ADDR:PORT] [--state DIR] [--drop N] [--pause SECS:EVERY] [--without FEATURE]
+//!
+//! `--without gamepad` (or `sound`) leaves that out of what the host lists, to see that a viewer
+//! then sends none of it.
 //!
 //! `--drop N` leaves out every Nth packet (the viewer should conceal it); `--pause 1:5` stops
 //! sending for 1 s every 5 s, as a quiet desktop does (`seq` goes on without a hole, `start`
@@ -129,6 +132,7 @@ fn main() -> Result<()> {
     let mut state = std::env::temp_dir().join("remoteman-padhost");
     let mut drop_every = 0;
     let mut pause = None;
+    let mut without = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
@@ -141,10 +145,11 @@ fn main() -> Result<()> {
                 let (s, e) = v.split_once(':').context("--pause SECS:EVERY")?;
                 pause = Some((s.parse()?, e.parse()?));
             }
+            "--without" => without.push(value()?),
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
-    let features = ["video", "input", "sound", "gamepad"].map(String::from).to_vec();
+    let features = ["video", "input", "sound", "gamepad"].map(String::from).into_iter().filter(|f| !without.contains(f)).collect();
     let desk = Desk { link: Default::default(), tone: Default::default(), settings: Arc::new(Settings { drop_every, pause }), pads: 0 };
     let host = Host::start(HostOptions { listen: listen.parse()?, state, name: "padhost".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None }, desk)?;
     println!("padhost listening on {}", host.address);

@@ -6,6 +6,9 @@
 # host with its camera on, reading that node and no other. A reader then takes a picture from the
 # camera that appears on the second host, which must be the test pattern. The nodes exist on
 # this user's PipeWire for the seconds the test runs; a real webcam is never opened.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 # The two hosts listen on RM_PORT_A and RM_PORT_B (7792 and 7793), or on RM_PORT and the port
 # 101 above it when only that is given, as every other script takes its port.

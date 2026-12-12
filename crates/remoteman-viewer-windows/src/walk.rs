@@ -73,7 +73,7 @@ fn session(app: &mut App) {
     let features = ["placement", "mirror", "configure", "sound", "clipboard", "files"].map(str::to_owned).to_vec();
     app.session = Some(Session::new(None, shared, target(WORKSHOP, "Workshop PC"), features, display, Quality::Automatic, 0, "linux".into()));
     app.enter();
-    app.figures = Figures { shown: 144, decoded: 144, decode_ms: 1.9, age_ms: 14.0, round_trip_ms: 0.6, megabits: 22.0, lost: 0, replaced: 2, decoder: "av1 (d3d11va) 2560x1440".into() };
+    app.figures = Figures { shown: 144, decoded: 144, decode_ms: 1.9, age_ms: 14.0, host_ms: 9.2, network_ms: 0.9, round_trip_ms: 0.6, megabits: 22.0, lost: 0, replaced: 2, decoder: "av1 (d3d11va) 2560x1440".into() };
 }
 
 pub fn apply(app: &mut App, step: &str) {

@@ -141,6 +141,8 @@ pub enum Msg {
     /// A slider was moved to this part of its length.
     Slide(Id, f32),
     ToggleFigures,
+    /// "Smaller while the computer can't keep up", for the computer of this session.
+    ToggleAdapt,
     ToggleFullscreen,
     /// The session's bar: `true` for one that only shows at the top edge.
     BarMode(bool),
@@ -294,6 +296,10 @@ pub struct Figures {
     pub decoded: u32,
     pub decode_ms: f64,
     pub age_ms: f64,
+    /// Of a frame's age when it arrives: the computer's share (capture to the network, as it
+    /// says once a second; 0 if it doesn't) and the network's.
+    pub host_ms: f64,
+    pub network_ms: f64,
     pub round_trip_ms: f64,
     pub megabits: f64,
     pub lost: u32,
@@ -613,16 +619,15 @@ impl App {
         Display { width: w & !1, height: h & !1, scale, refresh: self.args.refresh.unwrap_or(refresh), placement, hdr, headroom }
     }
 
-    /// While connected with "The window's size": when the window has changed size and been
-    /// still for a second, the computer is asked for a display of the new size. Looked at once
-    /// a second. Compared with what was last asked for, never with what came: a computer may
+    /// While connected: when the display wanted of the computer has changed (the window's size
+    /// with "The window's size", or another picture size picked for it) and been the same for a
+    /// second, the computer is asked for it. Looked at once a second. Compared with what was last asked for, never with what came: a computer may
     /// answer with another size, and that must not be asked for again and again.
     fn follow_window(&mut self) {
         let Some(s) = &self.session else { return };
         let (address, placement) = (s.target.address.clone(), s.display.placement);
-        let most = self.store.find(&address).map_or(0, |c| c.max_height);
         // (Not with a second display on: a display made afresh takes the second away.)
-        if most != WINDOW || self.args.size.is_some() || placement == Placement::Mirror || !s.offers("configure") || self.screen != Screen::Session || s.second_on {
+        if self.args.size.is_some() || placement == Placement::Mirror || !s.offers("configure") || self.screen != Screen::Session || s.second_on {
             return;
         }
         let display = self.display_for(Some(&address), placement);
@@ -633,8 +638,8 @@ impl App {
         if now != asked && std::mem::replace(&mut s.wanted, now) == now {
             s.asked = Some(now);
             if let Some(client) = &s.client {
-                say!("display: asked for {} x {}, the window's new size", now.0, now.1);
-                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+                say!("display: asked for {} x {}", now.0, now.1);
+                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
             }
         }
     }
@@ -666,7 +671,7 @@ impl App {
             (display.width, display.height) = (w, h);
         }
         say!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom);
-        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
     }
 
     /// How fast this PC's processor is taken to decode 4:4:4: as measured, or the guess.
@@ -988,6 +993,10 @@ impl App {
             *asked.second_factor.lock().unwrap() = Some(left);
             asked.scene.wake_window();
         });
+        // The computer makes the picture smaller while it can't keep up unless told not to.
+        if features.iter().any(|f| f == "adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
+            client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+        }
         self.session = Some(Session::new(Some(Arc::new(client)), shared, target, features, display, quality, bitrate, os));
     }
 
@@ -1303,7 +1312,7 @@ impl App {
         if let Some(client) = &s.client {
             self.store.used(&address, &client.host_name, &client.host_os);
             if s.bitrate > 0 && s.offers("configure") {
-                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None });
+                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None, adapt: None });
             }
         }
         // A placement given on the command line is that connection's, not the one last used.
@@ -1621,6 +1630,16 @@ impl App {
                 self.store.settings.figures = !self.store.settings.figures;
                 self.store.save_settings();
             }
+            Msg::ToggleAdapt => {
+                let Some(s) = &self.session else { return };
+                let address = s.target.address.clone();
+                let on = !self.store.find(&address).is_none_or(|c| c.adapt);
+                self.store.update(&address, |c| c.adapt = on);
+                if let (true, Some(client)) = (s.offers("adapt"), &s.client) {
+                    say!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" });
+                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                }
+            }
             Msg::ToggleFullscreen => {
                 self.menu = None;
                 self.effects.push(Effect::Fullscreen(!self.fullscreen));
@@ -1663,7 +1682,7 @@ impl App {
         s.bitrate = megabits;
         if let (Some(client), true) = (&s.client, s.offers("configure")) {
             // 0 gives the choice back to the computer.
-            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None });
+            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
             say!("bitrate limit: {megabits} Mb/s asked for");
         }
         let address = s.target.address.clone();
@@ -2283,6 +2302,14 @@ impl App {
             decoded: (decoded as f64 / seconds).round() as u32,
             decode_ms: decode_max as f64 / 1000.0,
             age_ms: ms(s.shared.age_presented_us.load(Ordering::Relaxed)),
+            host_ms: s.shared.host_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            network_ms: {
+                // The second's median age on arrival, less the computer's median.
+                let mut ages = std::mem::take(&mut *s.shared.arrival_ages.lock().unwrap());
+                let middle = ages.len() / 2;
+                let age = if ages.is_empty() { 0 } else { *ages.select_nth_unstable(middle).1 };
+                age.saturating_sub(s.shared.host_us.load(Ordering::Relaxed)) as f64 / 1000.0
+            },
             round_trip_ms: stats.round_trip_us as f64 / 1000.0,
             megabits,
             lost: stats.lost,

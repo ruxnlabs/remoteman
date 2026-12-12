@@ -154,6 +154,9 @@ fn figures(app: &App, ui: &mut Ui, top: f32) {
         ("DECODED PER SECOND", f.decoded.to_string()),
         ("PICTURE AGE", or(f.age_ms, "ms")),
         ("ROUND TRIP", or(f.round_trip_ms, "ms")),
+        // Where the age comes from, for a computer that says how long a frame takes it.
+        ("AT THE COMPUTER", or(f.host_ms, "ms")),
+        ("ON THE NETWORK", if f.host_ms == 0.0 { "–".to_owned() } else { format!("{:.1} ms", f.network_ms) }),
         ("BITRATE", format!("{:.1} Mb/s", f.megabits)),
         ("LOST FRAMES", f.lost.to_string()),
         ("REPLACED UNSEEN", f.replaced.to_string()),

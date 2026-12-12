@@ -79,8 +79,8 @@ pub(crate) struct Engine {
     pointer_on: Cell<u8>,
     own_copy: Cell<u32>,
     hook: Cell<isize>,
-    /// Game controllers, read on a thread of their own (pads.rs).
-    pads: crate::pads::Pads,
+    /// Game controllers, read on a thread of their own (crates/remoteman-gamepad).
+    pads: remoteman_gamepad::Pads<remoteman_core::Client>,
     second: RefCell<Option<(isize, JoinHandle<()>, Arc<Shared>)>>,
     /// The host's cursor, made into a Windows one (worn in full screen).
     pub(crate) cursor: Cell<Option<HCURSOR>>,
@@ -457,7 +457,7 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
         pointer_on: Cell::new(0),
         own_copy: Cell::new(0),
         hook: Cell::new(0),
-        pads: crate::pads::Pads::start(),
+        pads: remoteman_gamepad::Pads::start(|client: &remoteman_core::Client, event| client.send(event), |line| say!("{line}")),
         second: RefCell::new(None),
         cursor: Cell::new(None),
         got_shape: Cell::new(false),
@@ -1104,7 +1104,7 @@ impl Engine {
             let takes = front && FEATURES.gamepad && app.forwarding() && app.store.settings.gamepad && app.session.as_ref().is_some_and(|s| s.offers("gamepad"));
             app.client().cloned().filter(|_| takes)
         };
-        self.pads.update(pads_to);
+        self.pads.update(pads_to.as_ref());
         if self.deadline.get().is_some_and(|d| Instant::now() >= d) {
             self.deadline.set(None);
             self.app.borrow_mut().time_up();
@@ -1372,6 +1372,7 @@ impl Engine {
                 Msg::Slide(0, n("step") as f32 / steps)
             }
             "figures" => Msg::ToggleFigures,
+            "adapt" => Msg::ToggleAdapt,
             "fullscreen" => Msg::ToggleFullscreen,
             "now-fullscreen" => {
                 // The app's window went into full screen, or out of it.
@@ -1602,11 +1603,12 @@ fn state_of(app: &App) -> Value {
         json!({
             "address": s.target.address, "name": s.target.name, "os": s.os, "features": s.features, "view_only": s.view_only(),
             "placement": placement_key(s.display.placement), "quality": s.quality.key(), "bitrate": s.bitrate,
+            "adapt": app.store.find(&s.target.address).is_none_or(|c| c.adapt), "adapt_can": s.offers("adapt"),
             "bitrate_step": crate::app::BITRATES.iter().position(|b| *b == s.bitrate).unwrap_or(crate::app::BITRATES.len() - 1),
             "sound": s.sound_on, "clipboard": s.clipboard_on, "second": s.second_on,
             "format": app.format().map(|(w, h, hz)| json!([w, h, hz])),
             "shown": s.shared.presented_total.load(Ordering::Relaxed) > 0,
-            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
         })
     });
     // With this PC's microphone and camera as lent to the computer (`media.rs`): `mic`,

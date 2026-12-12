@@ -995,7 +995,7 @@ impl HostHandler for Agent {
 
     fn message(&mut self, message: &Message) {
         match message {
-            Message::Configure { display, bitrate, decoders } => self.configure(*display, *bitrate, decoders.clone()),
+            Message::Configure { display, bitrate, decoders, .. } => self.configure(*display, *bitrate, decoders.clone()),
             Message::Clipboard { on } => {
                 self.clipboard_wanted = *on;
                 self.share_clipboard(*on);

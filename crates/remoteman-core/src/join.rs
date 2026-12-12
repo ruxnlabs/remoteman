@@ -193,7 +193,9 @@ impl Lead {
             return Err(NotJoined::Gone);
         }
         if let Message::Stream { mode, .. } = &inner.stream {
-            if !decoders.contains(mode) {
+            // A decoder shows the lower depths of its codec and chroma too (an HEVC Main10
+            // decoder decodes Main), and viewers list theirs at 10 while a host may send 8.
+            if !decoders.iter().any(|d| d.codec == mode.codec && d.chroma == mode.chroma && d.depth >= mode.depth) {
                 return Err(NotJoined::CannotShow);
             }
         }

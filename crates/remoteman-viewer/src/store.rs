@@ -77,6 +77,10 @@ pub struct Computer {
     /// (0: the computer's own choice). More is a cleaner picture in fast movement on a link
     /// that carries it; a still desktop uses little whatever this says.
     pub bitrate: u32,
+    /// A computer that can (it lists `adapt`) may send a picture smaller than the display it
+    /// was asked for while its encoder can't keep up with the rate asked for. Off: the
+    /// picture stays at the display's size, however long a frame then takes.
+    pub adapt: bool,
     /// The hardware addresses of its network cards, as it last advertised them on this
     /// network (comma-separated; empty: never seen): what waking it needs.
     pub cards: String,
@@ -159,11 +163,13 @@ pub struct Input {
     pub capture: bool,
     /// Touchscreen touches are sent as touches, not as a pointer.
     pub touch: bool,
+    /// Game controllers held here go to the computer while its session has the keyboard.
+    pub gamepad: bool,
 }
 
 impl Default for Input {
     fn default() -> Self {
-        Self { super_key: Stand::Own, ctrl_key: Stand::Own, ctrl_as_command: false, scroll_reversed: false, draw_pointer: true, capture: false, touch: false }
+        Self { super_key: Stand::Own, ctrl_key: Stand::Own, ctrl_as_command: false, scroll_reversed: false, draw_pointer: true, capture: false, touch: false, gamepad: true }
     }
 }
 
@@ -300,6 +306,7 @@ impl Store {
                 draw_pointer: yes("draw-pointer", true),
                 capture: yes("capture-pointer", false),
                 touch: yes("touch", false),
+                gamepad: yes("game-controllers", true),
             },
         };
         let mut store = Self { dir: dir.to_owned(), computers: Vec::new(), settings };
@@ -307,7 +314,7 @@ impl Store {
             Ok(text) => {
                 for line in text.lines() {
                     if line == "[computer]" {
-                        store.computers.push(Computer { name: String::new(), address: String::new(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: Quality::Automatic, media: Media::default(), cards: String::new(), attach_only: false, second_side: Side::Right, max_height: 0, bitrate: 0 });
+                        store.computers.push(Computer { name: String::new(), address: String::new(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: Quality::Automatic, media: Media::default(), cards: String::new(), attach_only: false, second_side: Side::Right, max_height: 0, bitrate: 0, adapt: true });
                         continue;
                     }
                     let (Some(c), Some((key, value))) = (store.computers.last_mut(), line.split_once('=')) else { continue };
@@ -322,7 +329,8 @@ impl Store {
                         "cards" => c.cards = value.to_owned(),
                         "way-in" => c.attach_only = value == "attach",
                         "bitrate" => c.bitrate = value.parse().unwrap_or(0),
-                        "picture-lines" => c.max_height = if value == "window" { WINDOW } else { value.parse().unwrap_or(0) },
+                        "smaller-picture" => c.adapt = value != "no",
+                        "picture-lines" => c.max_height = picture_lines(value),
                         "second-side" => c.second_side = SIDES.iter().find(|(_, key)| *key == value).map_or(Side::Right, |(side, _)| *side),
                         other => {
                             if let Some(field) = c.media.field(other) {
@@ -340,7 +348,7 @@ impl Store {
                 let last = last.trim();
                 if !last.is_empty() && store.known(last).exists() {
                     let paired = std::fs::metadata(store.known(last)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-                    store.computers.push(Computer { name: host_part(last).to_owned(), address: last.to_owned(), os: String::new(), paired, used: paired, placement: store.settings.placement, quality: store.settings.quality, media: store.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0 });
+                    store.computers.push(Computer { name: host_part(last).to_owned(), address: last.to_owned(), os: String::new(), paired, used: paired, placement: store.settings.placement, quality: store.settings.quality, media: store.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true });
                 }
             }
         }
@@ -391,7 +399,7 @@ impl Store {
             }
             None => {
                 let name = if host_name.is_empty() { host_part(address) } else { host_name };
-                self.computers.push(Computer { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0 });
+                self.computers.push(Computer { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true });
             }
         }
         self.sort();
@@ -445,7 +453,7 @@ impl Store {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         for c in &self.computers {
             out += &format!(
-                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\ncards={}\nway-in={}\nsecond-side={}\npicture-lines={}\nbitrate={}\n{}",
+                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\ncards={}\nway-in={}\nsecond-side={}\npicture-lines={}\nbitrate={}\nsmaller-picture={}\n{}",
                 clean(&c.name),
                 clean(&c.address),
                 clean(&c.os),
@@ -456,8 +464,9 @@ impl Store {
                 clean(&c.cards),
                 if c.attach_only { "attach" } else { "any" },
                 SIDES.iter().find(|(side, _)| *side == c.second_side).map_or("right", |(_, key)| key),
-                if c.max_height == WINDOW { "window".to_owned() } else { c.max_height.to_string() },
+                picture_lines_key(c.max_height),
                 c.bitrate,
+                if c.adapt { "yes" } else { "no" },
                 c.media.lines()
             );
         }
@@ -469,7 +478,7 @@ impl Store {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
         let out = format!(
-            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\ntheme={}\nbackdrop={}\naccent={}\nfolder={}\n",
+            "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\ngame-controllers={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\ntheme={}\nbackdrop={}\naccent={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
             yes(s.figures),
@@ -484,6 +493,7 @@ impl Store {
             yes(s.input.draw_pointer),
             yes(s.input.capture),
             yes(s.input.touch),
+            yes(s.input.gamepad),
             yes(s.match_refresh),
             s.graphics.key(),
             s.timing.key(),
@@ -583,6 +593,27 @@ pub const SIZES: [(u32, &str); 4] = [(0, "This screen's own"), (WINDOW, "The win
 /// viewer's window, asked for again when the window has changed size ("window" in the file).
 pub const WINDOW: u32 = 1;
 
+/// A computer's picture size as the file has it. "0" is what every computer was saved with
+/// before a new one was given the window's size, chosen or not: it is read as the window's
+/// size, so that a computer paired back then follows the window as a new one does. The
+/// screen's own size, once chosen, is saved as "screen" (which a viewer from before reads as
+/// its 0).
+fn picture_lines(value: &str) -> u32 {
+    match value {
+        "window" | "0" => WINDOW,
+        "screen" => 0,
+        lines => lines.parse().unwrap_or(WINDOW),
+    }
+}
+
+fn picture_lines_key(most: u32) -> String {
+    match most {
+        0 => "screen".to_owned(),
+        WINDOW => "window".to_owned(),
+        lines => lines.to_string(),
+    }
+}
+
 /// A screen of `width` by `height` pixels drawn at `scale`, as it is asked for when the
 /// picture may have `most` lines at most (0: no limit): the same shape and the same desktop
 /// (what was one point is still one point), with fewer pixels.
@@ -628,7 +659,7 @@ mod tests {
         let mut store = Store::load(&dir);
         assert_eq!((store.settings.media, store.settings.input), (Media::default(), Input::default()));
         store.settings.media = Media { sound: true, microphone: false, camera: false, clipboard: true };
-        store.settings.input = Input { super_key: Stand::CapsLock, ctrl_key: Stand::RightCtrl, ctrl_as_command: true, scroll_reversed: true, draw_pointer: false, capture: true, touch: true };
+        store.settings.input = Input { super_key: Stand::CapsLock, ctrl_key: Stand::RightCtrl, ctrl_as_command: true, scroll_reversed: true, draw_pointer: false, capture: true, touch: true, gamepad: false };
         store.save_settings();
         // A computer paired from here on starts with the defaults of that moment.
         store.used("desk:7791", "desk", "linux");
@@ -642,6 +673,26 @@ mod tests {
         assert_eq!(fit_lines(3840, 2160, 1.25, 1440), (2560, 1440, 1.25 * 1440.0 / 2160.0));
         assert_eq!(fit_lines(1920, 1080, 1.0, 1440), (1920, 1080, 1.0));
         assert_eq!(fit_lines(3840, 2160, 2.0, 0), (3840, 2160, 2.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A computer saved before new ones followed the window ("picture-lines=0", chosen or not)
+    /// follows the window now; the screen's own size chosen since stays chosen.
+    #[test]
+    fn an_old_computer_follows_the_window() {
+        let dir = std::env::temp_dir().join(format!("remoteman-store-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("viewer-computers");
+        std::fs::write(&file, "[computer]\nname=old\naddress=old:7791\npicture-lines=0\n[computer]\nname=lines\naddress=lines:7791\npicture-lines=1080\n").unwrap();
+        let mut store = Store::load(&dir);
+        assert_eq!(store.find("old:7791").unwrap().max_height, WINDOW);
+        assert_eq!(store.find("lines:7791").unwrap().max_height, 1080);
+        store.update("lines:7791", |c| c.max_height = 0);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("picture-lines=window") && saved.contains("picture-lines=screen"), "{saved}");
+        let again = Store::load(&dir);
+        assert_eq!((again.find("old:7791").unwrap().max_height, again.find("lines:7791").unwrap().max_height), (WINDOW, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

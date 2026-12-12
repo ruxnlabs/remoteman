@@ -49,6 +49,14 @@ pub struct Shared {
     pub replaced: AtomicU32,
     /// The newest frame's age when it was decoded, in microseconds (0: not known yet).
     pub age_us: AtomicU64,
+    /// The newest frame's age when it arrived here, in microseconds, and how long a frame
+    /// takes at the computer from its capture to the network, as the computer last said
+    /// (0: it doesn't say). The difference is the network's share.
+    pub arrival_age_us: AtomicU64,
+    pub host_us: AtomicU32,
+    /// Every frame's age on arrival since they were last read, for the second's median: the
+    /// computer's figure is a median too, and one frame's age says little.
+    pub arrival_ages: Mutex<Vec<u32>>,
     /// The longest decode (with the copy from the GPU) since it was last read, in microseconds.
     pub decode_us_max: AtomicU32,
     /// Set by the window when GTK refuses a DMA-BUF picture: copy them down from now on.
@@ -207,6 +215,7 @@ impl Handler for Feed {
             }
             // The computer took the second display away (or couldn't make it).
             Message::Display { index: 1, on: false, message, .. } => *self.shared.second_gone.lock().unwrap() = Some(message.clone()),
+            Message::Status { host_us: Some(us), .. } => self.shared.host_us.store(*us, Ordering::Relaxed),
             Message::Features { features } => {
                 *self.shared.features.lock().unwrap() = features.clone();
                 self.shared.features_changed.store(true, Ordering::Relaxed);
@@ -272,6 +281,13 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
                             s.decoded.fetch_add(1, Ordering::Relaxed);
                             if let Some(a) = age {
                                 s.age_us.store((a.max(0) as u64) + took as u64, Ordering::Relaxed);
+                                if main {
+                                    s.arrival_age_us.store(a.max(0) as u64, Ordering::Relaxed);
+                                    let mut ages = s.arrival_ages.lock().unwrap();
+                                    if ages.len() < 1024 {
+                                        ages.push(a.clamp(0, u32::MAX as i64) as u32);
+                                    }
+                                }
                             }
                             *s.picture_at.lock().unwrap() = Some(std::time::Instant::now());
                             *s.picture_arrived.lock().unwrap() = Some(arrived);

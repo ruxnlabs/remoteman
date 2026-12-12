@@ -5,6 +5,9 @@
 # on the desktop, the way a camera program would, and the picture must be the test pattern and
 # not black. The camera appears on this user's PipeWire for the seconds the test runs; the
 # reader names it as its target and takes no other, so a real webcam is never opened.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7798}"
 enc=libx264; ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264 || enc=libopenh264

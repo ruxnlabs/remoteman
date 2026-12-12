@@ -36,7 +36,7 @@ impl Handler for Screen {
     fn stream(&mut self, _info: &StreamInfo) {}
     fn frame(&mut self, _frame: &Frame, _age_us: Option<i64>) {}
     fn message(&mut self, message: &Message) {
-        if let Message::Status { bitrate } = message {
+        if let Message::Status { bitrate, .. } = message {
             let _ = self.0.send(*bitrate);
         }
     }

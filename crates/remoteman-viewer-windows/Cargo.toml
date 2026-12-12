@@ -31,6 +31,7 @@ ropus = ["remoteman-audio/ropus"]
 [target.'cfg(windows)'.dependencies]
 remoteman-audio = { path = "../remoteman-audio", default-features = false }
 remoteman-core = { path = "../remoteman-core" }
+remoteman-gamepad = { path = "../remoteman-gamepad" }
 anyhow = "1"
 png = "0.18"
 serde_json = "1"
@@ -83,7 +84,6 @@ windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_Media_KernelStreaming",
     "Win32_UI_Input_Pointer",
-    "Win32_UI_Input_XboxController",
     "Win32_Devices_FunctionDiscovery",
     "Win32_UI_Shell_PropertiesSystem",
 ] }

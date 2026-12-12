@@ -5,6 +5,9 @@
 # viewer's sharing menu offers them, then doesn't, without connecting again. A line copied in the
 # viewer while the clipboard is shared reaches the host; one copied after the owner switched it
 # off is not sent.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 mkdir -p "$RM_LOGS"
