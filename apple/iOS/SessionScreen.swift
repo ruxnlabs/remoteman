@@ -16,6 +16,8 @@ struct SessionScreen: View {
     @State private var leaving = false
     @AppStorage(InputSettings.touchModeKey) private var touchMode = "direct"
     @State private var confirmingCamera = false
+    /// Redraws the "smaller" switch, whose choice is kept in the defaults, not in the session.
+    @State private var adaptChanged = 0
 
     /// The camera goes on at once, or after a question for those who asked for one.
     private func askCamera() {
@@ -291,6 +293,11 @@ struct SessionScreen: View {
                 .available(Features.bitrateLimit && session.has("configure"))
                 ChoiceRow(title: "Touch", value: $touchMode, choices: [("direct", "Direct"), ("trackpad", "Trackpad")])
                     .available(Features.trackpadMode)
+                Row(title: "Smaller while the computer can't keep up") {
+                    Toggle("", isOn: Binding(get: { ViewerSession.Adapt.saved(for: session.target) }, set: { session.setAdapt($0); adaptChanged += 1 })).labelsHidden()
+                }
+                .id(adaptChanged)
+                .available(session.has("adapt"))
                 Row(title: "Show figures", last: true) { Toggle("", isOn: $session.showStats).labelsHidden() }
             }
             .background(Theme.fill, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
@@ -644,6 +651,12 @@ struct HUD: View {
                     cell("\(s.lost)", "lost frames")
                     cell(number(s.roundTripMs, 0, " ms"), "round trip")
                 }
+            }
+            // Where a picture's age went before it came: the computer (capture to sent, as the
+            // computer reports it) and the rest of the way (only from a computer that reports it).
+            if !s.hostMs.isNaN {
+                Text("computer \(number(s.hostMs, 1)) ms · network \(number(s.networkMs, 1)) ms")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.white.opacity(0.8))
             }
             if s.soundOn {
                 Text("Sound: \(Int(s.soundBufferMs)) ms waiting" + (s.soundConcealed + s.soundDropped > 0 ? " · \(s.soundConcealed) patched · \(s.soundDropped) left out" : ""))
