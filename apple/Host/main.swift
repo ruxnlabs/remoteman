@@ -93,6 +93,9 @@ while !args.isEmpty {
     case "--test-bursts": TestWindow.bursts = yes()
     case "--encoder": HostEncoder.testMode = value()
     case "--pace": options.pace = yes()
+    case "--adapt": options.adapt = yes()
+    // Read in MacHost (a locked Mac is not unlocked for the device); listed so it isn't called unknown.
+    case "--no-unlock": _ = value()
     case "--log": _ = value()
     case "--dump": _ = value()
     case "--whole-every": HostEncoder.wholeEvery = Int(value()) ?? 2000

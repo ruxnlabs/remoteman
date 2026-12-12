@@ -10,6 +10,7 @@ import Foundation
 import IOKit.pwr_mgt
 import RemotemanCore
 import ScreenCaptureKit
+import VideoToolbox
 
 /// Where the log goes besides stdout: an app started from Finder or `open` has no terminal.
 let hostLogFile: FileHandle? = {
@@ -55,6 +56,9 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         var inFlight = 2
         /// Capture no faster than the encoder manages (off: capture at the rate asked, drop what is too much).
         var pace = false
+        /// Automatic picture size: the stream (not the display) is made smaller while the
+        /// encoder can't keep up with the rate asked for, and larger again once it can.
+        var adapt = true
         var bitrate = 0
         /// Fill the virtual display with moving test content while a client is on.
         var testWindow = false
@@ -129,7 +133,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// What this host offers now: the camera and the microphone only while remoteman's own are installed on this Mac.
     private var featureList: String {
-        "video,input,cursor,placement,configure,mirror,displays,pen" + (MacHost.hdrCapture && options.tenBit ? ",hdr" : "") + (options.sound ? ",sound" : "") + (options.allowClipboard ? ",clipboard" : "")
+        "video,input,cursor,placement,configure,mirror,displays,pen,adapt" + (MacHost.hdrCapture && options.tenBit ? ",hdr" : "") + (options.sound ? ",sound" : "") + (options.allowClipboard ? ",clipboard" : "")
             + (options.allowFiles ? ",files" : "") + (HostCamera.installed ? ",camera" : "") + (HostMicrophone.installed ? ",mic" : "")
     }
     private var announced = ""
@@ -322,6 +326,13 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var askedFps = 60, saidSlow = false
     private var inputs = 0, inputMax = 0.0
     private var captureConfig: SCStreamConfiguration?, pacedFps = 0
+    /// Automatic picture size (AdaptiveSize.swift): the display's size, the stream's, and the
+    /// encode times of this second's frames. The last measured speed is kept per chroma (4:4:4
+    /// or not) for as long as this host runs, so a new picture starts at a size that fits.
+    private var adaptive = AdaptiveSize()
+    private var displaySize = (0, 0), streamSize: (Int, Int)?, streamSharp = false
+    private var encodeTimes: [Double] = []
+    private var msPerMegapixel: [Bool: Double] = [:]
     private var liveStream: SCStream?
     /// Static refinement: when the screen has been still this long, the last picture once more, sharper.
     private var lastCaptureAt = 0.0, refined = true, refineTimer: Timer?, refinements = 0
@@ -569,6 +580,10 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         if p.hdr { hostLog("host: the device's screen shows HDR, headroom \(c.headroom)") }
         mirroring = c.placement == 3
         limit = 0
+        lock.lock()
+        adaptive = AdaptiveSize()
+        adaptive.on = options.adapt
+        lock.unlock()
         if let failure = begin(p) { return refuse(failure) }
         clientName = name
         picture = p
@@ -624,8 +639,11 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         accept.pointee.codec = 0
         accept.pointee.depth = options.tenBit ? 10 : 8
         accept.pointee.chroma = p.sharp ? 444 : 420
-        accept.pointee.width = UInt32(p.width)
-        accept.pointee.height = UInt32(p.height)
+        lock.lock()
+        let (w, h) = streamSize ?? (p.width, p.height)
+        lock.unlock()
+        accept.pointee.width = UInt32(w)
+        accept.pointee.height = UInt32(h)
         accept.pointee.refresh = UInt32(p.fps)
         accept.pointee.hdr = hdrNow(p) ? 1 : 0
         // macOS puts SDR white at 100 nits in an HDR capture for a canonical display (a patch at
@@ -689,6 +707,15 @@ var own = Picture(
         let done = DispatchSemaphore(value: 0)
         var failure: String? = "starting the display timed out"
         let rate = bitrate(for: p)
+        lock.lock()
+        let known = msPerMegapixel[p.sharp]
+        let f = adaptive.on ? AdaptiveSize.start(p.width, p.height, fps: p.fps, msPerMegapixel: known) : 1
+        adaptive.begin(at: f)
+        lock.unlock()
+        let (sw, sh) = AdaptiveSize.size(p.width, p.height, f)
+        if f < 1, let known {
+            hostLog(String(format: "host: picture size: %d×%d for a %d×%d display (encode %.1f ms a frame expected at full size, %.1f ms allowed)", sw, sh, p.width, p.height, known * Double(p.width * p.height) / 1e6, AdaptiveSize.frameMs(p.fps)))
+        }
         DispatchQueue.main.async { [self] in
             // Only the size, the refresh rate or 1×/2× differ: the same display takes the new mode,
             // so it stays where it is (and stays main) and the windows on it stay on it.
@@ -701,7 +728,8 @@ var own = Picture(
             Task { @MainActor in
                 failure = await self.setUp(
                     width: p.width, height: p.height, fps: p.fps, hiDPI: p.hiDPI, cursorApart: p.cursorApart, placement: p.placement,
-                    bitrate: rate, gen: gen, ownScreen: p.ownScreen, inPlace: inPlace, wantsHDR: p.hdr, sharp: p.sharp)
+                    bitrate: rate, gen: gen, ownScreen: p.ownScreen, inPlace: inPlace, wantsHDR: p.hdr, sharp: p.sharp,
+                    stream: (sw, sh))
                 done.signal()
             }
         }
@@ -853,6 +881,7 @@ var own = Picture(
             hostLog("host: configure: bitrate ceiling \(limit), encoding at \(rate / 1000) kbit/s")
             rm_host_send_message(host, "{\"t\":\"status\",\"bitrate\":\(rate)}")
         }
+        if let a = (m["adapt"] as? Bool) ?? ((m["display"] as? [String: Any])?["adapt"] as? Bool) { setAdapt(a) }
         guard let d = m["display"] as? [String: Any] else { return }
         func int(_ k: String, _ now: Int) -> Int { (d[k] as? NSNumber)?.intValue ?? now }
         var placement = old.placement
@@ -1037,8 +1066,10 @@ var own = Picture(
     @MainActor
     private func setUp(
         width: Int, height: Int, fps: Int, hiDPI: Bool, cursorApart: Bool, placement: Int, bitrate: Int, gen: Int, ownScreen: Bool = false,
-        inPlace: Bool = false, wantsHDR: Bool = false, sharp: Bool = false
+        inPlace: Bool = false, wantsHDR: Bool = false, sharp: Bool = false, stream size: (Int, Int)? = nil
     ) async -> String? {
+        // What is encoded and sent: the display's size, or smaller (automatic picture size).
+        let (sw, sh) = size ?? (width, height)
         let hdr = MacHost.hdrCapture && (options.hdr || wantsHDR) && options.tenBit && !ownScreen
         holdAwake()
         let id: CGDirectDisplayID
@@ -1098,14 +1129,14 @@ var own = Picture(
         guard gen == generation else { return "replaced by a newer client" }
 
         let enc: HostEncoder
-        do { enc = try HostEncoder(width: width, height: height, fps: fps, bitrate: bitrate, tenBit: options.tenBit, hdr: hdr, chroma444: sharp) } catch {
-            return "no HEVC Main10 hardware encoder for \(width)×\(height) (\(error.localizedDescription))"
+        do { enc = try HostEncoder(width: sw, height: sh, fps: fps, bitrate: bitrate, tenBit: options.tenBit, hdr: hdr, chroma444: sharp) } catch {
+            return "no HEVC Main10 hardware encoder for \(sw)×\(sh) (\(error.localizedDescription))"
         }
         enc.maxInFlight = max(1, options.inFlight)
         enc.queue = frames
-        enc.onFrame = { [weak self] o in self?.send(o) }
+        enc.onFrame = { [weak self, weak enc] o in self?.send(o, from: enc) }
 
-        let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart, hdr: hdr, sharp: sharp)
+        let config = captureConfiguration(width: sw, height: sh, cursorApart: cursorApart, hdr: hdr, sharp: sharp)
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
         config.queueDepth = 3
         captureConfig = config
@@ -1129,8 +1160,12 @@ var own = Picture(
         lock.lock()
         encoder = enc
         lastBuffer = nil
-        geometry = (b, b.width > 0 ? CGFloat(width) / b.width : 1)
+        geometry = (b, b.width > 0 ? CGFloat(sw) / b.width : 1)
         sent = 0; bytes = 0; encodeMs = 0; dropped = 0
+        encodeTimes = []
+        displaySize = (width, height)
+        streamSize = (sw, sh)
+        streamSharp = sharp
         askedFps = fps
         saidSlow = false
         lock.unlock()
@@ -1154,8 +1189,8 @@ var own = Picture(
                 }
             }
         }
-        firstFrame(d, width: width, height: height, cursorApart: cursorApart, sharp: sharp, gen: gen)
-        hostLog("host: sending \(width)×\(height) at \(fps) Hz, HEVC \(options.tenBit ? "Main10" : "Main (8-bit)") \(sharp ? "4:4:4" : "4:2:0")\(hdr ? " HDR (BT.2020, PQ)" : ""), \(bitrate / 1000) kbit/s, capture \(sharp ? (options.tenBit ? "x444" : "444v") : options.tenBit ? options.capture : "420v"), cursor \(cursorApart ? "apart" : "in the picture"), \(width * height * fps / 1_000_000) megapixels a second")
+        firstFrame(d, width: sw, height: sh, cursorApart: cursorApart, sharp: sharp, gen: gen)
+        hostLog("host: sending \(sw)×\(sh)\(sw != width ? " (of a \(width)×\(height) display)" : "") at \(fps) Hz, HEVC \(options.tenBit ? "Main10" : "Main (8-bit)") \(sharp ? "4:4:4" : "4:2:0")\(hdr ? " HDR (BT.2020, PQ)" : ""), \(bitrate / 1000) kbit/s, capture \(sharp ? (options.tenBit ? "x444" : "444v") : options.tenBit ? options.capture : "420v"), cursor \(cursorApart ? "apart" : "in the picture"), \(sw * sh * fps / 1_000_000) megapixels a second")
         return nil
     }
 
@@ -1363,6 +1398,8 @@ var own = Picture(
         // A stream that was stopped can still deliver for a moment (its size may be the old one).
         guard stream === liveStream else { return lock.unlock() }
         let enc = encoder
+        // Just after the picture's size changed, frames of the old size can still come.
+        if let enc, CVPixelBufferGetWidth(pb) != enc.width || CVPixelBufferGetHeight(pb) != enc.height { return lock.unlock() }
         let first = lastBuffer == nil
         lastBuffer = pb
         lastCaptureAt = CACurrentMediaTime()
@@ -1389,8 +1426,13 @@ var own = Picture(
         lock.unlock()
     }
 
-    private func send(_ o: HostEncoder.Output) {
+    private func send(_ o: HostEncoder.Output, from enc: HostEncoder?) {
         guard let host else { return }
+        // An encoder replaced by one of another size: what it still gives back is not sent.
+        lock.lock()
+        let current = enc != nil && enc === encoder
+        lock.unlock()
+        guard current else { return }
         // The frame's age on this Mac's clock, taken off the session clock the client compares with.
         let age = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()) - o.pts)
         let now = rm_host_now_us(host)
@@ -1419,6 +1461,7 @@ var own = Picture(
         sent += 1
         bytes += o.annexB.count
         encodeMs += o.encodeMs
+        encodeTimes.append(o.encodeMs)
         ageMs += max(0, age) * 1000
         lock.unlock()
     }
@@ -1439,12 +1482,19 @@ var own = Picture(
         lock.lock()
         let counts = encoder?.takeCounts() ?? (late: 0, stale: 0)
         let queueFigures = input.takeQueueFigures()
+        let times = encodeTimes.sorted()
+        let median = times.isEmpty ? 0 : times[times.count / 2]
+        let (dw, dh) = displaySize, (sw, sh) = streamSize ?? displaySize
+        if sent >= 20, median > 0, sw * sh > 0 { msPerMegapixel[streamSharp] = median / (Double(sw * sh) / 1e6) }
+        let step = adaptive.second(now: CACurrentMediaTime(), width: dw, height: dh, fps: askedFps, encodeMs: median, sent: sent, dropped: dropped)
+        let factor = adaptive.factor
+        encodeTimes = []
         let line = sent > 0 || dropped > 0 || inputs > 0
-            ? String(format: "host: %d fps, %d kbit/s, capture %.2f ms, encode %.2f ms, %.2f ms old when sent, send %.2f ms (longest %.2f), largest frame %d bytes, %d keyframes sent, longest wait for the screen %.0f ms, %d dropped (busy), %d of them sent late, %d times left stale, %d not taken by the core, %d keyframe requests, %d input events (longest %.2f ms), input queue wait at most %.2f ms, %d moves merged", sent, bytes * 8 / 1000, captureMs / Double(max(captured, 1)), encodeMs / Double(max(sent, 1)), ageMs / Double(max(sent, 1)), sendMs / Double(max(sent, 1)), sendMax, largest, keysSent, captureGap, dropped, counts.late, counts.stale, refused, keyframes, inputs, inputMax, queueFigures.longestWaitMs, queueFigures.merged)
+            ? String(format: "host: %d fps, %d kbit/s, capture %.2f ms, encode %.2f ms, %.2f ms old when sent, send %.2f ms (longest %.2f), largest frame %d bytes, %d keyframes sent, longest wait for the screen %.0f ms, %d dropped (busy), %d of them sent late, %d times left stale, %d not taken by the core, %d keyframe requests, %d input events (longest %.2f ms), input queue wait at most %.2f ms, %d moves merged, picture %d×%d (%.2f)", sent, bytes * 8 / 1000, captureMs / Double(max(captured, 1)), encodeMs / Double(max(sent, 1)), ageMs / Double(max(sent, 1)), sendMs / Double(max(sent, 1)), sendMax, largest, keysSent, captureGap, dropped, counts.late, counts.stale, refused, keyframes, inputs, inputMax, queueFigures.longestWaitMs, queueFigures.merged, sw, sh, factor)
             : nil
         // Asked for more than the encoder does in a frame time: said once a session.
         let frameMs = 1000 / Double(max(askedFps, 1)), took = encodeMs / Double(max(sent, 1))
-        let slow = !saidSlow && sent >= 20 && dropped > 0 && took > frameMs
+        let slow = !saidSlow && !adaptive.on && sent >= 20 && dropped > 0 && took > frameMs
         if slow { saidSlow = true }
         let fps = sent, bits = bytes * 8, wasDropped = dropped
         // With `--pace yes`: capture no faster than the encoder gets through, so frames come
@@ -1464,6 +1514,85 @@ var own = Picture(
         lock.unlock()
         if let line { hostLog(line) }
         onStats?(fps, bits)
+        if let step { resize(to: step, display: dw, dh, encodeMs: median) }
+    }
+
+    /// The device turned automatic picture size on or off (configure "adapt"); off is full size.
+    private func setAdapt(_ on: Bool) {
+        lock.lock()
+        adaptive.on = on && options.adapt
+        let back = !adaptive.on && adaptive.factor < 1
+        if back { adaptive.begin(at: 1) }
+        let (dw, dh) = displaySize
+        lock.unlock()
+        hostLog("host: configure: automatic picture size \(on ? "on" : "off")\(on && !options.adapt ? " asked, but off on this host" : "")")
+        if back { DispatchQueue.main.async { self.resize(to: 1, display: dw, dh, encodeMs: 0) } }
+    }
+
+    /// Main queue: the stream goes on at this factor of the display's size. The display stays
+    /// as it is; the capture is scaled, a new encoder made, and the device told (a restart, then a whole frame).
+    private func resize(to f: Double, display dw: Int, _ dh: Int, encodeMs: Double) {
+        guard let stream, let config = captureConfig, let host, let p = picture else { return }
+        let (sw, sh) = AdaptiveSize.size(dw, dh, f)
+        lock.lock()
+        let rate = followedRate > 0 ? followedRate : bitrate(for: p)
+        let gen = generation
+        lock.unlock()
+        let enc: HostEncoder
+        do { enc = try HostEncoder(width: sw, height: sh, fps: p.fps, bitrate: rate, tenBit: options.tenBit, hdr: hdrNow(p), chroma444: p.sharp) } catch {
+            return hostLog("host: picture size: no encoder for \(sw)×\(sh) (\(error.localizedDescription)); staying as it is")
+        }
+        enc.maxInFlight = max(1, options.inFlight)
+        enc.queue = frames
+        enc.onFrame = { [weak self, weak enc] o in self?.send(o, from: enc) }
+        if f >= 1 {
+            hostLog("host: picture size: back to \(sw)×\(sh)")
+        } else {
+            hostLog(String(format: "host: picture size: %d×%d for a %d×%d display (encode %.1f ms a frame, %.1f ms allowed)", sw, sh, dw, dh, encodeMs, AdaptiveSize.frameMs(p.fps)))
+        }
+        // Between two captured frames: from here on frames go to the new encoder, and only frames of its size.
+        frames.async { [self] in
+            lock.lock()
+            guard gen == generation, stream === liveStream else {
+                lock.unlock()
+                return enc.invalidate()
+            }
+            let old = encoder, last = lastBuffer
+            encoder = enc
+            streamSize = (sw, sh)
+            encodeTimes = []
+            if let g = geometry { geometry = (g.bounds, g.bounds.width > 0 ? CGFloat(sw) / g.bounds.width : 1) }
+            lock.unlock()
+            old?.invalidate()
+            var accept = rm_accept()
+            fill(&accept, p)
+            if rm_host_restart(host, &accept) == 0 { hostLog("host: picture size: the core didn't restart the stream") }
+            // The device gets a whole picture at once, even if the screen is still: the last one, scaled.
+            enc.requestKeyframe()
+            if let last, let small = MacHost.scaled(last, sw, sh) {
+                lock.lock()
+                if encoder === enc { lastBuffer = small }
+                lock.unlock()
+                _ = enc.encode(small, pts: CMClockGetTime(CMClockGetHostTimeClock()))
+            }
+        }
+        config.width = sw
+        config.height = sh
+        stream.updateConfiguration(config) { error in
+            if let error { hostLog("host: picture size: the capture didn't take \(sw)×\(sh): \(error.localizedDescription)") }
+        }
+    }
+
+    /// A picture at another size, in the same pixel format.
+    static func scaled(_ pb: CVPixelBuffer, _ w: Int, _ h: Int) -> CVPixelBuffer? {
+        var t: VTPixelTransferSession?
+        guard VTPixelTransferSessionCreate(allocator: nil, pixelTransferSessionOut: &t) == noErr, let t else { return nil }
+        defer { VTPixelTransferSessionInvalidate(t) }
+        var out: CVPixelBuffer?
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary] as CFDictionary
+        guard CVPixelBufferCreate(nil, w, h, CVPixelBufferGetPixelFormatType(pb), attrs, &out) == kCVReturnSuccess, let out else { return nil }
+        CVBufferPropagateAttachments(pb, out)
+        return VTPixelTransferSessionTransferImage(t, from: pb, to: out) == noErr ? out : nil
     }
 
     /// Capture at this rate from now on, and tell the device (status "refresh").
