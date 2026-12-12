@@ -138,6 +138,8 @@ median, one run with a p95 of 31 ms).
   learns the pointer's place with each captured frame, so that is the compositor's frame time;
   with a pointer drawn by the viewer itself (the default) the hand never waits for it.
 - Not measured on the Mac: its pointer is the owner's one pointer, and the Mac was unlocked.
+- Not measured under KDE or Hyprland: KWin is not installed on this PC, and the only Hyprland
+  here is the owner's desktop.
 
 ## Feature 1: a smaller picture while the computer can't keep up
 
@@ -155,6 +157,10 @@ median, one run with a p95 of 31 ms).
   older hosts and viewers ignore it.
 - **Linux viewer** (`59dd175`): Picture menu, "Smaller while the computer can't keep up", for
   each computer, on unless switched off. **Mac viewer** (`892d7a3`): the same tick.
+- **4:4:4** ("Sharp" on a device) steps down too: 3840×2160 at 120 asked with 4:4:4 first
+  went to 2560×1440, 10.7 ms median, nothing lost (01:41, under the Mac's lock, where the test
+  window draws about 90 frames a second in place of 107). 4:4:4 is still 10-bit for SDR; the
+  Mac session was asked to measure 8-bit there as it did for 4:2:0.
 - **Measured.** The table above (with 8-bit the Mac settles a 3840×2160 display at 120 Hz on
   2880×1620, where 10-bit needed 2560×1440). With the real Linux viewer (in a headless Mutter) against a
   fresh host: 3840×2160 for three seconds (computer 16 to 18 ms), then 2560×1440 (6.3 to
@@ -247,7 +253,7 @@ in a worktree; I read it, rebased it and ran its tests again myself).
   ultra-low-latency tuning, no lookahead, no reordering; a frame leaves 2 ms after it arrives
   from the compositor at any size up to 3840×2160.
 
-## The Mac was unlocked by a test (00:32, until its idle lock)
+## The Mac was unlocked by a test (00:32:44 to 01:40:48)
 
 At 00:32:44 the Mac mini's lock screen was unlocked by the test host when my test client
 connected. The test host is signed as the everyday host, so it read the everyday host's saved
@@ -255,15 +261,20 @@ unlock password from the keychain, and it had been started with `--pair yes`, so
 test client as its first device: it did what the everyday host does for a paired device. From
 00:37 the test host runs with `--no-unlock yes` (and `main.swift` now knows the option) and
 pairing closed; pairing was opened once more for under two minutes at 00:58 for this PC's
-viewer, with unlocking off. The Mac session left the Mac unlocked and told the owner there; it
-was still unlocked at 01:33 (no idle lock had taken it). **For the owner:** a test build that shares the everyday host's
+viewer, with unlocking off. The Mac session told the owner there. No idle lock took the
+Mac, so the Mac session locked the screen again at 01:40:48 (the same as Control-Command-Q):
+it was unlocked for 68 minutes, with nobody's input in that time. **For the owner:** a test build that shares the everyday host's
 keychain item will unlock the Mac for whatever it trusts; test hosts should start with
 `--no-unlock yes` by default.
 
 ## For the owner
 
-- Three draft pull requests, none merged, nothing released: **#95** (this branch), **#96**
-  (game controllers, on top of #95), **#97** (the Windows viewer, on top of #95, never run).
+- Four draft pull requests, none merged, nothing released: **#95** (this branch), **#96**
+  (game controllers, on top of #95), **#97** (the Windows viewer, on top of #95, never run),
+  **#98** (the iPhone and iPad viewer's figures and smaller-picture switch, on top of #95,
+  built by the Mac session, never run).
+- SDR from the Mac is now 8-bit. Nobody has compared it with 10-bit by eye; `--sdr-depth 10`
+  on the host brings 10-bit back.
 - The size setting flips once for a computer saved with "This screen's own" (above).
 - Look at the Picture menu on the Mac viewer; nobody has.
 - The tick "Smaller while the computer can't keep up" is on by default: say if it should be off.
