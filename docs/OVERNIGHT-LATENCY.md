@@ -155,7 +155,7 @@ nights (`/mnt/data/vms/remoteman-win`, `cargo-xwin`) are gone from this PC. The 
 compiles and links here for `x86_64-pc-windows-gnu` (which is installed), so tonight's changes
 to it are at least compiled; the Windows viewer is not (no Windows FFmpeg here).
 
-## The Mac was unlocked by a test (01:32 to idle lock)
+## The Mac was unlocked by a test (00:32, until its idle lock)
 
 At 00:32:44 the Mac mini's lock screen was unlocked by the test host when my test client
 connected. The test host is signed as the everyday host, so it read the everyday host's saved
