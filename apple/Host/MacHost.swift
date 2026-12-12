@@ -1415,8 +1415,15 @@ var own = Picture(
         }
         // The timestamp is the time the frame was shown, on the host clock; how long capture took
         // to hand it over is counted for the log. A busy encoder drops the frame.
-        let waited = CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock()) - sb.presentationTimeStamp) * 1000
-        let taken = enc?.encode(pb, pts: sb.presentationTimeStamp) ?? true
+        // ScreenCaptureKit's presentation time can be later than the moment it hands the frame
+        // over (by 2 ms at 120 Hz and 5 to 7 ms at 60 Hz on an M4): taken as the capture time,
+        // every age after it (old when sent, the core's host_us, the device's age on arrival)
+        // came out that much too low. The frame is stamped with whichever is earlier, so no age
+        // is negative; "capture" in the per-second line still says how far ahead the time was.
+        let handed = CMClockGetTime(CMClockGetHostTimeClock())
+        let waited = CMTimeGetSeconds(handed - sb.presentationTimeStamp) * 1000
+        let stamp = CMTimeMinimum(sb.presentationTimeStamp, handed)
+        let taken = enc?.encode(pb, pts: stamp) ?? true
         lock.lock()
         captureMs += waited
         captured += 1
@@ -1491,7 +1498,7 @@ var own = Picture(
         let factor = adaptive.factor
         encodeTimes = []
         let line = sent > 0 || dropped > 0 || inputs > 0
-            ? String(format: "host: %d fps, %d kbit/s, capture %.2f ms, encode %.2f ms, %.2f ms old when sent, send %.2f ms (longest %.2f), largest frame %d bytes, %d keyframes sent, longest wait for the screen %.0f ms, %d dropped (busy), %d of them sent late, %d times left stale, %d not taken by the core, %d keyframe requests, %d input events (longest %.2f ms), input queue wait at most %.2f ms, %d moves merged, picture %d×%d (%.2f)", sent, bytes * 8 / 1000, captureMs / Double(max(captured, 1)), encodeMs / Double(max(sent, 1)), ageMs / Double(max(sent, 1)), sendMs / Double(max(sent, 1)), sendMax, largest, keysSent, captureGap, dropped, counts.late, counts.stale, refused, keyframes, inputs, inputMax, queueFigures.longestWaitMs, queueFigures.merged, sw, sh, factor)
+            ? String(format: "host: %d fps, %d kbit/s, capture %.2f ms, encode %.2f ms (median %.2f), %.2f ms old when sent, send %.2f ms (longest %.2f), largest frame %d bytes, %d keyframes sent, longest wait for the screen %.0f ms, %d dropped (busy), %d of them sent late, %d times left stale, %d not taken by the core, %d keyframe requests, %d input events (longest %.2f ms), input queue wait at most %.2f ms, %d moves merged, picture %d×%d (%.2f)", sent, bytes * 8 / 1000, captureMs / Double(max(captured, 1)), encodeMs / Double(max(sent, 1)), median, ageMs / Double(max(sent, 1)), sendMs / Double(max(sent, 1)), sendMax, largest, keysSent, captureGap, dropped, counts.late, counts.stale, refused, keyframes, inputs, inputMax, queueFigures.longestWaitMs, queueFigures.merged, sw, sh, factor)
             : nil
         // Asked for more than the encoder does in a frame time: said once a session.
         let frameMs = 1000 / Double(max(askedFps, 1)), took = encodeMs / Double(max(sent, 1))
