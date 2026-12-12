@@ -5,6 +5,9 @@
 # the desktop is recorded and must carry that tone. The made-up microphone and the streams are
 # on this user's sound system for the seconds the test runs; the real microphone is never
 # opened and no default is changed.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7794}"
 ffmpeg -v error -y -f lavfi -i "sine=frequency=1000:duration=14" -ac 1 -ar 48000 "$RM_LOGS/tone.wav"

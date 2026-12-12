@@ -6,6 +6,9 @@
 # private bus). The viewer must send the pointer on by what the mouse moved, the host must see
 # Ctrl for Caps Lock and the wheel reversed, and Ctrl+Alt must let the pointer go. (Touches
 # are not covered: Mutter takes injected ones only against a running screen recording.)
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 mkdir -p "$RM_LOGS/vstate"

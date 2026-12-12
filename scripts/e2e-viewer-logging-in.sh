@@ -4,6 +4,9 @@
 # turn its first two clients away with "logging in" (REMOTEMAN_TEST_LOGGING_IN=2; the device
 # that pairs is the first). The viewer must say so, try again by itself, and be in on the
 # third try without anyone pressing anything.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 dbus-run-session -- mutter --headless --wayland --no-x11 --wayland-display rm-view --virtual-monitor 1920x1080@60 >"$RM_LOGS/mutter-view.log" 2>&1 &

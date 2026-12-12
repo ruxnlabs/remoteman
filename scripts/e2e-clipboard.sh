@@ -3,6 +3,9 @@
 # in it allowed to share the clipboard, an ordinary GTK app standing in for the user's programs
 # (crates/remoteman-desktop/examples/clipboard_helper.py), and the test client as the device.
 # The device copies a line and the app pastes it; the app copies a line and the device gets it.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 printf 'copied on the desktop: žluťoučký kůň ✓' > "$RM_LOGS/desktop.txt"

@@ -3,6 +3,9 @@
 # headless Mutter that allows files, the viewer in a second one with a folder of the test's as
 # its place for received files (not Downloads). The host's owner sends a file over its control
 # socket; it must arrive whole in the viewer's folder, and the host must hear that it did.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 mkdir -p "$RM_LOGS/vstate" "$RM_LOGS/received"

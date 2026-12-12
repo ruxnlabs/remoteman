@@ -3,6 +3,9 @@
 # content in one throwaway headless Mutter, the viewer's window in a second one (each on its own
 # D-Bus session). Leaves the live desktop alone.
 #   scripts/e2e-viewer.sh [viewer options, e.g. --decoders hevc444 --quit-after 10 --dump out.png]
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7798}"
 export RM_VIEWER_ARGS="${*:---quit-after 10}"

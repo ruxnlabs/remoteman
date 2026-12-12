@@ -11,6 +11,9 @@
 #   RM_SIZE=1920x1080 RM_REFRESH=60 RM_SECONDS=16   the client's display and how long
 #   RM_STEPS=FILE   the client's script instead of the one below (then only frames are checked)
 #   RM_CLIENT_ARGS="--drop-one-in 500"   more options for the test client
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7781}"
 export RM_SIZE="${RM_SIZE:-1920x1080}" RM_REFRESH="${RM_REFRESH:-60}" RM_SECONDS="${RM_SECONDS:-16}"

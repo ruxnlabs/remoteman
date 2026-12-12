@@ -4,6 +4,9 @@
 # Mutter. The viewer adds a second display from its Display menu's line: a second window must
 # open and show that display's picture at its size, and removing it must close the window and
 # take the monitor away on the host. The side chosen for the computer must reach the host.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7796}"
 # The viewer already knows this computer, with "A second display goes: Above" chosen for it.

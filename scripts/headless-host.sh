@@ -5,6 +5,9 @@
 #   scripts/headless-host.sh [SECONDS]      (default 600)
 # RM_PORT (default 7799), RM_LISTEN (default 127.0.0.1, which a QEMU guest reaches as 10.0.2.2),
 # RM_AGENT_ARGS, RM_MUTTER_ARGS and RM_LOGS as in e2e.sh. It pairs with whoever comes first.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7799}" RM_LISTEN="${RM_LISTEN:-127.0.0.1}"
 export RM_SECONDS="${1:-600}"

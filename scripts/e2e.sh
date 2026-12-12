@@ -10,6 +10,9 @@
 # for it (e.g. "XDG_CONFIG_HOME=/some/folder", to point its Downloads folder elsewhere).
 # RM_KILL_AGENT_AFTER=N kills the agent with no warning N seconds after it starts.
 # Logs land in $RM_LOGS (default: a fresh temporary folder, printed at the end).
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7799}"
 export RM_CLIENT_ARGS="$*"

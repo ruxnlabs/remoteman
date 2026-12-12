@@ -7,6 +7,9 @@
 # even), and stays six more seconds. Checked in the host's log: it locks again once, and only
 # after it had gone back to the picture before (which it does while the device is connected;
 # the lock belongs to the device leaving); and the device has a picture again.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7789}"
 cat > "$RM_LOGS/tell.py" <<'PY'

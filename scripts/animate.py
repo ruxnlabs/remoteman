@@ -60,7 +60,15 @@ class Anim(Gtk.Widget):
         snap.append_layout(self.layout, white); snap.restore()
 
 def on_activate(app):
-    import sys
+    import os, sys
+    # Without a monitor GTK keeps a window that is never drawn, also once a monitor comes: leave,
+    # for whoever started this to try again (scripts/headless-host.sh does). The same when the
+    # last monitor goes, as a host's virtual one does with its client.
+    monitors = Gdk.Display.get_default().get_monitors()
+    if monitors.get_n_items() == 0:
+        print("no monitor yet", flush=True)
+        os._exit(1)
+    monitors.connect("items-changed", lambda m, *a: m.get_n_items() == 0 and os._exit(1))
     win = Gtk.ApplicationWindow(application=app)
     anim = Anim()
     win.set_child(anim)

@@ -8,6 +8,9 @@
 #   RM_NODE=/dev/dri/renderD128   the GPU (default: the first that isn't NVIDIA's)
 # Passes if the decoder is VA-API's, frames come, pictures come out and nearly all are shown,
 # and none had to be copied through the CPU. The 200th picture is saved as shot.png.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7783}"
 export RM_CODEC="${1:-hevc}"

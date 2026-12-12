@@ -13,6 +13,9 @@
 # asks them for the password "open sesame". Files from a device go to $RM_LOGS/NAME/downloads.
 # Sound: never play a test tone unless exactly one node called remoteman-speaker exists at
 # that moment (pw-cli ls Node); with none, pw-play falls back to the real default output.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 if [ "$1" = tell ]; then
   exec python3 -I -c 'import socket, sys

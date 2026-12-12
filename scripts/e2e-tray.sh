@@ -5,6 +5,9 @@
 # the test client as the device. The window is read and pressed through its test hook
 # (REMOTEMAN_UI_DRIVE, crates/remoteman-ui/src/drive.rs): a third device is paired by pressing
 # Pair in the window's question.
+# The desktop this is started from stays out of it: a host that finds Hyprland (by this name, or
+# as the only one running) would make its monitor there and not in the compositor started here.
+export HYPRLAND_INSTANCE_SIGNATURE=none
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
 export RM_ROOT="$root" RM_LOGS="${RM_LOGS:-$(mktemp -d)}" RM_PORT="${RM_PORT:-7797}"
 mkdir -p "$RM_LOGS/tstate/remoteman"
