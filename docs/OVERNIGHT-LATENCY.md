@@ -95,6 +95,13 @@ captured and encoded at 8 bits (HDR and 4:4:4 stay 10-bit; `--sdr-depth 10` brin
 way back): a quarter to a third off the encode time, as above. Not looked at by eye; the one
 thing 10-bit could have had is less banding on gradients.
 
+**A second device and 8-bit (`111caac`).** The core let a second device join a session only
+if its decoder list held the running stream's mode exactly, depth included, and every viewer
+lists depth 10: beside an 8-bit stream from the Mac it would have been refused as unable to
+show the picture. A decoder now counts for the lower depths of its codec and chroma (test in
+`tests/second_device.rs`, and `docs/PROTOCOL.md` says a host may send 8 to a device that lists
+10). No viewer's code refuses a depth it didn't list.
+
 **Tried on the Mac's encoder and rejected** (the Mac session's bench: synthetic frames at 120
 a second, medians at 3840×2160 / 2560×1440; now 15.1 / 5.3 ms): real-time mode on (16.1 / 5.6,
 p95 26.6 / 18.8, three times the drops: off is right); low-latency rate control (slower, would
@@ -159,8 +166,10 @@ median, one run with a p95 of 31 ms).
   each computer, on unless switched off. **Mac viewer** (`892d7a3`): the same tick.
 - **4:4:4** ("Sharp" on a device) steps down too: 3840×2160 at 120 asked with 4:4:4 first
   went to 2560×1440, 10.7 ms median, nothing lost (01:41, under the Mac's lock, where the test
-  window draws about 90 frames a second in place of 107). 4:4:4 is still 10-bit for SDR; the
-  Mac session was asked to measure 8-bit there as it did for 4:2:0.
+  window draws about 90 frames a second in place of 107). 4:4:4 stays 10-bit for SDR: the
+  Mac session measured 8-bit there (the hardware encoder takes it) and it is no faster (18.5
+  against 18.7 ms at 3840×2160 at 120, 7.8 against 7.6 at 2560×1440): the gain at 4:2:0 came
+  from the capture's conversion, which 4:4:4 doesn't share.
 - **Measured.** The table above (with 8-bit the Mac settles a 3840×2160 display at 120 Hz on
   2880×1620, where 10-bit needed 2560×1440). With the real Linux viewer (in a headless Mutter) against a
   fresh host: 3840×2160 for three seconds (computer 16 to 18 ms), then 2560×1440 (6.3 to
@@ -266,6 +275,16 @@ Mac, so the Mac session locked the screen again at 01:40:48 (the same as Control
 it was unlocked for 68 minutes, with nobody's input in that time. **For the owner:** a test build that shares the everyday host's
 keychain item will unlock the Mac for whatever it trusts; test hosts should start with
 `--no-unlock yes` by default.
+
+## What is left running
+
+Nothing of the night. On the Mac the test host was stopped at 01:47:31 (nothing listens on
+7803), the screen is locked since 01:40:48, and the everyday host (port 7791) was never
+touched. The Mac session's worktree `~/Projects/remoteman-latency` stays, with the test
+host's state folder (its trusted devices: my test client, the Mac session's viewer, this PC's
+viewer as "blackbox") and logs; delete it when the branches are dealt with. On this PC
+`remotemand` and `remoteman-agent` ran untouched throughout; my test hosts were stopped by
+pid, and the scratch results are in a session folder under `/tmp` that a restart clears.
 
 ## For the owner
 
