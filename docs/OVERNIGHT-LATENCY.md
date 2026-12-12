@@ -1,0 +1,175 @@
+# The night of 2026-12-12: latency, the Mac mini's size, and four features
+
+Branch `latency-overnight` (from `origin/main` at `7613c7b`). Times are this PC's (PST). The
+owner's list: latency as low as it goes on every pair of host and viewer, the Mac mini that
+stays at 3840×2160 whatever the window does, bugs found on the way, and four features
+(automatic picture size, where the time goes in the figures, game controllers in the Linux and
+Windows viewers, picture size in the session's bar). Written as the night went; "measured" means
+this session ran it, anything else says where it came from.
+
+## The Mac mini stayed at 3840×2160: fixed in the Linux viewer
+
+- **Cause.** This PC's viewer had the Mac mini saved with `picture-lines=0` ("This screen's
+  own"): it was paired on 2026-12-08, a day before 0.1.22 gave new computers "The window's
+  size", and computers saved before kept the old value. In that mode the viewer never asked for
+  another size. The Mac's log agrees (the Mac session read it): two sessions from "blackbox" on
+  2026-12-11, 3840×2160 at 240 Hz asked, and not one `configure` line.
+- **Fix** (`1c5e2bd`). `picture-lines=0` is read as the window's size; "This screen's own",
+  once chosen, is saved as `screen`. **This flips the setting once for a computer where
+  "This screen's own" had been chosen on purpose**: the file could not tell a choice from the
+  old default. Say so if that is unwanted and it becomes a one-time question instead.
+- **Picture size in the session's bar (feature 5).** The Picture menu lists the four sizes; a
+  size picked there, or in the computer's settings, is asked of the computer in the running
+  session (it used to wait for the next connection).
+- **Test:** `scripts/e2e-viewer-size.sh` (measured: fails on the viewer before the fix, "the
+  old computer was asked for 2560 1440"; passes after: 1920×1080, 2560×1440 and the window's
+  size asked for and sent, one connection).
+- **Mac viewer** (the Mac session, `3428f48`, merged): the same trap in a milder form (a 0 saved
+  before 2026-11-28 meant "the window's size when connecting" and never followed a resize);
+  every saved 0 becomes "the window" once, tested on a scratch preferences domain. Its session
+  menu gained the picture sizes too. iOS and iPadOS never had it. **Not tried by hand: the
+  Mac viewer's menus.**
+- Not done: the Windows viewer (it can't be built on this PC tonight, see Windows below).
+
+## Found on the way
+
+- **The test scripts' hosts ran on the real desktop (fixed, `6ecbae6`).** Since the desktop
+  moved to Hyprland, a host started by `scripts/headless-host.sh` or any `e2e*.sh` from this
+  session found Hyprland's socket and made its monitor on the owner's real desktop, not in the
+  script's headless Mutter. **My first baseline runs did this about a dozen times between 00:17
+  and 00:21** (a headless output added and removed for 12 to 15 s each; nothing of the screen
+  was saved, and no output was left behind: `hyprctl monitors all` showed only the fallback
+  afterwards). The scripts now name a Hyprland instance that does not exist.
+- **The scripts' moving content never drew** where GTK keeps a window without a monitor: it
+  leaves now, and `headless-host.sh`'s retry starts it once the client's monitor is there.
+
+## Baseline
+
+### Linux host (this PC, RTX 5090, headless Mutter) to the test client, loopback, 20 s each (measured)
+
+| Stream | Frames a second | Capture to received, ms (median / p95 / p99) | Encode, ms (median / p99) |
+|---|---|---|---|
+| AV1 2560×1440 at 120 | 113 | 2.53 / 2.76 / 2.97 | 2.1 / 2.4 |
+| AV1 2560×1440 at 240 | 215 | 2.32 / 2.43 / 2.56 | 1.9 / 2.1 |
+| AV1 3840×2160 at 120 | 111 | 2.66 / 2.80 / 2.93 | 2.2 / 2.5 |
+| AV1 3840×2160 at 240 | 212 | 2.60 / 2.89 / 3.32 | 2.2 / 2.4 |
+| HEVC 2560×1440 at 120 | 113 | 2.30 / 2.50 / 2.69 | 1.9 / 2.5 |
+| HEVC 3840×2160 at 120 | 111 | 2.43 / 2.56 / 2.79 | 2.0 / 2.6 |
+| HEVC 4:4:4 3840×2160 at 120 | 112 | 3.87 / 4.62 / 5.08 | |
+| AV1 1920×1080 at 60 | 60 | 2.17 / 2.55 / 2.95 | |
+
+Nothing lost in any run. The content (GTK on the AMD chip) draws 111 to 113 and 212 to 215 a
+second, so the rates are the content's, not the host's. "Capture" starts when the compositor's
+frame reaches the host; what the compositor takes before that is not in these figures.
+
+The Linux viewer in a second headless Mutter (60 Hz) showed those pictures 2.6 to 3.3 ms old,
+decode up to 3.5 ms. So between two Linux machines there is little left to take out on the
+host and in transit; the rest of the night goes to the Mac host, Windows, and the input path.
+
+### Mac mini host (M4, a test host on port 7803) to this PC's test client over the LAN (measured)
+
+HEVC 4:2:0, scale 1, 25 s each, nothing lost, round trip 2.3 to 3.0 ms. The picture was the
+host's test window (moving squares on a flat colour, 0.4 to 0.9 Mbit/s).
+
+| Asked for | Automatic size off: median / p95 / p99 ms | Automatic size on | What was sent with it on |
+|---|---|---|---|
+| 3840×2160 at 120 | 23.6 / 28.3 / 29.5 | **10.5 / 11.7 / 13.9** | 2560×1440 |
+| 3840×2160 at 60 | 17.1 / 18.5 / 20.9 (see note) | 17.1 / 18.5 / 20.9 | 3840×2160 |
+| 2560×1440 at 120 | 9.9 / 11.3 / 13.3 | 10.2 / 11.3 / 13.6 | 2560×1440 |
+| 1920×1080 at 120 | 7.2 / 8.5 / 10.6 | 7.3 / 8.5 / 12.2 | 1920×1080 |
+
+Note: the off run at 3840×2160 at 60 itself read 17.1 / 184 / 287; the same size with the
+switch on (nothing changes at that size) read as in the table. What the outliers were is asked
+of the Mac session and not answered yet.
+
+The Mac's time is its encoder's, and that goes with pixels (the host's own figures, medians):
+18.3 ms a frame at 3840×2160, 8.05 at 2560×1440, 5.3 at 1920×1080. At 3840×2160 and 120 Hz it
+dropped 92 frames a second as busy. The Linux host's NVENC takes 2 ms at any of these sizes.
+
+**The Mac's clock was ahead (found by the Mac session, fixed in `e37d36a`).** The Mac host
+stamped a frame with ScreenCaptureKit's presentation time, which is 2 ms (120 Hz) to 6 ms
+(60 Hz) in the future when the frame is handed over, so every age measured against the Mac
+host was too low by that much: its own "old when sent", and every Mac figure of earlier
+nights. A frame is now stamped with the earlier of that time and its handover. The table above
+is on the corrected clock. The first runs of the night, on the old clock, read 21.0 / 27.8 /
+305.9 at 3840×2160 at 120, 8.2 / 11.5 / 12.8 at 2560×1440, 5.1 / 8.1 / 10.3 at 1920×1080.
+
+### The pointer's way, without the picture (measured)
+
+`remoteman-testclient --pointer-delay N` (`379b680`): a pointer move sent, until the host
+reports the pointer there. Linux host, headless Mutter, loopback, 300 moves: median 6.4 ms,
+p95 13.5, p99 22.3. The Linux host learns the pointer's place with each captured frame, so
+this is the compositor's frame time and not the network: with a pointer drawn by the viewer
+itself (the default) the hand never waits for it.
+
+## Feature 1: a smaller picture while the computer can't keep up
+
+- **Mac host** (the Mac session wrote it to my description: `1e7cd2c`, `8e3f2b1`, `7dba964`,
+  `10ffaf7`, merged). Only the stream changes: the display the device asked for, its desktop
+  and the pointer's positions stay. Once a second, from seconds with at least 20 frames: if a
+  frame's median encode time is over 1.2 times the frame time (or a tenth of the frames were
+  dropped) three seconds running, the picture goes to the largest of 1, 3/4, 2/3, 1/2 of the
+  display that is expected to fit; back up one step after ten such seconds in which the next
+  size is expected to take under 0.7 of the frame time, never within 30 s of a step down. The
+  times measured are remembered while the host runs, so the next session starts at the right
+  size. Not below 1280×720.
+- **Protocol** (`db01b32`, `docs/PROTOCOL.md`): the host lists `adapt`; `configure` may carry
+  `"adapt": false` (stay at the display's size) or `true`. A field in a message that existed:
+  older hosts and viewers ignore it.
+- **Linux viewer** (`59dd175`): Picture menu, "Smaller while the computer can't keep up", for
+  each computer, on unless switched off. **Mac viewer** (`892d7a3`): the same tick.
+- **Measured.** The table above. With the real Linux viewer (in a headless Mutter) against a
+  fresh host: 3840×2160 for three seconds (computer 16 to 18 ms), then 2560×1440 (6.3 to
+  7.3 ms), 105 to 110 pictures shown a second throughout, nothing lost, one decode of 95 ms at
+  the switch. One session by script: off gave 3840×2160, on gave 2560×1440, a `configure` to
+  another display kept the right size, four keyframes, nothing lost. Moving for 0.4 s of every
+  1.5 s, and 10 s moving / 10 s still: one step down each, and no step back and forth.
+- **What it costs:** 2560×1440 scaled up on a 3840×2160 window is softer for small text. The
+  tick is there for that.
+- **Not tried** (the Mac session's list): HDR, 4:4:4, the Mac's own screen and the login
+  window, a 2× display, a captured pointer (relative movement follows the stream's size), the
+  Windows and Mac viewers seeing a size they didn't ask for. The bitrate ceiling is not lowered
+  with the picture. No unit test target for the decision (it was checked with a scratch
+  harness). The Linux and Windows hosts don't need it at these sizes.
+
+## Feature 2: where a picture's time goes
+
+- The core's host (every host built on it) sends `{"t":"status","host_us":N}` once a second:
+  the last second's median from a frame's capture to its last piece handed to the network
+  (`db01b32`).
+- The Linux viewer's figures read `computer 2.0 ms · network 0.3 ms · decode 2.1 ms · on screen
+  … ms after arriving` (measured against the Linux host; against the Mac: `computer 6.6,
+  network 1.3`), and the age as before for a computer that doesn't say. The network's share is
+  the second's median age on arrival less the computer's (`0bc4d7d`).
+- The Mac viewer shows the same line (`892d7a3`; seen with values, not looked at by a person).
+- Not done: the Windows, iOS and Android viewers.
+
+## Feature 4: game controllers in the Linux and Windows viewers
+
+In a worktree of its own; not merged or reported yet as this is written.
+
+## Windows
+
+Not measured yet as this is written. What I found: the VM and tools of the earlier Windows
+nights (`/mnt/data/vms/remoteman-win`, `cargo-xwin`) are gone from this PC. The Windows host
+compiles and links here for `x86_64-pc-windows-gnu` (which is installed), so tonight's changes
+to it are at least compiled; the Windows viewer is not (no Windows FFmpeg here).
+
+## The Mac was unlocked by a test (01:32 to idle lock)
+
+At 00:32:44 the Mac mini's lock screen was unlocked by the test host when my test client
+connected. The test host is signed as the everyday host, so it read the everyday host's saved
+unlock password from the keychain, and it had been started with `--pair yes`, so it trusted my
+test client as its first device: it did what the everyday host does for a paired device. From
+00:37 the test host runs with `--no-unlock yes` (and `main.swift` now knows the option) and
+pairing closed; pairing was opened once more for under two minutes at 00:58 for this PC's
+viewer, with unlocking off. The Mac session left the Mac unlocked for its idle lock to take
+and told the owner there. **For the owner:** a test build that shares the everyday host's
+keychain item will unlock the Mac for whatever it trusts; test hosts should start with
+`--no-unlock yes` by default.
+
+## For the owner
+
+- The size setting flips once for a computer saved with "This screen's own" (above).
+- Look at the Picture menu on the Mac viewer; nobody has.
+- The tick "Smaller while the computer can't keep up" is on by default: say if it should be off.
