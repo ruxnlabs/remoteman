@@ -47,9 +47,19 @@ struct AdaptiveSize {
     /// The encode time a picture of `pixels` is expected to take, from the times measured at other
     /// sizes (stream pixels to median ms): the nearest size measured, in proportion. Time per pixel
     /// is not the same at every size (smaller pictures cost more a pixel), so the nearest is used.
+    /// Only a size within twice or half the pixels says much: scaled up from a much smaller one
+    /// it overestimates badly (a 640×806 picture at 2.7 ms gave 48 ms for 3840×2160, which takes
+    /// 18), so that is taken only from above, where it errs on the large side; none near: unknown.
     static func estimate(_ pixels: Double, from measured: [Int: Double]) -> Double? {
-        guard let near = measured.min(by: { abs(log(Double($0.key) / pixels)) < abs(log(Double($1.key) / pixels)) }) else { return nil }
-        return near.value * pixels / Double(near.key)
+        let near = measured.filter { abs(log(Double($0.key) / pixels)) <= log(2.0) }
+        if let n = near.min(by: { abs(log(Double($0.key) / pixels)) < abs(log(Double($1.key) / pixels)) }) {
+            return n.value * pixels / Double(n.key)
+        }
+        // From the nearest larger size: a smaller picture costs more a pixel, so this is low if anything.
+        if let above = measured.filter({ Double($0.key) > pixels }).min(by: { $0.key < $1.key }) {
+            return above.value * pixels / Double(above.key)
+        }
+        return nil
     }
 
     /// Where a new picture starts: the largest size expected to stay under the same limit as the
