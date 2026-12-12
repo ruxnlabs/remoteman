@@ -141,6 +141,8 @@ pub enum Msg {
     /// A slider was moved to this part of its length.
     Slide(Id, f32),
     ToggleFigures,
+    /// "Smaller while the computer can't keep up", for the computer of this session.
+    ToggleAdapt,
     ToggleFullscreen,
     /// The session's bar: `true` for one that only shows at the top edge.
     BarMode(bool),
@@ -991,6 +993,10 @@ impl App {
             *asked.second_factor.lock().unwrap() = Some(left);
             asked.scene.wake_window();
         });
+        // The computer makes the picture smaller while it can't keep up unless told not to.
+        if features.iter().any(|f| f == "adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
+            client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+        }
         self.session = Some(Session::new(Some(Arc::new(client)), shared, target, features, display, quality, bitrate, os));
     }
 
@@ -1623,6 +1629,16 @@ impl App {
             Msg::ToggleFigures => {
                 self.store.settings.figures = !self.store.settings.figures;
                 self.store.save_settings();
+            }
+            Msg::ToggleAdapt => {
+                let Some(s) = &self.session else { return };
+                let address = s.target.address.clone();
+                let on = !self.store.find(&address).is_none_or(|c| c.adapt);
+                self.store.update(&address, |c| c.adapt = on);
+                if let (true, Some(client)) = (s.offers("adapt"), &s.client) {
+                    say!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" });
+                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                }
             }
             Msg::ToggleFullscreen => {
                 self.menu = None;

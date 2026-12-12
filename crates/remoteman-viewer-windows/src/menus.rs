@@ -330,6 +330,11 @@ pub fn view(app: &App, ui: &mut Ui, menu: &Menu) {
                         en: can,
                     },
                     Line::Rule,
+                    item("picture.adapt", "Smaller while the computer can't keep up", Msg::ToggleAdapt)
+                        .caption("The picture, not the display, gets smaller while the computer is too slow for the rate")
+                        .toggle(s.is_none_or(|s| app.store.find(&s.target.address).is_none_or(|c| c.adapt)))
+                        .en(if s.is_some_and(|s| s.offers("adapt")) { ON } else { off("This computer always sends the size asked for") })
+                        .line(),
                     item("picture.figures", "Show figures", Msg::ToggleFigures).hint("Ctrl+Alt+Shift+I").toggle(app.store.settings.figures).line(),
                 ],
             )

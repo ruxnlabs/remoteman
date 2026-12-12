@@ -134,6 +134,10 @@ pub struct Computer {
     pub bitrate: u32,
     /// The most lines of picture to ask for (0: this screen's own; [`WINDOW`]: the window's).
     pub max_height: u32,
+    /// "Smaller while the computer can't keep up": a computer that offers it may send a smaller
+    /// picture than asked for while its encoder is too slow for the rate. The Linux viewer's
+    /// key, `smaller-picture`.
+    pub adapt: bool,
     /// What a session with it starts with: its sound played here, one clipboard for both.
     pub sound: bool,
     pub clipboard: bool,
@@ -176,7 +180,7 @@ impl Computer {
     fn new(name: &str, address: &str, os: &str, now: i64, settings: &Settings) -> Self {
         // A new computer's display follows the window: as large as the picture's place, and
         // asked for again when the window changes size (full screen included).
-        Self { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: None, bitrate: 0, max_height: WINDOW, sound: settings.sound, clipboard: settings.clipboard, second_side: Side::Right, cards: String::new(), wake: true, attach_only: false, other: Vec::new() }
+        Self { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: None, bitrate: 0, max_height: WINDOW, adapt: true, sound: settings.sound, clipboard: settings.clipboard, second_side: Side::Right, cards: String::new(), wake: true, attach_only: false, other: Vec::new() }
     }
 
     /// The network cards it can be woken through.
@@ -366,6 +370,7 @@ impl Store {
                     "quality" => c.quality = (value != "same").then(|| Quality::from_key(value)),
                     "bitrate" => c.bitrate = value.parse().unwrap_or(0),
                     "picture-lines" => c.max_height = picture_lines(value),
+                    "smaller-picture" => c.adapt = value != "no",
                     "sound" => c.sound = value == "yes",
                     "clipboard" => c.clipboard = value == "yes",
                     "second-side" => c.second_side = SIDES.iter().find(|s| s.1 == value).map_or(Side::Right, |s| s.0),
@@ -484,7 +489,7 @@ impl Store {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         for c in &self.computers {
             out += &format!(
-                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\nbitrate={}\npicture-lines={}\nsound={}\nclipboard={}\nsecond-side={}\ncards={}\nwake={}\nway-in={}\n",
+                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\nbitrate={}\npicture-lines={}\nsmaller-picture={}\nsound={}\nclipboard={}\nsecond-side={}\ncards={}\nwake={}\nway-in={}\n",
                 clean(&c.name),
                 clean(&c.address),
                 clean(&c.os),
@@ -494,6 +499,7 @@ impl Store {
                 c.quality.map_or("same", |q| q.key()),
                 c.bitrate,
                 picture_lines_key(c.max_height),
+                if c.adapt { "yes" } else { "no" },
                 if c.sound { "yes" } else { "no" },
                 if c.clipboard { "yes" } else { "no" },
                 SIDES.iter().find(|s| s.0 == c.second_side).map_or("right", |s| s.1),

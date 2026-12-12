@@ -1372,6 +1372,7 @@ impl Engine {
                 Msg::Slide(0, n("step") as f32 / steps)
             }
             "figures" => Msg::ToggleFigures,
+            "adapt" => Msg::ToggleAdapt,
             "fullscreen" => Msg::ToggleFullscreen,
             "now-fullscreen" => {
                 // The app's window went into full screen, or out of it.
@@ -1602,6 +1603,7 @@ fn state_of(app: &App) -> Value {
         json!({
             "address": s.target.address, "name": s.target.name, "os": s.os, "features": s.features, "view_only": s.view_only(),
             "placement": placement_key(s.display.placement), "quality": s.quality.key(), "bitrate": s.bitrate,
+            "adapt": app.store.find(&s.target.address).is_none_or(|c| c.adapt), "adapt_can": s.offers("adapt"),
             "bitrate_step": crate::app::BITRATES.iter().position(|b| *b == s.bitrate).unwrap_or(crate::app::BITRATES.len() - 1),
             "sound": s.sound_on, "clipboard": s.clipboard_on, "second": s.second_on,
             "format": app.format().map(|(w, h, hz)| json!([w, h, hz])),
