@@ -227,8 +227,8 @@ in a worktree; I read it, rebased it and ran its tests again myself).
 - **Draft pull request #97** (`windows-viewer-night`, on top of this branch): the Windows
   viewer's share of the size fix (the same trap: `most != WINDOW` returned early, and
   `picture-lines=0` stayed "This screen's own"), a size picked in a session asked for at once,
-  and AT THE COMPUTER / ON THE NETWORK in its figures. **Type-checked, never linked or run.**
-  It has no tick for the smaller picture.
+  AT THE COMPUTER / ON THE NETWORK in its figures, and the tick "Smaller while the computer
+  can't keep up" in its Picture menu. **Type-checked, never linked or run.**
 
 ## Smaller things
 
