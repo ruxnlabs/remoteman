@@ -399,7 +399,7 @@ impl Installer {
         }
         let mut items = vec![
             ("The host", "A service that starts with Windows, so a paired device can reach this PC from the sign-in screen on."),
-            ("Display driver", "remoteman's own: a monitor for each device, at its size and refresh rate. Signed with a certificate made on this PC only, whose private key is deleted at once."),
+            ("Display driver", "remoteman's own: a monitor for each device, at its size and refresh rate. Signed by remoteman's publisher, which Windows is told to trust for it; a build that isn't signed is signed on this PC, with a certificate made here whose private key is deleted at once."),
             ("Firewall rule", "Lets paired devices reach the host on UDP port 7791."),
         ];
         if start.facts.has_app {
@@ -441,7 +441,7 @@ impl Installer {
         parts.push(heading("Remove remoteman host?", &format!("remoteman host{version}, in {}. Everything its installer set up is taken away:", start.ctx.real_dir.display()), p));
         let mut items = vec![
             ("The host and its service", "Paired devices can no longer reach this PC."),
-            ("Display driver", "With the certificate made for it on this PC."),
+            ("Display driver", "With what Windows was told to trust for it."),
             ("Firewall rule", "For UDP port 7791."),
         ];
         if start.facts.app_installed {

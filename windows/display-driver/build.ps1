@@ -11,7 +11,9 @@
 # all of one version (10.0.28000.2526 was used first). The default is $env:REMOTEMAN_WDK, else
 # C:\rm\wdk\packages. -Out (default .\out) gets RemotemanDisplay.dll, RemotemanDisplay.inf
 # (stamped), vdd_settings.xml and both licences: what remoteman host's installer carries. The
-# catalog is made and signed on the machine that installs it (windows/host-installer/setup.ps1).
+# catalog is made when a release is staged and signed with it (scripts\win-host-setup.ps1
+# -Stage); a build without one has it made and signed on the machine that installs it
+# (windows/host-installer/setup.ps1).
 #
 # The settings mirror RemotemanDisplay.vcxproj and the kit's WindowsUserModeDriver10.0 toolset
 # (UMDF 2.25, IddCx 1.10, universal, C++17, /EHa). Not done here: the Spectre-mitigated runtime

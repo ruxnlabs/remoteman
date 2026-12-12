@@ -14,8 +14,18 @@
 # 5. builds the installer (crates\remoteman-host-installer-windows) and packs the payload into it
 #    (remoteman-host-setup --pack); its pages are GPUI's and need no runtime.
 # -Payload FOLDER packs that folder as the payload instead of steps 1 to 4 (it must have
-# setup.ps1). docs/WINDOWS-PACKAGING.md has the rest.
-param([string]$Version = '', [string]$Out = '', [string]$Payload = '', [switch]$NoApp)
+# setup.ps1).
+# -Stage does steps 1 to 4, builds the installer and stops before it packs, for a release that
+# signs its files (scripts\win-release.ps1 -Stop inner). The payload then also has what only a
+# signed release carries, both made here unsigned:
+#   driver\pkg\RemotemanDisplay.cat  the driver's catalog over its DLL and INF (New-FileCatalog,
+#                                    version 2, which holds the DLL's Authenticode hash, so
+#                                    signing the DLL after doesn't change it): once signed,
+#                                    setup.ps1 installs the driver with it and adds no certificate;
+#   uninstall.exe                    the uninstaller, which an install otherwise writes itself
+#                                    and so could never be signed.
+# The signed payload is packed with -Payload. docs/WINDOWS-PACKAGING.md has the rest.
+param([string]$Version = '', [string]$Out = '', [string]$Payload = '', [switch]$NoApp, [switch]$Stage)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if (-not $Out) { $Out = Join-Path $root 'target\installer' }
@@ -67,6 +77,21 @@ try {
   $setup = Join-Path $Out "remoteman-host-setup-$Version.exe"
   $exe = Join-Path $release 'remoteman-host-setup.exe'
   $report = Join-Path $Out 'pack.txt'
+  if ($Stage) {
+    # The catalog names every file in the folder, so it's made outside and moved in.
+    $package = Join-Path $Payload 'driver\pkg'
+    $catalog = Join-Path $Out 'RemotemanDisplay.cat'
+    Remove-Item $catalog, (Join-Path $package 'RemotemanDisplay.cat') -ErrorAction SilentlyContinue
+    New-FileCatalog -Path $package -CatalogFilePath $catalog -CatalogVersion 2.0 | Out-Null
+    Move-Item $catalog (Join-Path $package 'RemotemanDisplay.cat') -Force
+    $uninstaller = Join-Path $Payload 'uninstall.exe'
+    $p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--uninstaller', '--version', $Version, '--out', "`"$uninstaller`"") `
+      -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report
+    Get-Content $report
+    if ($p.ExitCode -ne 0) { throw "making the uninstaller failed ($($p.ExitCode))" }
+    "staged, not packed: $Payload, with the driver's catalog and the uninstaller, both unsigned"
+    return
+  }
   # The installer is a windowed program: started this way so that it is waited for.
   $p = Start-Process -FilePath $exe -ArgumentList @('--pack', '--payload', "`"$Payload`"", '--version', $Version, '--out', "`"$setup`"") `
     -NoNewWindow -Wait -PassThru -RedirectStandardOutput $report

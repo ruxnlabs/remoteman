@@ -15,6 +15,10 @@
 //! signature is appended after everything, and the padding keeps the end 8-byte aligned so
 //! signing adds nothing before it): "RMSETUP1", the index's offset and length, and the length
 //! of the bare exe. The uninstaller is the exe, stream 0 and an index with the `ui` set only.
+//! A release that signs its files carries the uninstaller in the payload, as `uninstall.exe`,
+//! made before the installer is packed ([`pack_uninstaller`]) and signed with the other files:
+//! one written at install time could carry no signature. The install then leaves that one in
+//! place ([`Archive::carries_uninstaller`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -26,6 +30,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAGIC: &[u8; 8] = b"RMSETUP1";
+/// The uninstaller's name in the install folder, and in the payload of a release that carries it.
+pub const UNINSTALLER: &str = "uninstall.exe";
 const TRAILER: u64 = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -113,11 +119,24 @@ impl Archive {
         to.flush()
     }
 
+    /// Whether the files to install have the uninstaller among them, made and signed at release.
+    pub fn carries_uninstaller(&self) -> bool {
+        self.index.payload.iter().any(|e| e.path.eq_ignore_ascii_case(UNINSTALLER))
+    }
+
     /// The uninstaller: the exe, the stream with the runtime, and an index with only that.
     pub fn write_uninstaller(&self, out: &Path) -> io::Result<()> {
         let mut source = File::open(&self.file)?;
         let mut to = BufWriter::new(File::create(out)?);
-        io::copy(&mut (&mut source).take(self.exe_len), &mut to)?;
+        let mut program = Vec::new();
+        (&mut source).take(self.exe_len).read_to_end(&mut program)?;
+        // A signed installer's header says where its signature is, which this file doesn't have.
+        if let Some((at, offset, size)) = signature_entry(&program[..program.len().min(4096)])
+            && (offset != 0 || size != 0)
+        {
+            program[at..at + 8].fill(0);
+        }
+        to.write_all(&program)?;
         let needed: std::collections::HashSet<&str> = self.index.ui.iter().map(|e| e.sha256.as_str()).collect();
         let mut streams = Vec::new();
         let mut at = self.exe_len;
@@ -263,30 +282,48 @@ impl Write for HashWriter<'_> {
     }
 }
 
+/// Where a program's header keeps the certificate table's entry (its fifth directory: a file
+/// offset and a size, 4 bytes each), with the entry as it is. `head` is the file's start; `None`
+/// if it isn't a program's.
+fn signature_entry(head: &[u8]) -> Option<(usize, u32, u32)> {
+    let u16_at = |i: usize| head.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |i: usize| head.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let pe = u32_at(0x3c)? as usize;
+    if head.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return None;
+    }
+    let optional = pe + 24;
+    let directories = match u16_at(optional)? {
+        0x20b => optional + 112,
+        0x10b => optional + 96,
+        _ => return None,
+    };
+    let at = directories + 4 * 8;
+    Some((at, u32_at(at)?, u32_at(at + 4)?))
+}
+
 /// Where the archive ends: the end of the file, or where a code signature appended to it starts.
 fn archive_end(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
     let mut head = vec![0u8; 4096.min(len as usize)];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut head)?;
-    let u16_at = |i: usize| head.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |i: usize| head.get(i..i + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let Some(pe) = u32_at(0x3c).map(|v| v as usize) else { return Ok(len) };
-    if head.get(pe..pe + 4) != Some(b"PE\0\0") {
-        return Ok(len);
+    match signature_entry(&head) {
+        Some((_, offset, size)) if offset != 0 && size != 0 && offset as u64 + size as u64 == len => Ok(offset as u64),
+        _ => Ok(len),
     }
-    let optional = pe + 24;
-    let directories = match u16_at(optional) {
-        Some(0x20b) => optional + 112,
-        Some(0x10b) => optional + 96,
-        _ => return Ok(len),
-    };
-    // The fifth directory: the certificate table, a file offset and size.
-    let (Some(offset), Some(size)) = (u32_at(directories + 4 * 8), u32_at(directories + 4 * 8 + 4)) else { return Ok(len) };
-    if offset != 0 && size != 0 && offset as u64 + size as u64 == len {
-        return Ok(offset as u64);
-    }
-    Ok(len)
+}
+
+/// `--pack --uninstaller`: the uninstaller of the bare program `exe`, as an install would write
+/// it, for a release to sign and carry in the payload as [`UNINSTALLER`].
+pub fn pack_uninstaller(exe: &Path, version: &str, out: &Path) -> io::Result<u64> {
+    let program = std::fs::read(exe)?;
+    let mut to = BufWriter::new(File::create(out)?);
+    to.write_all(&program)?;
+    let index = Index { version: version.to_string(), streams: Vec::new(), ui: Vec::new(), payload: Vec::new() };
+    finish(&mut to, program.len() as u64, &index, program.len() as u64)?;
+    to.flush()?;
+    Ok(to.get_ref().metadata()?.len())
 }
 
 /// The index, the padding and the trailer, after the streams (written up to `at`).
@@ -448,11 +485,27 @@ impl<W: Write> Write for Counter<'_, W> {
 /// `--pack`: the build's command. Prints what went where.
 pub fn pack_command(args: &crate::Args) -> i32 {
     crate::system::attach_console();
+    let exe = std::env::current_exe().expect("this exe");
+    if args.uninstaller {
+        let (Some(version), Some(out)) = (&args.version, &args.out) else {
+            println!("usage: {} --pack --uninstaller --version V --out FILE", crate::product().setup_name());
+            return 2;
+        };
+        return match pack_uninstaller(&exe, version, out) {
+            Ok(bytes) => {
+                println!("the uninstaller, {}: {bytes} bytes", out.display());
+                0
+            }
+            Err(e) => {
+                println!("making the uninstaller failed: {e}");
+                1
+            }
+        };
+    }
     let (Some(payload), Some(version), Some(out)) = (&args.payload, &args.version, &args.out) else {
         println!("usage: {} --pack [--runtime DIR] --payload DIR --version V --out FILE", crate::product().setup_name());
         return 2;
     };
-    let exe = std::env::current_exe().expect("this exe");
     let started = std::time::Instant::now();
     match pack(&exe, args.runtime.as_deref(), payload, version, out) {
         Ok(r) => {
@@ -483,6 +536,84 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, bytes).unwrap();
         }
+    }
+
+    /// A program's start with a certificate table entry at `offset`, `size`: enough of a header
+    /// for [`signature_entry`].
+    fn program(offset: u32, size: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 512];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        let table = 0x98 + 112 + 4 * 8;
+        bytes[table..table + 4].copy_from_slice(&offset.to_le_bytes());
+        bytes[table + 4..table + 8].copy_from_slice(&size.to_le_bytes());
+        bytes
+    }
+
+    /// A release's uninstaller is made from the bare program, signed, and carried in the payload:
+    /// it reads back as an uninstaller before and after a signature is appended to it, and the
+    /// installer that carries it says so.
+    #[test]
+    fn a_carried_uninstaller_reads_back_signed() {
+        let dir = std::env::temp_dir().join(format!("rm-archive-carried-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("payload")).unwrap();
+        std::fs::write(dir.join("stub.exe"), program(0, 0)).unwrap();
+        let carried = dir.join("payload").join(UNINSTALLER);
+        let len = pack_uninstaller(&dir.join("stub.exe"), "9.9.9", &carried).unwrap();
+        assert_eq!(len % 8, 0, "a signature is appended with nothing before it");
+        let bare = Archive::open(&carried).unwrap();
+        assert_eq!((bare.index.version.as_str(), bare.index.payload.len(), bare.index.ui.len()), ("9.9.9", 0, 0));
+
+        // Signed: the signature after everything, the header naming it.
+        let mut bytes = std::fs::read(&carried).unwrap();
+        let (at, _, _) = signature_entry(&bytes).unwrap();
+        bytes[at..at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&1024u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xa5u8; 1024]);
+        std::fs::write(&carried, &bytes).unwrap();
+        let signed = Archive::open(&carried).unwrap();
+        assert_eq!(signed.index.version, "9.9.9");
+        assert!(signed.index.payload.is_empty());
+
+        tree(&dir.join("payload"), &[("setup.ps1", b"param()"), ("remoteman.exe", b"viewer")]);
+        let out = dir.join("setup.exe");
+        pack(&dir.join("stub.exe"), None, &dir.join("payload"), "9.9.9", &out).unwrap();
+        let archive = Archive::open(&out).unwrap();
+        assert!(archive.carries_uninstaller());
+        archive.unpack(&archive.index.payload, &dir.join("into"), &mut |_| {}).unwrap();
+        assert_eq!(std::fs::read(dir.join("into").join(UNINSTALLER)).unwrap(), bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The uninstaller an install writes from a signed installer doesn't name the installer's
+    /// signature, which it doesn't have.
+    #[test]
+    fn a_written_uninstaller_names_no_signature() {
+        let dir = std::env::temp_dir().join(format!("rm-archive-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tree(&dir.join("payload"), &[("setup.ps1", b"param()"), ("remoteman.exe", b"viewer")]);
+        std::fs::write(dir.join("stub.exe"), program(0, 0)).unwrap();
+        let out = dir.join("setup.exe");
+        pack(&dir.join("stub.exe"), None, &dir.join("payload"), "9.9.9", &out).unwrap();
+        let mut bytes = std::fs::read(&out).unwrap();
+        let (at, _, _) = signature_entry(&bytes).unwrap();
+        let end = bytes.len() as u32;
+        bytes[at..at + 4].copy_from_slice(&end.to_le_bytes());
+        bytes[at + 4..at + 8].copy_from_slice(&1024u32.to_le_bytes());
+        bytes.extend_from_slice(&[0xa5u8; 1024]);
+        std::fs::write(&out, &bytes).unwrap();
+
+        let signed = Archive::open(&out).unwrap();
+        assert_eq!(signed.index.payload.len(), 2);
+        let uninstaller = dir.join(UNINSTALLER);
+        signed.write_uninstaller(&uninstaller).unwrap();
+        let written = std::fs::read(&uninstaller).unwrap();
+        assert_eq!(signature_entry(&written), Some((at, 0, 0)));
+        assert!(Archive::open(&uninstaller).unwrap().index.payload.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -519,6 +650,7 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(r"ui\en-us\a.dll.mui")).unwrap(), b"strings");
         archive.write_exe(&dir.join("bare.exe")).unwrap();
         assert_eq!(std::fs::read(dir.join("bare.exe")).unwrap(), b"MZ not really an exe");
+        assert!(!archive.carries_uninstaller());
 
         // A byte changed in a stream is found.
         let mut bytes = std::fs::read(&out).unwrap();

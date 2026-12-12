@@ -17,7 +17,9 @@
 # Each install writes the service's command line from its own options: one without them goes back
 # to the defaults (no --encoder, --refine-qp or --rate-buffer-fps; --ask when Remoteman Host isn't
 # installed), and leaves the trust list as it is.
-# install:   the display driver (remoteman's own user-mode display driver, windows/display-driver,
+# install:   the display driver (remoteman's own user-mode display driver, windows/display-driver:
+#            a release's comes with its catalog signed by remoteman's publisher, which is put in
+#            this machine's Trusted Publishers and nothing else; a build with no such catalog is
 #            signed here with a certificate made on this machine, trusted only on it, its private
 #            key deleted at once), the inbound firewall rule for the host's port, the service
 #            "remoteman host" (automatic, LocalSystem) that keeps the host running in the
@@ -118,14 +120,44 @@ function Remove-Certificates {
     ForEach-Object { Remove-Item "Cert:\LocalMachine\My\$($_.Thumbprint)" -DeleteKey }
 }
 
+# The publisher of a catalog signed at release: one Windows reads as valid, signed for code by a
+# certificate that didn't sign itself, so its chain ends at a root Windows already trusts. A
+# catalog this machine made at an earlier install isn't one: its certificate signed itself.
+function Release-Publisher([string]$catalog) {
+  if (-not (Test-Path -LiteralPath $catalog)) { return $null }
+  $signature = Get-AuthenticodeSignature -LiteralPath $catalog
+  $signer = $signature.SignerCertificate
+  $forCode = $false
+  if ($signer) {
+    foreach ($extension in $signer.Extensions) {
+      if ($extension -is [Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]) {
+        $forCode = @($extension.EnhancedKeyUsages | ForEach-Object Value) -contains '1.3.6.1.5.5.7.3.3'
+      }
+    }
+  }
+  if ("$($signature.Status)" -eq 'Valid' -and $forCode -and $signer.Subject -ne $signer.Issuer) { return $signer }
+  Say "the catalog in this install isn't used: $($signature.Status), $(if ($signer) { $signer.Subject } else { 'no signer' })"
+  $null
+}
+
+# The publisher an install put in Trusted Publishers goes when nothing else needs it there: it is
+# taken out only if that install added it (it may have been there for another program).
+function Remove-Publisher($made) {
+  if (-not $made -or $made.PSObject.Properties.Name -notcontains 'publisherAdded' -or -not $made.publisherAdded) { return }
+  $path = "Cert:\LocalMachine\TrustedPublisher\$($made.publisherAdded)"
+  if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path; Say "publisher $($made.publisherAdded) taken out of Trusted Publishers" }
+}
+
 function Driver-Packages { (& pnputil.exe /enum-drivers) -join "`n" | Select-String -Pattern 'oem\d+\.inf' -AllMatches | ForEach-Object { $_.Matches.Value } }
 
 # What install made, kept across installs over an earlier one: written after each step, so that a
 # failure part way still leaves uninstall knowing what to take away.
 function Load-Record {
-  $r = [ordered]@{ driverInfs = @(); deviceMade = $false; settingsMade = $false; sasSet = $false; sasBefore = $null; vcamMade = $false; steamInfs = @(); steamDevices = @() }
+  $r = [ordered]@{ driverInfs = @(); deviceMade = $false; settingsMade = $false; sasSet = $false; sasBefore = $null; vcamMade = $false; steamInfs = @(); steamDevices = @(); publisherAdded = '' }
   if (Test-Path $record) {
     $old = Get-Content $record -Raw | ConvertFrom-Json
+    # The publisher an earlier install put in Trusted Publishers (its thumbprint), if it did.
+    if ($old.PSObject.Properties.Name -contains 'publisherAdded') { $r.publisherAdded = [string]$old.publisherAdded }
     if ($old.PSObject.Properties.Name -contains 'vcamMade') { $r.vcamMade = [bool]$old.vcamMade }
     # What the steam step installed (Steam's sound devices): only recorded, uninstall leaves them.
     if ($old.PSObject.Properties.Name -contains 'steamInfs') { $r.steamInfs = @($old.steamInfs | Where-Object { $_ }); $r.steamDevices = @($old.steamDevices | Where-Object { $_ }) }
@@ -217,25 +249,45 @@ function Install {
   $made.driverInfs = @()
   Save-Record $made
 
-  # Sign the driver here: a catalog over its two files, signed by a certificate made now and
-  # trusted only on this machine, whose private key is deleted before the driver goes in.
+  # The driver's catalog. A release's came with the installer, signed by remoteman's publisher:
+  # that publisher goes in Trusted Publishers, so Windows installs the driver without asking,
+  # and nothing else is added: no root, no key. Any other build is signed here: a catalog over
+  # its two files, signed by a certificate made now and trusted only on this machine, whose
+  # private key is deleted before the driver goes in.
   Remove-Certificates
   $package = Join-Path $app 'driver\pkg'
-  $catalog = Join-Path $app 'driver\RemotemanDisplay.cat'
-  Remove-Item (Join-Path $package 'RemotemanDisplay.cat'), $catalog -ErrorAction SilentlyContinue
-  New-FileCatalog -Path $package -CatalogFilePath $catalog -CatalogVersion 2.0 | Out-Null
-  Move-Item $catalog (Join-Path $package 'RemotemanDisplay.cat') -Force
-  $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My `
-    -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears(10)
-  $public = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, $certificate.Export('Cert'))
-  foreach ($storeName in 'Root', 'TrustedPublisher') {
-    $store = New-Object Security.Cryptography.X509Certificates.X509Store $storeName, 'LocalMachine'
-    $store.Open('ReadWrite'); $store.Add($public); $store.Close()
+  $publisher = Release-Publisher (Join-Path $package 'RemotemanDisplay.cat')
+  if ($publisher) {
+    $trusted = "Cert:\LocalMachine\TrustedPublisher\$($publisher.Thumbprint)"
+    if (-not (Test-Path -LiteralPath $trusted)) {
+      $public = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, $publisher.Export('Cert'))
+      $store = New-Object Security.Cryptography.X509Certificates.X509Store 'TrustedPublisher', 'LocalMachine'
+      $store.Open('ReadWrite'); $store.Add($public); $store.Close()
+      $made.publisherAdded = $publisher.Thumbprint
+      Save-Record $made
+    }
+    Say "driver signed at release by $($publisher.Subject) ($($publisher.Thumbprint)), a trusted publisher here; no root added, no key made"
+  } else {
+    # An earlier install's publisher isn't needed by a driver signed here.
+    Remove-Publisher ([pscustomobject]$made)
+    $made.publisherAdded = ''
+    Save-Record $made
+    $catalog = Join-Path $app 'driver\RemotemanDisplay.cat'
+    Remove-Item (Join-Path $package 'RemotemanDisplay.cat'), $catalog -ErrorAction SilentlyContinue
+    New-FileCatalog -Path $package -CatalogFilePath $catalog -CatalogVersion 2.0 | Out-Null
+    Move-Item $catalog (Join-Path $package 'RemotemanDisplay.cat') -Force
+    $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject -CertStoreLocation Cert:\LocalMachine\My `
+      -KeyExportPolicy NonExportable -NotAfter (Get-Date).AddYears(10)
+    $public = New-Object Security.Cryptography.X509Certificates.X509Certificate2 (, $certificate.Export('Cert'))
+    foreach ($storeName in 'Root', 'TrustedPublisher') {
+      $store = New-Object Security.Cryptography.X509Certificates.X509Store $storeName, 'LocalMachine'
+      $store.Open('ReadWrite'); $store.Add($public); $store.Close()
+    }
+    $signed = Set-AuthenticodeSignature -FilePath (Join-Path $package 'RemotemanDisplay.cat') -Certificate $certificate -HashAlgorithm SHA256
+    Remove-Item "Cert:\LocalMachine\My\$($certificate.Thumbprint)" -DeleteKey
+    if ($signed.Status -ne 'Valid') { throw "signing the driver failed: $($signed.StatusMessage)" }
+    Say "driver signed here by $($certificate.Thumbprint)"
   }
-  $signed = Set-AuthenticodeSignature -FilePath (Join-Path $package 'RemotemanDisplay.cat') -Certificate $certificate -HashAlgorithm SHA256
-  Remove-Item "Cert:\LocalMachine\My\$($certificate.Thumbprint)" -DeleteKey
-  if ($signed.Status -ne 'Valid') { throw "signing the driver failed: $($signed.StatusMessage)" }
-  Say "driver signed by $($certificate.Thumbprint)"
 
   # Only a package that is new is ours: pnputil names an existing one if it is the same.
   $before = @(Driver-Packages)
@@ -479,6 +531,7 @@ function Uninstall {
     Say "driver package ${inf}: $($out | Select-Object -Last 1)"
   }
   Remove-Certificates
+  Remove-Publisher $made
   # Steam's sound devices, if the install put them there, stay: Steam uses them too (the record
   # of them goes with installed.json).
   if ($made -and $made.PSObject.Properties.Name -contains 'steamDevices' -and @($made.steamDevices).Count -gt 0) {
