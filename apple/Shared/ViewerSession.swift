@@ -101,19 +101,8 @@ final class ViewerSession: ObservableObject {
         }
         func save(for host: String) { UserDefaults.standard.set(rawValue, forKey: "pictureSize." + host) }
         #if os(macOS)
-        /// Once: a computer whose size was saved as 0 before the Mac followed its window by
-        /// default (from 2026-11-28; chosen or not) follows the window now, as a new one does.
-        /// Its old meaning on the Mac, the window's size when connecting, never changes with a
-        /// resize, which reads as resizing not working. The window's size when connecting
-        /// chosen from now on stays chosen.
-        static func followOnce() {
-            let d = UserDefaults.standard, done = "pictureSizeFollowsWindow"
-            guard !d.bool(forKey: done) else { return }
-            for (k, v) in d.dictionaryRepresentation() where k.hasPrefix("pictureSize.") && (v as? Int) == 0 {
-                d.set(PictureSize.window.rawValue, forKey: k)
-            }
-            d.set(true, forKey: done)
-        }
+        /// Once: an old saved 0 follows the window now (PictureSizeMigration.swift).
+        static func followOnce() { followWindowOnce(UserDefaults.standard) }
         #endif
         func fit(_ d: Display) -> Display {
             let short = min(d.width, d.height)
