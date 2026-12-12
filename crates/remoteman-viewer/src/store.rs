@@ -322,7 +322,7 @@ impl Store {
                         "cards" => c.cards = value.to_owned(),
                         "way-in" => c.attach_only = value == "attach",
                         "bitrate" => c.bitrate = value.parse().unwrap_or(0),
-                        "picture-lines" => c.max_height = if value == "window" { WINDOW } else { value.parse().unwrap_or(0) },
+                        "picture-lines" => c.max_height = picture_lines(value),
                         "second-side" => c.second_side = SIDES.iter().find(|(_, key)| *key == value).map_or(Side::Right, |(side, _)| *side),
                         other => {
                             if let Some(field) = c.media.field(other) {
@@ -456,7 +456,7 @@ impl Store {
                 clean(&c.cards),
                 if c.attach_only { "attach" } else { "any" },
                 SIDES.iter().find(|(side, _)| *side == c.second_side).map_or("right", |(_, key)| key),
-                if c.max_height == WINDOW { "window".to_owned() } else { c.max_height.to_string() },
+                picture_lines_key(c.max_height),
                 c.bitrate,
                 c.media.lines()
             );
@@ -583,6 +583,27 @@ pub const SIZES: [(u32, &str); 4] = [(0, "This screen's own"), (WINDOW, "The win
 /// viewer's window, asked for again when the window has changed size ("window" in the file).
 pub const WINDOW: u32 = 1;
 
+/// A computer's picture size as the file has it. "0" is what every computer was saved with
+/// before a new one was given the window's size, chosen or not: it is read as the window's
+/// size, so that a computer paired back then follows the window as a new one does. The
+/// screen's own size, once chosen, is saved as "screen" (which a viewer from before reads as
+/// its 0).
+fn picture_lines(value: &str) -> u32 {
+    match value {
+        "window" | "0" => WINDOW,
+        "screen" => 0,
+        lines => lines.parse().unwrap_or(WINDOW),
+    }
+}
+
+fn picture_lines_key(most: u32) -> String {
+    match most {
+        0 => "screen".to_owned(),
+        WINDOW => "window".to_owned(),
+        lines => lines.to_string(),
+    }
+}
+
 /// A screen of `width` by `height` pixels drawn at `scale`, as it is asked for when the
 /// picture may have `most` lines at most (0: no limit): the same shape and the same desktop
 /// (what was one point is still one point), with fewer pixels.
@@ -642,6 +663,26 @@ mod tests {
         assert_eq!(fit_lines(3840, 2160, 1.25, 1440), (2560, 1440, 1.25 * 1440.0 / 2160.0));
         assert_eq!(fit_lines(1920, 1080, 1.0, 1440), (1920, 1080, 1.0));
         assert_eq!(fit_lines(3840, 2160, 2.0, 0), (3840, 2160, 2.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A computer saved before new ones followed the window ("picture-lines=0", chosen or not)
+    /// follows the window now; the screen's own size chosen since stays chosen.
+    #[test]
+    fn an_old_computer_follows_the_window() {
+        let dir = std::env::temp_dir().join(format!("remoteman-store-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("viewer-computers");
+        std::fs::write(&file, "[computer]\nname=old\naddress=old:7791\npicture-lines=0\n[computer]\nname=lines\naddress=lines:7791\npicture-lines=1080\n").unwrap();
+        let mut store = Store::load(&dir);
+        assert_eq!(store.find("old:7791").unwrap().max_height, WINDOW);
+        assert_eq!(store.find("lines:7791").unwrap().max_height, 1080);
+        store.update("lines:7791", |c| c.max_height = 0);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("picture-lines=window") && saved.contains("picture-lines=screen"), "{saved}");
+        let again = Store::load(&dir);
+        assert_eq!((again.find("old:7791").unwrap().max_height, again.find("lines:7791").unwrap().max_height), (WINDOW, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

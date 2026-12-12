@@ -149,11 +149,17 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     // The picture's quality: sharp text needs a decoder for 4:4:4.
     let quality = s.s("quality").to_owned();
     let sharp_can = v.state.o("decodes").b("hevc444");
-    let items = vec![
+    let mut items = vec![
         MenuItem::note("Picture quality"),
         MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "automatic"}))).checked(quality != "sharp"),
         MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(sharp_can),
+        MenuItem::note("Picture size"),
     ];
+    // How many pixels the computer is asked for: a change is asked of it in this session.
+    let (size, size_can) = (s.n("size") as usize, s.b("size_can"));
+    for (n, (_, label)) in crate::store::SIZES.iter().enumerate() {
+        items.push(MenuItem::new(*label, Viewer::act(cx, "picture-size", json!({"n": n}))).checked(size == n).enabled(size_can));
+    }
     bar = bar.child(menu("session.picture", "Picture", menu_button("session-picture", "Picture", &p), items, v.is_open("session.picture"), true, &p, Viewer::menu_open(cx, "session.picture")));
 
     // Sound, clipboard and the rest: ticks in one menu.

@@ -909,13 +909,15 @@ impl Engine {
         window.resize(gpui::size(gpui::px(to.0), gpui::px(to.1)));
     }
 
-    /// While connected with "The window's size": when the window has changed size and has
-    /// been still for a second, the computer is asked for a display of the new size.
+    /// While connected: when the display to ask this computer for is another than the one
+    /// asked for, and has been the same for a second, the computer is asked for it. With "The
+    /// window's size" that is a window that changed size and is still again; with the other
+    /// sizes, another size picked for this computer (in its settings or the session's Picture
+    /// menu), or the window taken to another screen.
     fn follow_window(&mut self) {
         let Some(live) = self.live.as_ref() else { return };
         let address = live.target.address.clone();
-        let most = self.store.find(&address).map_or(0, |c| c.max_height);
-        if most != WINDOW || self.args.size.is_some() || live.placement == Placement::Mirror || !live.offers("configure") {
+        if self.args.size.is_some() || live.placement == Placement::Mirror || !live.offers("configure") {
             return;
         }
         let display = self.display_for(Some(&address), live.placement);
@@ -1206,6 +1208,8 @@ impl Engine {
                 "view_only": false, "draws_pointer": self.store.settings.input.draw_pointer,
                 "captured": crate::input::CAPTURED.load(Ordering::Relaxed), "released": crate::input::RELEASED.load(Ordering::Relaxed),
                 "placement": placement_key(l.placement), "quality": quality, "bitrate": l.bitrate,
+                "size": self.store.find(&l.target.address).and_then(|c| SIZES.iter().position(|s| s.0 == c.max_height)).unwrap_or(0),
+                "size_can": self.args.size.is_none() && l.placement != Placement::Mirror && l.offers("configure"),
                 "bitrate_step": BITRATES.iter().position(|b| *b == l.bitrate).unwrap_or(BITRATES.len() - 1),
                 "sound": l.sound_on, "clipboard": l.clipboard_on, "second": false, "mic": l.mic_on, "camera": l.camera_on,
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
@@ -1406,6 +1410,14 @@ impl Engine {
                 self.said_placement = None;
                 self.store.update(&a, |c| c.placement = p);
                 self.reconnect();
+            }
+            // The Picture menu's sizes: kept for this computer, and asked of it at the next
+            // look (`follow_window`), with no new session.
+            "picture-size" => {
+                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let most = SIZES[(v.n("n") as usize).min(SIZES.len() - 1)].0;
+                self.store.update(&a, |c| c.max_height = most);
+                self.say(&format!("picture size: {}", SIZES.iter().find(|s| s.0 == most).map_or("", |s| s.1)));
             }
             "pick" => {
                 let q = if v.s("quality") == "sharp" { Quality::Sharp } else { Quality::Automatic };
