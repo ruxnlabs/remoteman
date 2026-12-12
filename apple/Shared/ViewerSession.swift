@@ -87,6 +87,9 @@ final class ViewerSession: ObservableObject {
         /// followed (as the Windows viewer does): a window that is resized and keeps its old
         /// picture reads as resizing not working.
         static func saved(for host: String) -> PictureSize {
+            #if os(macOS)
+            followOnce()
+            #endif
             guard let v = UserDefaults.standard.object(forKey: "pictureSize." + host) as? Int else {
                 #if os(macOS)
                 return .window
@@ -97,6 +100,21 @@ final class ViewerSession: ObservableObject {
             return PictureSize(rawValue: v) ?? .own
         }
         func save(for host: String) { UserDefaults.standard.set(rawValue, forKey: "pictureSize." + host) }
+        #if os(macOS)
+        /// Once: a computer whose size was saved as 0 before the Mac followed its window by
+        /// default (from 2026-11-28; chosen or not) follows the window now, as a new one does.
+        /// Its old meaning on the Mac, the window's size when connecting, never changes with a
+        /// resize, which reads as resizing not working. The window's size when connecting
+        /// chosen from now on stays chosen.
+        static func followOnce() {
+            let d = UserDefaults.standard, done = "pictureSizeFollowsWindow"
+            guard !d.bool(forKey: done) else { return }
+            for (k, v) in d.dictionaryRepresentation() where k.hasPrefix("pictureSize.") && (v as? Int) == 0 {
+                d.set(PictureSize.window.rawValue, forKey: k)
+            }
+            d.set(true, forKey: done)
+        }
+        #endif
         func fit(_ d: Display) -> Display {
             let short = min(d.width, d.height)
             guard rawValue > 0, short > rawValue else { return d }
@@ -141,6 +159,13 @@ final class ViewerSession: ObservableObject {
         static func label(_ m: Int) -> String { m == 0 ? "Automatic" : "\(m) Mbit/s" }
         static func saved(for host: String) -> Int { UserDefaults.standard.integer(forKey: "bitrateCap." + host) }
         static func save(_ m: Int, for host: String) { UserDefaults.standard.set(m, forKey: "bitrateCap." + host) }
+    }
+
+    /// Whether a computer may send a smaller picture while its encoder can't keep up (it scales
+    /// the picture down, the display stays as it is), chosen per computer; on unless turned off.
+    enum Adapt {
+        static func saved(for host: String) -> Bool { UserDefaults.standard.object(forKey: "adapt." + host) as? Bool ?? true }
+        static func save(_ on: Bool, for host: String) { UserDefaults.standard.set(on, forKey: "adapt." + host) }
     }
 
     /// A computer's address as sessions know it (with the port).
@@ -477,6 +502,8 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var transfers: [Transfer] = []
     /// What the host says the picture is encoded at, in bits a second (0: not told).
     @Published private(set) var hostBitrate = 0
+    /// How long a frame takes at the computer, from capture to sent, in µs (0: not told).
+    @Published private(set) var hostUs = 0
     /// The picture coming in is HDR (the computer said BT.2020 PQ): the session's controls say so.
     @Published private(set) var streamHDR = false
     /// The ceiling this device asked for (0: the host chooses).
@@ -772,6 +799,14 @@ final class ViewerSession: ObservableObject {
         return true
     }
 
+    /// Whether the computer may send a smaller picture while it can't keep up; saved for it, and
+    /// told at once where it can be.
+    @discardableResult func setAdapt(_ on: Bool) -> Bool {
+        Adapt.save(on, for: target)
+        guard let client, has("adapt") else { return false }
+        return client.send(["t": "configure", "adapt": on])
+    }
+
     private func applyPreferredBitrate(for d: Display) {
         guard !manualBitrate, has("configure") else { return }
         let chosen = BitrateCap.saved(for: target) * 1_000_000
@@ -852,6 +887,9 @@ final class ViewerSession: ObservableObject {
         case "status":
             if let b = (m["bitrate"] as? NSNumber)?.intValue {
                 DispatchQueue.main.async { if self.generation == gen { self.hostBitrate = b } }
+            }
+            if let h = (m["host_us"] as? NSNumber)?.intValue {
+                DispatchQueue.main.async { if self.generation == gen { self.hostUs = h } }
             }
         case "features":
             // The host changed what it offers while connected: the controls follow, and what
@@ -948,6 +986,8 @@ final class ViewerSession: ObservableObject {
     private var received = 0
     private var receivedBytes = 0
     private var decodeTimes: [Double] = []
+    /// Frames' ages when they arrived (ms), since the last figures.
+    private var arrivalAges: [Double] = []
     private var decodeErrors = 0
     private var lastError = ""
     private var lastTick = DispatchTime.now().uptimeNanoseconds
@@ -1202,6 +1242,8 @@ final class ViewerSession: ObservableObject {
                         if self.remembered("camera"), AVCaptureDevice.authorizationStatus(for: .video) == .authorized { self.setCamera(true) }
                     }
                     self.applyPreferredBitrate(for: self.sentDisplay ?? display)
+                    // A computer lets its picture get smaller unless told not to.
+                    if !Adapt.saved(for: self.target) { self.setAdapt(false) }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1362,6 +1404,7 @@ final class ViewerSession: ObservableObject {
         clipboardOn = false
         transfers = []
         hostBitrate = 0
+        hostUs = 0
         bitrateLimit = 0
         hostCursor = nil
         hostCursorAt = nil
@@ -1415,6 +1458,7 @@ final class ViewerSession: ObservableObject {
             if pauses.count > 40 { pauses.removeFirst(pauses.count - 40) }
         }
         lastArrival = arrived
+        if ageUs >= 0 { arrivalAges.append(Double(ageUs) / 1000) }
         if key { keyframesReceived += 1 }
         if frameLog.count < 200_000 {
             frameLog.append((number, data.count, key ? 1 : recovery ? 2 : 0, DispatchTime.now().uptimeNanoseconds))
@@ -1571,7 +1615,7 @@ final class ViewerSession: ObservableObject {
                     "\(stamp.string(from: Date())) \(s.size.replacingOccurrences(of: " × ", with: "x")) \(s.codec.replacingOccurrences(of: " ", with: "-")) \(s.chroma)"
                     + " received=\(f(s.receivedFps, 0))fps shown=\(f(s.shownFps, 0))fps mbit=\(f(s.megabitsPerSecond))"
                     + " host_target=\(s.hostBitrate / 1_000_000) decode_median=\(f(s.decodeMedianMs, 2))ms decode_max=\(f(s.decodeMaxMs, 2))ms"
-                    + " age_at_present=\(f(s.ageMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
+                    + " age_at_present=\(f(s.ageMs))ms arrival_age=\(f(s.arrivalMs))ms host=\(f(s.hostMs))ms network=\(f(s.networkMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
                     + " replaced_unseen=\(s.replaced) decode_errors=\(s.decodeErrors)"
                     + " arrival_to_screen_median=\(f(s.onScreenMedianMs))ms arrival_to_screen_p95=\(f(s.onScreenP95Ms))ms"
                     + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
@@ -1612,6 +1656,10 @@ final class ViewerSession: ObservableObject {
         /// The picture's size, "2752 × 2064", and what the host encodes it at (0: not told).
         var size = ""
         var hostBitrate = 0
+        /// Median age on arrival, and of that, the computer's share (it says) and the network's.
+        var arrivalMs = Double.nan
+        var hostMs = Double.nan
+        var networkMs = Double.nan
         /// Sound, while it plays: what is waiting to be played, and what was patched over.
         var soundOn = false
         var soundBufferMs = 0.0
@@ -1622,6 +1670,7 @@ final class ViewerSession: ObservableObject {
             func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "–" : String(format: "%.\(digits)f", x) }
             var s = "\(label)\n"
             s += "shown \(f(shownFps, 0)) fps · received \(f(receivedFps, 0)) fps · replaced unseen \(replaced)\n"
+            if !hostMs.isNaN { s += "computer \(f(hostMs)) ms · network \(f(networkMs)) ms\n" }
             s += "decode \(f(decodeMedianMs, 2)) ms (max \(f(decodeMaxMs, 2))) · age \(f(ageMs)) ms\n"
             s += "lost \(lost) · loss reports \(keyframeRequests) · round trip \(f(roundTripMs, 2)) ms"
             if soundOn {
@@ -1653,6 +1702,8 @@ final class ViewerSession: ObservableObject {
         receivedBytes = 0
         let times = decodeTimes.sorted()
         decodeTimes.removeAll(keepingCapacity: true)
+        let ages = arrivalAges.sorted()
+        arrivalAges.removeAll(keepingCapacity: true)
         s.decodeErrors = decodeErrors
         s.lastError = lastError
         s.wifiPausing = rhythmicPauses(now: now) > 0
@@ -1685,6 +1736,12 @@ final class ViewerSession: ObservableObject {
             if cs.roundTripUs > 0 { s.roundTripMs = Double(cs.roundTripUs) / 1000 }
         }
         s.hostBitrate = hostBitrate
+        // Where a frame's time goes before it arrives: at the computer (it says), and the rest on the way.
+        if !ages.isEmpty { s.arrivalMs = ages[ages.count / 2] }
+        if hostUs > 0 {
+            s.hostMs = Double(hostUs) / 1000
+            if !s.arrivalMs.isNaN { s.networkMs = max(0, s.arrivalMs - s.hostMs) }
+        }
         s.soundOn = soundOn
         if soundOn {
             // A link that pauses at intervals gets a deeper buffer, so the pauses aren't heard.
