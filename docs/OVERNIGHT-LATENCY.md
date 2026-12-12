@@ -69,38 +69,75 @@ host and in transit; the rest of the night goes to the Mac host, Windows, and th
 ### Mac mini host (M4, a test host on port 7803) to this PC's test client over the LAN (measured)
 
 HEVC 4:2:0, scale 1, 25 s each, nothing lost, round trip 2.3 to 3.0 ms. The picture was the
-host's test window (moving squares on a flat colour, 0.4 to 0.9 Mbit/s).
+host's test window (moving squares on a flat colour, about 1 Mbit/s). Capture to received,
+median / p95 / p99 ms:
 
-| Asked for | Automatic size off: median / p95 / p99 ms | Automatic size on | What was sent with it on |
-|---|---|---|---|
-| 3840×2160 at 120 | 23.6 / 28.3 / 29.5 | **10.5 / 11.7 / 13.9** | 2560×1440 |
-| 3840×2160 at 60 | 17.1 / 18.5 / 20.9 (see note) | 17.1 / 18.5 / 20.9 | 3840×2160 |
-| 2560×1440 at 120 | 9.9 / 11.3 / 13.3 | 10.2 / 11.3 / 13.6 | 2560×1440 |
-| 1920×1080 at 120 | 7.2 / 8.5 / 10.6 | 7.3 / 8.5 / 12.2 | 1920×1080 |
+| Asked for | As the night began (10-bit, full size) | 8-bit, full size | 8-bit, smaller picture allowed (the default now) | Sent |
+|---|---|---|---|---|
+| 3840×2160 at 120 | 23.6 / 28.3 / 29.5 | 18.8 / 27.9 / 29.8 | **9.6 / 10.5 / 12.9** | 2880×1620 |
+| 3840×2160 at 60 | 17.1 / 18.5 / 20.9 | 13.1 / 14.7 / 20.7 | **12.9 / 14.3 / 16.9** | 3840×2160 |
+| 2560×1440 at 120 | 9.9 / 11.3 / 13.3 | 7.4 / 8.5 / 11.2 | **7.2 / 8.5 / 10.7** | 2560×1440 |
+| 1920×1080 at 120 | 7.2 / 8.5 / 10.6 | 5.6 / 6.9 / 9.5 | **5.6 / 6.9 / 8.8** | 1920×1080 |
 
-Note: the off run at 3840×2160 at 60 itself read 17.1 / 184 / 287; the same size with the
-switch on (nothing changes at that size) read as in the table. What the outliers were is asked
-of the Mac session and not answered yet.
+All columns are on the corrected clock (below). One run is left out of the first column: the
+first full-size run at 3840×2160 at 60 read 17.1 / 184 / 287; the host's log shows only its
+first second slow (53 ms old when sent), so the rest of those outliers happened after the Mac
+sent the frames, and they did not come back in three later runs at that size.
 
-The Mac's time is its encoder's, and that goes with pixels (the host's own figures, medians):
-18.3 ms a frame at 3840×2160, 8.05 at 2560×1440, 5.3 at 1920×1080. At 3840×2160 and 120 Hz it
-dropped 92 frames a second as busy. The Linux host's NVENC takes 2 ms at any of these sizes.
+**Where the Mac's time goes.** Its encoder, and that goes with pixels (the host's figures,
+median ms a frame, 10-bit then 8-bit): 17.5 → 13.2 at 3840×2160, 7.9 → 5.3 at 2560×1440, 5.0 →
+3.3 at 1920×1080. At 3840×2160 and 120 Hz it dropped 92 frames a second as busy. The Linux
+host's NVENC takes 2 ms at any of these sizes.
+
+**8-bit for SDR (the Mac session's finding, `a6d7516`, merged).** The Mac host encoded SDR as
+HEVC Main10 from a 10-bit capture of a screen that is 8 bits a colour. SDR 4:2:0 is now
+captured and encoded at 8 bits (HDR and 4:4:4 stay 10-bit; `--sdr-depth 10` brings the old
+way back): a quarter to a third off the encode time, as above. Not looked at by eye; the one
+thing 10-bit could have had is less banding on gradients.
+
+**Tried on the Mac's encoder and rejected** (the Mac session's bench: synthetic frames at 120
+a second, medians at 3840×2160 / 2560×1440; now 15.1 / 5.3 ms): real-time mode on (16.1 / 5.6,
+p95 26.6 / 18.8, three times the drops: off is right); low-latency rate control (slower, would
+not encode Main10 at 3840×2160, frames clamped to an eighth of the size); H.264 (28.6 / 8.2);
+speed-over-quality off (30 / 8.7: on is right); spatial adaptive QP off (4% faster, half the
+bytes: a quality change, left alone); a frame delay of 0 (refused). Two sessions on half
+pictures was not tried: the M4 has one media engine.
+
+**Above 120 Hz** (the Mac session, adapt off, 10-bit): asked for 240, the host delivers 192 a
+second at 1920×1080, 201 at 2560×1440, 193 at 1600×900: the same whatever the encoder's time,
+so capture (or the test window's drawing) bounds it near 200, not the encoder. Nothing changed.
 
 **The Mac's clock was ahead (found by the Mac session, fixed in `e37d36a`).** The Mac host
 stamped a frame with ScreenCaptureKit's presentation time, which is 2 ms (120 Hz) to 6 ms
 (60 Hz) in the future when the frame is handed over, so every age measured against the Mac
 host was too low by that much: its own "old when sent", and every Mac figure of earlier
-nights. A frame is now stamped with the earlier of that time and its handover. The table above
-is on the corrected clock. The first runs of the night, on the old clock, read 21.0 / 27.8 /
-305.9 at 3840×2160 at 120, 8.2 / 11.5 / 12.8 at 2560×1440, 5.1 / 8.1 / 10.3 at 1920×1080.
+nights. A frame is now stamped with the earlier of that time and its handover. The first runs
+of the night, on the old clock, read 21.0 / 27.8 / 305.9 at 3840×2160 at 120, 8.2 / 11.5 /
+12.8 at 2560×1440, 5.1 / 8.1 / 10.3 at 1920×1080.
 
-### The pointer's way, without the picture (measured)
+**The Mac viewer's own delay** (the Mac session, loopback, 2560×1440 at 120 on a 60 Hz virtual
+screen, so up to "the GPU is done", not a panel): decode 1.6 ms median, arrival to the GPU
+2.0 ms (p95 3.4 to 5.8), GPU done at 2.7 to 2.9. Tried and not kept: the decoder's real-time
+property (no change in three runs each), two drawables in place of three (no gain at the
+median, one run with a p95 of 31 ms).
 
-`remoteman-testclient --pointer-delay N` (`379b680`): a pointer move sent, until the host
-reports the pointer there. Linux host, headless Mutter, loopback, 300 moves: median 6.4 ms,
-p95 13.5, p99 22.3. The Linux host learns the pointer's place with each captured frame, so
-this is the compositor's frame time and not the network: with a pointer drawn by the viewer
-itself (the default) the hand never waits for it.
+### A hand's way into the picture (measured, Linux host)
+
+- `remoteman-testclient --pointer-picture N` (`e3e705b`): on a still screen with the pointer
+  drawn into the picture by the host, a pointer move until the next frame is received.
+  Headless Mutter, 2560×1440 at 120, loopback, 300 moves: **4.6 ms median**, of which 2.3 ms
+  before the frame's capture and 2.3 ms after (encode and the way here). At 240 Hz: 4.6 too.
+- **About one move in seven takes 10 to 20 ms** (p95 17.4, p99 19.1), all of it before the
+  capture. A probe on the host's input path (not committed) showed it is not the host: a move
+  is read 0.1 to 0.2 ms after the client sends it and given to Mutter within 0.4 ms, slow
+  moves included. So Mutter sometimes takes one to two more 120 Hz frames to draw a pointer
+  move on a virtual monitor. Not something this code can change from outside; whether
+  Hyprland and KDE do the same was not measured.
+- `--pointer-delay N` (`379b680`), with the pointer drawn by the viewer: a move until the host
+  reports the pointer there, with moving content: median 6.4 ms, p95 13.5. The Linux host
+  learns the pointer's place with each captured frame, so that is the compositor's frame time;
+  with a pointer drawn by the viewer itself (the default) the hand never waits for it.
+- Not measured on the Mac: its pointer is the owner's one pointer, and the Mac was unlocked.
 
 ## Feature 1: a smaller picture while the computer can't keep up
 
@@ -118,7 +155,8 @@ itself (the default) the hand never waits for it.
   older hosts and viewers ignore it.
 - **Linux viewer** (`59dd175`): Picture menu, "Smaller while the computer can't keep up", for
   each computer, on unless switched off. **Mac viewer** (`892d7a3`): the same tick.
-- **Measured.** The table above. With the real Linux viewer (in a headless Mutter) against a
+- **Measured.** The table above (with 8-bit the Mac settles a 3840×2160 display at 120 Hz on
+  2880×1620, where 10-bit needed 2560×1440). With the real Linux viewer (in a headless Mutter) against a
   fresh host: 3840×2160 for three seconds (computer 16 to 18 ms), then 2560×1440 (6.3 to
   7.3 ms), 105 to 110 pictures shown a second throughout, nothing lost, one decode of 95 ms at
   the switch. One session by script: off gave 3840×2160, on gave 2560×1440, a `configure` to
@@ -217,8 +255,8 @@ unlock password from the keychain, and it had been started with `--pair yes`, so
 test client as its first device: it did what the everyday host does for a paired device. From
 00:37 the test host runs with `--no-unlock yes` (and `main.swift` now knows the option) and
 pairing closed; pairing was opened once more for under two minutes at 00:58 for this PC's
-viewer, with unlocking off. The Mac session left the Mac unlocked for its idle lock to take
-and told the owner there. **For the owner:** a test build that shares the everyday host's
+viewer, with unlocking off. The Mac session left the Mac unlocked and told the owner there; it
+was still unlocked at 01:33 (no idle lock had taken it). **For the owner:** a test build that shares the everyday host's
 keychain item will unlock the Mac for whatever it trusts; test hosts should start with
 `--no-unlock yes` by default.
 
