@@ -29,6 +29,10 @@
 //!                        it sends are saved there too (files are answered with file_result).
 //!     --adapt on|off     say at once whether the host may send a picture smaller than the display
 //!     --cursor           draw the cursor ourselves: ask for its shape and position apart
+//!     --pointer-picture N  on a still screen, with the pointer drawn into the picture by the
+//!                        host (no --cursor): move the pointer N times and time each move
+//!                        until the next frame arrives: a hand's way into the picture
+//!                        (the host's desktop, capture, encoder and the network)
 //!     --pointer-delay N  with --cursor's channel: move the pointer N times between two places
 //!                        and time each move until the host reports the pointer there (the
 //!                        way of a move without the picture: to the host, into its desktop,
@@ -247,6 +251,7 @@ fn main() -> Result<()> {
     let (mut out, mut record, mut demo, mut cursor, mut decoders) = (None::<PathBuf>, None::<PathBuf>, false, false, "av1,hevc444,hevc".to_owned());
     let mut circle = false;
     let mut pointer_delay = None::<u32>;
+    let mut pointer_picture = None::<u32>;
     let mut script = None::<PathBuf>;
     let mut adapt = None::<bool>;
     let mut drop_one_in = None::<u32>;
@@ -274,6 +279,7 @@ fn main() -> Result<()> {
             "--script" => script = Some(value()?.into()),
             "--adapt" => adapt = Some(value()? == "on"),
             "--cursor" => cursor = true,
+            "--pointer-picture" => pointer_picture = Some(value()?.parse()?),
             "--pointer-delay" => {
                 pointer_delay = Some(value()?.parse()?);
                 cursor = true;
@@ -498,6 +504,49 @@ fn main() -> Result<()> {
             std::thread::sleep(Duration::from_millis(if word == "move" { 12 } else { 60 }));
         }
         println!("script done");
+    }
+    if let Some(moves) = pointer_picture {
+        std::thread::sleep(Duration::from_secs(3));
+        // The newest frame's arrival, and its age then (capture to received, in ms).
+        let last = |seen: &Arc<Mutex<Seen>>| {
+            let s = seen.lock().unwrap();
+            s.arrivals.last().copied().map(|at| (at, s.ages.last().copied().unwrap_or(0.0)))
+        };
+        let mut delays: Vec<f64> = Vec::new();
+        let mut before: Vec<f64> = Vec::new();
+        let (mut unanswered, mut busy) = (0, 0);
+        for i in 0..moves {
+            // Only on a screen that is still: a frame in the last 30 ms means something else moves.
+            if last(&seen).is_some_and(|(at, _)| at.elapsed() < Duration::from_millis(30)) {
+                busy += 1;
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+            let (x, y) = (0.3 + (i % 2) as f32 * 0.4, 0.4 + (i % 3) as f32 * 0.1);
+            let sent = Instant::now();
+            client.send(Event::PointerTo { x, y });
+            let mut found = None;
+            while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
+                std::thread::sleep(Duration::from_micros(200));
+                found = last(&seen).filter(|(at, _)| *at > sent);
+            }
+            match found {
+                Some((at, age)) => {
+                    let whole = (at - sent).as_secs_f64() * 1000.0;
+                    delays.push(whole);
+                    // What is left when the frame's own way (capture to here) is taken off: the
+                    // move's way to the host and through its desktop until the frame is captured.
+                    before.push(whole - age);
+                }
+                None => unanswered += 1,
+            }
+            // Until the picture is still again, and not in step with anybody's refresh.
+            std::thread::sleep(Duration::from_millis(70 + (i as u64 * 7) % 19));
+        }
+        delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        before.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!("pointer move to the next frame received ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered, {busy} skipped as the screen wasn't still)", pct(&delays, 0.5), pct(&delays, 0.95), pct(&delays, 0.99), delays.last().copied().unwrap_or(0.0), delays.len());
+        println!("  of that, until the frame was captured ms: median {:.2}  p95 {:.2}  p99 {:.2}", pct(&before, 0.5), pct(&before, 0.95), pct(&before, 0.99));
     }
     if let Some(moves) = pointer_delay {
         std::thread::sleep(Duration::from_secs(3));

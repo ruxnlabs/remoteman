@@ -3,7 +3,7 @@
 Cairo), that redraws on every frame the compositor asks for and prints frames drawn per second. It also
 prints the input it receives (keys, text, clicks, pointer motion, scrolling, touches), so a test
 can check that a client's input arrived."""
-import math, time
+import math, sys, time
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, Gdk, Graphene, Pango
@@ -42,7 +42,10 @@ class Anim(Gtk.Widget):
         if now - self.last >= 1:
             print(f"client drew {self.count} frames", flush=True)
             self.count = 0; self.last = now
-        self.queue_draw()
+        # --still: drawn once and left alone, for measuring what an input alone makes the
+        # compositor draw (the pointer, when the host draws it into the picture).
+        if "--still" not in sys.argv or self.n < 5:
+            self.queue_draw()
         return True
     def do_snapshot(self, snap):
         w, h = self.get_width(), self.get_height()
