@@ -195,17 +195,21 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     let mut top = div().absolute().top(px(TOP)).left_0().right_0().flex().flex_col().items_center().gap(px(6.0)).child(bar);
     if figures {
         let f = s.o("figures");
+        // Where a picture's time goes, in the order it is spent: at the computer (capture to
+        // the network, where the computer says), on the network, in the decoder, and from its
+        // arrival here to the screen.
+        let way = if f.n("host_ms") > 0.0 { format!("computer {:.1} ms · network {:.1} ms · ", f.n("host_ms"), f.n("network_ms")) } else { format!("{:.1} ms old · ", f.n("age_ms")) };
         let text = format!(
-            "{}{} · {:.0} fps of {:.0} Hz · {} · on screen {:.1} ms after arriving{} · {:.1} ms old · decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {} lost",
+            "{}{} · {:.0} fps of {:.0} Hz · {} · {}decode {:.1} ms · on screen {:.1} ms after arriving{} · {:.1} Mb/s · rtt {:.1} ms · {} lost",
             f.s("decoder"),
             if f.b("hdr") { " HDR" } else { "" },
             f.n("shown"),
             f.n("refresh"),
             if f.s("timing") == "immediate" { "vsync off" } else { "vsync" },
+            way,
+            f.n("decode_ms"),
             f.n("latency_ms"),
             if f.b("zero_copy") { " (direct scanout)" } else { "" },
-            f.n("age_ms"),
-            f.n("decode_ms"),
             f.n("megabits"),
             f.n("round_trip_ms"),
             f.n("lost")

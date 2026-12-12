@@ -766,7 +766,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
                     tracing::info!(from = rate, to = want, "bitrate");
                     rate = want;
                     if s.status {
-                        link.send_message(Message::Status { bitrate: Some(rate) });
+                        link.send_message(Message::Status { bitrate: Some(rate), host_us: None });
                     }
                 }
                 Err(live) if want < rate || asked.1.elapsed() >= REOPEN_UP_AFTER || want as u64 * 2 >= rate as u64 * 3 => match p.reopen_encoder(s, want) {
@@ -776,7 +776,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
                         reopens += 1;
                         control.keyframe.store(true, Ordering::Relaxed);
                         if s.status {
-                            link.send_message(Message::Status { bitrate: Some(rate) });
+                            link.send_message(Message::Status { bitrate: Some(rate), host_us: None });
                         }
                     }
                     Err(e) => {
@@ -985,7 +985,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         // What the picture is encoded at, said once it has begun (viewers show it) and again
         // whenever it changes.
         if s.status && !std::mem::replace(&mut told_rate, true) {
-            link.send_message(Message::Status { bitrate: Some(rate) });
+            link.send_message(Message::Status { bitrate: Some(rate), host_us: None });
         }
     }
     took_all.append(&mut took);

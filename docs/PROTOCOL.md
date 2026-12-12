@@ -195,7 +195,7 @@ The host reports every move, the client's own included, a pipeline's delay later
 
 Everything beside the picture and input. Three rules hold for all of it:
 
-- **A host lists what it has** in its hello's `features`: `sound`, `mic`, `camera`, `configure`, `clipboard`, `files`, `parity`, `pen`, `gamepad`. A client offers only those.
+- **A host lists what it has** in its hello's `features`: `sound`, `mic`, `camera`, `configure`, `adapt`, `clipboard`, `files`, `parity`, `pen`, `gamepad`. A client offers only those.
 - **Nothing of a feature is sent to a side that hasn't asked for it.** Each starts with a message from the client, so a client or host that knows nothing of a feature is never handed a datagram or a stream it can't read. (A client must still ignore datagram kinds it doesn't know.)
 - **When the desktop behind the connection changes** (a new stream epoch because the login screen gave way to the session), what the client had switched on stays on: the host side carries it over, and the client hears `sound_format` again.
 
@@ -255,6 +255,8 @@ A controlling viewer with both input and sound permission may query the host's d
 
 - Client → host: `{"t":"configure","display":{...},"bitrate":25000000,"decoders":[...]}`. Every field is optional and what is left out stays as it is. `display` is as in the hello (size, scale, refresh, placement); a new one, or other `decoders`, starts a new stream epoch. `bitrate` is the most the picture may use, in bits a second; 0 gives the choice back to the host.
 - Host → client, now and then: `{"t":"status","bitrate":25000000}`: what the picture is being encoded at, for the device to show.
+- Host → client, once a second while frames are sent: `{"t":"status","host_us":2100}`: how long a frame takes at the host, in microseconds, from its capture to its last piece handed to the network (the last second's median; the core sends it, whatever the host). A frame's age when it arrives, less this, is the network's share: the device can show where the time goes. A `status` carries `bitrate`, `host_us` or both; a device keeps the one it wasn't told again.
+- **A picture smaller than the display (`adapt`).** A host that lists `adapt` makes the picture smaller than the display by itself while its encoder can't keep up with the rate asked for, and larger again when it can: the display, its desktop and the positions of the pointer stay as they are, and the device hears the new size in a `stream` message with a new epoch. `{"t":"configure","adapt":false}` keeps the picture at the display's size; `true` lets the host choose again.
 - **Bitrate following the network.** `bitrate` in `configure` (or the host's own default when there is none or 0) is a *ceiling*; what the picture is encoded at is a target at or below it. On a loss report the host multiplies the target by 0.8 (reports within 500 ms of the last cut count as one), down to the larger of 2 Mbit/s and 15% of the ceiling. After 2 s without a report the target climbs 3% every 500 ms (about 6% a second) until it is back at the ceiling. Every change is sent as `status`. A new `configure` starts from the ceiling again. The encoder's rate changes live, with no keyframe. Hosts whose encoder can't do that (or that haven't implemented it) keep the rate they chose; the client sends nothing new for this, loss reports are the only signal.
 
 ### Parity (`parity`)

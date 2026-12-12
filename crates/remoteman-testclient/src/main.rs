@@ -466,11 +466,11 @@ fn main() -> Result<()> {
                     println!("keyframe asked for at {} frames", seen.lock().unwrap().saved);
                     client.send_message(Message::Keyframe);
                 }
-                "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None }),
+                "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None, adapt: None }),
                 "resize" => {
                     let (w, h) = rest.trim().split_once('x').with_context(|| format!("line {}: resize WxH", i + 1))?;
                     let display = Display { width: w.parse()?, height: h.parse()?, scale, refresh, placement, hdr: false, headroom: 0.0 };
-                    client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+                    client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
                 }
                 other => bail!("line {}: unknown step {other}", i + 1),
             }

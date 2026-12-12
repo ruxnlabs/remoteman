@@ -140,6 +140,10 @@ pub struct Figures {
     pub decoded: u32,
     pub decode_ms: f64,
     pub age_ms: f64,
+    /// Of a frame's age when it arrives: the computer's share (capture to the network, as it
+    /// says; 0 if it doesn't) and the network's.
+    pub host_ms: f64,
+    pub network_ms: f64,
     pub round_trip_ms: f64,
     pub megabits: f64,
     pub lost: u64,
@@ -613,7 +617,7 @@ impl Engine {
         // The bitrate ceiling chosen for this computer, if one was.
         let bitrate = self.store.find(&target.address).map_or(0, |c| c.bitrate);
         if bitrate > 0 && session.offers("configure") {
-            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None });
+            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None });
         }
         let mut live = Live {
             session,
@@ -805,6 +809,8 @@ impl Engine {
             decoded: s.decoded.swap(0, Ordering::Relaxed),
             decode_ms: s.decode_us_max.swap(0, Ordering::Relaxed) as f64 / 1000.0,
             age_ms: s.age_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            host_ms: s.host_us.load(Ordering::Relaxed) as f64 / 1000.0,
+            network_ms: s.arrival_age_us.load(Ordering::Relaxed).saturating_sub(s.host_us.load(Ordering::Relaxed) as u64) as f64 / 1000.0,
             round_trip_ms: stats.round_trip_us as f64 / 1000.0,
             megabits: s.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / 1e6,
             lost: stats.lost as u64,
@@ -813,7 +819,8 @@ impl Engine {
         };
         if self.args.quit_after.is_some() {
             let f = &self.figures;
-            println!("{} | {} shown, {} decoded a second · {:.1} ms old · decode up to {:.1} ms | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, f.lost, f.replaced, f.round_trip_ms);
+            let split = if f.host_ms > 0.0 { format!(" (computer {:.1}, network {:.1})", f.host_ms, f.network_ms) } else { String::new() };
+            println!("{} | {} shown, {} decoded a second · {:.1} ms old{split} · decode up to {:.1} ms | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, f.lost, f.replaced, f.round_trip_ms);
         }
         // Where the picture stops, if it does: said once when a stage has given nothing for three
         // seconds, and once when pictures are back. (A desktop where nothing moves sends nothing,
@@ -876,7 +883,7 @@ impl Engine {
         }
         self.say(&format!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom));
         if let Some(live) = self.live.as_ref() {
-            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
         }
     }
 
@@ -930,7 +937,7 @@ impl Engine {
             self.asked = Some(now);
             self.say(&format!("asking for a display of {} x {}", now.0, now.1));
             if let Some(live) = self.live.as_ref() {
-                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
             }
         }
     }
@@ -1120,7 +1127,7 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         live.bitrate = megabits;
         if live.offers("configure") {
-            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None });
+            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
         }
         let address = live.target.address.clone();
         self.store.update(&address, |c| c.bitrate = megabits);
@@ -1215,7 +1222,7 @@ impl Engine {
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
                 "format": *l.session.shared.format.lock().unwrap(),
                 "shown": self.shown_total != l.shown_before,
-                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
             })
         });
         let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);

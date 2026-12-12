@@ -531,7 +531,7 @@ impl HostHandler for Broker {
             // have the next agent make the display, with the decoders, as last asked for, and
             // keep to the ceiling last asked for. (Only the last `Configure` stays in `said`,
             // and it needn't carry all three.)
-            if let Message::Configure { display, bitrate, decoders } = message {
+            if let Message::Configure { display, bitrate, decoders, .. } = message {
                 if let Some(client) = st.client.as_mut() {
                     if let Some(display) = display {
                         client.display = *display;
@@ -685,7 +685,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                             }
                         }
                         if let Some(bitrate) = ceiling {
-                            tell(&writer, ToAgent::Message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None }));
+                            tell(&writer, ToAgent::Message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None, adapt: None }));
                         }
                         if let Some(old) = old {
                             tell(&old, ToAgent::Left);
@@ -1239,8 +1239,8 @@ mod tests {
         let hevc = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
         // A ceiling, then other decoders by themselves: both hold.
         let mut broker = Broker(shared.clone());
-        broker.message(&Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None });
-        broker.message(&Message::Configure { display: None, bitrate: None, decoders: Some(vec![hevc]) });
+        broker.message(&Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None, adapt: None });
+        broker.message(&Message::Configure { display: None, bitrate: None, decoders: Some(vec![hevc]), adapt: None });
         for _ in 0..2 {
             assert!(matches!(ToAgent::read(&mut &first), Ok(Some(ToAgent::Message(Message::Configure { .. })))));
         }
@@ -1252,7 +1252,7 @@ mod tests {
         }
         ToDaemon::Accepted(accept(1280)).write(&mut &second).unwrap();
         match ToAgent::read(&mut &second) {
-            Ok(Some(ToAgent::Message(Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None }))) => {}
+            Ok(Some(ToAgent::Message(Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None, adapt: None }))) => {}
             other => panic!("the next agent was told {other:?}"),
         }
         told_left(&first);

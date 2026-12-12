@@ -315,7 +315,7 @@ impl Handler for Feed {
 
     fn message(&mut self, message: &Message) {
         match message {
-            Message::Status { bitrate: Some(bits) } => self.shared.bitrate.store(*bits, Ordering::Relaxed),
+            Message::Status { bitrate: Some(bits), .. } => self.shared.bitrate.store(*bits, Ordering::Relaxed),
             Message::Features { features } => {
                 *self.shared.features.lock().unwrap() = Some(features.clone());
                 self.wake_window();

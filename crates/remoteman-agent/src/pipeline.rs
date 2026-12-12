@@ -138,7 +138,7 @@ impl Pipeline {
                         Ok(()) => {
                             tracing::info!(from = rate, to = want, "bitrate");
                             rate = want;
-                            out.send_message(Message::Status { bitrate: Some(rate) });
+                            out.send_message(Message::Status { bitrate: Some(rate), host_us: None });
                         }
                         Err(e) => {
                             tracing::warn!("couldn't change the bitrate: {e:#}");

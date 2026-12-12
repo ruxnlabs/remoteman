@@ -634,7 +634,7 @@ impl App {
             s.asked = Some(now);
             if let Some(client) = &s.client {
                 say!("display: asked for {} x {}, the window's new size", now.0, now.1);
-                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
             }
         }
     }
@@ -666,7 +666,7 @@ impl App {
             (display.width, display.height) = (w, h);
         }
         say!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom);
-        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None });
+        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
     }
 
     /// How fast this PC's processor is taken to decode 4:4:4: as measured, or the guess.
@@ -1303,7 +1303,7 @@ impl App {
         if let Some(client) = &s.client {
             self.store.used(&address, &client.host_name, &client.host_os);
             if s.bitrate > 0 && s.offers("configure") {
-                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None });
+                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None, adapt: None });
             }
         }
         // A placement given on the command line is that connection's, not the one last used.
@@ -1663,7 +1663,7 @@ impl App {
         s.bitrate = megabits;
         if let (Some(client), true) = (&s.client, s.offers("configure")) {
             // 0 gives the choice back to the computer.
-            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None });
+            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
             say!("bitrate limit: {megabits} Mb/s asked for");
         }
         let address = s.target.address.clone();
