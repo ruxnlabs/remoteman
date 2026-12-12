@@ -332,7 +332,8 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var adaptive = AdaptiveSize()
     private var displaySize = (0, 0), streamSize: (Int, Int)?, streamSharp = false
     private var encodeTimes: [Double] = []
-    private var msPerMegapixel: [Bool: Double] = [:]
+    /// Per chroma (4:4:4 or not): stream pixels to the last median encode time measured at that size.
+    private var measured: [Bool: [Int: Double]] = [:]
     private var liveStream: SCStream?
     /// Static refinement: when the screen has been still this long, the last picture once more, sharper.
     private var lastCaptureAt = 0.0, refined = true, refineTimer: Timer?, refinements = 0
@@ -708,13 +709,13 @@ var own = Picture(
         var failure: String? = "starting the display timed out"
         let rate = bitrate(for: p)
         lock.lock()
-        let known = msPerMegapixel[p.sharp]
-        let f = adaptive.on ? AdaptiveSize.start(p.width, p.height, fps: p.fps, msPerMegapixel: known) : 1
+        let known = measured[p.sharp] ?? [:]
+        let f = adaptive.on ? AdaptiveSize.start(p.width, p.height, fps: p.fps, measured: known) : 1
         adaptive.begin(at: f)
         lock.unlock()
         let (sw, sh) = AdaptiveSize.size(p.width, p.height, f)
-        if f < 1, let known {
-            hostLog(String(format: "host: picture size: %d×%d for a %d×%d display (encode %.1f ms a frame expected at full size, %.1f ms allowed)", sw, sh, p.width, p.height, known * Double(p.width * p.height) / 1e6, AdaptiveSize.frameMs(p.fps)))
+        if f < 1, let full = AdaptiveSize.estimate(Double(p.width * p.height), from: known) {
+            hostLog(String(format: "host: picture size: %d×%d for a %d×%d display (encode %.1f ms a frame expected at full size, %.1f ms allowed)", sw, sh, p.width, p.height, full, AdaptiveSize.frameMs(p.fps)))
         }
         DispatchQueue.main.async { [self] in
             // Only the size, the refresh rate or 1×/2× differ: the same display takes the new mode,
@@ -1485,7 +1486,7 @@ var own = Picture(
         let times = encodeTimes.sorted()
         let median = times.isEmpty ? 0 : times[times.count / 2]
         let (dw, dh) = displaySize, (sw, sh) = streamSize ?? displaySize
-        if sent >= 20, median > 0, sw * sh > 0 { msPerMegapixel[streamSharp] = median / (Double(sw * sh) / 1e6) }
+        if sent >= 20, median > 0, sw * sh > 0 { measured[streamSharp, default: [:]][sw * sh] = median }
         let step = adaptive.second(now: CACurrentMediaTime(), width: dw, height: dh, fps: askedFps, encodeMs: median, sent: sent, dropped: dropped)
         let factor = adaptive.factor
         encodeTimes = []

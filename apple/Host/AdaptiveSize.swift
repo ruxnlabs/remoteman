@@ -37,13 +37,25 @@ struct AdaptiveSize {
         return all.first { pixels(w, h, $0) <= wanted } ?? all.last ?? 1
     }
     static func frameMs(_ fps: Int) -> Double { 1000 / Double(min(max(fps, 1), 120)) }
+    /// A marginal overload is kept: going a step down to save it costs sharpness for a ms or two
+    /// (measured: 8.6 to 9.6 ms a frame at 2560×1440 from a 4K display against 8.3 ms at 120 Hz, nothing dropped).
+    static let tolerance = 1.15
+    /// Seconds after a change that say nothing yet (a new encoder, a whole frame, the capture settling).
+    static let settle = 2.0
 
-    /// Where a new picture starts, from the encoder's last measured speed (nil: not known, full size).
-    static func start(_ w: Int, _ h: Int, fps: Int, msPerMegapixel: Double?) -> Double {
-        guard let ms = msPerMegapixel, ms > 0 else { return 1 }
-        let allowed = frameMs(fps)
-        if ms * Double(w * h) / 1e6 <= allowed { return 1 }
-        return fit(w, h, wanted: allowed / ms * 1e6)
+    /// The encode time a picture of `pixels` is expected to take, from the times measured at other
+    /// sizes (stream pixels to median ms): the nearest size measured, in proportion. Time per pixel
+    /// is not the same at every size (smaller pictures cost more a pixel), so the nearest is used.
+    static func estimate(_ pixels: Double, from measured: [Int: Double]) -> Double? {
+        guard let near = measured.min(by: { abs(log(Double($0.key) / pixels)) < abs(log(Double($1.key) / pixels)) }) else { return nil }
+        return near.value * pixels / Double(near.key)
+    }
+
+    /// Where a new picture starts: the largest size expected to stay under the same limit as the
+    /// stepping down, from the times measured so far (none: full size).
+    static func start(_ w: Int, _ h: Int, fps: Int, measured: [Int: Double]) -> Double {
+        let limit = tolerance * frameMs(fps), all = allowed(w, h)
+        return all.first { f in (estimate(pixels(w, h, f), from: measured) ?? 0) <= limit } ?? all.last ?? 1
     }
 
     /// A new picture (a connection, or a configure to another display): counting starts again.
@@ -57,13 +69,13 @@ struct AdaptiveSize {
     /// `encodeMs` is the median encode time of the frames sent in that second.
     mutating func second(now: Double, width w: Int, height h: Int, fps: Int, encodeMs: Double, sent: Int, dropped: Int) -> Double? {
         // A still desktop says nothing about the encoder.
-        guard on, sent >= 20, encodeMs > 0 else { return nil }
+        guard on, sent >= 20, encodeMs > 0, now - lastChange >= AdaptiveSize.settle else { return nil }
         let allowed = AdaptiveSize.frameMs(fps)
         let all = AdaptiveSize.allowed(w, h)
         let pixNow = AdaptiveSize.pixels(w, h, factor)
         // The encoder works on two frames at once, so it keeps up while one frame takes up to a
         // frame time (measured: 8.05 ms a frame at 2560×1440 against 8.3 ms at 120 Hz, nothing dropped).
-        let slow = encodeMs > allowed || dropped * 10 > sent + dropped
+        let slow = encodeMs > AdaptiveSize.tolerance * allowed || dropped * 10 > sent + dropped
         if slow {
             over += 1
             under = 0
