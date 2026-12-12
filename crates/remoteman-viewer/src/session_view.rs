@@ -160,6 +160,8 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     for (n, (_, label)) in crate::store::SIZES.iter().enumerate() {
         items.push(MenuItem::new(*label, Viewer::act(cx, "picture-size", json!({"n": n}))).checked(size == n).enabled(size_can));
     }
+    // A computer whose encoder can't keep up at this size may send fewer pixels, scaled up here.
+    items.push(MenuItem::new("Smaller while the computer can't keep up", Viewer::act(cx, "adapt", json!({}))).checked(s.b("adapt") && s.b("adapt_can")).enabled(s.b("adapt_can")));
     bar = bar.child(menu("session.picture", "Picture", menu_button("session-picture", "Picture", &p), items, v.is_open("session.picture"), true, &p, Viewer::menu_open(cx, "session.picture")));
 
     // Sound, clipboard and the rest: ticks in one menu.

@@ -77,6 +77,10 @@ pub struct Computer {
     /// (0: the computer's own choice). More is a cleaner picture in fast movement on a link
     /// that carries it; a still desktop uses little whatever this says.
     pub bitrate: u32,
+    /// A computer that can (it lists `adapt`) may send a picture smaller than the display it
+    /// was asked for while its encoder can't keep up with the rate asked for. Off: the
+    /// picture stays at the display's size, however long a frame then takes.
+    pub adapt: bool,
     /// The hardware addresses of its network cards, as it last advertised them on this
     /// network (comma-separated; empty: never seen): what waking it needs.
     pub cards: String,
@@ -307,7 +311,7 @@ impl Store {
             Ok(text) => {
                 for line in text.lines() {
                     if line == "[computer]" {
-                        store.computers.push(Computer { name: String::new(), address: String::new(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: Quality::Automatic, media: Media::default(), cards: String::new(), attach_only: false, second_side: Side::Right, max_height: 0, bitrate: 0 });
+                        store.computers.push(Computer { name: String::new(), address: String::new(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: Quality::Automatic, media: Media::default(), cards: String::new(), attach_only: false, second_side: Side::Right, max_height: 0, bitrate: 0, adapt: true });
                         continue;
                     }
                     let (Some(c), Some((key, value))) = (store.computers.last_mut(), line.split_once('=')) else { continue };
@@ -322,6 +326,7 @@ impl Store {
                         "cards" => c.cards = value.to_owned(),
                         "way-in" => c.attach_only = value == "attach",
                         "bitrate" => c.bitrate = value.parse().unwrap_or(0),
+                        "smaller-picture" => c.adapt = value != "no",
                         "picture-lines" => c.max_height = picture_lines(value),
                         "second-side" => c.second_side = SIDES.iter().find(|(_, key)| *key == value).map_or(Side::Right, |(side, _)| *side),
                         other => {
@@ -340,7 +345,7 @@ impl Store {
                 let last = last.trim();
                 if !last.is_empty() && store.known(last).exists() {
                     let paired = std::fs::metadata(store.known(last)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-                    store.computers.push(Computer { name: host_part(last).to_owned(), address: last.to_owned(), os: String::new(), paired, used: paired, placement: store.settings.placement, quality: store.settings.quality, media: store.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0 });
+                    store.computers.push(Computer { name: host_part(last).to_owned(), address: last.to_owned(), os: String::new(), paired, used: paired, placement: store.settings.placement, quality: store.settings.quality, media: store.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true });
                 }
             }
         }
@@ -391,7 +396,7 @@ impl Store {
             }
             None => {
                 let name = if host_name.is_empty() { host_part(address) } else { host_name };
-                self.computers.push(Computer { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0 });
+                self.computers.push(Computer { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true });
             }
         }
         self.sort();
@@ -445,7 +450,7 @@ impl Store {
         let clean = |s: &str| s.replace(['\n', '\r'], " ");
         for c in &self.computers {
             out += &format!(
-                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\ncards={}\nway-in={}\nsecond-side={}\npicture-lines={}\nbitrate={}\n{}",
+                "[computer]\nname={}\naddress={}\nos={}\npaired={}\nused={}\nplacement={}\nquality={}\ncards={}\nway-in={}\nsecond-side={}\npicture-lines={}\nbitrate={}\nsmaller-picture={}\n{}",
                 clean(&c.name),
                 clean(&c.address),
                 clean(&c.os),
@@ -458,6 +463,7 @@ impl Store {
                 SIDES.iter().find(|(side, _)| *side == c.second_side).map_or("right", |(_, key)| key),
                 picture_lines_key(c.max_height),
                 c.bitrate,
+                if c.adapt { "yes" } else { "no" },
                 c.media.lines()
             );
         }

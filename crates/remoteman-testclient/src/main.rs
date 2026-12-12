@@ -17,6 +17,7 @@
 //!                          text WORDS | textfile PATH | mark NAME
 //!                          sound on|off | mic PACKETS | camera FRAMES | clip WORDS
 //!                          clippng PATH | file PATH | bitrate BITS | resize WxH | keyframe
+//!                          adapt on|off
 //!                        X and Y are fractions of the display. `textfile` types a file's
 //!                        contents without showing them. `mark` prints how many frames have
 //!                        arrived, to find that moment in a stream saved with --out.
@@ -466,6 +467,7 @@ fn main() -> Result<()> {
                     println!("keyframe asked for at {} frames", seen.lock().unwrap().saved);
                     client.send_message(Message::Keyframe);
                 }
+                "adapt" => client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(rest.trim() == "on") }),
                 "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None, adapt: None }),
                 "resize" => {
                     let (w, h) = rest.trim().split_once('x').with_context(|| format!("line {}: resize WxH", i + 1))?;

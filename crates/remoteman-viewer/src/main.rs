@@ -20,6 +20,9 @@
 //! `decode` (the picture), `status` (why there is no session), `nearby`, `keyring`, `gpu`,
 //! `features` (what isn't built yet).
 
+// The session's state is one long `json!`.
+#![recursion_limit = "256"]
+
 mod cuda_export;
 mod decode;
 mod engine;

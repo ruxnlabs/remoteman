@@ -619,6 +619,10 @@ impl Engine {
         if bitrate > 0 && session.offers("configure") {
             session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None });
         }
+        // A computer that makes the picture smaller by itself is told if that isn't wanted.
+        if session.offers("adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
+            session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+        }
         let mut live = Live {
             session,
             target: Target { address: target.address.clone(), name },
@@ -1217,6 +1221,7 @@ impl Engine {
                 "placement": placement_key(l.placement), "quality": quality, "bitrate": l.bitrate,
                 "size": self.store.find(&l.target.address).and_then(|c| SIZES.iter().position(|s| s.0 == c.max_height)).unwrap_or(0),
                 "size_can": self.args.size.is_none() && l.placement != Placement::Mirror && l.offers("configure"),
+                "adapt": self.store.find(&l.target.address).is_none_or(|c| c.adapt), "adapt_can": l.offers("adapt"),
                 "bitrate_step": BITRATES.iter().position(|b| *b == l.bitrate).unwrap_or(BITRATES.len() - 1),
                 "sound": l.sound_on, "clipboard": l.clipboard_on, "second": false, "mic": l.mic_on, "camera": l.camera_on,
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
@@ -1425,6 +1430,18 @@ impl Engine {
                 let most = SIZES[(v.n("n") as usize).min(SIZES.len() - 1)].0;
                 self.store.update(&a, |c| c.max_height = most);
                 self.say(&format!("picture size: {}", SIZES.iter().find(|s| s.0 == most).map_or("", |s| s.1)));
+            }
+            // The Picture menu's tick: whether this computer may send a smaller picture while
+            // its encoder can't keep up. Said to it at once.
+            "adapt" => {
+                let Some(live) = self.live.as_ref() else { return true };
+                let a = live.target.address.clone();
+                let on = !self.store.find(&a).is_none_or(|c| c.adapt);
+                if live.offers("adapt") {
+                    live.session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                }
+                self.store.update(&a, |c| c.adapt = on);
+                self.say(&format!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" }));
             }
             "pick" => {
                 let q = if v.s("quality") == "sharp" { Quality::Sharp } else { Quality::Automatic };
