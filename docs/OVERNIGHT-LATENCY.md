@@ -226,20 +226,64 @@ in a worktree; I read it, rebased it and ran its tests again myself).
 
 ## Windows
 
-**Nothing of Windows was run tonight.** What happened:
+**Run in the morning, after the owner said what I had missed:** a Guesthouse Windows machine
+with "remote view" on gets remoteman's own Windows host and display driver (Guesthouse
+installs release **0.1.13** in the guest and forwards a port of this PC to it). In the night
+I had looked at a copy with remote view off, found no remoteman host in it, and stopped
+there; that was wrong. `guesthouse-vm set MACHINE remote-view on` on a throwaway copy of
+`win-nvidia` (`rm-night-win`, deleted again when it stopped), pairing accepted through
+`guesthouse-vm mcp-pair`.
 
-- The VM and tools of the earlier Windows nights (`/mnt/data/vms/remoteman-win`, `cargo-xwin`)
-  are gone from this PC.
-- Guesthouse's Windows VMs: I made a throwaway copy of `win-nvidia` (`rm-latency`) through the
-  ruxn tools and looked inside (an elevated PowerShell, typed through ruxn). It has no
-  remoteman host and no remoteman display driver, only Guesthouse's own; Guesthouse's "remote
-  view" was off for it, which its tools say a person turns on, so I left that alone. While I
-  was reading, the throwaway's folder was deleted under the running VM (not by me; other
-  sessions were working on Guesthouse). I stopped its orphaned process by pid. `agent-try`,
-  which was running for someone else, was not touched.
-- What could be done from here: the Windows host compiles and links for
-  `x86_64-pc-windows-gnu`, and the Windows viewer type-checks for it with Linux FFmpeg headers
-  standing in. So tonight's protocol changes are compiled for both.
+### Windows host 0.1.13 in the VM (this PC's RTX 5090, shared with the guest) to the test client, loopback, 20 s each (measured)
+
+AV1 4:2:0 10-bit, the display as the only one, a CSS animation in Edge full screen, nothing
+lost:
+
+| Stream | Frames a second | Capture to received, ms (median / p95 / p99) |
+|---|---|---|
+| 1920×1080 at 120 | 120 | 2.39 / 2.59 / 2.88 |
+| 1920×1080 at 240 | 240 | 2.38 / 2.55 / 2.71 |
+| 2560×1440 at 120 | 120 | 3.83 / 4.00 / 4.23 |
+| 2560×1440 at 240 | 240 | 3.80 / 4.24 / 4.33 |
+| 3840×2160 at 120 | 120 | 7.17 / 7.41 / 8.49 |
+| 3840×2160 at 60 | 60 | 7.24 / 7.63 / 8.56 |
+
+- **The Windows host's time goes with pixels**: 2.4 ms at 1920×1080, 3.8 at 2560×1440, 7.2 at
+  3840×2160, where the Linux host on the same card stays at 2.3 to 2.7 at every size. That
+  is about 0.6 ms a megapixel on top of the encoder: a copy or conversion of the whole frame
+  somewhere between the display driver and NVENC. This is 0.1.13, in a VM whose card is
+  shared; whether today's host still has it is the next thing to measure (below). It is the
+  one clear place left to take time out on Windows.
+- **A full 240 frames a second** at 1920×1080 and 2560×1440 (the Linux test content only
+  draws 212 to 215).
+- **A pointer's way** (`--pointer-delay`, 1920×1080 at 240): 2.7 ms median, p95 4.7, until the
+  host reports the pointer there. **Into the picture** (`--pointer-picture`, still desktop):
+  6.3 ms median, p95 8.5, p99 9.4 at 120 Hz (2.9 ms of it before the capture); 6.2 / 8.3 at
+  240. None of Mutter's 10 to 20 ms moves: on Windows the tail is 2 ms above the median.
+- **The Linux viewer against it** (headless Mutter, NVDEC on the same card): 2560×1440 at
+  120: 5.4 to 5.8 ms old, decode up to 2.0 ms; 3840×2160 at 120: 10.4 to 10.6 ms old, decode
+  up to 3.9; 1920×1080 at 240: 3.4 ms old, 243 decoded and 211 to 228 shown a second.
+  Nothing lost. No "computer / network" split: 0.1.13 doesn't send `host_us`.
+- **The size follows the window against a Windows host too**: a computer saved the old way
+  (`picture-lines=0`) began at the window's 1160×740, and "Up to 1080 lines", "This screen's
+  own" and "The window's size" were each asked for and sent in the same session (1920×1080,
+  2560×1440, 1160×652).
+
+### Not run
+
+- **Tonight's Windows host in the VM.** The host of this branch builds for
+  `x86_64-pc-windows-gnu` and needs only Windows' own DLLs, but I had no way to put it in the
+  guest: Guesthouse keeps a guest off this PC's loopback, and serving the file on the PC's
+  network address was refused by the session's permission check, rightly without the
+  owner's word. With a folder shared into the guest (Guesthouse's `share`) it is a short
+  job: swap the installed host for the branch's, measure the same table, and find the
+  per-megapixel time above.
+- **The Windows viewer** (#97): still type-checked only. It needs a Windows build (MSVC and
+  FFmpeg), which this PC doesn't have; the VM would run it once built.
+- The VM and tools of the earlier Windows nights (`/mnt/data/vms/remoteman-win`,
+  `cargo-xwin`) are gone from this PC. In the night a first throwaway (`rm-latency`) had its
+  folder deleted under it while running (not by me); I stopped its orphaned process by pid.
+  `agent-try`, which runs for someone else, was not touched at any time.
 - **Draft pull request #97** (`windows-viewer-night`, on top of this branch): the Windows
   viewer's share of the size fix (the same trap: `most != WINDOW` returned early, and
   `picture-lines=0` stayed "This screen's own"), a size picked in a session asked for at once,
@@ -307,4 +351,7 @@ pid, and the scratch results are in a session folder under `/tmp` that a restart
 - Look at the Picture menu on the Mac viewer; nobody has.
 - The tick "Smaller while the computer can't keep up" is on by default: say if it should be off.
 - Try #97 on the Windows PC before it goes anywhere, and a real controller with #96.
+- Say whether I may share a folder into a throwaway Guesthouse VM to run this branch's Windows
+  host there (the Windows section says why it stopped), and look at the Windows host's
+  per-megapixel time: 7.2 ms at 3840×2160 against 2.4 at 1920×1080 on release 0.1.13.
 - Test hosts on the Mac should not be able to unlock it (above).
