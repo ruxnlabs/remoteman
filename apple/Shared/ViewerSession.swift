@@ -532,7 +532,7 @@ final class ViewerSession: ObservableObject {
     private var earlyClose: String?
     private(set) var mirrorAvailableAfterDisplayFailure = false
     private(set) var placement = Placement.extend
-    private var target = ""
+    private(set) var target = ""
     /// The connected computer's address as settings are kept under it.
     var hostKey: String { target }
     private let sound = SoundPlayer()
