@@ -120,6 +120,7 @@ while !args.isEmpty {
     case "--advertise": options.advertise = yes()
     case "--own-screen": options.ownScreen = yes()
     case "--ten-bit": options.tenBit = yes()
+    case "--sdr-depth": options.sdrDepth = value() == "10" ? 10 : 8
     case "--hdr": options.hdr = yes()
     case "--login-window":
         // Started by launchd in the login window's session: picture and input only.
