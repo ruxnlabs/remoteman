@@ -92,6 +92,21 @@ pub static FORMATS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 /// The main stream's light now (the stream's thread says it, the decoder's pictures follow it).
 pub static LIGHT: Mutex<Option<Light>> = Mutex::new(None);
 
+/// Where the exporter is to put an HDR stream's light itself (`yuv_to_rgb.comp`), on a desktop
+/// that shows a PQ picture's light as it is (`hyprland.rs`): the stream's SDR white and
+/// brightest, and this screen's, in nits. Said here, read by the exporter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fit {
+    pub white: u32,
+    pub peak: u32,
+    pub here_white: u32,
+    pub here_peak: u32,
+}
+pub static FIT: Mutex<Option<Fit>> = Mutex::new(None);
+
+/// Whether the exporter's pictures have their light placed now (it could convert them).
+pub static FITTED: AtomicBool = AtomicBool::new(false);
+
 pub fn offer(picture: Picture, arrived: i64, in_memory: &AtomicBool) -> Option<Picture> {
     let mut screen = SCREEN.lock().unwrap();
     let Some(p) = screen.as_mut() else { return Some(picture) };
@@ -207,11 +222,24 @@ impl ScreenLight {
     /// How many times brighter than its SDR white it goes, if it is in HDR (PQ, or headroom to
     /// speak of).
     fn headroom(&self) -> Option<f32> {
-        // PQ's whole range (10000 nits) is the compositor not knowing the screen's brightest:
-        // taken as 1000, what HDR screens go to.
-        let peak = if self.target_max >= 10_000 { 1000 } else { self.target_max };
-        let headroom = peak as f32 / self.reference.max(1) as f32;
+        let headroom = self.peak() as f32 / self.reference.max(1) as f32;
         (self.pq || headroom >= 1.5).then_some(headroom.max(1.0))
+    }
+
+    /// Its brightest. PQ's whole range (10000 nits) is the compositor not knowing: taken as
+    /// 1000, what HDR screens go to.
+    fn peak(&self) -> u32 {
+        if self.target_max >= 10_000 { 1000 } else { self.target_max }
+    }
+
+    /// The same screen with its SDR white where Hyprland shows it, if this is Hyprland in HDR:
+    /// its description says 203 nits whatever the monitor's rule.
+    fn as_shown(mut self) -> (Self, Option<u32>) {
+        let white = crate::hyprland::sdr_white(self.pq);
+        if let Some(w) = white {
+            self.reference = w;
+        }
+        (self, white)
     }
 }
 
@@ -274,6 +302,8 @@ pub struct Presenter {
     light: Option<Light>,
     /// The screen's headroom when the light was said: the brightest said follows it.
     said_headroom: Option<f32>,
+    /// Where the picture's light was placed when it was said (`Fit`), if it was.
+    said_fit: Option<Fit>,
     _color_feedback: Option<WpColorManagementSurfaceFeedbackV1>,
     /// DMA-BUFs already made into buffers, by (device, inode).
     imported: HashMap<(u64, u64), Imported>,
@@ -391,6 +421,7 @@ impl Presenter {
             color_surface,
             light: None,
             said_headroom: None,
+            said_fit: None,
             _color_feedback: color_feedback,
             imported: HashMap::new(),
             refused: HashSet::new(),
@@ -485,14 +516,32 @@ impl Presenter {
 
     /// Say what light the picture's values are in: BT.2020 with PQ, its SDR white where the
     /// stream says (the compositor puts that on the screen's own SDR white, and fits the rest
-    /// to what the screen can do), or nothing said, which is sRGB.
-    fn say_light(&mut self, light: Option<Light>) {
-        let headroom = self.state.screen.and_then(|s| s.headroom());
-        if light == self.light && headroom == self.said_headroom {
+    /// to what the screen can do), or nothing said, which is sRGB. `placed`: this picture's
+    /// light was put where the screen has it by the exporter (`FIT`).
+    fn say_light(&mut self, light: Option<Light>, placed: bool) {
+        let shown = self.state.screen.map(|s| s.as_shown());
+        let headroom = shown.and_then(|(s, _)| s.headroom());
+        // Where the exporter is to put the light, on a desktop that leaves it where it is.
+        let place = match (light, shown) {
+            (Some(l), Some((s, Some(here_white)))) => Some(Fit { white: l.white.clamp(1, 10_000), peak: l.peak.clamp(1, 10_000), here_white, here_peak: s.peak().max(here_white) }),
+            _ => None,
+        };
+        {
+            let mut asked = FIT.lock().unwrap();
+            if *asked != place {
+                if let Some(p) = place {
+                    eprintln!("remoteman: HDR: the computer's SDR white ({} nits) is put on this desktop's ({}), its brightest ({}) under this screen's ({})", p.white, p.here_white, p.peak, p.here_peak);
+                }
+                *asked = place;
+            }
+        }
+        let place = place.filter(|_| placed);
+        if light == self.light && headroom == self.said_headroom && place == self.said_fit {
             return;
         }
         self.light = light;
         self.said_headroom = headroom;
+        self.said_fit = place;
         let Some(surface) = self.color_surface.as_ref() else { return };
         let Some(light) = light else {
             surface.unset_image_description();
@@ -518,9 +567,21 @@ impl Presenter {
         if let Some(h) = headroom {
             peak = peak.min(((white as f32 * h) as u32).max(white));
         }
+        // A placed picture already has its light where the screen shows it and goes no brighter
+        // than the screen. Hyprland, which is where pictures are placed, takes no notice of the
+        // white said but to decide whether to tone-map (the top said, times its own white over
+        // the white said, against the screen's top): so its own white, as its description has
+        // it, and the screen's top.
+        let (white, peak) = match (place, s.screen) {
+            (Some(p), Some(screen)) => (screen.reference.clamp(1, p.here_peak), p.here_peak),
+            _ => (white, peak),
+        };
         if s.cm_features.contains(&(Feature::SetLuminances as u32)) {
-            // 0.005 nits to PQ's 10000, SDR white where the stream has it.
-            creator.set_luminances(50, 10_000, white);
+            // From 0.005 nits to the brightest the picture goes, SDR white where the stream has
+            // it. The top is not PQ's own 10000: the protocol has a compositor ignore it for PQ,
+            // but Hyprland (0.57) reads it as how bright the picture goes, and told 10000 it
+            // tone-maps the whole picture down (SDR white came out at about half: a dim stream).
+            creator.set_luminances(50, peak.max(white), white);
         }
         if s.cm_features.contains(&(Feature::SetMasteringDisplayPrimaries as u32)) && peak > 1 {
             creator.set_mastering_luminance(50, peak);
@@ -547,7 +608,7 @@ impl Presenter {
     /// white it goes; `None` for SDR, or a compositor that won't say.
     pub fn screen_headroom(&mut self) -> Option<f32> {
         self.catch_up();
-        self.state.screen.and_then(|s| s.headroom())
+        self.state.screen.and_then(|s| s.as_shown().0.headroom())
     }
 
     /// Let go of the buffers made of DMA-BUFs the compositor isn't reading now.
@@ -653,7 +714,9 @@ impl Presenter {
     pub fn show(&mut self, picture: Picture, arrived: i64) -> bool {
         self.catch_up();
         let light = *LIGHT.lock().unwrap();
-        self.say_light(light);
+        // Only the exporter's RGB pictures can have their light placed.
+        let placed = FITTED.load(Ordering::Relaxed) && matches!(&picture.pixels, Pixels::Dmabuf { fourcc, .. } if !is_yuv(*fourcc));
+        self.say_light(light, placed);
         let (width, height) = (picture.width, picture.height);
         let buffer = match picture.pixels {
             Pixels::Dmabuf { fourcc, modifier, planes, hold } => match self.dmabuf_buffer(width, height, fourcc, modifier, &planes) {
