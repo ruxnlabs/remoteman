@@ -143,6 +143,8 @@ final class TestWindow {
     /// For measuring (`--test-bursts yes`): move for 0.4 s, be still for 1.1 s, and so on, so
     /// that every burst has a last frame.
     static var bursts = false
+    /// `--test-bursts N` (seconds): move for N s, be still for N s (a long still stretch).
+    static var burstOn = 0.4, burstPeriod = 1.5
 
     /// `--test-noise yes`: the whole window is fresh noise at every refresh, the hardest picture
     /// an encoder gets (for measuring it at high bitrates).
@@ -172,7 +174,7 @@ final class TestWindow {
             if !noiseImages.isEmpty { noiseLayer.contents = noiseImages[n % noiseImages.count] }
             CATransaction.commit()
         }
-        if Self.bursts, CACurrentMediaTime().truncatingRemainder(dividingBy: 1.5) > 0.4 { return }
+        if Self.bursts, CACurrentMediaTime().truncatingRemainder(dividingBy: Self.burstPeriod) > Self.burstOn { return }
         n += 1
         rateCount += 1
         let now = CACurrentMediaTime()
