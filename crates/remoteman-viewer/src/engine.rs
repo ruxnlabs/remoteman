@@ -412,11 +412,10 @@ impl Engine {
     /// How many pixels the picture has to itself in the window, at this scale: all of it (the
     /// session's pill floats over the picture).
     fn picture_pixels(&self, scale: f32) -> (u32, u32) {
-        let (mut w, mut h) = self.window_size;
-        if self.live.is_none() && !self.fullscreen && (w < 1280.0 || h < 800.0) {
-            // Not connected yet: the size the window is about to have.
-            (w, h) = (1280.0, 800.0);
-        }
+        // The window as it is: nothing makes it another size for a session, and a display asked
+        // for at a size the window doesn't have is made twice (the second a moment later, when
+        // the window is followed).
+        let (w, h) = self.window_size;
         let pixels = |points: f32| (((points.max(1.0) * scale).round() as u32) & !1).clamp(320, 8192);
         (pixels(w), pixels(h))
     }
