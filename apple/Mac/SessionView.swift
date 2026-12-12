@@ -603,6 +603,26 @@ enum SessionMenus {
                     enabled: can, width: width
                 ) { session.setBitrateLimit(bits) })
         }
+        details.addItem(.separator())
+        details.header("Picture size")
+        let sizeNow = host.isEmpty ? ViewerSession.PictureSize.window : ViewerSession.PictureSize.saved(for: host)
+        for size in ViewerSession.PictureSize.choices {
+            details.addItem(
+                ActionItem(size.label, checked: size == sizeNow, enabled: !host.isEmpty, width: width) {
+                    guard size != ViewerSession.PictureSize.saved(for: host) else { return }
+                    size.save(for: host)
+                    // Asked for at once: in place where the computer can, otherwise by joining again.
+                    model.reconnect()
+                })
+        }
+        // A computer whose encoder can't keep up at this size may send fewer pixels, scaled up here.
+        let canAdapt = session.has("adapt")
+        let adaptOn = host.isEmpty ? true : ViewerSession.Adapt.saved(for: host)
+        details.addItem(
+            ActionItem(
+                "Smaller while the computer can't keep up", hint: canAdapt ? "" : "this computer doesn't offer it",
+                checked: adaptOn && canAdapt, enabled: canAdapt && !host.isEmpty, width: width
+            ) { session.setAdapt(!adaptOn) })
         let more = NSMenuItem(title: "Details", action: nil, keyEquivalent: "")
         more.submenu = details
         menu.addItem(more)
