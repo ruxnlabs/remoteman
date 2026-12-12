@@ -38,8 +38,9 @@ struct AdaptiveSize {
     }
     static func frameMs(_ fps: Int) -> Double { 1000 / Double(min(max(fps, 1), 120)) }
     /// A marginal overload is kept: going a step down to save it costs sharpness for a ms or two
-    /// (measured: 8.6 to 9.6 ms a frame at 2560×1440 from a 4K display against 8.3 ms at 120 Hz, nothing dropped).
-    static let tolerance = 1.15
+    /// (measured: 8.6 to 9.6 ms a frame at 2560×1440 from a 4K display against 8.3 ms at 120 Hz,
+    /// nothing dropped; 1.15 left seconds at 9.57 against 9.58, so 1.2).
+    static let tolerance = 1.2
     /// Seconds after a change that say nothing yet (a new encoder, a whole frame, the capture settling).
     static let settle = 2.0
 
