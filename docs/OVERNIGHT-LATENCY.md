@@ -102,6 +102,13 @@ show the picture. A decoder now counts for the lower depths of its codec and chr
 `tests/second_device.rs`, and `docs/PROTOCOL.md` says a host may send 8 to a device that lists
 10). No viewer's code refuses a depth it didn't list.
 
+**The Linux viewer on the 8-bit stream (measured, 01:48).** The real viewer (NVDEC, headless
+Mutter) against the Mac test host, two 20 s runs: nothing lost, decode up to 1.2 ms, 8.0 to
+9.3 ms old on arrival (computer 5.4 to 6.4, network 1.5 to 1.7). Mutter on NVIDIA takes the
+8-bit picture (NV12) no more than it took the 10-bit one, so the viewer converts to RGB on
+the GPU as before. Not tried: the viewer on Hyprland (the owner's desktop), the Windows,
+Android and iOS viewers on 8-bit.
+
 **Tried on the Mac's encoder and rejected** (the Mac session's bench: synthetic frames at 120
 a second, medians at 3840×2160 / 2560×1440; now 15.1 / 5.3 ms): real-time mode on (16.1 / 5.6,
 p95 26.6 / 18.8, three times the drops: off is right); low-latency rate control (slower, would
@@ -278,8 +285,9 @@ keychain item will unlock the Mac for whatever it trusts; test hosts should star
 
 ## What is left running
 
-Nothing of the night. On the Mac the test host was stopped at 01:47:31 (nothing listens on
-7803), the screen is locked since 01:40:48, and the everyday host (port 7791) was never
+Nothing of the night. On the Mac the test host was stopped at 01:47:31, started once more
+at 01:48:26 for the Linux viewer's check above and stopped after it (nothing listens on 7803;
+the Mac session confirms in its own note), the screen is locked since 01:40:48, and the everyday host (port 7791) was never
 touched. The Mac session's worktree `~/Projects/remoteman-latency` stays, with the test
 host's state folder (its trusted devices: my test client, the Mac session's viewer, this PC's
 viewer as "blackbox") and logs; delete it when the branches are dealt with. On this PC
@@ -292,7 +300,8 @@ pid, and the scratch results are in a session folder under `/tmp` that a restart
   (game controllers, on top of #95), **#97** (the Windows viewer, on top of #95, never run),
   **#98** (the iPhone and iPad viewer's figures and smaller-picture switch, on top of #95,
   built by the Mac session, never run).
-- SDR from the Mac is now 8-bit. Nobody has compared it with 10-bit by eye; `--sdr-depth 10`
+- SDR from the Mac is now 8-bit. Nobody has compared it with 10-bit by eye, and only the Mac
+  and Linux viewers were run on it; `--sdr-depth 10`
   on the host brings 10-bit back.
 - The size setting flips once for a computer saved with "This screen's own" (above).
 - Look at the Picture menu on the Mac viewer; nobody has.
