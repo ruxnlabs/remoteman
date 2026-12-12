@@ -32,7 +32,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 | **Mac host** · menu-bar sharing panel, 10-bit HEVC extra display | **iPhone** · full desktop in landscape |
 
 > [!NOTE]
-> **Current releases.** Linux is on `0.1.22`, Windows on `0.1.17` (not code-signed yet), and macOS on `0.1.14`. The iPhone, iPad, Android, and Android TV viewers are in beta.
+> **Current releases.** Linux and Windows are on `0.1.25`, and macOS on `0.1.24`. The iPhone, iPad, Android, and Android TV viewers are in beta.
 
 ## Install
 
@@ -49,8 +49,8 @@ Grab installers and packages for every platform at **[remoteman.ruxn.com/#downlo
 
 ### Windows 11 (`x64`)
 
-- Host installer (`0.1.13`, includes the virtual display driver), Viewer installer, or portable Viewer `.zip`.
-- Not code-signed yet: if SmartScreen prompts, choose **More info**, then **Run anyway**.
+- Host installer (includes the virtual display driver), Viewer installer, or portable Viewer `.zip`.
+- Signed by RUXN LLC.
 
 ### iPhone &amp; iPad
 
