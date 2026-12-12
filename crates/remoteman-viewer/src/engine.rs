@@ -829,7 +829,7 @@ impl Engine {
         if self.args.quit_after.is_some() {
             let f = &self.figures;
             let split = if f.host_ms > 0.0 { format!(" (computer {:.1}, network {:.1})", f.host_ms, f.network_ms) } else { String::new() };
-            println!("{} | {} shown, {} decoded a second · {:.1} ms old{split} · decode up to {:.1} ms | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, f.lost, f.replaced, f.round_trip_ms);
+            println!("{} | {} shown, {} decoded a second · {:.1} ms old{split} · decode up to {:.1} ms · on screen {:.1} ms after arriving | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, self.on_screen.latency_us as f64 / 1000.0, f.lost, f.replaced, f.round_trip_ms);
         }
         // Where the picture stops, if it does: said once when a stage has given nothing for three
         // seconds, and once when pictures are back. (A desktop where nothing moves sends nothing,
