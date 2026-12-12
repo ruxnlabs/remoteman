@@ -186,7 +186,8 @@ final class HostSecondDisplay: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
             let raw = (attachments.first?[.status] as? NSNumber)?.intValue, SCFrameStatus(rawValue: raw) == .complete, let pb = sb.imageBuffer
         else { return }
-        take(pb, pts: sb.presentationTimeStamp)
+        // As the main picture: the earlier of the presentation time and the handover (MacHost).
+        take(pb, pts: CMTimeMinimum(sb.presentationTimeStamp, CMClockGetTime(CMClockGetHostTimeClock())))
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
