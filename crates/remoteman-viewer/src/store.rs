@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use remoteman_core::{Chroma, Mode, Placement, Side};
+use remoteman_core::{Chroma, Codec, Mode, Placement, Side};
 
 use crate::PLACEMENTS;
 
@@ -18,28 +18,49 @@ pub enum Quality {
     Automatic,
     /// Full colour detail (4:4:4) first, which keeps small text sharp.
     Sharp,
+    Hevc,
+    Av1,
 }
 
 impl Quality {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Quality::Automatic => "auto",
             Quality::Sharp => "sharp",
+            Quality::Hevc => "hevc",
+            Quality::Av1 => "av1",
         }
     }
 
-    fn from_key(key: &str) -> Self {
-        if key == "sharp" { Quality::Sharp } else { Quality::Automatic }
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "sharp" => Quality::Sharp,
+            "hevc" => Quality::Hevc,
+            "av1" => Quality::Av1,
+            _ => Quality::Automatic,
+        }
     }
 
-    /// The decoders to offer, most wanted first.
+    /// The decoders to offer, most wanted first: the chosen codec in front, the rest behind it
+    /// in case the computer can't make that one.
     pub fn order(self, decoders: &[Mode]) -> Vec<Mode> {
         let mut out = decoders.to_vec();
-        if self == Quality::Sharp {
-            // A stable sort: the 4:4:4 ones first, the rest as they were.
-            out.sort_by_key(|m| m.chroma != Chroma::C444);
+        let full = |m: &Mode| m.chroma == Chroma::C444;
+        match self {
+            Quality::Automatic => out,
+            Quality::Sharp => {
+                // A stable sort: the 4:4:4 ones first, the rest as they were.
+                out.sort_by_key(|m| !full(m));
+                out
+            }
+            Quality::Hevc | Quality::Av1 => {
+                let codec = if self == Quality::Hevc { Codec::Hevc } else { Codec::Av1 };
+                // Keep 4:4:4 last when a 4:2:0 codec was asked for; chosen codec in front.
+                out.sort_by_key(full);
+                out.sort_by_key(|m| m.codec != codec || full(m));
+                out
+            }
         }
-        out
     }
 }
 
@@ -693,6 +714,36 @@ mod tests {
         assert!(saved.contains("picture-lines=window") && saved.contains("picture-lines=screen"), "{saved}");
         let again = Store::load(&dir);
         assert_eq!((again.find("old:7791").unwrap().max_height, again.find("lines:7791").unwrap().max_height), (WINDOW, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quality_orders_and_saves_codecs() {
+        let modes = vec![
+            Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+            Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
+            Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+        ];
+        assert_eq!(Quality::Automatic.order(&modes), modes);
+        let sharp = Quality::Sharp.order(&modes);
+        assert_eq!((sharp[0].codec, sharp[0].chroma), (Codec::Hevc, Chroma::C444));
+        let hevc = Quality::Hevc.order(&modes);
+        assert_eq!((hevc[0].codec, hevc[0].chroma), (Codec::Hevc, Chroma::C420));
+        assert_eq!(hevc.last().unwrap().chroma, Chroma::C444);
+        let av1 = Quality::Av1.order(&modes);
+        assert_eq!((av1[0].codec, av1[0].chroma), (Codec::Av1, Chroma::C420));
+        assert_eq!(av1.last().unwrap().chroma, Chroma::C444);
+
+        let dir = std::env::temp_dir().join(format!("remoteman-store-quality-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = Store::load(&dir);
+        store.settings.quality = Quality::Hevc;
+        store.save_settings();
+        store.used("desk:7791", "desk", "linux");
+        store.update("desk:7791", |c| c.quality = Quality::Av1);
+        let again = Store::load(&dir);
+        assert_eq!(again.settings.quality, Quality::Hevc);
+        assert_eq!(again.find("desk:7791").unwrap().quality, Quality::Av1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -175,7 +175,12 @@ pub const PLACEMENT_NAMES: [(Placement, &str, &str); 4] = [
 
 const SIDES: [(Side, &str); 4] = [(Side::Right, "To the right"), (Side::Left, "To the left"), (Side::Above, "Above"), (Side::Below, "Below")];
 
-const QUALITIES: [(Quality, &str); 2] = [(Quality::Automatic, "Automatic"), (Quality::Sharp, "Sharp text (4:4:4)")];
+const QUALITIES: [(Quality, &str); 4] = [
+    (Quality::Automatic, "Automatic"),
+    (Quality::Sharp, "Sharp text (4:4:4)"),
+    (Quality::Hevc, "HEVC"),
+    (Quality::Av1, "AV1"),
+];
 
 /// How many times a computer that says it is logging in is tried again before the person is
 /// asked, and how long between.
@@ -1027,7 +1032,19 @@ impl Engine {
 
     fn options(&self, choice: &str, address: Option<&str>) -> Value {
         let full = self.args.decoders.iter().any(|m| m.chroma == Chroma::C444);
-        let qualities: Vec<(String, bool)> = QUALITIES.iter().map(|(q, n)| ((*n).to_owned(), *q != Quality::Sharp || full)).collect();
+        let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);
+        let qualities: Vec<(String, bool)> = QUALITIES
+            .iter()
+            .map(|(q, n)| {
+                let on = match q {
+                    Quality::Automatic => true,
+                    Quality::Sharp => full,
+                    Quality::Hevc => decodes(Codec::Hevc),
+                    Quality::Av1 => decodes(Codec::Av1),
+                };
+                ((*n).to_owned(), on)
+            })
+            .collect();
         let a = address.unwrap_or("");
         let c = self.store.find(a);
         let st = &self.store.settings;
@@ -1227,7 +1244,7 @@ impl Engine {
         });
         let session = self.live.as_ref().map(|l| {
             let f = &self.figures;
-            let quality = QUALITIES.iter().find(|q| q.0 == l.quality).map_or("automatic", |q| if q.0 == Quality::Sharp { "sharp" } else { "automatic" });
+            let quality = l.quality.key();
             json!({
                 "address": l.target.address, "name": l.target.name, "os": l.session.client.host_os, "features": *l.session.shared.features.lock().unwrap(),
                 "view_only": false, "draws_pointer": self.store.settings.input.draw_pointer,
@@ -1459,7 +1476,13 @@ impl Engine {
                 self.say(&format!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" }));
             }
             "pick" => {
-                let q = if v.s("quality") == "sharp" { Quality::Sharp } else { Quality::Automatic };
+                let q = match v.s("quality") {
+                    "sharp" => Quality::Sharp,
+                    "hevc" => Quality::Hevc,
+                    "av1" => Quality::Av1,
+                    "auto" | "automatic" => Quality::Automatic,
+                    _ => return false,
+                };
                 let Some(a) = self.live.as_ref().filter(|l| l.quality != q).map(|l| l.target.address.clone()) else { return true };
                 self.store.update(&a, |c| c.quality = q);
                 self.reconnect();

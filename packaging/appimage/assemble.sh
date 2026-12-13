@@ -94,9 +94,13 @@ pack() {
     (cd "$out" && sha256sum "$name" > "$name.sha256")
 }
 
+# Stage AppDirs on the container's native filesystem so permissions (e.g. non-executable
+# data files) are preserved even when /src is mounted from Windows/WSL DrvFs.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+
 # The viewer.
-v=$out/Remoteman.AppDir
-rm -rf "$v"
+v=$stage/Remoteman.AppDir
 install -Dm755 "$bin/remoteman" "$v/usr/bin/remoteman"
 libs "$v/usr/lib" "$bin/remoteman"
 fallback "$v/usr/lib/fallback" "$bin/remoteman"
@@ -115,8 +119,7 @@ pack "$v" "remoteman-viewer-$version-x86_64.AppImage"
 
 # The host: Remoteman Host, and under usr/lib/remoteman what the whole-computer install
 # copies as it is (the daemon, the agent, their libraries).
-h=$out/Remoteman_Host.AppDir
-rm -rf "$h"
+h=$stage/Remoteman_Host.AppDir
 install -Dm755 "$bin/remoteman-tray" "$h/usr/bin/remoteman-tray"
 install -Dm755 "$bin/remoteman-agent" "$h/usr/lib/remoteman/remoteman-agent"
 install -Dm755 "$bin/remotemand" "$h/usr/lib/remoteman/remotemand"

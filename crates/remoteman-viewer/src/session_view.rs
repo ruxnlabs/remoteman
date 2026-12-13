@@ -146,13 +146,15 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     }
     bar = bar.child(menu("session.display", "Display", menu_button("session-display", "Display", &p), items, v.is_open("session.display"), true, &p, Viewer::menu_open(cx, "session.display")));
 
-    // The picture's quality: sharp text needs a decoder for 4:4:4.
+    // The picture's quality: each choice needs a decoder for it.
     let quality = s.s("quality").to_owned();
-    let sharp_can = v.state.o("decodes").b("hevc444");
+    let decodes = v.state.o("decodes");
     let mut items = vec![
         MenuItem::note("Picture quality"),
-        MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "automatic"}))).checked(quality != "sharp"),
-        MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(sharp_can),
+        MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "auto"}))).checked(quality == "auto"),
+        MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(decodes.b("hevc444")),
+        MenuItem::new("HEVC", Viewer::act(cx, "pick", json!({"quality": "hevc"}))).checked(quality == "hevc").enabled(decodes.b("hevc")),
+        MenuItem::new("AV1", Viewer::act(cx, "pick", json!({"quality": "av1"}))).checked(quality == "av1").enabled(decodes.b("av1")),
         MenuItem::note("Picture size"),
     ];
     // How many pixels the computer is asked for: a change is asked of it in this session.
