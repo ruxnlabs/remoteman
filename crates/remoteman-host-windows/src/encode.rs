@@ -71,79 +71,146 @@ pub fn hdr_light(meta: &crate::vdd::Metadata, sdr_white: f32) -> remoteman_encod
     remoteman_encode::HdrLight { peak, min, max_cll: peak.round() as u32, max_fall: fall.min(peak).round() as u32 }
 }
 
+/// Which encoder backend to open for a mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Backend {
+    Nvenc,
+    D3D12,
+    Mf,
+}
+
+/// The `(mode, backend)` attempts to try in order for a client's offered `modes`.
+///
+/// On AMD cards (`AUTO` or `--encoder d3d12`), Direct3D 12 Video Encode is tried across every
+/// offered mode before Media Foundation is tried for any of them: AMD's Media Foundation AV1
+/// encoder (`AMDav1Encoder`) is slower than Direct3D 12 HEVC, cannot invalidate reference frames
+/// (so every packet loss costs a keyframe), and overshoots the target bitrate on busy scenes.
+/// When `--d3d12-av1` is off (the default) or refuses a mode's size, a client offering `[AV1, HEVC]`
+/// therefore gets Direct3D 12 HEVC rather than falling into Media Foundation AV1; an AV1-only
+/// client (or a card where Direct3D 12 fails to open) still falls back to Media Foundation.
+pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[Mode]) -> Vec<(Mode, Backend)> {
+    let valid = |m: &&Mode| MODES.contains(m);
+    let mut out = Vec::new();
+    match which {
+        NVENC => {
+            for &mode in modes.iter().filter(valid) {
+                out.push((mode, Backend::Nvenc));
+            }
+        }
+        ANY_MAKERS => {
+            if !hdr {
+                for &mode in modes.iter().filter(valid) {
+                    if mode.chroma != Chroma::C444 {
+                        out.push((mode, Backend::Mf));
+                    }
+                }
+            }
+        }
+        D3D12 if vendor == AMD => {
+            plan_amd_d3d12(d3d12_av1, hdr, modes, &mut out);
+        }
+        D3D12 => {
+            // Non-AMD (e.g. Intel Arc): keep per-mode fallback to Media Foundation for AV1/HEVC
+            // SDR so a client offering AV1 first still gets Intel's Media Foundation AV1 encoder.
+            for &mode in modes.iter().filter(valid) {
+                if mode.codec == Codec::Av1 && !hdr {
+                    if d3d12_av1 {
+                        out.push((mode, Backend::D3D12));
+                    }
+                    out.push((mode, Backend::Mf));
+                } else if mode.codec == Codec::Hevc && mode.chroma == Chroma::C420 && !hdr {
+                    out.push((mode, Backend::D3D12));
+                    out.push((mode, Backend::Mf));
+                } else {
+                    out.push((mode, Backend::D3D12));
+                }
+            }
+        }
+        _ if vendor == NVIDIA => {
+            for &mode in modes.iter().filter(valid) {
+                out.push((mode, Backend::Nvenc));
+                if !hdr && mode.chroma != Chroma::C444 {
+                    out.push((mode, Backend::Mf));
+                }
+            }
+        }
+        _ if vendor == AMD => {
+            plan_amd_d3d12(d3d12_av1, hdr, modes, &mut out);
+        }
+        _ => {
+            if !hdr {
+                for &mode in modes.iter().filter(valid) {
+                    if mode.chroma != Chroma::C444 {
+                        out.push((mode, Backend::Mf));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn plan_amd_d3d12(d3d12_av1: bool, hdr: bool, modes: &[Mode], out: &mut Vec<(Mode, Backend)>) {
+    // Pass 1: Direct3D 12 across every offered 4:2:0 mode (AV1 only when `--d3d12-av1` is on).
+    for &mode in modes.iter().filter(|m| MODES.contains(m)) {
+        if mode.chroma == Chroma::C444 {
+            continue;
+        }
+        if mode.codec == Codec::Av1 && !d3d12_av1 {
+            continue;
+        }
+        out.push((mode, Backend::D3D12));
+    }
+    // Pass 2: Media Foundation fallback (SDR 4:2:0 only) if no Direct3D 12 encoder opened.
+    if !hdr {
+        for &mode in modes.iter().filter(|m| MODES.contains(m)) {
+            if mode.chroma != Chroma::C444 {
+                out.push((mode, Backend::Mf));
+            }
+        }
+    }
+}
+
+/// The `(mode, backend)` attempts for `gpu`, using the active `--encoder` and `--d3d12-av1` flags.
+pub(crate) fn plan_for(gpu: &Gpu, hdr: bool, modes: &[Mode]) -> Vec<(Mode, Backend)> {
+    plan(WHICH.load(std::sync::atomic::Ordering::Relaxed), gpu.vendor, crate::d3d12av1::enabled(), hdr, modes)
+}
+
+/// Open one specific `(mode, backend)` encoder for `input`.
+pub(crate) fn open_backend(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend) -> Result<Box<dyn FrameEncoder>> {
+    anyhow::ensure!(MODES.contains(&settings.mode), "this host doesn't encode {:?}", settings.mode);
+    match backend {
+        Backend::Nvenc => nvidia::open(gpu, input, settings).with_context(|| format!("NVENC on {}", gpu.adapter)),
+        Backend::D3D12 => {
+            let e = d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter))?;
+            tracing::info!(note = e.note(), "encoder");
+            Ok(e)
+        }
+        Backend::Mf => {
+            anyhow::ensure!(settings.mode.chroma != Chroma::C444 && !settings.hdr, "4:4:4 and HDR aren't supported by Media Foundation's encoder");
+            crate::mf::Encoder::open(gpu, input, settings)
+                .map(|e| Box::new(e) as Box<dyn FrameEncoder>)
+                .with_context(|| format!("Media Foundation's {:?} encoder on {}", settings.mode.codec, gpu.adapter))
+        }
+    }
+}
+
 /// An encoder for pictures drawn into `input`, a texture of `gpu`'s device (P010, or for 4:4:4 10-bit
 /// R'G'B' that NVENC converts with the matrix the stream says: BT.709, or BT.2020 for HDR). The input's index for `encode_how` is 0.
 pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings) -> Result<Box<dyn FrameEncoder>> {
     anyhow::ensure!(MODES.contains(&settings.mode), "this host doesn't encode {:?}", settings.mode);
-    if WHICH.load(std::sync::atomic::Ordering::Relaxed) == D3D12 {
-        // AV1 through Direct3D 12 only where it was turned on (`d3d12av1.rs`, not yet checked
-        // against a card). Otherwise, or when it won't open, the card may well have one in
-        // Media Foundation: Intel's Arc cards encode AV1, and their driver offers it there.
-        // Without this the pipeline went down to HEVC, with a client that asked for AV1 first.
-        if settings.mode.codec == Codec::Av1 && !settings.hdr {
-            let mf = || {
-                crate::mf::Encoder::open(gpu, input, settings)
-                    .map(|e| Box::new(e) as Box<dyn FrameEncoder>)
-                    .with_context(|| format!("Media Foundation's AV1 encoder on {}", gpu.adapter))
-            };
-            if !crate::d3d12av1::enabled() {
-                tracing::info!("Direct3D 12 AV1 encoding is off; AV1 from Media Foundation's encoder");
-                return mf();
-            }
-            return match d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter)) {
-                Ok(e) => {
-                    tracing::info!(note = e.note(), "encoder");
-                    Ok(e)
-                }
-                Err(first) => {
-                    tracing::warn!("{first:#}; Media Foundation's AV1 encoder instead");
-                    mf().map_err(|second| anyhow::anyhow!("{first:#}; and {second:#}"))
-                }
-            };
+    let attempts = plan_for(gpu, settings.hdr, std::slice::from_ref(&settings.mode));
+    if attempts.is_empty() {
+        anyhow::bail!("{:?} (hdr={}) isn't supported on {}", settings.mode, settings.hdr, gpu.adapter);
+    }
+    let mut errors = Vec::new();
+    for (_, backend) in attempts {
+        match open_backend(gpu, input, settings, backend) {
+            Ok(encoder) => return Ok(encoder),
+            Err(e) => errors.push(format!("{e:#}")),
         }
-        let tried = d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter));
-        return match tried {
-            Ok(e) => {
-                tracing::info!(note = e.note(), "encoder");
-                Ok(e)
-            }
-            // Asked for, and no picture from it: Media Foundation's encoder, for what it makes.
-            Err(first) if settings.mode.codec == Codec::Hevc && settings.mode.chroma == Chroma::C420 && !settings.hdr => {
-                tracing::warn!("{first:#}; Media Foundation's encoder instead");
-                crate::mf::Encoder::open(gpu, input, settings)
-                    .map(|e| Box::new(e) as Box<dyn FrameEncoder>)
-                    .with_context(|| format!("{first:#}; and Media Foundation's encoder on {}", gpu.adapter))
-            }
-            Err(e) => Err(e),
-        };
     }
-    if settings.mode.chroma == Chroma::C444 || settings.hdr {
-        // Only NVENC: Media Foundation's encoders are given 4:2:0 SDR alone.
-        return match WHICH.load(std::sync::atomic::Ordering::Relaxed) {
-            ANY_MAKERS => anyhow::bail!("4:4:4 and HDR are NVENC's only"),
-            NVENC => nvidia::open(gpu, input, settings),
-            _ if gpu.vendor == NVIDIA => nvidia::open(gpu, input, settings),
-            _ => anyhow::bail!("4:4:4 and HDR are NVENC's only, and this isn't an NVIDIA card"),
-        }
-        .with_context(|| format!("NVENC on {}", gpu.adapter));
-    }
-    let any = || crate::mf::Encoder::open(gpu, input, settings).map(|e| Box::new(e) as Box<dyn FrameEncoder>).with_context(|| format!("Media Foundation's encoder on {}", gpu.adapter));
-    let nvenc = || nvidia::open(gpu, input, settings).with_context(|| format!("NVENC on {}", gpu.adapter));
-    let d3d12 = || d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter));
-    match WHICH.load(std::sync::atomic::Ordering::Relaxed) {
-        NVENC => nvenc(),
-        ANY_MAKERS => any(),
-        // The card's own best first; on an NVIDIA card whose NVENC won't open, the other.
-        _ if gpu.vendor == NVIDIA => nvenc().or_else(|first| any().map_err(|second| anyhow::anyhow!("{first:#}; and {second:#}"))),
-        // AMD's: Direct3D 12 Video Encode, which on a Radeon (the Ryzen 9 9950X3D's, RDNA 2) passed
-        // every test of `d3d12test.rs` and a 3200-picture run, with loss recovery without a
-        // keyframe and live rate changes that Media Foundation's AMD encoder lacks (it overshot
-        // the rate by 40% on busy pictures). HEVC 4:2:0, and AV1 where `--d3d12-av1` turned it on
-        // (`d3d12av1.rs`, for a Radeon 780M whose Media Foundation AV1 encoder can't be made);
-        // otherwise, or when it won't open, Media Foundation's.
-        _ if gpu.vendor == AMD => d3d12().or_else(|first| any().map_err(|second| anyhow::anyhow!("{first:#}; and {second:#}"))),
-        _ => any(),
-    }
+    anyhow::bail!("{}", errors.join("; and "))
 }
 
 /// Direct3D 12 Video Encode, given the stream only once it has made a picture: a driver can take
@@ -258,4 +325,73 @@ mod nvidia {
 /// 0.4% more bytes. `REMOTEMAN_HEVC444_SLICES` sets a count to try.
 fn hevc444_slices() -> u32 {
     std::env::var("REMOTEMAN_HEVC444_SLICES").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AV1: Mode = Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 };
+    const HEVC444: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 };
+    const HEVC: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
+    const INTEL: u32 = 0x8086;
+
+    #[test]
+    fn amd_prefers_d3d12_hevc_over_mf_av1() {
+        for which in [AUTO, D3D12] {
+            assert_eq!(
+                plan(which, AMD, false, false, &[AV1, HEVC444, HEVC]),
+                vec![(HEVC, Backend::D3D12), (AV1, Backend::Mf), (HEVC, Backend::Mf)],
+            );
+        }
+    }
+
+    #[test]
+    fn amd_with_d3d12_av1_tries_both_d3d12_codecs_before_mf() {
+        for which in [AUTO, D3D12] {
+            assert_eq!(
+                plan(which, AMD, true, false, &[AV1, HEVC444, HEVC]),
+                vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12), (AV1, Backend::Mf), (HEVC, Backend::Mf)],
+            );
+        }
+    }
+
+    #[test]
+    fn amd_av1_only_client_still_falls_back_to_mf() {
+        assert_eq!(plan(D3D12, AMD, false, false, &[AV1]), vec![(AV1, Backend::Mf)]);
+        assert_eq!(plan(AUTO, AMD, false, false, &[AV1]), vec![(AV1, Backend::Mf)]);
+    }
+
+    #[test]
+    fn amd_hdr_uses_d3d12_only() {
+        assert_eq!(plan(D3D12, AMD, false, true, &[AV1, HEVC444, HEVC]), vec![(HEVC, Backend::D3D12)]);
+        assert_eq!(plan(D3D12, AMD, true, true, &[AV1, HEVC]), vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12)]);
+    }
+
+    #[test]
+    fn explicit_mf_on_amd_stays_mf() {
+        assert_eq!(plan(ANY_MAKERS, AMD, false, false, &[AV1, HEVC444, HEVC]), vec![(AV1, Backend::Mf), (HEVC, Backend::Mf)]);
+    }
+
+    #[test]
+    fn intel_d3d12_keeps_mf_av1_first() {
+        assert_eq!(
+            plan(D3D12, INTEL, false, false, &[AV1, HEVC]),
+            vec![(AV1, Backend::Mf), (HEVC, Backend::D3D12), (HEVC, Backend::Mf)],
+        );
+    }
+
+    #[test]
+    fn nvidia_auto_keeps_nvenc_first_per_mode() {
+        assert_eq!(
+            plan(AUTO, NVIDIA, false, false, &[AV1, HEVC444, HEVC]),
+            vec![
+                (AV1, Backend::Nvenc),
+                (AV1, Backend::Mf),
+                (HEVC444, Backend::Nvenc),
+                (HEVC, Backend::Nvenc),
+                (HEVC, Backend::Mf),
+            ],
+        );
+    }
 }

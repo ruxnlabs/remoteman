@@ -419,18 +419,21 @@ fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, modes: &[Mode], bitrate: u32)
     // REMOTEMAN_AV1_HDR_METADATA=1 sends them.
     let av1_light = std::env::var("REMOTEMAN_AV1_HDR_METADATA").as_deref() == Ok("1");
     let mut refused = Vec::new();
-    for &mode in modes {
+    for (mode, backend) in encode::plan_for(gpu, hdr, modes) {
         let converter = Converter::new(gpu, width, height, input, output, mode.chroma == Chroma::C444)?;
-        match encode::open(gpu, &converter.output, &encode::Settings { mode, width, height, fps: s.fps, bitrate, hdr, light: if mode.codec == Codec::Av1 && !av1_light { None } else { light_sei } }) {
+        match encode::open_backend(gpu, &converter.output, &encode::Settings { mode, width, height, fps: s.fps, bitrate, hdr, light: if mode.codec == Codec::Av1 && !av1_light { None } else { light_sei } }, backend) {
             Ok(encoder) => {
                 tracing::info!(?mode, width, height, fps = s.fps, bitrate, rate_buffer_fps = remoteman_encode::RATE_BUFFER_FPS.load(Ordering::Relaxed), format = meta.format, hdr = meta.is_hdr, ?input, ?output, "encoder ready ({})", encoder.note());
                 return Ok((EncoderInput { encoder, converter }, mode, light));
             }
             Err(e) => {
-                tracing::warn!(?mode, "{e:#}");
-                refused.push(format!("{mode:?}: {e:#}"));
+                tracing::warn!(?mode, ?backend, "{e:#}");
+                refused.push(format!("{mode:?} ({backend:?}): {e:#}"));
             }
         }
+    }
+    if refused.is_empty() {
+        bail!("no encoder supports {modes:?} (hdr={hdr}) on {}", gpu.adapter);
     }
     bail!("no encoder opened: {}", refused.join("; "))
 }
