@@ -212,7 +212,9 @@ pub struct Viewer {
     session_view: Option<SessionView>,
     /// For the session's layer (Linux): whatever it keeps between frames.
     pub session_data: Option<Box<dyn std::any::Any>>,
-    #[cfg(target_os = "linux")]
+    /// Whether the window is currently set to transparent for a live session surface.
+    #[cfg(target_os = "macos")]
+    session_transparent: bool,
     #[cfg(target_os = "linux")]
     buttons: Option<remoteman_ui::window_buttons::ButtonLayout>,
 }
@@ -405,7 +407,8 @@ impl Viewer {
             closing: false,
             session_view: options.session,
             session_data: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(target_os = "macos")]
+            session_transparent: false,
             #[cfg(target_os = "linux")]
             buttons: None,
         }
@@ -442,7 +445,7 @@ impl Viewer {
             window.set_background_appearance(backdrop.framed_window_background());
         }
         #[cfg(target_os = "macos")]
-        if backdrop != self.backdrop {
+        if backdrop != self.backdrop && !self.session_transparent {
             window.set_background_appearance(backdrop.window_background());
         }
         (self.flavor, self.accent, self.backdrop) = (flavor, accent, backdrop);
@@ -489,6 +492,18 @@ impl Viewer {
         self.take_look(&state, window, cx);
         let screen = state.o("screen");
         let kind = screen.s("kind").to_owned();
+        #[cfg(target_os = "macos")]
+        {
+            let want_transparent = kind == "session" && self.session_view.is_some();
+            if want_transparent != self.session_transparent {
+                self.session_transparent = want_transparent;
+                window.set_background_appearance(if want_transparent {
+                    gpui::WindowBackgroundAppearance::Transparent
+                } else {
+                    self.backdrop.window_background()
+                });
+            }
+        }
         if kind != self.state.o("screen").s("kind") {
             self.platform.say(&format!("screen: {kind}"));
             // What was being typed belongs to the page that was.
@@ -687,7 +702,7 @@ impl Viewer {
                     }
                 }
             }
-            "escape" if cfg!(target_os = "macos") && self.state.o("screen").s("kind") != "computers" => {
+            "escape" if cfg!(target_os = "macos") && !matches!(self.state.o("screen").s("kind"), "computers" | "session") => {
                 self.command(&cmd("back", Value::Null), window, cx)
             }
             _ => return,

@@ -14,7 +14,8 @@
 #
 # Apple Silicon only: the core is built for aarch64-apple-darwin (build-core.sh), and the viewer
 # uses Float16, which macOS has no Intel version of.
-# Run apple/build-core.sh first (and apple/build-core.sh host for the host). The version is MARKETING_VERSION in project.yml.
+# Run apple/build-core.sh host (for the host) and apple/build-core.sh viewer (for the viewer) first.
+# The version is MARKETING_VERSION in project.yml.
 set -e
 cd "$(dirname "$0")"
 VERSION=$(awk -F'"' '/MARKETING_VERSION:/ {print $2; exit}' project.yml)
@@ -22,10 +23,12 @@ TEAM=$(awk '/DEVELOPMENT_TEAM:/ {print $2; exit}' project.yml)
 OUT=build/release
 WORK=build/release-work
 SIGN=${SIGN:-adhoc}
-[ -d build/RemotemanCore.xcframework ] || { echo "run apple/build-core.sh first"; exit 1; }
-# The host links the core with its window in it (crates/remoteman-host-mac).
+# The host and viewer each link the core with their GPUI window bundled in.
 if [ "${ONLY:-host}" = host ]; then
     [ -d build/RemotemanHostCore.xcframework ] || { echo "run apple/build-core.sh host first"; exit 1; }
+fi
+if [ "${ONLY:-viewer}" = viewer ]; then
+    [ -d build/RemotemanViewerCore.xcframework ] || { echo "run apple/build-core.sh viewer first"; exit 1; }
 fi
 rm -rf "$OUT" "$WORK"
 mkdir -p "$OUT" "$WORK"

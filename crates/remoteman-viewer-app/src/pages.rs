@@ -46,6 +46,9 @@ pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, foreg
         let mut items = vec![nav_item("computers", label("Computers", "Computer"), !on_settings, &p, to_computers).into_any_element()];
         items.push(nav_item("settings", label("Settings", "Einstellungen"), on_settings, &p, Viewer::act(cx, "settings", Value::Null)).into_any_element());
         items.push(div().flex_1().into_any_element());
+        if let Some(notice) = sidebar_update_notice(cx, v.state.o("settings").get("updates").filter(|u| u.is_object()), &p) {
+            items.push(notice);
+        }
         items.push(button("about", label("About remoteman", "Über remoteman"), BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null)));
         sidebar(items, &p)
     });
@@ -155,13 +158,24 @@ fn computers(v: &mut Viewer, cx: &mut Context<Viewer>) -> AnyElement {
             nearby.push(row(name, Some(&about), Some(pair), i == 0, &p));
         }
         if nearby.is_empty() {
-            // A Mac says why it can't look (the Local Network permission), where it can't.
-            let none = match v.state.s("discovery") {
-                "denied" => label("Allow Remoteman Viewer to find computers on this network: System Settings → Privacy & Security → Local Network.", "Erlaube Remoteman Viewer in den Systemeinstellungen unter „Datenschutz & Sicherheit“ → „Lokales Netzwerk“ den Zugriff."),
-                "unavailable" => label("Looking for computers on this network isn't available right now.", "Die Netzwerksuche ist derzeit nicht verfügbar."),
-                _ => label("None found. A computer shows here while its remoteman host is on and it is on this network.", "Keine gefunden. Ein Computer erscheint hier, solange sein remoteman-Host läuft und er in diesem Netzwerk ist."),
-            };
-            nearby.push(div().py(px(12.0)).child(caption(none, &p)).into_any_element());
+            if v.state.s("discovery") == "prompt" {
+                let look = button("nearby-look", label("Look on this network", "In diesem Netzwerk suchen"), BtnKind::Secondary, true, &p, Viewer::act(cx, "nearby-look", Value::Null));
+                nearby.push(row(
+                    label("Find computers on this network", "Computer in diesem Netzwerk finden"),
+                    Some(label("macOS asks once for Local Network permission when you look.", "macOS fragt beim ersten Suchen nach der Freigabe für das lokale Netzwerk.")),
+                    Some(look),
+                    true,
+                    &p,
+                ));
+            } else {
+                // A Mac says why it can't look (the Local Network permission), where it can't.
+                let none = match v.state.s("discovery") {
+                    "denied" => label("Allow remoteman to find computers on this network: System Settings → Privacy & Security → Local Network.", "Erlaube Remoteman Viewer in den Systemeinstellungen unter „Datenschutz & Sicherheit“ → „Lokales Netzwerk“ den Zugriff."),
+                    "unavailable" => label("Looking for computers on this network isn't available right now.", "Die Netzwerksuche ist derzeit nicht verfügbar."),
+                    _ => label("None found. A computer shows here while its remoteman host is on and it is on this network.", "Keine gefunden. Ein Computer erscheint hier, solange sein remoteman-Host läuft und er in diesem Netzwerk ist."),
+                };
+                nearby.push(div().py(px(12.0)).child(caption(none, &p)).into_any_element());
+            }
         }
         contents.push(section(Some(label("Nearby", "In der Nähe")), nearby, &p));
     }
@@ -457,7 +471,12 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             vec![
                 setting(label("Controls", "Bedienelemente"), label("A title bar, or nothing but the picture with a bar that appears at the top edge", "Leiste immer anzeigen oder am oberen Bildrand einblenden"), Some(choice(v, cx, s.o("controls"), label("Controls", "Bedienelemente"), "controls", None, true)), true, true, &p),
                 setting(label("Start in full screen", "Im Vollbild starten"), "", Some(toggle(cx, "fullscreen", label("Start in full screen", "Im Vollbild starten"), s.b("fullscreen"), true, &p, cmd("start-fullscreen", Value::Null))), true, false, &p),
-            ],
+            ]
+            .into_iter()
+            .chain(s.get("show_figures").map(|_| {
+                setting("Show figures when a session starts", "", Some(toggle(cx, "show-figures", "Show figures when a session starts", s.b("show_figures"), true, &p, flag("show-figures"))), true, false, &p)
+            }))
+            .collect(),
             &p,
         ),
         section(
@@ -480,13 +499,30 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
         section(
             Some(label("Keyboard", "Tastatur")),
             vec![
-                setting(label("Send system shortcuts to the computer", "Systemkurzbefehle an den Computer senden"), &pc(label("Alt+Tab, the Windows key and others, while a session is in front. Ctrl+Alt+Delete is always in Send keys.", "Im Vollbild gehen ⌘Tab, ⌘Leertaste, ⌘Q und ⌘` an den Computer. Erfordert die macOS-Freigabe für Bedienungshilfen.")), Some(toggle(cx, "shortcuts", label("Send system shortcuts to the computer", "Systemkurzbefehle an den Computer senden"), f.b("system_shortcuts") && s.b("shortcuts"), f.b("system_shortcuts"), &p, flag("shortcuts"))), f.b("system_shortcuts"), true, &p),
+                setting(
+                    label("Send system shortcuts to the computer", "Systemkurzbefehle an den Computer senden"),
+                    if !s.s("shortcuts_note").is_empty() {
+                        s.s("shortcuts_note").to_owned()
+                    } else {
+                        pc(label("Alt+Tab, the Windows key and others, while a session is in front. Ctrl+Alt+Delete is always in Send keys.", "Im Vollbild gehen ⌘Tab, ⌘Leertaste, ⌘Q und ⌘` an den Computer. Erfordert die macOS-Freigabe für Bedienungshilfen."))
+                    }.as_str(),
+                    Some(toggle(cx, "shortcuts", label("Send system shortcuts to the computer", "Systemkurzbefehle an den Computer senden"), f.b("system_shortcuts") && s.b("shortcuts"), f.b("system_shortcuts"), &p, flag("shortcuts"))),
+                    f.b("system_shortcuts"),
+                    true,
+                    &p,
+                ),
                 setting("Release the keyboard", &pc("Gives shortcuts back to this PC, and takes them again"), Some(pill_badge("Ctrl+Alt+Shift", p.subtext, p.surface0, false).into_any_element()), f.b("release_shortcut"), false, &p),
                 setting("On a Mac, Ctrl acts as Command", "Ctrl+C on this keyboard copies on a Mac, as it does here", Some(toggle(cx, "ctrl-as-command", "On a Mac, Ctrl acts as Command", s.b("ctrl_as_command"), f.b("ctrl_as_command"), &p, flag("ctrl-as-command"))), f.b("ctrl_as_command"), false, &p),
                 setting(&pc("Windows key"), "Opens the overview on a Linux computer, Spotlight's key on a Mac. Another key can act as it too", Some(choice(v, cx, s.o("windows_key"), &pc("Windows key"), "windows-key", None, f.b("key_mapping"))), f.b("key_mapping"), false, &p),
-            ].into_iter().chain([(label("Command (⌘) sends", "Befehlstaste (⌘) sendet"), "mac-command", "mac_command"), (label("Control (⌃) sends", "Control (⌃) sendet"), "mac-control", "mac_control")].into_iter().filter_map(|(title, key, field)| {
-                s.get(field).map(|options| setting(title, "", Some(choice(v, cx, options, title, key, None, true)), true, field == "mac_command", &p))
-            })).collect(),
+            ]
+            .into_iter()
+            .chain([(label("Command (⌘) sends", "Befehlstaste (⌘) sendet"), "mac-command", "mac_command"), (label("Control (⌃) sends", "Control (⌃) sendet"), "mac-control", "mac_control")].into_iter().filter_map(|(title, key, field)| {
+                s.get(field).map(|options| setting(title, "", Some(choice(v, cx, options, title, key, None, true)), true, false, &p))
+            }))
+            .chain(s.get("right_altgr").map(|_| {
+                setting("Right ⌘ sends AltGr", "Where a PC keyboard has AltGr: right ⌘Q types @ on a German or Austrian layout instead of quitting remoteman.", Some(toggle(cx, "right-altgr", "Right ⌘ sends AltGr", s.b("right_altgr"), true, &p, flag("right-altgr"))), true, false, &p)
+            }))
+            .collect(),
             &p,
         ),
         section(
@@ -496,7 +532,18 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
                 setting(label("Scroll direction", "Scrollrichtung"), "", Some(choice(v, cx, s.o("scroll"), label("Scroll direction", "Scrollrichtung"), "scroll", None, f.b("scroll_direction"))), f.b("scroll_direction"), false, &p),
                 setting("Game controllers go to the computer", "A controller held here plays there while this window is in front", Some(toggle(cx, "gamepad", "Game controllers go to the computer", s.b("gamepad"), f.b("gamepad"), &p, set("game-controllers"))), f.b("gamepad"), false, &p),
                 setting("Send touchscreen touches as touch", "Fingers arrive as fingers, so gestures on the computer work", Some(toggle(cx, "touch", "Send touchscreen touches as touch", s.b("touch"), f.b("touch"), &p, set("touch"))), f.b("touch"), false, &p),
-            ],
+            ]
+            .into_iter()
+            .chain(s.get("local_pointer").map(|_| {
+                setting("Draw the pointer on this Mac", "It moves at once, without waiting for the picture. Off, the computer draws it into the picture. Applies from the next connection.", Some(toggle(cx, "local-pointer", "Draw the pointer on this Mac", s.b("local_pointer"), true, &p, flag("local-pointer"))), true, false, &p)
+            }))
+            .chain(s.get("scroll_speed").map(|options| {
+                setting("Scroll speed", "", Some(choice(v, cx, options, "Scroll speed", "scroll-speed", None, true)), true, false, &p)
+            }))
+            .chain(s.get("pinch_zooms").map(|_| {
+                setting("Trackpad pinch zooms on the computer", "", Some(toggle(cx, "pinch-zooms", "Trackpad pinch zooms on the computer", s.b("pinch_zooms"), true, &p, flag("pinch-zooms"))), true, false, &p)
+            }))
+            .collect(),
             &p,
         ),
         section(
@@ -505,14 +552,19 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
                 setting(label("Play the computer's sound here", "Ton des Computers hier wiedergeben"), label("For computers paired from now on; each has its own switch", "Vorgabe für Computer ohne eigene Tonauswahl"), Some(toggle(cx, "sound", label("Play the computer's sound here", "Ton des Computers hier wiedergeben"), s.b("sound"), f.b("sound"), &p, flag("sound"))), f.b("sound"), true, &p),
                 setting("Let computers use this microphone", "Still switched on by you in each session", Some(toggle(cx, "microphone", "Let computers use this microphone", s.b("allow_microphone"), f.b("microphone"), &p, set("allow-microphone"))), f.b("microphone"), false, &p),
                 setting("Let computers use this camera", "For calls made on the other computer", Some(toggle(cx, "camera", "Let computers use this camera", s.b("allow_camera"), f.b("camera"), &p, set("allow-camera"))), f.b("camera"), false, &p),
-            ],
+            ]
+            .into_iter()
+            .chain(s.get("remember_media").map(|_| {
+                setting("Remember microphone and camera per computer", "A computer you had them on for gets them again when you connect.", Some(toggle(cx, "remember-media", "Remember microphone and camera per computer", s.b("remember_media"), true, &p, flag("remember-media"))), true, false, &p)
+            }))
+            .collect(),
             &p,
         ),
         section(
             Some(label("Sharing", "Freigaben")),
             vec![
                 setting(label("Share the clipboard", "Zwischenablage teilen"), label("Text and images copied on either side can be pasted on the other. For computers paired from now on", "Text und Bilder zwischen beiden Geräten kopieren"), Some(toggle(cx, "clipboard", label("Share the clipboard", "Zwischenablage teilen"), s.b("clipboard"), f.b("clipboard"), &p, flag("clipboard"))), f.b("clipboard"), true, &p),
-                if f.b("mac_settings") {
+                if f.b("mac_settings") || (cfg!(target_os = "macos") && !f.b("folder_choice")) {
                     setting(label("Received files folder", "Zielordner für empfangene Dateien"), s.s("folder"), None, true, false, &p)
                 } else { setting("Save received files to", s.s("folder"), Some(button_named("folder", "Change…", "Save received files to", BtnKind::Secondary, f.b("folder_choice"), &p, Viewer::act(cx, "pick-folder", Value::Null))), f.b("folder_choice"), false, &p) },
             ],
@@ -521,6 +573,20 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     ];
     if let Some(look) = look {
         page.insert(1, look);
+    }
+    if s.get("require_auth").is_some() {
+        page.push(section(
+            Some("Security"),
+            vec![setting(
+                "Require Touch ID to connect",
+                "Touch ID or your Mac password, each time. You can change this for a single computer under Computers.",
+                Some(toggle(cx, "require-auth", "Require Touch ID to connect", s.b("require_auth"), true, &p, flag("require-auth"))),
+                true,
+                true,
+                &p,
+            )],
+            &p,
+        ));
     }
     page.extend(updates);
     // A Mac keeps more settings than this page has rows for (language, scrolling, received
@@ -543,10 +609,60 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     page
 }
 
-/// The viewer's own updates, where the platform has them (Linux, opened from an AppImage):
-/// what is ready or available, Check now, and the switch to install them by themselves.
+/// Compact update card in the sidebar when a newer version is available and not dismissed.
+fn sidebar_update_notice(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyElement> {
+    let u = u?;
+    if !u.b("sidebar_notice") {
+        return None;
+    }
+    let newer = u.s("newer");
+    if newer.is_empty() {
+        return None;
+    }
+    let busy = u.b("downloading") || u.b("installing");
+    let words_text = if u.b("downloading") {
+        format!("Downloading {newer}…")
+    } else if u.b("installing") {
+        format!("Installing {newer}: remoteman quits and opens again.")
+    } else if u.b("failed") {
+        format!("This Mac has {}. {}", u.s("version"), u.s("words"))
+    } else if !u.b("can") {
+        format!("This Mac has {}. {}", u.s("version"), u.s("why"))
+    } else {
+        format!("This Mac has {}. Installing gets {newer} from remoteman.ruxn.com.", u.s("version"))
+    };
+    let mut actions: Vec<AnyElement> = Vec::new();
+    if !busy && (u.b("can") || u.b("failed")) {
+        let lbl = if u.b("failed") { "Try again" } else { "Install" };
+        actions.push(button("sidebar-update-install", lbl, BtnKind::Primary, true, p, Viewer::act(cx, "update-install", Value::Null)));
+    }
+    if !busy {
+        actions.push(button("sidebar-update-later", "Later", BtnKind::Secondary, true, p, Viewer::act(cx, "update-later", Value::Null)));
+    }
+    Some(
+        div()
+            .w_full()
+            .p(px(10.0))
+            .rounded(px(9.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("remoteman {newer} is available")))
+            .child(div().text_size(px(11.0)).line_height(px(15.0)).text_color(p.subtext).child(words_text))
+            .children((!actions.is_empty()).then(|| div().flex().flex_wrap().gap(px(6.0)).children(actions)))
+            .into_any_element(),
+    )
+}
+
+/// The viewer's own updates, where the platform has them (Linux AppImage or macOS app):
+/// what is ready or available, Check now, and the switches to check and install automatically.
 fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyElement> {
     let u = u?;
+    let mac = u.b("mac");
+    let host_kind = if mac { "This Mac has" } else { "This AppImage is" };
     let mut rows = Vec::new();
     if !u.s("ready").is_empty() {
         let about = if u.b("live") { "It is in place of this AppImage and runs from the next start: restart once the session ends" } else { "It is in place of this AppImage and runs from the next start" };
@@ -555,12 +671,16 @@ fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyEl
         let newer = u.s("newer");
         let (about, label) = if u.b("downloading") {
             (format!("Downloading {newer}…"), None)
+        } else if u.b("installing") {
+            (format!("Installing {newer}: remoteman quits and opens again."), None)
         } else if !u.b("can") {
-            (format!("This AppImage is {}. {}", u.s("version"), u.s("why")), None)
+            (format!("{host_kind} {}. {}", u.s("version"), u.s("why")), None)
         } else if u.b("failed") {
-            (format!("This AppImage is {}. {}", u.s("version"), u.s("words")), Some(label("Try again", "Erneut versuchen")))
+            (format!("{host_kind} {}. {}", u.s("version"), u.s("words")), Some(label("Try again", "Erneut versuchen")))
+        } else if mac {
+            (format!("{host_kind} {}, and installing gets {newer} from remoteman.ruxn.com. remoteman quits and opens again.", u.s("version")), Some("Install"))
         } else {
-            (format!("This AppImage is {}. Installing puts {newer} from remoteman.ruxn.com in its place.", u.s("version")), Some("Install"))
+            (format!("{host_kind} {}. Installing puts {newer} from remoteman.ruxn.com in its place.", u.s("version")), Some("Install"))
         };
         let control = label.map(|l| button("update-install", l, BtnKind::Primary, true, p, Viewer::act(cx, "update-install", Value::Null)));
         rows.push(setting(&format!("remoteman {newer} is available"), &about, control, true, rows.is_empty(), p));
@@ -570,8 +690,27 @@ fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyEl
         said.push_str(" It doesn't look for updates by itself.");
     }
     rows.push(setting(&format!("Version {}", u.s("version")), &said, Some(button("update-check", "Check now", BtnKind::Secondary, !u.b("busy"), p, Viewer::act(cx, "update-check", Value::Null))), true, rows.is_empty(), p));
-    let about = if u.b("can") { format!("New versions are put in place of {}, and run from the next start", u.s("where")) } else { u.s("why").to_owned() };
-    rows.push(setting("Install updates by themselves", &about, Some(toggle(cx, "update-auto", "Install updates by themselves", u.b("auto"), u.b("can"), p, cmd("update-auto", Value::Null))), true, false, p));
+    if u.get("look").is_some() {
+        rows.push(setting(
+            "Look for updates by itself",
+            "A minute after remoteman opens, then every 12 hours. When there is one, it says so here, in the window and once as a notification.",
+            Some(toggle(cx, "update-look", "Look for updates by itself", u.b("look"), true, p, cmd("update-look", Value::Null))),
+            true,
+            false,
+            p,
+        ));
+    }
+    let can_auto = u.b("can") && u.get("look").map_or(true, |l| l.as_bool().unwrap_or(true));
+    let about = if u.b("can") {
+        if mac {
+            "When there is a new version and no session is running. remoteman quits and opens again.".to_owned()
+        } else {
+            format!("New versions are put in place of {}, and run from the next start", u.s("where"))
+        }
+    } else {
+        u.s("why").to_owned()
+    };
+    rows.push(setting("Install updates by themselves", &about, Some(toggle(cx, "update-auto", "Install updates by themselves", u.b("auto"), can_auto, p, cmd("update-auto", Value::Null))), true, false, p));
     Some(section(Some("Updates"), rows, p))
 }
 
@@ -622,13 +761,20 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
     let name = setting("Name", "", Some(name_box), true, true, &p);
     let address_row = setting(label("Address", "Adresse"), c.s("short"), Some(button("edit-address", label("Edit address…", "Adresse bearbeiten …"), BtnKind::Secondary, true, &p, Viewer::act(cx, "edit-address", json!({"address": address})))), true, false, &p);
     let pairing = section(Some(label("Pairing", "Kopplung")), vec![key_row, setting(label("Forget this computer", "Computer entfernen"), &pc(label("It has to be paired again before this PC can connect", "Für die nächste Verbindung ist eine neue Kopplung erforderlich")), Some(forget), true, false, &p)], &p);
-    if cfg!(target_os = "macos") {
+    if f.b("mac_settings") {
         let settings = button("host-settings", label("Settings…", "Einstellungen …"), BtnKind::Secondary, true, &p,
             Viewer::act(cx, "settings", json!({"address": address})));
         return vec![head, section(Some(label("Connection", "Verbindung")), vec![name, address_row,
             setting(label("Settings for this computer", "Einstellungen für diesen Computer"), label("Picture, login and sharing", "Bild, Anmeldung und Freigaben"), Some(settings), true, false, &p),
         ], &p), pairing];
     }
+    let wake_caption = if !c.s("wake_note").is_empty() {
+        c.s("wake_note")
+    } else if !c.b("wakeable") {
+        "Its network card's address isn't known yet. It is learned when the computer is seen on this network."
+    } else {
+        label("When it is asleep and on the same network", "Wenn der Computer im selben Netzwerk im Ruhezustand ist")
+    };
     vec![
         head,
         section(
@@ -636,9 +782,17 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
             vec![
                 name,
                 address_row,
-                if f.b("mac_settings") && !f.b("wake") { setting(label("Wake over the network", "Über das Netzwerk aufwecken"), label("Requires a saved network adapter address.", "Dafür muss eine Netzwerkadresse der Netzwerkkarte bekannt sein."), None, true, false, &p) } else { setting(label("Wake it over the network", "Über das Netzwerk aufwecken"), label("When it is asleep and on the same network", "Wenn der Computer im selben Netzwerk im Ruhezustand ist"), Some(toggle(cx, "wake", label("Wake it over the network", "Über das Netzwerk aufwecken"), c.b("wake"), f.b("wake"), &p, cmd("set", json!({"what": "wake", "address": address})))), f.b("wake"), false, &p) },
+                setting(label("Wake it over the network", "Über das Netzwerk aufwecken"), wake_caption, Some(toggle(cx, "wake", label("Wake it over the network", "Über das Netzwerk aufwecken"), c.b("wake"), f.b("wake") && c.b("wakeable"), &p, cmd("set", json!({"what": "wake", "address": address})))), f.b("wake"), false, &p),
                 setting(label("Getting in", "Sitzungsanmeldung"), label("Joins your session there if you are logged in, otherwise shows its login screen. A computer with one way in takes no notice", "An eine bestehende Sitzung anschließen oder den Anmeldebildschirm öffnen"), Some(choice(v, cx, opts.o("way_in"), label("Getting in", "Sitzungsanmeldung"), "way-in", a, f.b("way_in"))), f.b("way_in"), false, &p),
-            ],
+            ]
+            .into_iter()
+            .chain(opts.get("touch_id").map(|touch| {
+                setting("Require Touch ID to connect", "", Some(choice(v, cx, touch, "Require Touch ID to connect", "touch-id", a, true)), true, false, &p)
+            }))
+            .chain(opts.get("pc_keyboard").map(|_| {
+                setting("PC keyboard (1:1)", "As on a PC: ⌃ Ctrl, ⌥ Win, ⌘ Alt, right ⌘ AltGr. In full screen every key goes to the computer; ⌃⌘F leaves full screen.", Some(toggle(cx, "pc-keyboard", "PC keyboard (1:1)", opts.b("pc_keyboard"), true, &p, cmd("set", json!({"what": "pc-keyboard", "address": address})))), true, false, &p)
+            }))
+            .collect(),
             &p,
         ),
         section(

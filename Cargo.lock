@@ -5225,6 +5225,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoteman-viewer-mac"
+version = "0.1.26"
+dependencies = [
+ "gpui",
+ "gpui_platform",
+ "raw-window-handle",
+ "remoteman-core",
+ "remoteman-ui",
+ "remoteman-viewer-app",
+ "serde_json",
+]
+
+[[package]]
 name = "remoteman-viewer-windows"
 version = "0.1.26"
 dependencies = [

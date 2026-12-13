@@ -2,7 +2,9 @@
 # Build the Rust client core for the Apple targets and wrap it as an XCFramework that Swift
 # imports as `RemotemanCore`. Run from anywhere; output is apple/build/RemotemanCore.xcframework.
 #   apple/build-core.sh            macOS, iOS and the iOS simulator
-#   apple/build-core.sh mac        macOS only (quicker while working on the Mac viewer)
+#   apple/build-core.sh mac        macOS core only (for tools / tests)
+#   apple/build-core.sh viewer     the Mac viewer's library: the core with its GPUI window
+#                                  (crates/remoteman-viewer-mac), as build/RemotemanViewerCore.xcframework
 #   apple/build-core.sh host       the Mac host's library: the core with the host's window
 #                                  (crates/remoteman-host-mac), as build/RemotemanHostCore.xcframework
 set -e
@@ -16,6 +18,12 @@ lib=libremoteman_core.a
 out=apple/build/RemotemanCore.xcframework
 case "${1:-all}" in
     mac) targets="aarch64-apple-darwin" ;;
+    viewer)
+        targets="aarch64-apple-darwin"
+        crate=remoteman-viewer-mac
+        lib=libremoteman_viewer_mac.a
+        out=apple/build/RemotemanViewerCore.xcframework
+        ;;
     host)
         targets="aarch64-apple-darwin"
         crate=remoteman-host-mac
@@ -36,6 +44,9 @@ window=""
 if [ "$crate" = remoteman-host-mac ]; then
     cp crates/remoteman-host-mac/include/remoteman_host_window.h "$headers/"
     window='    header "remoteman_host_window.h"'
+elif [ "$crate" = remoteman-viewer-mac ]; then
+    cp crates/remoteman-viewer-mac/include/remoteman_viewer_window.h "$headers/"
+    window='    header "remoteman_viewer_window.h"'
 fi
 # The same module either way: the Swift sources import RemotemanCore.
 cat > "$headers/module.modulemap" <<EOF

@@ -36,7 +36,7 @@ pub mod setup;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod text_input;
 pub mod theme;
-#[cfg(any(windows, target_os = "linux"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod window_buttons;
 #[cfg(target_os = "linux")]
 mod window_check;
