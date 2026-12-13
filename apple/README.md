@@ -7,7 +7,8 @@ The viewer for macOS and for iPad/iPhone: one set of Swift sources in `Shared/` 
 Needs Xcode, XcodeGen and Rust with the targets `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
 
 ```sh
-./build-core.sh        # the core as build/RemotemanCore.xcframework (./build-core.sh mac for macOS only)
+./build-core.sh        # the core as build/RemotemanCore.xcframework (iOS, iOS sim, macOS)
+./build-core.sh viewer # the Mac viewer's: the core with its GPUI window (crates/remoteman-viewer-mac), as build/RemotemanViewerCore.xcframework
 ./build-core.sh host   # the host's: the core with its window (crates/remoteman-host-mac), as build/RemotemanHostCore.xcframework
 xcodegen generate
 xcodebuild -project Remoteman.xcodeproj -scheme RemotemanMac -derivedDataPath build/dd build

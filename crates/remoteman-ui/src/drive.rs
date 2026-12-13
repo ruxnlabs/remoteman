@@ -80,10 +80,11 @@ fn recording() -> bool {
 #[cfg(target_os = "macos")]
 pub fn begin_window_frame(window: &Window) {
     if !on() { return; }
-    let active = window.is_window_active();
-    RECORD_FRAME.set(active);
-    if active {
-        FRAME_WINDOW.set(Some(window.window_handle().window_id()));
+    let id = window.window_handle().window_id();
+    let record = window.is_window_active() || FRAME_WINDOW.get().is_none_or(|cur| cur == id);
+    RECORD_FRAME.set(record);
+    if record {
+        FRAME_WINDOW.set(Some(id));
         begin_frame();
     }
 }
@@ -175,7 +176,7 @@ pub fn attach<V: 'static>(view: &Entity<V>, window: &mut Window, cx: &mut App) {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 #[cfg(target_os = "macos")]
                 if let Some(target) = FRAME_WINDOW.get() {
-                    match cx.update(|window, _| window.is_window_active() && window.window_handle().window_id() == target) {
+                    match cx.update(|window, _| window.window_handle().window_id() == target) {
                         Ok(true) => {}
                         Ok(false) => continue,
                         Err(_) => return,

@@ -1,0 +1,407 @@
+// AppKit bridge between GPUI's transparent NSView and ViewerView's Metal video & input surface.
+//
+// During a streaming session:
+// - `VideoHostView` (containing `ViewerView` + Finder file drop support) sits directly `.below`
+//   `gpuiView` inside `window.contentView`.
+// - `gpuiView` renders the floating GPUI session pill, menus, figures strip, and notices on top.
+// - A surgical runtime hook on `GPUIView`'s `hitTest:` and `resetCursorRects` passes all pointer,
+//   scroll, gesture, drag-and-drop, and cursor events outside the interactive GPUI pill/menus
+//   straight through to `ViewerView` underneath.
+// - Outside a session (launcher, settings, dialogs), `GPUIView` behaves 100% normally.
+import AppKit
+import ObjectiveC.runtime
+import RemotemanCore
+
+private struct OverlayQuery {
+    var session = false
+    var capturesAll = true
+    var pill = NSRect.zero
+
+    static func current() -> OverlayQuery {
+        var session = false
+        var capturesAll = true
+        var x = 0.0, y = 0.0, w = 0.0, h = 0.0
+        rm_viewer_window_overlay_state(&session, &capturesAll, &x, &y, &w, &h)
+        return OverlayQuery(
+            session: session,
+            capturesAll: capturesAll,
+            pill: w > 0 && h > 0 ? NSRect(x: x, y: y, width: w, height: h) : .zero
+        )
+    }
+}
+
+/// Hosts `ViewerView` underneath GPUI and accepts files dropped from Finder onto the picture.
+final class VideoHostView: NSView {
+    let viewerView: ViewerView
+    var onFilesDropped: (([URL]) -> Bool)?
+    var onSizeChanged: ((CGSize) -> Void)?
+
+    init(session: ViewerSession) {
+        self.viewerView = ViewerView(session: session, index: 0)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        autoresizingMask = [.width, .height]
+        viewerView.frame = bounds
+        viewerView.autoresizingMask = [.width, .height]
+        addSubview(viewerView)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { fatalError("no archived view") }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        onSizeChanged?(newSize)
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) else {
+            return []
+        }
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !urls.isEmpty else {
+            return false
+        }
+        return onFilesDropped?(urls) ?? false
+    }
+}
+
+/// Manages the native `ViewerView` layer, window chrome, fullscreen presentation options, cursor
+/// passthrough, and local event monitoring for the single GPUI viewer window.
+final class VideoOverlay {
+    private(set) weak var gpuiView: NSView?
+    private(set) weak var window: NSWindow?
+    private(set) var videoHost: VideoHostView?
+    private var refreshProbe: RefreshProbeView?
+
+    private var observers: [NSObjectProtocol] = []
+    private var eventMonitor: Any?
+    private var sessionActive = false
+    private var bareChrome = false
+    private var lastOverlayCapturesAll = true
+    private var lastHoverNear = false
+
+    var onSizeChanged: ((CGSize) -> Void)?
+    var onFullScreenChanged: ((Bool) -> Void)?
+    var onToggleFigures: (() -> Void)?
+    var onToggleFullScreen: (() -> Void)?
+    var onFilesDropped: (([URL]) -> Bool)?
+    var isAutomated: () -> Bool = { false }
+    var isHoverMode: () -> Bool = { false }
+
+    private static var hookInstalled = false
+    private static weak var hookedView: NSView?
+    private static var originalHitTest: IMP?
+    private static var originalResetCursorRects: IMP?
+
+    private static let noMenuBar: NSApplication.PresentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
+    private static let fullScreenAsUsual: NSApplication.PresentationOptions = [.fullScreen, .autoHideDock, .autoHideMenuBar]
+
+    func attach(to gpuiView: NSView, session: ViewerSession) {
+        self.gpuiView = gpuiView
+        self.window = gpuiView.window
+        Self.installHookIfNeeded(on: gpuiView)
+
+        guard let parent = gpuiView.superview, let window = gpuiView.window else { return }
+
+        // Invisible 1x1 RefreshProbeView measures the screen's actual display-link rate.
+        let probe = RefreshProbeView(meter: session.refreshMeter)
+        probe.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
+        probe.isHidden = false
+        probe.alphaValue = 0
+        parent.addSubview(probe, positioned: .below, relativeTo: gpuiView)
+        self.refreshProbe = probe
+
+        // VideoHostView holds ViewerView directly underneath GPUIView.
+        let host = VideoHostView(session: session)
+        host.frame = gpuiView.frame
+        host.isHidden = true
+        host.onSizeChanged = { [weak self] size in self?.onSizeChanged?(size) }
+        host.onFilesDropped = { [weak self] urls in self?.onFilesDropped?(urls) ?? false }
+        parent.addSubview(host, positioned: .below, relativeTo: gpuiView)
+        self.videoHost = host
+
+        watchWindow(window)
+        installEventMonitor()
+    }
+
+    var pictureSize: CGSize {
+        if let host = videoHost, host.bounds.width > 0, host.bounds.height > 0 {
+            return host.bounds.size
+        }
+        return gpuiView?.bounds.size ?? CGSize(width: 1180, height: 760)
+    }
+
+    var isFullScreen: Bool {
+        window?.styleMask.contains(.fullScreen) == true
+    }
+
+    func setSessionVisible(_ visible: Bool, bare: Bool) {
+        let changed = (visible != sessionActive) || (bare != bareChrome)
+        sessionActive = visible
+        bareChrome = bare
+
+        if let host = videoHost {
+            if host.isHidden == visible {
+                host.isHidden = !visible
+            }
+            if visible, let gpuiView {
+                host.frame = gpuiView.frame
+            }
+        }
+
+        if changed {
+            applyChrome()
+            if visible {
+                if let viewerView = videoHost?.viewerView, window?.firstResponder !== viewerView {
+                    window?.makeFirstResponder(viewerView)
+                }
+            } else {
+                videoHost?.viewerView.releaseInput()
+                lastHoverNear = false
+                rm_viewer_window_set_hover(false)
+                if let gpuiView {
+                    window?.makeFirstResponder(gpuiView)
+                }
+            }
+            invalidateCursors()
+        }
+    }
+
+    /// Keeps firstResponder and cursor rects in sync when a GPUI menu or dialog opens/closes
+    /// during a live session.
+    func syncOverlayFocus() {
+        guard sessionActive, let window else { return }
+        let q = OverlayQuery.current()
+        if q.capturesAll != lastOverlayCapturesAll {
+            lastOverlayCapturesAll = q.capturesAll
+            if q.capturesAll {
+                videoHost?.viewerView.releaseInput()
+                if let gpuiView { window.makeFirstResponder(gpuiView) }
+            } else if let viewerView = videoHost?.viewerView {
+                window.makeFirstResponder(viewerView)
+            }
+            invalidateCursors()
+        }
+    }
+
+    func invalidateCursors() {
+        guard let window else { return }
+        if let gpuiView { window.invalidateCursorRects(for: gpuiView) }
+        if let viewerView = videoHost?.viewerView { window.invalidateCursorRects(for: viewerView) }
+    }
+
+    func applyChrome(leavingFullScreen: Bool = false) {
+        guard let window else { return }
+        let automated = isAutomated()
+        let hideButtons = bareChrome && !automated
+        for kind: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            window.standardWindowButton(kind)?.isHidden = hideButtons
+        }
+        guard !automated else { return }
+        let inFullScreen = window.styleMask.contains(.fullScreen)
+        let wantNoMenuBar = bareChrome && inFullScreen && !leavingFullScreen
+        let now = NSApp.presentationOptions
+        if wantNoMenuBar {
+            if now != Self.noMenuBar { NSApp.presentationOptions = Self.noMenuBar }
+        } else if now.contains(.hideMenuBar) {
+            NSApp.presentationOptions = inFullScreen ? Self.fullScreenAsUsual : []
+        }
+    }
+
+    func teardown() {
+        applyChrome(leavingFullScreen: true)
+        videoHost?.viewerView.releaseInput()
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+    }
+
+    private func watchWindow(_ window: NSWindow) {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+        let center = NotificationCenter.default
+        observers.append(
+            center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.lastHoverNear = false
+                rm_viewer_window_set_hover(false)
+                self?.applyChrome()
+                self?.onFullScreenChanged?(true)
+            }
+        )
+        observers.append(
+            center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.lastHoverNear = false
+                rm_viewer_window_set_hover(false)
+                self?.applyChrome()
+                self?.onFullScreenChanged?(false)
+            }
+        )
+        observers.append(
+            center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.applyChrome(leavingFullScreen: true)
+            }
+        )
+        observers.append(
+            center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                self?.applyChrome(leavingFullScreen: true)
+            }
+        )
+        observers.append(
+            center.addObserver(forName: NSWindow.didResizeNotification, object: window, queue: .main) { [weak self] _ in
+                guard let self, let gpuiView = self.gpuiView else { return }
+                self.videoHost?.frame = gpuiView.frame
+                self.onSizeChanged?(self.pictureSize)
+            }
+        )
+        observers.append(
+            center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
+                guard let self, self.sessionActive else { return }
+                let q = OverlayQuery.current()
+                if !q.capturesAll, let viewerView = self.videoHost?.viewerView {
+                    window.makeFirstResponder(viewerView)
+                }
+            }
+        )
+    }
+
+    private func installEventMonitor() {
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .keyDown, .keyUp]) { [weak self] e in
+            guard let self else { return e }
+            return self.intercept(e)
+        }
+    }
+
+    private func intercept(_ e: NSEvent) -> NSEvent? {
+        guard !isAutomated(), sessionActive, let window, e.window === window else { return e }
+        let overlay = OverlayQuery.current()
+
+        // AppKit never hands a view the keyUp of a key pressed with ⌘ held: forward it so keys
+        // like right ⌘Q (AltGr) or Alt+F4 don't stay stuck on the remote computer.
+        if e.type == .keyUp {
+            if !overlay.capturesAll, e.modifierFlags.contains(.command), let r = window.firstResponder as? ViewerView {
+                r.keyUp(with: e)
+                return nil
+            }
+            return e
+        }
+
+        if e.type == .keyDown {
+            let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
+            if mods == [.command, .option], e.keyCode == 34 { // ⌥⌘I
+                onToggleFigures?()
+                return nil
+            }
+            if mods == [.command, .control], e.keyCode == 3 { // ⌃⌘F
+                onToggleFullScreen?()
+                return nil
+            }
+            return e
+        }
+
+        // Top-edge hover reveal for the floating pill (when hidden in hover mode or fullscreen).
+        if bareChrome, isHoverMode() || isFullScreen, let content = window.contentView {
+            let fromTop = content.bounds.height - e.locationInWindow.y
+            let want: Bool
+            if !lastHoverNear {
+                want = fromTop <= 4 && fromTop >= 0
+            } else {
+                want = fromTop <= (isFullScreen ? 92 : 84)
+            }
+            if want != lastHoverNear {
+                lastHoverNear = want
+                rm_viewer_window_set_hover(want)
+                invalidateCursors()
+            }
+        }
+        return e
+    }
+
+    // MARK: Surgical GPUIView hitTest: and resetCursorRects passthrough
+
+    private static func installHookIfNeeded(on view: NSView) {
+        hookedView = view
+        guard !hookInstalled else { return }
+        hookInstalled = true
+
+        guard let cls: AnyClass = object_getClass(view) else { return }
+
+        // 1. hitTest:
+        let hitSel = #selector(NSView.hitTest(_:))
+        if let hitMethod = class_getInstanceMethod(cls, hitSel) {
+            let origImp = method_getImplementation(hitMethod)
+            originalHitTest = origImp
+            let hitBlock: @convention(block) (NSView, NSPoint) -> NSView? = { this, point in
+                typealias HitFn = @convention(c) (AnyObject, Selector, NSPoint) -> NSView?
+                let orig = unsafeBitCast(origImp, to: HitFn.self)
+                guard this === Self.hookedView else { return orig(this, hitSel, point) }
+
+                let q = OverlayQuery.current()
+                guard q.session, !q.capturesAll else {
+                    return orig(this, hitSel, point)
+                }
+                guard q.pill.width > 0, q.pill.height > 0 else {
+                    return nil
+                }
+                // `point` is in `this.superview` coordinates. Convert to `this` bounds, then
+                // convert from AppKit bottom-left origin to GPUI top-left origin.
+                let local = this.convert(point, from: this.superview)
+                let topLeft = NSPoint(x: local.x, y: this.bounds.height - local.y)
+                if q.pill.insetBy(dx: -4, dy: -4).contains(topLeft) {
+                    return orig(this, hitSel, point)
+                }
+                return nil
+            }
+            let newImp = imp_implementationWithBlock(hitBlock)
+            if !class_addMethod(cls, hitSel, newImp, method_getTypeEncoding(hitMethod)) {
+                method_setImplementation(hitMethod, newImp)
+            }
+        }
+
+        // 2. resetCursorRects
+        let curSel = #selector(NSView.resetCursorRects)
+        if let curMethod = class_getInstanceMethod(cls, curSel) {
+            let origImp = method_getImplementation(curMethod)
+            originalResetCursorRects = origImp
+            let curBlock: @convention(block) (NSView) -> Void = { this in
+                typealias CurFn = @convention(c) (AnyObject, Selector) -> Void
+                let orig = unsafeBitCast(origImp, to: CurFn.self)
+                guard this === Self.hookedView else {
+                    orig(this, curSel)
+                    return
+                }
+
+                let q = OverlayQuery.current()
+                guard q.session, !q.capturesAll else {
+                    orig(this, curSel)
+                    return
+                }
+                // During a live streaming session, GPUI only claims the cursor over the pill;
+                // ViewerView underneath owns the remote/hidden cursor everywhere else.
+                if q.pill.width > 0, q.pill.height > 0 {
+                    let appKitRect = NSRect(
+                        x: q.pill.origin.x,
+                        y: this.bounds.height - q.pill.origin.y - q.pill.height,
+                        width: q.pill.width,
+                        height: q.pill.height
+                    )
+                    this.addCursorRect(appKitRect, cursor: .arrow)
+                }
+            }
+            let newImp = imp_implementationWithBlock(curBlock)
+            if !class_addMethod(cls, curSel, newImp, method_getTypeEncoding(curMethod)) {
+                method_setImplementation(curMethod, newImp)
+            }
+        }
+    }
+}

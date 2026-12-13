@@ -1,0 +1,22 @@
+[package]
+name = "remoteman-viewer-mac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The Mac viewer's window, drawn by remoteman-viewer-app as on Windows and Linux, for the Swift
+# viewer app (apple/Mac) to link. One static library that holds the Rust client core as well, so
+# the app links Rust once: apple/build-core.sh viewer builds it as
+# apple/build/RemotemanViewerCore.xcframework.
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit"] }
+raw-window-handle = "0.6"
+remoteman-core = { path = "../remoteman-core" }
+remoteman-ui = { path = "../remoteman-ui" }
+remoteman-viewer-app = { path = "../remoteman-viewer-app" }
+serde_json = "1"

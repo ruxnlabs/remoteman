@@ -24,7 +24,7 @@ enum Features {
     static let defaultsForSharing = true
     /// Automatic / Sharp Text (4:4:4) as a choice ("Picture", "Default quality").
     static let pictureQuality = true
-    static let hdr = false
+    static let hdr = true
     /// 120 Hz / 60 Hz as a choice, "Use this display's full refresh rate".
     static let refreshRateChoice = true
     /// "Limit Bitrate…".

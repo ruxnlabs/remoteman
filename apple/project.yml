@@ -81,12 +81,29 @@ targets:
   RemotemanMac:
     type: application
     platform: macOS
-    sources: [Shared, Mac, Support/Assets.xcassets]
+    sources:
+      - Shared
+      - path: Mac
+        excludes:
+          - Kit.swift
+          - SessionCapsule.swift
+      - Support/Assets.xcassets
     dependencies:
-      - framework: build/RemotemanCore.xcframework
+      # The Rust client core with the viewer's GPUI window (crates/remoteman-viewer-mac), made by
+      # `./build-core.sh viewer`, and the Apple frameworks GPUI needs.
+      - framework: build/RemotemanViewerCore.xcframework
         embed: false
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreText.framework
+      - sdk: CoreVideo.framework
+      - sdk: IOSurface.framework
+      - sdk: Carbon.framework
+      - sdk: IOKit.framework
+      - sdk: UserNotifications.framework
     info:
       path: Support/Mac-Info.plist
       properties:
