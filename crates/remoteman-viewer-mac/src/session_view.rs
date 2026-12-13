@@ -344,10 +344,9 @@ fn render_waiting(v: &mut Viewer, s: &Value, cx: &mut Context<Viewer>) -> AnyEle
         .size_full()
         .bg(p.main_bg)
         .flex()
-        .items_center()
-        .justify_center()
-        .p(px(32.0))
-        .child(col)
+        .flex_col()
+        .child(moves_window(div().h(px(44.0)).w_full().flex_shrink_0()))
+        .child(div().flex_1().w_full().flex().items_center().justify_center().p(px(32.0)).child(col))
         .into_any_element()
 }
 

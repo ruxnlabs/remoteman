@@ -494,7 +494,9 @@ impl Viewer {
         let kind = screen.s("kind").to_owned();
         #[cfg(target_os = "macos")]
         {
-            let want_transparent = kind == "session" && self.session_view.is_some();
+            let s = state.o("session");
+            let live_video = s.b("shown") || (s.b("automated") && s.b("active") && s.s("report").is_empty());
+            let want_transparent = kind == "session" && self.session_view.is_some() && live_video;
             if want_transparent != self.session_transparent {
                 self.session_transparent = want_transparent;
                 window.set_background_appearance(if want_transparent {
