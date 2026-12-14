@@ -660,12 +660,25 @@ final class HostAppDelegate: NSObject, NSMenuDelegate {
             self?.updateIcon(client: client, sharing: sharing)
         }.store(in: &sinks)
 
-        // A first start by hand, with a permission still missing: say what is needed.
-        if !controller.unattended, !UserDefaults.standard.bool(forKey: Self.firstRunKey),
-            !(controller.screenRecording && controller.accessibility)
-        {
-            showFirstRun()
+        // A manual open from Applications / Spotlight / Launchpad should show the window;
+        // automatic login-item launches stay quietly in the menu bar.
+        if !controller.unattended, !Self.launchedAtLogin {
+            if !UserDefaults.standard.bool(forKey: Self.firstRunKey),
+                !(controller.screenRecording && controller.accessibility)
+            {
+                showFirstRun()
+            } else {
+                HostWindow.show()
+            }
         }
+    }
+
+    private static var launchedAtLogin: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventID == AEEventID(kAEOpenApplication),
+              let prop = event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))
+        else { return false }
+        return prop.enumCodeValue == DescType(keyAELaunchedAsLogInItem)
     }
 
     /// ⌘, and ⌘Q work while one of the app's windows has the keyboard.
