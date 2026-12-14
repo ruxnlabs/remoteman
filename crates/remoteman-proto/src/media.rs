@@ -13,6 +13,112 @@ pub const KIND_MIC: u8 = 4;
 /// Client to host: the device's camera, in the picture's fragment layout (`video::Fragment`),
 /// its epoch counting the times the camera was switched on.
 pub const KIND_CAMERA: u8 = 5;
+/// Client to host: low-latency loss-tolerant gaming input (cumulative relative mouse movement
+/// and continuous analog gamepad states), avoiding reliable-stream head-of-line blocking on Wi-Fi.
+/// Datagram kinds across `video.rs` and `media.rs`: 1 video, 2 cursor, 3 sound, 4 mic, 5 camera,
+/// 6 video2, 7 parity, 8 input.
+pub const KIND_INPUT: u8 = 8;
+
+const INPUT_SUB_POINTER_BY: u8 = 1;
+const INPUT_SUB_GAMEPAD: u8 = 2;
+
+/// True when `seq` is strictly newer than `last` in wrapping 32-bit sequence space.
+pub fn seq_is_newer(seq: u32, last: Option<u32>) -> bool {
+    match last {
+        None => true,
+        Some(prev) => (seq.wrapping_sub(prev) as i32) > 0,
+    }
+}
+
+/// One client-to-host low-latency input datagram (`KIND_INPUT`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum InputDatagram {
+    /// Cumulative relative pointer displacement on `display` in fixed-point 1/256-pixel units.
+    /// Carrying cumulative totals means a dropped datagram on Wi-Fi is recovered automatically by
+    /// the next datagram with zero lost movement and zero head-of-line stall.
+    PointerBy { display: u8, seq: u32, cum_dx_q8: i64, cum_dy_q8: i64 },
+    /// Full state of a game controller (used for high-rate analog stick/trigger updates when
+    /// discrete buttons and connection flags did not change).
+    Gamepad {
+        pad: u8,
+        flags: u8,
+        seq: u32,
+        buttons: u16,
+        left_trigger: f32,
+        right_trigger: f32,
+        left_x: f32,
+        left_y: f32,
+        right_x: f32,
+        right_y: f32,
+    },
+}
+
+impl InputDatagram {
+    pub const POINTER_BY_LEN: usize = 24;
+    pub const GAMEPAD_LEN: usize = 36;
+
+    pub fn write(&self) -> Vec<u8> {
+        match *self {
+            InputDatagram::PointerBy { display, seq, cum_dx_q8, cum_dy_q8 } => {
+                let mut d = Vec::with_capacity(Self::POINTER_BY_LEN);
+                d.extend_from_slice(&[KIND_INPUT, INPUT_SUB_POINTER_BY, display, 0]);
+                d.extend_from_slice(&seq.to_le_bytes());
+                d.extend_from_slice(&cum_dx_q8.to_le_bytes());
+                d.extend_from_slice(&cum_dy_q8.to_le_bytes());
+                d
+            }
+            InputDatagram::Gamepad { pad, flags, seq, buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } => {
+                let mut d = Vec::with_capacity(Self::GAMEPAD_LEN);
+                d.extend_from_slice(&[KIND_INPUT, INPUT_SUB_GAMEPAD, pad, flags]);
+                d.extend_from_slice(&seq.to_le_bytes());
+                d.extend_from_slice(&buttons.to_le_bytes());
+                d.extend_from_slice(&[0, 0]);
+                for v in [left_trigger, right_trigger, left_x, left_y, right_x, right_y] {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                d
+            }
+        }
+    }
+
+    pub fn parse(d: &[u8]) -> Result<Self, Error> {
+        if d.len() < 4 || d[0] != KIND_INPUT {
+            return Err(Error::Truncated("input datagram"));
+        }
+        match d[1] {
+            INPUT_SUB_POINTER_BY => {
+                if d.len() < Self::POINTER_BY_LEN {
+                    return Err(Error::Truncated("pointer_by datagram"));
+                }
+                Ok(InputDatagram::PointerBy {
+                    display: d[2],
+                    seq: u32::from_le_bytes(d[4..8].try_into().unwrap()),
+                    cum_dx_q8: i64::from_le_bytes(d[8..16].try_into().unwrap()),
+                    cum_dy_q8: i64::from_le_bytes(d[16..24].try_into().unwrap()),
+                })
+            }
+            INPUT_SUB_GAMEPAD => {
+                if d.len() < Self::GAMEPAD_LEN {
+                    return Err(Error::Truncated("gamepad datagram"));
+                }
+                let f = |i: usize| f32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+                Ok(InputDatagram::Gamepad {
+                    pad: d[2],
+                    flags: d[3],
+                    seq: u32::from_le_bytes(d[4..8].try_into().unwrap()),
+                    buttons: u16::from_le_bytes(d[8..10].try_into().unwrap()),
+                    left_trigger: f(12),
+                    right_trigger: f(16),
+                    left_x: f(20),
+                    left_y: f(24),
+                    right_x: f(28),
+                    right_y: f(32),
+                })
+            }
+            other => Err(Error::Unknown("input datagram subtype", other as u32)),
+        }
+    }
+}
 
 /// One packet of sound: a datagram of kind [`KIND_SOUND`] or [`KIND_MIC`].
 ///
@@ -132,6 +238,39 @@ mod tests {
         assert_eq!(serde_json::to_string(&h).unwrap(), r#"{"seq":3,"type":"text/plain;charset=utf-8","size":5}"#);
         let f: FileHeader = serde_json::from_str(r#"{"id":1,"name":"a.txt","size":9,"later":true}"#).unwrap();
         assert_eq!(f, FileHeader { id: 1, name: "a.txt".into(), size: 9 });
+    }
+
+    #[test]
+    fn input_datagrams_round_trip_and_order() {
+        let p = InputDatagram::PointerBy { display: 0, seq: 42, cum_dx_q8: -512, cum_dy_q8: 1024 };
+        let bytes = p.write();
+        assert_eq!(bytes.len(), InputDatagram::POINTER_BY_LEN);
+        assert_eq!(InputDatagram::parse(&bytes).unwrap(), p);
+        assert!(InputDatagram::parse(&bytes[..10]).is_err());
+
+        let g = InputDatagram::Gamepad {
+            pad: 1,
+            flags: 1,
+            seq: 99,
+            buttons: 0x1001,
+            left_trigger: 0.25,
+            right_trigger: 0.75,
+            left_x: -0.5,
+            left_y: 0.5,
+            right_x: 1.0,
+            right_y: -1.0,
+        };
+        let gbytes = g.write();
+        assert_eq!(gbytes.len(), InputDatagram::GAMEPAD_LEN);
+        assert_eq!(InputDatagram::parse(&gbytes).unwrap(), g);
+        assert!(InputDatagram::parse(&gbytes[..20]).is_err());
+
+        assert!(seq_is_newer(0, None));
+        assert!(seq_is_newer(1, Some(0)));
+        assert!(!seq_is_newer(0, Some(0)));
+        assert!(!seq_is_newer(0, Some(1)));
+        assert!(seq_is_newer(0, Some(u32::MAX)));
+        assert!(!seq_is_newer(u32::MAX, Some(0)));
     }
 
     #[test]

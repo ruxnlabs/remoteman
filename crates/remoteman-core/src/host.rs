@@ -397,11 +397,15 @@ struct BitrateHook {
     apply: Box<dyn FnMut(u32) + Send>,
 }
 
-/// Every host the core runs lists `parity` (docs/PROTOCOL.md, "Parity"): the core cuts the
-/// datagrams, and sends parity only to a client that asked for it.
+/// Every host the core runs lists `parity` (docs/PROTOCOL.md, "Parity"), and every host that
+/// accepts `input` also lists `input_datagram` (unreliable QUIC datagrams for cumulative relative
+/// pointer moves and analog gamepad updates): the core handles both transparently.
 fn with_parity(mut features: Vec<String>) -> Vec<String> {
     if !features.iter().any(|f| f == "parity") {
         features.push("parity".into());
+    }
+    if features.iter().any(|f| f == "input") && !features.iter().any(|f| f == "input_datagram") {
+        features.push("input_datagram".into());
     }
     features
 }
@@ -1530,19 +1534,28 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         #[allow(unreachable_code)]
         anyhow::Ok(())
     };
-    // Datagrams the client sends: its microphone and its camera.
+    // Datagrams the client sends: its microphone, camera, and low-latency gaming input.
     let media_in = async {
         let mut camera = Reassembler::of(media::KIND_CAMERA);
         // After a loss, nothing of the camera is handed on until a keyframe.
         let (mut need_key, mut asked) = (true, None::<Instant>);
+        let mut input_dgram = InputDatagramReceiver::default();
         loop {
             let d = conn.read_datagram().await?;
             match d.first() {
                 Some(&media::KIND_MIC) if !gate.get().mic => {}
                 Some(&media::KIND_CAMERA) if !gate.get().camera => {}
+                Some(&media::KIND_INPUT) if !gate.get().input => {}
                 Some(&media::KIND_MIC) => {
                     if let Ok(packet) = Packet::parse(&d) {
                         let _ = calls.send(Call::Mic(packet));
+                    }
+                }
+                Some(&media::KIND_INPUT) => {
+                    if let Ok(dg) = media::InputDatagram::parse(&d) {
+                        for event in input_dgram.apply(dg) {
+                            let _ = calls.send(Call::Input(event));
+                        }
                     }
                 }
                 Some(&media::KIND_CAMERA) => {
@@ -1609,6 +1622,56 @@ fn take_events(buf: &mut Vec<u8>, mut sink: impl FnMut(Event)) -> Result<()> {
     result
 }
 
+/// Reconstructs ordered `Event`s from unreliable client-to-host `InputDatagram`s.
+/// Dropped `PointerBy` datagrams are recovered automatically on the next arrival because each
+/// datagram carries the cumulative 1/256-pixel displacement; out-of-order datagrams are ignored.
+#[derive(Default)]
+struct InputDatagramReceiver {
+    pointer: [Option<(u32, i64, i64)>; 2],
+    last_display: Option<u8>,
+    gamepad_seq: [Option<u32>; 4],
+}
+
+impl InputDatagramReceiver {
+    fn apply(&mut self, dg: media::InputDatagram) -> Vec<Event> {
+        let mut out = Vec::new();
+        match dg {
+            media::InputDatagram::PointerBy { display, seq, cum_dx_q8, cum_dy_q8 } => {
+                let Some(slot) = self.pointer.get_mut(display as usize) else { return out };
+                let (dx_q8, dy_q8) = match *slot {
+                    None => {
+                        *slot = Some((seq, cum_dx_q8, cum_dy_q8));
+                        (cum_dx_q8, cum_dy_q8)
+                    }
+                    Some((last_seq, last_dx, last_dy)) => {
+                        if !media::seq_is_newer(seq, Some(last_seq)) {
+                            return out;
+                        }
+                        *slot = Some((seq, cum_dx_q8, cum_dy_q8));
+                        (cum_dx_q8.wrapping_sub(last_dx), cum_dy_q8.wrapping_sub(last_dy))
+                    }
+                };
+                if dx_q8 != 0 || dy_q8 != 0 {
+                    if self.last_display != Some(display) && (display != 0 || self.last_display.is_some()) {
+                        out.push(Event::Display(display));
+                    }
+                    self.last_display = Some(display);
+                    out.push(Event::PointerBy { dx: dx_q8 as f32 / 256.0, dy: dy_q8 as f32 / 256.0 });
+                }
+            }
+            media::InputDatagram::Gamepad { pad, flags, seq, buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } => {
+                let Some(slot) = self.gamepad_seq.get_mut(pad as usize) else { return out };
+                if !media::seq_is_newer(seq, *slot) {
+                    return out;
+                }
+                *slot = Some(seq);
+                out.push(Event::Gamepad { pad, flags, buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y });
+            }
+        }
+        out
+    }
+}
+
 pub(crate) async fn read_input(mut stream: RecvStream, first: u8, calls: &mpsc::Sender<Call>, gate: &Gate) -> Result<()> {
     // `first` was read off the stream to see what it was.
     let mut buf = vec![first];
@@ -1636,6 +1699,25 @@ pub(crate) async fn read_input(mut stream: RecvStream, first: u8, calls: &mpsc::
 mod tests {
     use super::*;
     use remoteman_proto::input::Button;
+
+    #[test]
+    fn input_datagram_recovers_dropped_pointer_by_and_ignores_stale() {
+        let mut rx = InputDatagramReceiver::default();
+        // First datagram: +10.5 px
+        let e1 = rx.apply(media::InputDatagram::PointerBy { display: 0, seq: 1, cum_dx_q8: 10 * 256 + 128, cum_dy_q8: -256 });
+        assert_eq!(e1, vec![Event::PointerBy { dx: 10.5, dy: -1.0 }]);
+        // seq 2 was dropped on Wi-Fi (+5.0 px); seq 3 arrives with cumulative +20.5 px (+10.0 from seq 1)
+        let e3 = rx.apply(media::InputDatagram::PointerBy { display: 0, seq: 3, cum_dx_q8: 20 * 256 + 128, cum_dy_q8: 0 });
+        assert_eq!(e3, vec![Event::PointerBy { dx: 10.0, dy: 1.0 }]);
+        // Late/out-of-order seq 2 is ignored without disturbing total distance
+        let e2 = rx.apply(media::InputDatagram::PointerBy { display: 0, seq: 2, cum_dx_q8: 15 * 256 + 128, cum_dy_q8: -128 });
+        assert!(e2.is_empty());
+        // Gamepad stale datagram is ignored; newer is delivered
+        let g2 = rx.apply(media::InputDatagram::Gamepad { pad: 0, flags: 1, seq: 2, buttons: 0, left_trigger: 0.0, right_trigger: 0.5, left_x: 0.25, left_y: 0.0, right_x: 0.0, right_y: 0.0 });
+        assert_eq!(g2.len(), 1);
+        let g1 = rx.apply(media::InputDatagram::Gamepad { pad: 0, flags: 1, seq: 1, buttons: 0, left_trigger: 0.0, right_trigger: 0.1, left_x: 0.1, left_y: 0.0, right_x: 0.0, right_y: 0.0 });
+        assert!(g1.is_empty());
+    }
 
     #[test]
     fn input_goes_on_after_an_event_that_cannot_be_read() {

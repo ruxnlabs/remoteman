@@ -34,7 +34,7 @@ impl Permissions {
         features
             .iter()
             .filter(|f| match f.as_str() {
-                "input" | "pen" => self.input,
+                "input" | "pen" | "input_datagram" => self.input,
                 "clipboard" => self.clipboard,
                 "files" => self.files,
                 "output_volume" => self.input && self.sound,
