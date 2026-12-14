@@ -104,6 +104,8 @@ pub struct Shared {
     /// Counts the copies and the files sent.
     copy_seq: AtomicU32,
     file_seq: AtomicU32,
+    /// Where controller rumble from the computer goes, once the viewer's `Pads` is running.
+    pub rumble_sink: Mutex<Option<Arc<dyn Fn(u8, u8, u8) + Send + Sync>>>,
 }
 
 enum Msg {
@@ -228,6 +230,12 @@ impl Handler for Feed {
         // The player keeps a few packets ahead and conceals the ones that never come.
         if let Some(player) = self.shared.sound.lock().unwrap().as_ref() {
             player.push(remoteman_audio::Packet { seq: packet.seq, capture_us: packet.time_us, data: packet.data.clone() });
+        }
+    }
+
+    fn rumble(&mut self, pad: u8, large: u8, small: u8) {
+        if let Some(sink) = self.shared.rumble_sink.lock().unwrap().as_ref().cloned() {
+            sink(pad, large, small);
         }
     }
 

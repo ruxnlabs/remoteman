@@ -364,7 +364,12 @@ impl VirtualDisplay {
                 let (x, y) = at(*x, *y);
                 portal.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(s, none(), self.node, x, y)).await?
             }
-            Event::PointerBy { dx, dy } => portal.call::<_, _, ()>("NotifyPointerMotion", &(s, none(), *dx as f64, *dy as f64)).await?,
+            Event::PointerBy { dx, dy } => {
+                if self.eis.as_ref().is_some_and(|e| e.pointer_by(*dx, *dy)) {
+                    return Ok(());
+                }
+                portal.call::<_, _, ()>("NotifyPointerMotion", &(s, none(), *dx as f64, *dy as f64)).await?
+            }
             Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => {}
             Event::Button { button, down } => {
                 // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).

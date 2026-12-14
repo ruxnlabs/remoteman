@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XInputGetState};
+use windows::Win32::UI::Input::XboxController::{XINPUT_GAMEPAD, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState, XInputSetState};
 
 use crate::pads::{Change, POLL, Source};
 use crate::{PADS, State, stick};
@@ -26,6 +26,7 @@ struct Slot {
     /// Whether the last look found a controller, and when that look was.
     present: bool,
     looked: Option<Instant>,
+    rumble: (u8, u8),
 }
 
 #[derive(Default)]
@@ -47,8 +48,14 @@ impl Source for XInput {
             let ok = unsafe { XInputGetState(i as u32, &mut s) } == 0;
             slot.looked = Some(now);
             match (slot.present, ok) {
-                (false, true) => out.push(Change::Found(i as u32, format!("XInput controller {}", i + 1))),
-                (true, false) => out.push(Change::Gone(i as u32)),
+                (false, true) => {
+                    slot.rumble = (0, 0);
+                    out.push(Change::Found(i as u32, format!("XInput controller {}", i + 1)));
+                }
+                (true, false) => {
+                    slot.rumble = (0, 0);
+                    out.push(Change::Gone(i as u32));
+                }
                 _ => {}
             }
             slot.present = ok;
@@ -57,6 +64,17 @@ impl Source for XInput {
             }
         }
         out
+    }
+
+    fn rumble(&mut self, key: u32, large: u8, small: u8) {
+        let Some(slot) = self.slots.get_mut(key as usize) else { return };
+        if !slot.present || slot.rumble == (large, small) {
+            return;
+        }
+        slot.rumble = (large, small);
+        let vib = XINPUT_VIBRATION { wLeftMotorSpeed: (large as u16) * 257, wRightMotorSpeed: (small as u16) * 257 };
+        // SAFETY: `key` is a valid 0..4 XInput slot and `vib` points to initialized vibration values.
+        unsafe { XInputSetState(key, &vib) };
     }
 }
 

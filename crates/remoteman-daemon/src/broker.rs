@@ -770,6 +770,11 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     link.send_sound(p.start, p.seq, p.time_us, &p.data);
                 }
             }
+            ToDaemon::Rumble { pad, large, small } => {
+                if let Some(link) = current_link(&shared, id) {
+                    link.rumble(pad, large, small);
+                }
+            }
             // A blob for the client. Its content waits here while the network is behind,
             // which holds the agent back.
             ToDaemon::Blob(BlobEvent::Open { id: blob, kind, header }) => {

@@ -1,7 +1,7 @@
 //! The thread that reads this device's controllers and sends what the [`Tracker`] says, and the
 //! handle a viewer holds on it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -30,6 +30,9 @@ pub(crate) trait Source: Send + 'static {
     fn waker(&self) -> Option<Box<dyn Fn() + Send + Sync>> {
         None
     }
+
+    /// Drive controller `key`'s rumble motors (`large` low-frequency, `small` high-frequency, 0..=255).
+    fn rumble(&mut self, _key: u32, _large: u8, _small: u8) {}
 }
 
 struct Inner<T> {
@@ -42,6 +45,7 @@ struct Inner<T> {
 
 struct Shared<T> {
     inner: Mutex<Inner<T>>,
+    rumbles: Mutex<BTreeMap<u8, (u8, u8)>>,
     send: fn(&T, Event),
     quit: AtomicBool,
 }
@@ -106,6 +110,9 @@ impl<T: Send + Sync + 'static> Pads<T> {
                     return;
                 }
                 if !same {
+                    for (pad, _) in inner.tracker.plugged() {
+                        self.shared.rumbles.lock().unwrap().insert(pad, (0, 0));
+                    }
                     inner.tracker.forget();
                     inner.to = Some(Arc::downgrade(to));
                 }
@@ -119,6 +126,9 @@ impl<T: Send + Sync + 'static> Pads<T> {
                     return;
                 }
                 inner.active = false;
+                for (pad, _) in inner.tracker.plugged() {
+                    self.shared.rumbles.lock().unwrap().insert(pad, (0, 0));
+                }
                 let events = inner.tracker.rest(now);
                 if let Some(was) = &was {
                     for event in events {
@@ -131,6 +141,15 @@ impl<T: Send + Sync + 'static> Pads<T> {
         (self.wake)();
     }
 
+    /// Drive virtual/physical controller `pad`'s vibration motors while the session is active.
+    pub fn rumble(&self, pad: u8, large: u8, small: u8) {
+        if !self.shared.inner.lock().unwrap().active {
+            return;
+        }
+        self.shared.rumbles.lock().unwrap().insert(pad, (large, small));
+        (self.wake)();
+    }
+
     /// The session ends: every pad its computer knew of is sent as gone. Call it while the
     /// connection is still there.
     pub fn leave(&self) {
@@ -138,12 +157,17 @@ impl<T: Send + Sync + 'static> Pads<T> {
         let mut inner = self.shared.inner.lock().unwrap();
         was = inner.to.take().and_then(|w| w.upgrade());
         inner.active = false;
+        for (pad, _) in inner.tracker.plugged() {
+            self.shared.rumbles.lock().unwrap().insert(pad, (0, 0));
+        }
         let events = inner.tracker.leave();
         if let Some(was) = &was {
             for event in events {
                 (self.shared.send)(was, event);
             }
         }
+        drop(inner);
+        (self.wake)();
     }
 }
 
@@ -156,7 +180,21 @@ impl<T> Drop for Pads<T> {
 
 impl<T> Shared<T> {
     fn new(send: fn(&T, Event)) -> Self {
-        Self { inner: Mutex::new(Inner { tracker: Tracker::default(), to: None, active: false }), send, quit: AtomicBool::new(false) }
+        Self { inner: Mutex::new(Inner { tracker: Tracker::default(), to: None, active: false }), rumbles: Mutex::new(BTreeMap::new()), send, quit: AtomicBool::new(false) }
+    }
+}
+
+fn drain_rumbles<T>(shared: &Shared<T>, source: &mut impl Source) {
+    let pending: Vec<(u8, (u8, u8))> = std::mem::take(&mut *shared.rumbles.lock().unwrap()).into_iter().collect();
+    if pending.is_empty() {
+        return;
+    }
+    let mapped: Vec<(u32, u8, u8)> = {
+        let inner = shared.inner.lock().unwrap();
+        pending.into_iter().filter_map(|(pad, (large, small))| inner.tracker.key(pad).map(|key| (key, large, small))).collect()
+    };
+    for (key, large, small) in mapped {
+        source.rumble(key, large, small);
     }
 }
 
@@ -165,12 +203,16 @@ fn run<T>(shared: &Shared<T>, mut source: impl Source, say: impl Fn(&str)) {
     // No state goes before this: `POLL` after the last ones went.
     let mut next = Instant::now();
     while !shared.quit.load(Ordering::Relaxed) {
+        drain_rumbles(shared, &mut source);
         let (active, until) = {
             let mut inner = shared.inner.lock().unwrap();
             // A connection that went without a word (its session was dropped): nobody's.
             if inner.active && inner.to.as_ref().is_none_or(|w| w.strong_count() == 0) {
                 inner.active = false;
                 inner.to = None;
+                for (pad, _) in inner.tracker.plugged() {
+                    shared.rumbles.lock().unwrap().insert(pad, (0, 0));
+                }
                 inner.tracker.forget();
             }
             let now = Instant::now();
@@ -211,6 +253,13 @@ fn run<T>(shared: &Shared<T>, mut source: impl Source, say: impl Fn(&str)) {
                 (shared.send)(to, event);
             }
         }
+        drop(inner);
+        drop(to);
+        drain_rumbles(shared, &mut source);
+    }
+    let active: Vec<u32> = shared.inner.lock().unwrap().tracker.plugged().into_iter().map(|(_, k)| k).collect();
+    for key in active {
+        source.rumble(key, 0, 0);
     }
 }
 
@@ -222,7 +271,7 @@ mod tests {
     use crate::{button, gone};
 
     /// A source that sees what the test says it sees.
-    struct Scripted(mpsc::Receiver<Change>);
+    struct Scripted(mpsc::Receiver<Change>, mpsc::Sender<(u32, u8, u8)>);
 
     impl Source for Scripted {
         fn wait(&mut self, _active: bool, until: Option<Duration>) -> Vec<Change> {
@@ -230,15 +279,20 @@ mod tests {
             let first = self.0.recv_timeout(until.unwrap_or(Duration::from_millis(5)).min(Duration::from_millis(5)));
             first.into_iter().chain(self.0.try_iter()).collect()
         }
+
+        fn rumble(&mut self, key: u32, large: u8, small: u8) {
+            let _ = self.1.send((key, large, small));
+        }
     }
 
     type Sent = Mutex<Vec<Event>>;
 
-    fn pads() -> (Pads<Sent>, mpsc::Sender<Change>, mpsc::Receiver<String>) {
+    fn pads() -> (Pads<Sent>, mpsc::Sender<Change>, mpsc::Receiver<String>, mpsc::Receiver<(u32, u8, u8)>) {
         let (changes, source) = mpsc::channel();
         let (lines, said) = mpsc::channel();
-        let pads = Pads::start_with(Scripted(source), |to: &Sent, e| to.lock().unwrap().push(e), move |line| drop(lines.send(line.to_owned())));
-        (pads, changes, said)
+        let (rtx, rrx) = mpsc::channel();
+        let pads = Pads::start_with(Scripted(source, rtx), |to: &Sent, e| to.lock().unwrap().push(e), move |line| drop(lines.send(line.to_owned())));
+        (pads, changes, said, rrx)
     }
 
     /// What has been sent, once it is `n` events long (or as it is after two seconds).
@@ -265,7 +319,7 @@ mod tests {
 
     #[test]
     fn controllers_go_to_the_session_while_they_are_its_and_are_gone_when_it_ends() {
-        let (pads, changes, said) = pads();
+        let (pads, changes, said, rumbles) = pads();
         let host = Arc::new(Sent::default());
         // Found before any session: said, sent nowhere.
         changes.send(Change::Found(21, "a pad".into())).unwrap();
@@ -275,6 +329,9 @@ mod tests {
         // The session takes them: the pad as it is now, at once.
         pads.update(Some(&host));
         assert_eq!(sent(&host, 1), [pressed(button::A).event(0)]);
+        // Rumble routes to the active pad's key, and stops when the session rests.
+        pads.rumble(0, 200, 80);
+        assert_eq!(rumbles.recv_timeout(Duration::from_secs(2)).unwrap(), (21, 200, 80));
         // A change, from the thread.
         changes.send(Change::State(21, pressed(button::A | button::B))).unwrap();
         assert_eq!(sent(&host, 2)[1], pressed(button::A | button::B).event(0));
@@ -284,6 +341,7 @@ mod tests {
         assert!(began.elapsed() < Duration::from_millis(400));
         // The window loses the keyboard: let go there, and no more repeats.
         pads.update(None);
+        assert_eq!(rumbles.recv_timeout(Duration::from_secs(2)).unwrap(), (21, 0, 0));
         let n = host.lock().unwrap().len();
         assert_eq!(host.lock().unwrap()[n - 1], State::default().event(0));
         changes.send(Change::State(21, pressed(button::X))).unwrap();
@@ -311,7 +369,7 @@ mod tests {
 
     #[test]
     fn another_session_hears_of_every_controller_and_a_dropped_one_of_nothing() {
-        let (pads, changes, _said) = pads();
+        let (pads, changes, _said, _rumbles) = pads();
         let first = Arc::new(Sent::default());
         changes.send(Change::Found(1, "a pad".into())).unwrap();
         pads.update(Some(&first));

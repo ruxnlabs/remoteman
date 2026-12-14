@@ -285,7 +285,7 @@ pub struct Engine {
     first: Option<String>,
     /// Game controllers, read on a thread of their own (crates/remoteman-gamepad) from the
     /// first moment a session takes them until it ends.
-    pads: Option<Pads<Client>>,
+    pads: Option<Arc<Pads<Client>>>,
 }
 
 impl Engine {
@@ -1751,9 +1751,20 @@ impl Engine {
                 }
                 client.send(event);
             };
-            self.pads = Some(Pads::start(send, |line| eprintln!("remoteman: {line}")));
+            self.pads = Some(Arc::new(Pads::start(send, |line| eprintln!("remoteman: {line}"))));
         }
         if let Some(pads) = &self.pads {
+            if let Some(live) = &self.live {
+                let mut sink = live.session.shared.rumble_sink.lock().unwrap();
+                if sink.is_none() {
+                    let weak = Arc::downgrade(pads);
+                    *sink = Some(Arc::new(move |pad, large, small| {
+                        if let Some(pads) = weak.upgrade() {
+                            pads.rumble(pad, large, small);
+                        }
+                    }));
+                }
+            }
             pads.update(pads_to.as_ref());
         }
         // Answers to attempts.
