@@ -390,6 +390,16 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
             // Pointer and touch events land on whichever display the device last said they are on.
             return self.aimedAtSecond ? (self.second.geometry ?? self.geometry) : self.geometry
         }
+        input.onMoved = { [weak self] p, b in
+            guard let self else { return }
+            self.lock.lock()
+            let onMain = !self.aimedAtSecond
+            let h = self.host
+            self.lock.unlock()
+            guard onMain, let h, b.width > 0, b.height > 0 else { return }
+            let visible = b.contains(p)
+            rm_host_cursor_at(h, Float((p.x - b.minX) / b.width), Float((p.y - b.minY) / b.height), visible ? 1 : 0)
+        }
         second.send = { [weak self] o in self?.sendSecond(o) }
     }
 

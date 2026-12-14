@@ -10,6 +10,9 @@ import IOKit.pwr_mgt
 final class HostInput {
     /// The display's bounds in global coordinates (points) and its pixels per point.
     var display: () -> (bounds: CGRect, scale: CGFloat)? = { nil }
+    /// Called right after posting a pointer move (on `queue`) so the host reports the updated
+    /// cursor position immediately rather than waiting for the 120 Hz poll timer.
+    var onMoved: ((CGPoint, CGRect) -> Void)?
 
     private let queue = DispatchQueue(label: "remoteman.host.input", qos: .userInteractive)
     private let source = CGEventSource(stateID: .hidSystemState)
@@ -132,6 +135,7 @@ final class HostInput {
             switch e {
             case .pointerTo(let x, let y):
                 move(to: at(x, y))
+                onMoved?(last, b)
             case .pointerBy(let dx, let dy):
                 // From where the pointer really is, when this host hasn't just put it somewhere
                 // itself: the first relative movement of a session used to start from the display's
@@ -149,6 +153,7 @@ final class HostInput {
                 move(
                     to: CGPoint(x: min(b.maxX - 1, max(b.minX, p.x)), y: min(b.maxY - 1, max(b.minY, p.y))),
                     delta: (Int64(dx.rounded()), Int64(dy.rounded())))
+                onMoved?(last, b)
             case .button(let n, let down):
                 // 0 left, 1 right, 2 middle, 3 back, 4 forward: macOS numbers its buttons the same
                 // way, and posts the side buttons as other-mouse events with that number.

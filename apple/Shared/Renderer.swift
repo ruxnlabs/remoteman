@@ -67,6 +67,23 @@ fragment float4 rm_fragment_hdr(VOut in [[stage_in]], texture2d<float> luma [[te
     if (m > 1.0) { v *= (1.0 + room * (1.0 - exp(-(m - 1.0) / room))) / m; }
     return float4(v, 1.0);
 }
+
+// Captured host cursor (premultiplied sRGB RGBA8), drawn in the same pass as the video so
+// fullscreen direct-to-display scanout stays intact when the pointer is captured.
+fragment float4 rm_fragment_cursor(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return tex.sample(s, in.uv);
+}
+
+fragment float4 rm_fragment_cursor_hdr(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float4 c = tex.sample(s, in.uv);
+    float a = c.a;
+    if (a <= 0.0001) { return float4(0.0); }
+    float3 srgb = saturate(c.rgb / a);
+    float3 lin = select(pow((srgb + 0.055) / 1.055, float3(2.4)), srgb / 12.92, srgb <= 0.04045);
+    return float4(lin * a, a);
+}
 """
 
 final class VideoRenderer {
@@ -130,6 +147,102 @@ final class VideoRenderer {
     private var pending: Frame?
     private var current: Frame?
     private var needsRedraw = false
+
+    // Metal-drawn captured host cursor (macOS captured pointer mode): keeps the view tree free
+    // of AppKit subviews above CAMetalLayer so direct-to-display scanout works while captured.
+    private struct CursorOverlay {
+        var visible = false
+        var x: Float = 0
+        var y: Float = 0
+        var hotX: Int = 0
+        var hotY: Int = 0
+        var width: Int = 0
+        var height: Int = 0
+        var imageId: ObjectIdentifier?
+        var texture: MTLTexture?
+    }
+    private var cursorOverlay = CursorOverlay()
+    private var cursorPipelines: [String: MTLRenderPipelineState] = [:]
+
+    func setCapturedCursor(image: CGImage?, hotX: Int, hotY: Int, x: Float, y: Float, visible: Bool) {
+        var newTex: MTLTexture?
+        var newId: ObjectIdentifier?
+        var width = 0, height = 0
+        if visible, let image, image.width > 0, image.height > 0 {
+            let id = ObjectIdentifier(image)
+            newId = id
+            width = image.width
+            height = image.height
+            lock.lock()
+            let cached = (cursorOverlay.imageId == id) ? cursorOverlay.texture : nil
+            lock.unlock()
+            if let cached {
+                newTex = cached
+            } else if let data = image.dataProvider?.data {
+                let bytes = CFDataGetBytePtr(data)
+                let len = CFDataGetLength(data)
+                let bpr = image.bytesPerRow
+                if let bytes, len >= bpr * height {
+                    let desc = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+                    desc.usage = .shaderRead
+                    if let tex = device.makeTexture(descriptor: desc) {
+                        tex.replace(
+                            region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                            withBytes: bytes, bytesPerRow: bpr)
+                        newTex = tex
+                    }
+                }
+            }
+        }
+        lock.lock()
+        let changed = cursorOverlay.visible != (visible && newTex != nil)
+            || cursorOverlay.imageId != newId
+            || cursorOverlay.hotX != hotX || cursorOverlay.hotY != hotY
+            || (visible && (cursorOverlay.x != x || cursorOverlay.y != y))
+        cursorOverlay.visible = visible && newTex != nil
+        cursorOverlay.x = x
+        cursorOverlay.y = y
+        cursorOverlay.hotX = hotX
+        cursorOverlay.hotY = hotY
+        cursorOverlay.width = width
+        cursorOverlay.height = height
+        cursorOverlay.imageId = newId
+        cursorOverlay.texture = newTex
+        if changed { needsRedraw = true }
+        let startDraw = changed && Self.onArrival && !drawQueued
+        if startDraw { drawQueued = true }
+        lock.unlock()
+        if startDraw {
+            presentQueue.async { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                self.drawQueued = false
+                self.lock.unlock()
+                self.draw(sized: false)
+            }
+        }
+    }
+
+    private func cursorPipeline(_ format: MTLPixelFormat, hdr: Bool) -> MTLRenderPipelineState? {
+        let key = "cur-\(format.rawValue)-\(hdr)"
+        if let p = cursorPipelines[key] { return p }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library.makeFunction(name: "rm_vertex")
+        d.fragmentFunction = library.makeFunction(name: hdr ? "rm_fragment_cursor_hdr" : "rm_fragment_cursor")
+        let ca = d.colorAttachments[0]!
+        ca.pixelFormat = format
+        ca.isBlendingEnabled = true
+        ca.rgbBlendOperation = .add
+        ca.alphaBlendOperation = .add
+        ca.sourceRGBBlendFactor = .one
+        ca.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        ca.sourceAlphaBlendFactor = .one
+        ca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        let p = try? device.makeRenderPipelineState(descriptor: d)
+        cursorPipelines[key] = p
+        return p
+    }
 
     /// Frames replaced before they were ever drawn, and frames drawn. Read under `lock` via `counters()`.
     private var superseded = 0
@@ -283,6 +396,7 @@ final class VideoRenderer {
         lock.lock()
         pending = nil
         current = nil
+        cursorOverlay.visible = false
         needsRedraw = true
         lock.unlock()
         // The next session starts with the whole picture in view.
@@ -385,6 +499,31 @@ final class VideoRenderer {
             }
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             keep = [ky, kc, pb]
+
+            // Draw captured host cursor inside Metal (live view only, not probe/snapshot).
+            if zoomed {
+                lock.lock()
+                let cur = cursorOverlay
+                lock.unlock()
+                if cur.visible, let curTex = cur.texture, vw > 0, vh > 0,
+                    let cp = cursorPipeline(format, hdr: float && hdr)
+                {
+                    let k = r.width / vw
+                    let cw = Double(cur.width) * k
+                    let ch = Double(cur.height) * k
+                    let cx = r.minX + Double(cur.x) * r.width - Double(cur.hotX) * k
+                    let cy = r.minY + Double(cur.y) * r.height - Double(cur.hotY) * k
+                    let midX = cx + cw * 0.5
+                    let midY = cy + ch * 0.5
+                    var curU = SIMD4<Float>(
+                        Float(cw / tw), Float(ch / th), Float((midX / tw) * 2 - 1), Float(1 - (midY / th) * 2))
+                    enc.setRenderPipelineState(cp)
+                    enc.setVertexBytes(&curU, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                    enc.setFragmentTexture(curTex, index: 0)
+                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    keep.append(curTex)
+                }
+            }
         }
         enc.endEncoding()
         return keep

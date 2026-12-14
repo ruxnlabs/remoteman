@@ -18,8 +18,7 @@
 //!
 //! Like input, this only works in the desktop's own session (see `input.rs`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -74,24 +73,40 @@ impl Drawn {
 }
 
 pub struct Cursor {
-    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<(bool, bool)>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Cursor {
+    /// Wake the cursor thread immediately after injecting pointer movement so the client learns
+    /// the new position without waiting for the idle 4 ms poll interval.
+    pub fn wake(&self) {
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut state) = lock.lock() {
+            state.1 = true;
+            cvar.notify_one();
+        }
+    }
+
     /// Report the cursor to `link` for as long as this lives. `area` is where the client's
     /// display is on the Windows desktop.
     /// Report the cursor to `link` (the client draws it), or draw it into a picture through
     /// `drawn`, or both.
     pub fn start(link: Option<Link>, area: Arc<Mutex<Area>>, drawn: Option<Arc<Drawn>>) -> std::io::Result<Self> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let wake = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let wake_thread = wake.clone();
         let thread = std::thread::Builder::new().name("cursor".into()).spawn(move || {
             // The image last sent, by Windows' handle for it.
             let mut shown = None::<isize>;
             let mut sent = None::<CursorShape>;
             let mut failed = false;
-            while !stopped.load(Ordering::Relaxed) {
+            loop {
+                {
+                    let (lock, _) = &*wake_thread;
+                    if lock.lock().unwrap().0 {
+                        break;
+                    }
+                }
                 // The cursor of the desktop that takes input (the sign-in screen's too, for a
                 // host the service started).
                 crate::desk::follow();
@@ -150,17 +165,31 @@ impl Cursor {
                         }
                     }
                 }
-                // About 250 times a second; the core sends a position only when it changed.
-                std::thread::sleep(Duration::from_millis(4));
+                // Wake immediately on injected pointer input, or poll at 250 Hz while idle;
+                // the core sends a position only when it changed.
+                let (lock, cvar) = &*wake_thread;
+                let mut state = lock.lock().unwrap();
+                if !state.0 && !state.1 {
+                    let (g, _) = cvar.wait_timeout(state, Duration::from_millis(4)).unwrap();
+                    state = g;
+                }
+                if state.0 {
+                    break;
+                }
+                state.1 = false;
             }
         })?;
-        Ok(Self { stop, thread: Some(thread) })
+        Ok(Self { wake, thread: Some(thread) })
     }
 }
 
 impl Drop for Cursor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let (lock, cvar) = &*self.wake;
+        if let Ok(mut state) = lock.lock() {
+            state.0 = true;
+            cvar.notify_one();
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
