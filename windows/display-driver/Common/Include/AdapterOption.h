@@ -22,10 +22,20 @@ struct GPUInfo {
     wstring name;                // GPU name
     ComPtr<IDXGIAdapter> adapter;// COM pointer to the adapter
     DXGI_ADAPTER_DESC desc;      // Adapter description
+    bool hasPrimaryOutput;       // Drives desktop origin (0,0)
+    bool hasAnyOutput;           // Drives at least one attached display
 };
 
-// Sort function for GPUs by dedicated video memory
+// Sort GPUs: prefer the hardware adapter driving the primary desktop display (then any
+// attached display) so multi-GPU PCs with secondary compute/AI cards render virtual displays
+// on the primary gaming GPU instead of incurring cross-GPU copies; break ties by VRAM.
 inline bool CompareGPUs(const GPUInfo& a, const GPUInfo& b) {
+    if (a.hasPrimaryOutput != b.hasPrimaryOutput) {
+        return a.hasPrimaryOutput > b.hasPrimaryOutput;
+    }
+    if (a.hasAnyOutput != b.hasAnyOutput) {
+        return a.hasAnyOutput > b.hasAnyOutput;
+    }
     return a.desc.DedicatedVideoMemory > b.desc.DedicatedVideoMemory;
 }
 
@@ -51,8 +61,25 @@ inline vector<GPUInfo> getAvailableGPUs() {
             continue;
         }
 
+        // Inspect attached outputs so we know which adapter drives the primary display.
+        bool hasPrimaryOutput = false;
+        bool hasAnyOutput = false;
+        for (UINT j = 0;; j++) {
+            ComPtr<IDXGIOutput> output;
+            if (!SUCCEEDED(adapter->EnumOutputs(j, &output))) {
+                break;
+            }
+            DXGI_OUTPUT_DESC outDesc{};
+            if (SUCCEEDED(output->GetDesc(&outDesc)) && outDesc.AttachedToDesktop) {
+                hasAnyOutput = true;
+                if (outDesc.DesktopCoordinates.left == 0 && outDesc.DesktopCoordinates.top == 0) {
+                    hasPrimaryOutput = true;
+                }
+            }
+        }
+
         // Add the adapter information to the list
-        GPUInfo info{ desc.Description, adapter, desc };
+        GPUInfo info{ desc.Description, adapter, desc, hasPrimaryOutput, hasAnyOutput };
         gpus.push_back(info);
     }
 
