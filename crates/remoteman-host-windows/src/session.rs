@@ -821,13 +821,18 @@ impl Host {
         self.sound = None;
         // The speakers back as they were, after the sound has stopped recording from Steam's.
         self.switched = None;
-        self.awake = None;
         let was_up = self.live.is_some();
         if let Some(l) = self.stop() {
             drop(l);
             self.screen.release();
             tracing::info!("the client is gone");
         }
+        // The PC may sleep again only once the screens are back and the driver's monitor is
+        // unplugged. Let go before, and a PC idle past its display timeout switches its screens
+        // off at once, in the middle of that: the driver's DESTROYMONITOR then blocked for 5½
+        // minutes, and the cursor with it (2026-12-14, a device that came while the screens
+        // were asleep).
+        self.awake = None;
         // Unlocked for that device: locked again now that it has gone.
         if std::mem::take(&mut self.unlocked_for_client) {
             let locked = crate::desk::lock_now();
