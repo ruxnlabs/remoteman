@@ -233,7 +233,15 @@ final class RefreshMeter {
             }
             wantsLayer = true
             layerContentsRedrawPolicy = .never
-            session.cursorShapeChanged = { [weak self] in self?.updateCursor() }
+            session.cursorShapeChanged = { [weak self] in
+                guard let self else { return }
+                self.updateCursor()
+                if self.capturing { self.placeCapturedCursor() }
+            }
+            session.cursorMoved = { [weak self] _, _, _ in
+                guard let self, self.capturing else { return }
+                self.placeCapturedCursor()
+            }
         }
 
         // MARK: The host's cursor, as this window's cursor
@@ -347,7 +355,6 @@ final class RefreshMeter {
         /// the computer as movement. A click in the picture captures; Control-Option, the window
         /// losing the keyboard or the session ending lets go.
         private(set) var capturing = false
-        private let capturedCursor = NSImageView()
         private let rawMouse = RawMouse()
 
         private func capture(_ on: Bool) {
@@ -361,13 +368,11 @@ final class RefreshMeter {
             if on {
                 session.aim(index)
                 rawMouse.start(session.input)
-            } else { rawMouse.stop() }
-            pendingPointer = nil
-            if on, capturedCursor.superview == nil {
-                capturedCursor.imageScaling = .scaleAxesIndependently
-                addSubview(capturedCursor)
+            } else {
+                rawMouse.stop()
+                renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
             }
-            capturedCursor.isHidden = true
+            pendingPointer = nil
             session.pointerCaptured?(on)
         }
 
@@ -403,20 +408,16 @@ final class RefreshMeter {
         }
 
         /// The computer's cursor where the computer says it is: this Mac's own is hidden.
+        /// Drawn in Metal inside `VideoRenderer` so fullscreen direct-to-display scanout stays
+        /// intact and no `NSImage` is allocated per tick.
         private func placeCapturedCursor() {
             guard let known = session.hostCursor, let c = known, let at = session.hostCursorAt, at.2, let r = renderer,
                 let v = r.videoSize, v.width > 0
             else {
-                capturedCursor.isHidden = true
+                renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
                 return
             }
-            let rect = r.videoRect(in: bounds.size)
-            let k = rect.width / v.width
-            capturedCursor.image = NSImage(cgImage: c.image, size: NSSize(width: c.image.width, height: c.image.height))
-            capturedCursor.frame = CGRect(
-                x: rect.minX + CGFloat(at.0) * rect.width - CGFloat(c.hotX) * k, y: rect.minY + CGFloat(at.1) * rect.height - CGFloat(c.hotY) * k,
-                width: CGFloat(c.image.width) * k, height: CGFloat(c.image.height) * k)
-            capturedCursor.isHidden = false
+            r.setCapturedCursor(image: c.image, hotX: c.hotX, hotY: c.hotY, x: at.0, y: at.1, visible: true)
         }
 
         // MARK: Pointer

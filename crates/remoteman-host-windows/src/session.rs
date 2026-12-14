@@ -789,6 +789,16 @@ impl HostHandler for Host {
         }
         let second = l.second.as_mut().map(|second| &mut second.injector);
         input_to(&mut l.injector, second, l.target, &event).inject(&event);
+        if matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. }) {
+            if let Some(c) = &l.cursor {
+                c.wake();
+            }
+            if let Some(s) = &l.second
+                && let Some(c) = &s._cursor
+            {
+                c.wake();
+            }
+        }
     }
 
     fn left(&mut self) {

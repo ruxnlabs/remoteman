@@ -252,6 +252,7 @@ fn main() -> Result<()> {
     let mut circle = false;
     let mut pointer_delay = None::<u32>;
     let mut pointer_picture = None::<u32>;
+    let mut raw_mouse_bench = None::<u32>;
     let mut script = None::<PathBuf>;
     let mut adapt = None::<bool>;
     let mut drop_one_in = None::<u32>;
@@ -282,6 +283,10 @@ fn main() -> Result<()> {
             "--pointer-picture" => pointer_picture = Some(value()?.parse()?),
             "--pointer-delay" => {
                 pointer_delay = Some(value()?.parse()?);
+                cursor = true;
+            }
+            "--raw-mouse-bench" => {
+                raw_mouse_bench = Some(value()?.parse()?);
                 cursor = true;
             }
             "--hdr" => headroom = value()?.parse().context("--hdr HEADROOM")?,
@@ -572,6 +577,77 @@ fn main() -> Result<()> {
         }
         delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("pointer move to its position reported back ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered)", pct(&delays, 0.5), pct(&delays, 0.95), pct(&delays, 0.99), delays.last().copied().unwrap_or(0.0), delays.len());
+    }
+    if let Some(hz) = raw_mouse_bench {
+        std::thread::sleep(Duration::from_secs(3));
+        // Park cursor at the center of the display before relative moves.
+        client.send(Event::PointerTo { x: 0.5, y: 0.5 });
+        std::thread::sleep(Duration::from_millis(120));
+
+        // 1. Discrete PointerBy round-trip latency (60 alternating +-40 px steps).
+        let mut rel_delays: Vec<f64> = Vec::new();
+        let mut unanswered = 0u32;
+        for i in 0..60u32 {
+            let before_x = seen.lock().unwrap().last_at.map(|p| p.0).unwrap_or(0.5);
+            let dx = if i % 2 == 0 { 40.0 } else { -40.0 };
+            let sent = Instant::now();
+            client.send(Event::PointerBy { dx, dy: 0.0 });
+            let mut found = None;
+            while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
+                std::thread::sleep(Duration::from_micros(200));
+                found = seen.lock().unwrap().reported.iter().rev().take_while(|r| r.0 >= sent).find(|r| {
+                    let moved = r.1 - before_x;
+                    if dx > 0.0 { moved > 0.005 } else { moved < -0.005 }
+                }).map(|r| r.0);
+            }
+            match found {
+                Some(at) => rel_delays.push((at - sent).as_secs_f64() * 1000.0),
+                None => unanswered += 1,
+            }
+            std::thread::sleep(Duration::from_millis(23 + (i as u64 * 7) % 19));
+        }
+        rel_delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        println!(
+            "raw mouse (PointerBy) to position reported back ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered)",
+            pct(&rel_delays, 0.5),
+            pct(&rel_delays, 0.95),
+            pct(&rel_delays, 0.99),
+            rel_delays.last().copied().unwrap_or(0.0),
+            rel_delays.len()
+        );
+
+        // 2. Sustained high-rate PointerBy sweep at `hz` Hz for 10.5 seconds (oscillating +-2 px).
+        client.send(Event::PointerTo { x: 0.5, y: 0.5 });
+        std::thread::sleep(Duration::from_millis(50));
+        let period = Duration::from_secs_f64(1.0 / hz.max(1) as f64);
+        let sweep_start = Instant::now();
+        let sweep_dur = Duration::from_millis(10_500);
+        let mut sent_count = 0u64;
+        let mut next_tick = sweep_start;
+        while sweep_start.elapsed() < sweep_dur && seen.lock().unwrap().closed.is_none() {
+            let phase = (sent_count / 20) % 4;
+            let (dx, dy) = match phase {
+                0 => (2.0, 0.0),
+                1 => (0.0, 2.0),
+                2 => (-2.0, 0.0),
+                _ => (0.0, -2.0),
+            };
+            client.send(Event::PointerBy { dx, dy });
+            sent_count += 1;
+            next_tick += period;
+            let now = Instant::now();
+            if next_tick > now {
+                let rem = next_tick - now;
+                if rem > Duration::from_millis(2) {
+                    std::thread::sleep(rem - Duration::from_millis(1));
+                }
+                while Instant::now() < next_tick {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        let elapsed = sweep_start.elapsed().as_secs_f64();
+        println!("raw mouse sustained sweep: sent {sent_count} PointerBy events in {elapsed:.2} s ({:.0} Hz)", sent_count as f64 / elapsed);
     }
     if circle {
         std::thread::sleep(Duration::from_secs(3));
