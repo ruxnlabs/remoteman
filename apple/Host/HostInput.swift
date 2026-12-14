@@ -140,9 +140,15 @@ final class HostInput {
                 // an event that hasn't landed yet.
                 let now = ProcessInfo.processInfo.systemUptime
                 if now - movedAt > 0.3, let real = CGEvent(source: nil)?.location { last = real }
-                // Display pixels to points, kept on the display.
-                let p = CGPoint(x: last.x + CGFloat(dx) / scale, y: last.y + CGFloat(dy) / scale)
-                move(to: CGPoint(x: min(b.maxX - 1, max(b.minX, p.x)), y: min(b.maxY - 1, max(b.minY, p.y))))
+                // Display pixels to points, kept on the display, while carrying the raw relative
+                // delta on the CGEvent so 3D games / pointer-locked cameras keep turning smoothly
+                // even when the clamped cursor sits on a display edge.
+                let deltaX = CGFloat(dx) / scale
+                let deltaY = CGFloat(dy) / scale
+                let p = CGPoint(x: last.x + deltaX, y: last.y + deltaY)
+                move(
+                    to: CGPoint(x: min(b.maxX - 1, max(b.minX, p.x)), y: min(b.maxY - 1, max(b.minY, p.y))),
+                    delta: (Int64(dx.rounded()), Int64(dy.rounded())))
             case .button(let n, let down):
                 // 0 left, 1 right, 2 middle, 3 back, 4 forward: macOS numbers its buttons the same
                 // way, and posts the side buttons as other-mouse events with that number.
@@ -253,14 +259,19 @@ final class HostInput {
         post(e)
     }
 
-    private func move(to p: CGPoint) {
+    private func move(to p: CGPoint, delta: (Int64, Int64)? = nil) {
         last = p
         movedAt = ProcessInfo.processInfo.systemUptime
         let type: CGEventType =
             pressed.contains(.left)
             ? .leftMouseDragged
             : pressed.contains(.right) ? .rightMouseDragged : pressed.isEmpty ? .mouseMoved : .otherMouseDragged
-        post(mouse(type, p, button: pressed.first ?? .left))
+        let e = mouse(type, p, button: pressed.first ?? .left)
+        if let delta {
+            e?.setIntegerValueField(.mouseEventDeltaX, value: delta.0)
+            e?.setIntegerValueField(.mouseEventDeltaY, value: delta.1)
+        }
+        post(e)
     }
 
     private func button(_ button: CGMouseButton, down: Bool) {
