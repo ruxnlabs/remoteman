@@ -22,6 +22,16 @@ vertex VOut rm_vertex(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]
     return o;
 }
 
+// 8-bit limited-range BT.709 YCbCr (native 420v output for 8-bit SDR streams).
+fragment float4 rm_fragment_8bit(VOut in [[stage_in]], texture2d<float> luma [[texture(0)]],
+                                 texture2d<float> chroma [[texture(1)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float y = (luma.sample(s, in.uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 c = (chroma.sample(s, in.uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
+    float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
+    return float4(saturate(rgb), 1.0);
+}
+
 // 10 bits sit in the top of each 16-bit sample, so a sample reads as value/1023 (near enough).
 fragment float4 rm_fragment(VOut in [[stage_in]], texture2d<float> luma [[texture(0)]],
                             texture2d<float> chroma [[texture(1)]]) {
@@ -222,17 +232,21 @@ final class VideoRenderer {
         layer.isOpaque = true
         #if os(macOS)
             // Handed to the window server at once, not held for the next refresh (see `onArrival`).
+            // Keep at most 2 drawables in flight: with 3 drawables and onArrival presentation on a
+            // 120 Hz display, Metal queues 2-3 frames ahead of scanout (+22 ms latency, +50% jitter).
             layer.displaySyncEnabled = false
+            layer.maximumDrawableCount = 2
         #endif
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
     }
 
-    private func pipeline(_ format: MTLPixelFormat, hdr: Bool) -> MTLRenderPipelineState? {
-        let key = "\(format.rawValue)-\(hdr)"
+    private func pipeline(_ format: MTLPixelFormat, hdr: Bool, eightBit: Bool = false) -> MTLRenderPipelineState? {
+        let key = "\(format.rawValue)-\(hdr)-\(eightBit)"
         if let p = pipelines[key] { return p }
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = library.makeFunction(name: "rm_vertex")
-        d.fragmentFunction = library.makeFunction(name: hdr ? "rm_fragment_hdr" : "rm_fragment")
+        let frag = hdr ? "rm_fragment_hdr" : (eightBit ? "rm_fragment_8bit" : "rm_fragment")
+        d.fragmentFunction = library.makeFunction(name: frag)
         d.colorAttachments[0].pixelFormat = format
         let p = try? device.makeRenderPipelineState(descriptor: d)
         pipelines[key] = p
@@ -320,16 +334,19 @@ final class VideoRenderer {
             width: w, height: h)
     }
 
-    private func textures(_ pb: CVPixelBuffer) -> (MTLTexture, MTLTexture, CVMetalTexture, CVMetalTexture)? {
+    private func textures(_ pb: CVPixelBuffer) -> (MTLTexture, MTLTexture, CVMetalTexture, CVMetalTexture, Bool)? {
         guard CVPixelBufferGetPlaneCount(pb) == 2 else { return nil }
+        let eightBit = CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let yFmt: MTLPixelFormat = eightBit ? .r8Unorm : .r16Unorm
+        let cFmt: MTLPixelFormat = eightBit ? .rg8Unorm : .rg16Unorm
         var y: CVMetalTexture?
         var c: CVMetalTexture?
         CVMetalTextureCacheCreateTextureFromImage(
-            nil, cache, pb, nil, .r16Unorm, CVPixelBufferGetWidthOfPlane(pb, 0), CVPixelBufferGetHeightOfPlane(pb, 0), 0, &y)
+            nil, cache, pb, nil, yFmt, CVPixelBufferGetWidthOfPlane(pb, 0), CVPixelBufferGetHeightOfPlane(pb, 0), 0, &y)
         CVMetalTextureCacheCreateTextureFromImage(
-            nil, cache, pb, nil, .rg16Unorm, CVPixelBufferGetWidthOfPlane(pb, 1), CVPixelBufferGetHeightOfPlane(pb, 1), 1, &c)
+            nil, cache, pb, nil, cFmt, CVPixelBufferGetWidthOfPlane(pb, 1), CVPixelBufferGetHeightOfPlane(pb, 1), 1, &c)
         guard let y, let c, let ty = CVMetalTextureGetTexture(y), let tc = CVMetalTextureGetTexture(c) else { return nil }
-        return (ty, tc, y, c)
+        return (ty, tc, y, c, eightBit)
     }
 
     private func encode(
@@ -350,7 +367,7 @@ final class VideoRenderer {
             reportedNoPipeline = true
             print("remoteman: no pipeline for format \(format.rawValue), HDR \(hdr)")
         }
-        if let pb, let (ty, tc, ky, kc) = textures(pb), let p = pipeline(format, hdr: hdr) {
+        if let pb, let (ty, tc, ky, kc, eightBit) = textures(pb), let p = pipeline(format, hdr: hdr, eightBit: eightBit) {
             let tw = Double(target.width), th = Double(target.height)
             let vw = Double(CVPixelBufferGetWidth(pb)), vh = Double(CVPixelBufferGetHeight(pb))
             // The same rectangle input is mapped through, here in the target's pixels.
