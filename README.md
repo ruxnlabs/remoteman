@@ -32,7 +32,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 | **Mac host** · menu-bar sharing panel, 10-bit HEVC extra display | **iPhone** · full desktop in landscape |
 
 > [!NOTE]
-> **Current releases.** macOS is on `0.1.29`, Linux and Windows on `0.1.28`. The iPhone, iPad, Android, and Android TV viewers are in beta.
+> **Current releases.** Windows and macOS are on `0.1.29`, Linux on `0.1.28`. The iPhone, iPad, Android, and Android TV viewers are in beta.
 
 ## Install
 
