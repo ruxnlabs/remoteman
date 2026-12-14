@@ -567,6 +567,22 @@ pub unsafe extern "C" fn rm_client_gamepad(client: *const Client, pad: u8, flags
     1
 }
 
+/// Register a callback for virtual game controller vibration from the host (`pad` 0..3, `large` /
+/// `small` motor intensities 0..255). Called from the core's receive thread.
+///
+/// # Safety
+/// `client` must come from `rm_client_connect`; `on_rumble` must be safe to call with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_set_rumble_callback(
+    client: *const Client,
+    on_rumble: Option<extern "C" fn(ctx: *mut c_void, pad: u8, large: u8, small: u8)>,
+    ctx: *mut c_void,
+) {
+    let Some(f) = on_rumble else { return };
+    let ctx = ctx as usize;
+    unsafe { &*client }.on_rumble(move |pad, large, small| f(ctx as *mut c_void, pad, large, small));
+}
+
 input!(/// Which display the pointer events after this are on: 0 the first, 1 the second. Send
     /// it when the pointer goes from one picture to the other.
     rm_client_pointer_on(index: u8) => Event::Display(index));

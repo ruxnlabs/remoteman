@@ -3,6 +3,9 @@
 // session while it streams; each controller gets a pad number from 0 to 3.
 import Foundation
 import GameController
+#if canImport(CoreHaptics)
+import CoreHaptics
+#endif
 
 final class Gamepads {
     /// What `send` is given: pad, flags (bit 0 connected), buttons, triggers, sticks (up and right positive).
@@ -24,6 +27,9 @@ final class Gamepads {
     private var observers: [NSObjectProtocol] = []
     private var timer: Timer?
     private var ownership: UUID?
+    #if canImport(CoreHaptics)
+    private var rumbles: [UInt8: ControllerRumble] = [:]
+    #endif
 
     /// `wanted`: whether the computer lists "gamepad". Called on the main thread.
     init(wanted: @escaping () -> Bool, send: @escaping Send) {
@@ -62,6 +68,10 @@ final class Gamepads {
         }
         pads = [:]
         last = [:]
+        #if canImport(CoreHaptics)
+        rumbles.values.forEach { $0.stop() }
+        rumbles = [:]
+        #endif
     }
 
     private func add(_ c: GCController) {
@@ -81,6 +91,24 @@ final class Gamepads {
         c.extendedGamepad?.valueChangedHandler = nil
         emit(entry.pad, connected: false, State())
         last[entry.pad] = nil
+        #if canImport(CoreHaptics)
+        rumbles.removeValue(forKey: entry.pad)?.stop()
+        #endif
+    }
+
+    func rumble(pad: UInt8, large: UInt8, small: UInt8) {
+        #if canImport(CoreHaptics)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.ownership != nil else { return }
+            guard let entry = self.pads.values.first(where: { $0.pad == pad }) else { return }
+            let sink = self.rumbles[pad] ?? {
+                guard let created = ControllerRumble(controller: entry.controller) else { return nil }
+                self.rumbles[pad] = created
+                return created
+            }()
+            sink?.set(large: large, small: small)
+        }
+        #endif
     }
 
     private func changed(_ pad: UInt8, _ s: State) {
@@ -125,3 +153,100 @@ final class Gamepads {
             rx: g.rightThumbstick.xAxis.value, ry: g.rightThumbstick.yAxis.value)
     }
 }
+
+#if canImport(CoreHaptics)
+private final class ControllerRumble {
+    private struct Channel {
+        let engine: CHHapticEngine
+        let player: CHHapticAdvancedPatternPlayer
+        var running = false
+        var lastLevel: UInt8 = 0
+
+        init?(engine: CHHapticEngine, sharpness: Float) {
+            self.engine = engine
+            let event = CHHapticEvent(
+                eventType: .hapticContinuous,
+                parameters: [
+                    CHHapticEventParameter(parameterID: .hapticIntensity, value: 1.0),
+                    CHHapticEventParameter(parameterID: .hapticSharpness, value: sharpness),
+                ],
+                relativeTime: 0,
+                duration: 60)
+            guard let pattern = try? CHHapticPattern(events: [event], parameters: []),
+                  let player = try? engine.makeAdvancedPlayer(with: pattern)
+            else { return nil }
+            player.loopEnabled = true
+            self.player = player
+        }
+
+        mutating func set(_ level: UInt8) {
+            guard level != lastLevel else { return }
+            lastLevel = level
+            if level == 0 {
+                if running {
+                    try? player.stop(atTime: CHHapticTimeImmediate)
+                    running = false
+                }
+                return
+            }
+            try? engine.start()
+            if !running {
+                try? player.start(atTime: CHHapticTimeImmediate)
+                running = true
+            }
+            let param = CHHapticDynamicParameter(
+                parameterID: .hapticIntensityControl,
+                value: Float(level) / 255.0,
+                relativeTime: 0)
+            try? player.sendParameters([param], atTime: CHHapticTimeImmediate)
+        }
+
+        mutating func stop() {
+            if running {
+                try? player.stop(atTime: CHHapticTimeImmediate)
+                running = false
+            }
+            lastLevel = 0
+        }
+    }
+
+    private var engines: [CHHapticEngine] = []
+    private var left: Channel?
+    private var right: Channel?
+
+    init?(controller: GCController) {
+        guard let haptics = controller.haptics else { return nil }
+        let localities = haptics.supportedLocalities
+        if localities.contains(.leftHandle) && localities.contains(.rightHandle),
+           let le = haptics.createEngine(withLocality: .leftHandle),
+           let re = haptics.createEngine(withLocality: .rightHandle)
+        {
+            engines = [le, re]
+            left = Channel(engine: le, sharpness: 0.2)
+            right = Channel(engine: re, sharpness: 0.85)
+        } else {
+            let loc: GCHapticsLocality = localities.contains(.handles) ? .handles : .default
+            guard let shared = haptics.createEngine(withLocality: loc) else { return nil }
+            engines = [shared]
+            left = Channel(engine: shared, sharpness: 0.2)
+            right = Channel(engine: shared, sharpness: 0.85)
+        }
+        guard left != nil || right != nil else { return nil }
+        for e in engines {
+            e.isAutoShutdownEnabled = true
+        }
+    }
+
+    func set(large: UInt8, small: UInt8) {
+        left?.set(large)
+        right?.set(small)
+    }
+
+    func stop() {
+        left?.stop()
+        right?.stop()
+        engines.forEach { $0.stop() }
+        engines = []
+    }
+}
+#endif

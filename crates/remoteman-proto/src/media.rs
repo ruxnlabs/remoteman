@@ -16,8 +16,10 @@ pub const KIND_CAMERA: u8 = 5;
 /// Client to host: low-latency loss-tolerant gaming input (cumulative relative mouse movement
 /// and continuous analog gamepad states), avoiding reliable-stream head-of-line blocking on Wi-Fi.
 /// Datagram kinds across `video.rs` and `media.rs`: 1 video, 2 cursor, 3 sound, 4 mic, 5 camera,
-/// 6 video2, 7 parity, 8 input.
+/// 6 video2, 7 parity, 8 input, 9 rumble.
 pub const KIND_INPUT: u8 = 8;
+/// Host to client: game controller vibration intensities (`Rumble`), one 4-byte datagram on change.
+pub const KIND_RUMBLE: u8 = 9;
 
 const INPUT_SUB_POINTER_BY: u8 = 1;
 const INPUT_SUB_GAMEPAD: u8 = 2;
@@ -117,6 +119,29 @@ impl InputDatagram {
             }
             other => Err(Error::Unknown("input datagram subtype", other as u32)),
         }
+    }
+}
+
+/// Host-to-client vibration feedback for one virtual game controller (`KIND_RUMBLE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rumble {
+    pub pad: u8,
+    pub large: u8,
+    pub small: u8,
+}
+
+impl Rumble {
+    pub const LEN: usize = 4;
+
+    pub fn write(&self) -> [u8; Self::LEN] {
+        [KIND_RUMBLE, self.pad, self.large, self.small]
+    }
+
+    pub fn parse(d: &[u8]) -> Result<Self, Error> {
+        if d.len() < Self::LEN || d[0] != KIND_RUMBLE {
+            return Err(Error::Truncated("rumble datagram"));
+        }
+        Ok(Self { pad: d[1], large: d[2], small: d[3] })
     }
 }
 
@@ -271,6 +296,15 @@ mod tests {
         assert!(!seq_is_newer(0, Some(1)));
         assert!(seq_is_newer(0, Some(u32::MAX)));
         assert!(!seq_is_newer(u32::MAX, Some(0)));
+    }
+
+    #[test]
+    fn rumble_datagrams_round_trip() {
+        let r = Rumble { pad: 2, large: 200, small: 85 };
+        let rbytes = r.write();
+        assert_eq!(rbytes.len(), Rumble::LEN);
+        assert_eq!(Rumble::parse(&rbytes).unwrap(), r);
+        assert!(Rumble::parse(&rbytes[..3]).is_err());
     }
 
     #[test]

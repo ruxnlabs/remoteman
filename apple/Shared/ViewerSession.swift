@@ -1220,6 +1220,9 @@ final class ViewerSession: ObservableObject {
                     }
                     self.gamepads?.stop()
                     self.gamepads = pads
+                    client.onRumble { [weak pads] pad, large, small in
+                        pads?.rumble(pad: pad, large: large, small: small)
+                    }
                     if self.interactionActive { pads.start() }
                     // What was on for this computer last time comes back on. The microphone and
                     // camera only for those who asked for that, and only where the system has

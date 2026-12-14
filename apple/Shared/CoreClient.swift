@@ -287,6 +287,20 @@ final class CoreClient: SharingLink {
         with { _ = rm_client_second_factor($0, code, remember ? 1 : 0) }
     }
 
+    /// Called when the host sends controller rumble (`pad`, `large` low-frequency motor, `small`
+    /// high-frequency motor, 0...255).
+    func onRumble(_ handler: @escaping (UInt8, UInt8, UInt8) -> Void) {
+        rumbleHandler = handler
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        with {
+            rm_client_set_rumble_callback($0, { ctx, pad, large, small in
+                let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
+                me.rumbleHandler?(pad, large, small)
+            }, ctx)
+        }
+    }
+    private var rumbleHandler: ((UInt8, UInt8, UInt8) -> Void)?
+
     /// Leave. Safe to call more than once.
     func close() {
         lock.lock()
