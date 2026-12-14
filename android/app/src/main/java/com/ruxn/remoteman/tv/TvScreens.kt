@@ -155,7 +155,7 @@ fun TvComputers(model: AppModel) {
         // Paired computers row
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("YOUR COMPUTERS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = p.muted)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(22.dp), contentPadding = PaddingValues(horizontal = 6.dp, vertical = 12.dp)) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(18.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp)) {
                 items(computers, key = { it.id }) { c ->
                     ComputerCard(
                         c = c,
@@ -176,8 +176,8 @@ fun TvComputers(model: AppModel) {
                             border = Border(BorderStroke(1.dp, p.border), shape = shape),
                             focusedBorder = Border(BorderStroke(2.dp, p.accent), shape = shape),
                         ),
-                        scale = CardDefaults.scale(focusedScale = 1.04f),
-                        modifier = Modifier.size(292.dp, 184.dp).then(if (computers.isEmpty()) Modifier.focusRequester(first) else Modifier),
+                        scale = CardDefaults.scale(focusedScale = 1.03f),
+                        modifier = Modifier.size(266.dp, 176.dp).then(if (computers.isEmpty()) Modifier.focusRequester(first) else Modifier),
                     ) {
                         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                             Box(Modifier.size(48.dp).clip(CircleShape).background(p.surface0), contentAlignment = Alignment.Center) {
@@ -294,15 +294,15 @@ private fun ComputerCard(
             border = Border(BorderStroke(1.dp, p.border), shape = shape),
             focusedBorder = Border(BorderStroke(2.dp, p.accent), shape = shape),
         ),
-        scale = CardDefaults.scale(focusedScale = 1.04f),
-        modifier = modifier.size(292.dp, 184.dp),
+        scale = CardDefaults.scale(focusedScale = 1.03f),
+        modifier = modifier.size(266.dp, 176.dp),
     ) {
         Column(Modifier.fillMaxSize()) {
             // OS-tinted display preview header matching desktop cards
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .height(92.dp)
+                    .height(86.dp)
                     .background(osPreviewBrush(c.os))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.Bottom,
@@ -400,6 +400,12 @@ private fun tvListItemBorder() = LocalRmPalette.current.let { p ->
     )
 }
 
+@Composable
+private fun tvListItemShape() = ListItemDefaults.shape(shape = RoundedCornerShape(14.dp))
+
+@Composable
+private fun tvListItemScale() = ListItemDefaults.scale(focusedScale = 1.015f)
+
 /** A list of choices (one setting's), replacing the settings list until one is picked or Back. */
 @Composable
 private fun <T> ChoiceList(
@@ -415,15 +421,23 @@ private fun <T> ChoiceList(
     val focus = rememberInitialFocus(title)
     val colors = tvListItemColors()
     val border = tvListItemBorder()
+    val shape = tvListItemShape()
+    val scale = tvListItemScale()
     Column(Modifier.fillMaxSize()) {
         Title(title)
-        LazyColumn(Modifier.width(640.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        LazyColumn(
+            Modifier.width(640.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             items(choices) { c ->
                 ListItem(
                     selected = c == value,
                     onClick = { onChoose(c); onClose() },
                     colors = colors,
                     border = border,
+                    shape = shape,
+                    scale = scale,
                     leadingContent = { RadioButton(selected = c == value, onClick = null) },
                     headlineContent = { Text(label(c)) },
                     supportingContent = detail(c)?.let { d -> { Text(d) } },
@@ -450,14 +464,20 @@ fun TvSettings(model: AppModel) {
     val caps = remember { Decoders.capabilities() }
     val itemColors = tvListItemColors()
     val itemBorder = tvListItemBorder()
+    val itemShape = tvListItemShape()
+    val itemScale = tvListItemScale()
 
     Column(Modifier.fillMaxSize()) {
         Title("Settings", "Android TV · D-pad & gamepad navigation")
-        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(32.dp)) {
-            LazyColumn(Modifier.weight(3f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(28.dp)) {
+            LazyColumn(
+                Modifier.weight(3f),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 item {
                     ListItem(
-                        selected = false, onClick = { choosing = "codec" }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { choosing = "codec" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Video codec") },
                         supportingContent = { Text("${prefs.codec.title} · 10-bit preferred with 8-bit fallback") },
                         modifier = Modifier.focusRequester(focus),
@@ -465,28 +485,28 @@ fun TvSettings(model: AppModel) {
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { choosing = "placement" }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { choosing = "placement" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("On the computer, this TV is") },
                         supportingContent = { Text(prefs.placement.title) },
                     )
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { choosing = "resolution" }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { choosing = "resolution" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Resolution") },
                         supportingContent = { Text(prefs.resolution.title) },
                     )
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { choosing = "refresh" }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { choosing = "refresh" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Refresh rate") },
                         supportingContent = { Text(refreshTitle(prefs.refresh)) },
                     )
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { model.pointerCapture(!prefs.pointerCapture) }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { model.pointerCapture(!prefs.pointerCapture) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Mouse pointer capture") },
                         supportingContent = { Text("Relative mouse over QUIC datagrams for external mice") },
                         trailingContent = { Switch(checked = prefs.pointerCapture, onCheckedChange = null) },
@@ -494,7 +514,7 @@ fun TvSettings(model: AppModel) {
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { model.rumble(!prefs.rumble) }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { model.rumble(!prefs.rumble) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Controller rumble") },
                         supportingContent = { Text("Vibration feedback on supported controllers") },
                         trailingContent = { Switch(checked = prefs.rumble, onCheckedChange = null) },
@@ -502,7 +522,7 @@ fun TvSettings(model: AppModel) {
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { model.sound(!prefs.sound) }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { model.sound(!prefs.sound) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Play the computer's sound") },
                         supportingContent = { Text("AAudio low-latency on this TV when a session starts") },
                         trailingContent = { Switch(checked = prefs.sound, onCheckedChange = null) },
@@ -510,7 +530,7 @@ fun TvSettings(model: AppModel) {
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { prefs.showStats(!prefs.showStats) }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { prefs.showStats(!prefs.showStats) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Show statistics HUD") },
                         supportingContent = { Text("FPS, latency, bitrate, and sound buffer over the picture") },
                         trailingContent = { Switch(checked = prefs.showStats, onCheckedChange = null) },
@@ -518,7 +538,7 @@ fun TvSettings(model: AppModel) {
                 }
                 item {
                     ListItem(
-                        selected = false, onClick = { choosing = "accent" }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { choosing = "accent" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Accent color") },
                         supportingContent = { Text(prefs.accent.title) },
                     )
@@ -526,7 +546,7 @@ fun TvSettings(model: AppModel) {
                 item {
                     val uri = androidx.compose.ui.platform.LocalUriHandler.current
                     ListItem(
-                        selected = false, onClick = { com.ruxn.remoteman.phone.openPolicy(uri) }, colors = itemColors, border = itemBorder,
+                        selected = false, onClick = { com.ruxn.remoteman.phone.openPolicy(uri) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("Privacy policy") },
                         supportingContent = { Text(com.ruxn.remoteman.phone.PRIVACY_URL.removePrefix("https://")) },
                     )
@@ -594,6 +614,8 @@ fun TvComputer(model: AppModel, id: String) {
     val focus = rememberInitialFocus()
     val itemColors = tvListItemColors()
     val itemBorder = tvListItemBorder()
+    val itemShape = tvListItemShape()
+    val itemScale = tvListItemScale()
 
     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(48.dp)) {
         Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -614,13 +636,18 @@ fun TvComputer(model: AppModel, id: String) {
         Column(Modifier.weight(1f)) {
             Text("ON ${c.name.uppercase()}, THIS TV IS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = p.muted, modifier = Modifier.padding(bottom = 12.dp))
             val choices: List<Placement?> = listOf(null) + Placement.entries
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            LazyColumn(
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 items(choices) { pl ->
                     ListItem(
                         selected = c.placement == pl,
                         onClick = { model.store.update(c.copy(placement = pl)) },
                         colors = itemColors,
                         border = itemBorder,
+                        shape = itemShape,
+                        scale = itemScale,
                         leadingContent = { RadioButton(selected = c.placement == pl, onClick = null) },
                         headlineContent = { Text(pl?.title ?: "As in Settings") },
                         supportingContent = { Text(pl?.detail ?: model.prefs.placement.title) },
