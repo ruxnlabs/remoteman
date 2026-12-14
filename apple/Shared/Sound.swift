@@ -94,10 +94,10 @@ final class SoundPlayer {
     static var silent = false
 
     /// Frames kept ahead when starting or after running dry, and the most that may wait.
-    // Deep: 60 and 110 ms (it was 100 and 170). Sound runs beside the computer's own speakers, where
-    // a long buffer is heard as an echo; a short gap the decoder covers is the better trade.
-    private var prime: Int { deep ? 2880 : 1200 }  // 60 ms or 25 ms
-    private var most: Int { deep ? 5280 : 3360 }  // 110 ms or 70 ms
+    // Normal (LAN / clean Wi-Fi): 15 ms prime / 50 ms ceiling for tight gaming A/V sync.
+    // Deep (lossy Wi-Fi / iPad pauses): 60 ms prime / 110 ms ceiling.
+    private var prime: Int { deep ? 2880 : 720 }  // 60 ms or 15 ms
+    private var most: Int { deep ? 5280 : 2400 }  // 110 ms or 50 ms
 
     var running: Bool {
         lock.lock()

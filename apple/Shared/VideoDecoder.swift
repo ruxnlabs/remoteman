@@ -177,10 +177,16 @@ final class VideoDecoder {
         let spec: [CFString: Any] = [
             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true
         ]
-        let pixelFormat =
-            info.chroma == 444
-            ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        let pixelFormat: OSType
+        if info.chroma == 444 {
+            pixelFormat = kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+        } else if info.depth <= 8 && !info.hdr {
+            // Match an 8-bit SDR stream natively: asking VideoToolbox for 10-bit output on an
+            // 8-bit stream forces an extra pixel-format conversion pass (~1.0-1.5 ms on Apple silicon).
+            pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        } else {
+            pixelFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        }
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,
             kCVPixelBufferMetalCompatibilityKey: true,
