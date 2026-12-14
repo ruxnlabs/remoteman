@@ -4,8 +4,8 @@
 # The Rust side (crates/remoteman-android) finds things by name, which R8 can't see:
 # - its exported functions are Java_com_ruxn_remoteman_Core_<method>: Core's class name and its
 #   native methods stay as they are;
-# - it calls the listener's onStage, onPairing, onStream, onClosed and onSecondFactor by name
-#   and signature (JNIEnv::call_method), on whatever object implements Core.Listener.
+# - it calls the listener's onStage, onPairing, onStream, onClosed, onSecondFactor and onRumble
+#   by name and signature (JNIEnv::call_method), on whatever object implements Core.Listener.
 -keep class com.ruxn.remoteman.Core {
     native <methods>;
 }

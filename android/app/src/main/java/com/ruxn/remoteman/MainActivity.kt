@@ -2,9 +2,10 @@ package com.ruxn.remoteman
 
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
+import android.content.res.Configuration
 import android.hardware.input.InputManager
 import android.media.AudioManager
+import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -13,6 +14,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.core.view.WindowCompat
@@ -23,8 +25,8 @@ import com.ruxn.remoteman.tv.TvApp
 
 /**
  * The viewer. One activity for phones, tablets and TVs: the TV interface (Compose for TV, D-pad
- * focus) on devices with `android.software.leanback`, Material 3 elsewhere. Both drive the same
- * [AppModel].
+ * focus) on devices with `android.software.leanback`, the shared PC-matched OLED/Light Compose
+ * interface elsewhere. Both drive the same [AppModel].
  */
 class MainActivity : ComponentActivity() {
     private lateinit var model: AppModel
@@ -39,6 +41,15 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // Render edge-to-edge cleanly into camera cutouts so live video fills the display while
+        // session overlays stay inside safeDrawingPadding().
+        window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         val isTv = packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         val store = ComputerStore(this)
         val session = Session(store, filesDir.absolutePath, deviceName, this).apply {
@@ -62,8 +73,23 @@ class MainActivity : ComponentActivity() {
             override fun onInputDeviceRemoved(deviceId: Int) = model.session.gamepads.removed(deviceId)
         }, null)
         setContent {
+            val systemDark = isSystemInDarkTheme()
+            val dark = when {
+                isTv -> true
+                model.screen == Screen.Session -> true
+                model.prefs.theme == ThemeChoice.Dark -> true
+                model.prefs.theme == ThemeChoice.Light -> false
+                else -> systemDark
+            }
             if (isTv) TvApp(model) else PhoneApp(model)
-            SessionWindow(model.screen == Screen.Session)
+            SessionWindow(on = model.screen == Screen.Session, darkBars = dark)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::model.isInitialized) {
+            model.scheduleScreenChanged()
         }
     }
 
@@ -93,7 +119,8 @@ class MainActivity : ComponentActivity() {
 
     /**
      * The display to ask the computer for. The emulator's decoders are software, so it asks for
-     * 1280×720 at 60 unless told otherwise; devices ask for their own screen.
+     * 1280×720 at 60 unless told otherwise; real devices ask for their current window's actual
+     * dimensions (matching portrait, landscape, or split-screen/foldable bounds).
      */
     private fun displayRequest(): DisplayRequest {
         val prefs = model.prefs
@@ -101,8 +128,8 @@ class MainActivity : ComponentActivity() {
         val screenHz = Math.round(topRefreshRate(display))
         val (w, h) = when {
             prefs.resolution != Resolution.Screen -> prefs.resolution.width to prefs.resolution.height
-            Decoders.isEmulator -> 1280 to 720
-            else -> maxOf(b.width(), b.height()) to minOf(b.width(), b.height())
+            Decoders.isEmulator -> if (b.width() >= b.height()) 1280 to 720 else 720 to 1280
+            else -> b.width() to b.height()
         }
         val hz = when {
             prefs.refresh != 0 -> prefs.refresh
@@ -115,9 +142,11 @@ class MainActivity : ComponentActivity() {
 
     /** While the session screen is up: full screen (immersive) and the screen kept on. */
     @Composable
-    private fun SessionWindow(on: Boolean) {
-        LaunchedEffect(on) {
+    private fun SessionWindow(on: Boolean, darkBars: Boolean) {
+        LaunchedEffect(on, darkBars) {
             val c = WindowCompat.getInsetsController(window, window.decorView)
+            c.isAppearanceLightStatusBars = !darkBars
+            c.isAppearanceLightNavigationBars = !darkBars
             if (on) {
                 c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 c.hide(WindowInsetsCompat.Type.systemBars())

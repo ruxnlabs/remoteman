@@ -25,6 +25,7 @@ use remoteman_core::{Chroma, Codec, Event, Message, Mode};
 struct Settings {
     drop_every: u32,
     pause: Option<(u64, u64)>,
+    rumble_echo: bool,
 }
 
 struct Desk {
@@ -52,6 +53,13 @@ impl HostHandler for Desk {
                     self.pads,
                     if flags & 1 != 0 { "connected" } else { "unplugged" }
                 );
+                if self.settings.rumble_echo {
+                    if let Some(l) = self.link.lock().unwrap().as_ref() {
+                        let large = if buttons & 0x1000 != 0 { 220 } else { (left_trigger.clamp(0.0, 1.0) * 255.0) as u8 };
+                        let small = if buttons & 0x2000 != 0 { 180 } else { (right_trigger.clamp(0.0, 1.0) * 255.0) as u8 };
+                        l.rumble(pad, large, small);
+                    }
+                }
             }
             other => println!("input: {other:?}"),
         }
@@ -133,6 +141,7 @@ fn main() -> Result<()> {
     let mut drop_every = 0;
     let mut pause = None;
     let mut without = Vec::new();
+    let mut rumble_echo = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
@@ -146,11 +155,12 @@ fn main() -> Result<()> {
                 pause = Some((s.parse()?, e.parse()?));
             }
             "--without" => without.push(value()?),
+            "--rumble" => rumble_echo = true,
             other => anyhow::bail!("unknown argument {other}"),
         }
     }
-    let features = ["video", "input", "sound", "gamepad"].map(String::from).into_iter().filter(|f| !without.contains(f)).collect();
-    let desk = Desk { link: Default::default(), tone: Default::default(), settings: Arc::new(Settings { drop_every, pause }), pads: 0 };
+    let features = ["video", "input", "input_datagram", "configure", "sound", "gamepad"].map(String::from).into_iter().filter(|f| !without.contains(f)).collect();
+    let desk = Desk { link: Default::default(), tone: Default::default(), settings: Arc::new(Settings { drop_every, pause, rumble_echo }), pads: 0 };
     let host = Host::start(HostOptions { listen: listen.parse()?, state, name: "padhost".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None }, desk)?;
     println!("padhost listening on {}", host.address);
     loop {

@@ -24,6 +24,11 @@ object Core {
          * wrong code.
          */
         fun onSecondFactor(left: Int) {}
+        /**
+         * Vibration feedback for virtual controller [pad] (0..3): [large] low-frequency motor
+         * (0..255) and [small] high-frequency motor (0..255).
+         */
+        fun onRumble(pad: Int, large: Int, small: Int) {}
     }
 
     /** Blocks until the host answers: call it off the main thread. 0 when it failed (after onClosed). */
@@ -38,7 +43,10 @@ object Core {
 
     external fun close(handle: Long)
 
-    /** [lost, keyframes asked for, round trip µs, decoded, dropped, age at the screen µs or -1]. */
+    /**
+     * [lost, keyframes asked for, round trip µs, decoded, dropped, age at the screen µs or -1,
+     * host bitrate in bits/s (0 if unknown), host capture/encode latency µs (0 if unknown)].
+     */
     external fun stats(handle: Long): IntArray?
 
     /** "name\tos\tfingerprint". */
@@ -47,6 +55,8 @@ object Core {
     /** phase 0 down, 1 move, 2 up; x and y fractions of the display. */
     external fun touch(handle: Long, phase: Int, slot: Int, x: Float, y: Float)
     external fun pointerTo(handle: Long, x: Float, y: Float)
+    /** Relative pointer movement in display pixels (captured mouse; uses QUIC input datagrams). */
+    external fun pointerBy(handle: Long, dx: Float, dy: Float)
     /** 0 left, 1 right, 2 middle. */
     external fun button(handle: Long, button: Int, down: Boolean)
     /** A USB HID usage, page 7. */
@@ -60,6 +70,20 @@ object Core {
 
     /** Decode [mime] with the decoder called [name] (see [Decoders.choose]). */
     external fun useDecoder(mime: String, name: String)
+    /** Decode [mime] at [depth] bits (8 or 10) with the decoder called [name]. */
+    external fun useDecoderDepth(mime: String, depth: Int, name: String)
+
+    /** Whether the host supports live in-place display/codec reconfiguration. */
+    external fun hasConfigure(handle: Long): Boolean
+    /**
+     * Reconfigure display and/or decoder preferences in place. Pass `width <= 0` to keep the
+     * current display, or empty `decoders` to keep the current codecs.
+     */
+    external fun configure(
+        handle: Long,
+        width: Int, height: Int, scale: Float, refresh: Int, placement: Int,
+        decoders: String,
+    ): Boolean
 
     /** Typed text (the on-screen keyboard). */
     external fun text(handle: Long, text: String)

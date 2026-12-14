@@ -1,7 +1,10 @@
 package com.ruxn.remoteman
 
+import android.os.Build
+import android.os.CombinedVibration
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -12,13 +15,14 @@ import kotlin.math.abs
  * Game controllers held at this device, as Xbox-style controllers on the computer
  * (docs/PROTOCOL.md, "Game controllers"). Up to four, numbered in the order they're first
  * used. Each change goes at once with the controller's whole state, and the state is repeated
- * every 100 ms while anything is off neutral. Main thread only.
+ * every 100 ms while anything is off neutral. Host rumble datagrams drive the matching
+ * controller's dual-motor (API 31+) or single vibrator. Main thread only.
  *
  * Back is never taken: on a TV the remote's Back (and a controller's own Back key) opens the
  * session's bar, where the controller then moves the focus as usual.
  */
 class Gamepads {
-    private class Pad(val slot: Int, val name: String) {
+    private class Pad(val deviceId: Int, val slot: Int, val name: String) {
         var keys = 0
         var hat = 0
         var lt = 0f
@@ -31,6 +35,7 @@ class Gamepads {
         var rx = 0f
         var ry = 0f
         var sent: List<Number>? = null
+        var rumbleStop: Runnable? = null
 
         fun buttons() = keys or hat
         fun left() = if (ltKey) 1f else lt
@@ -45,6 +50,13 @@ class Gamepads {
     private val pads = HashMap<Int, Pad>()
     private var handle = 0L
     private var repeating = false
+
+    /** Whether host rumble feedback should vibrate controllers. */
+    var rumbleEnabled = true
+        set(value) {
+            field = value
+            if (!value) stopAllRumble()
+        }
 
     /** Whether [e] comes from a game controller (not a TV remote's D-pad or a keyboard). */
     fun isController(e: KeyEvent) = e.isFromSource(InputDevice.SOURCE_GAMEPAD) || e.isFromSource(InputDevice.SOURCE_JOYSTICK)
@@ -118,10 +130,79 @@ class Gamepads {
     }
 
     /**
+     * Apply vibration intensities from the host (`large` low-frequency, `small` high-frequency,
+     * 0..255) to the physical controller assigned to [slot].
+     */
+    fun rumble(slot: Int, large: Int, small: Int) {
+        val (l, s) = clampRumble(large, small)
+        if (!rumbleEnabled) return
+        val pad = pads.values.firstOrNull { it.slot == slot } ?: return
+        Log.d(TAG, "rumble pad $slot (${pad.name}): large=$l small=$s")
+        pad.rumbleStop?.let { main.removeCallbacks(it); pad.rumbleStop = null }
+        val device = InputDevice.getDevice(pad.deviceId) ?: return
+        if (l == 0 && s == 0) {
+            cancelDeviceRumble(device)
+            return
+        }
+        applyDeviceRumble(device, l, s)
+        // Safety cutoff so a lost stop datagram never leaves a pad vibrating indefinitely.
+        val stop = Runnable {
+            pad.rumbleStop = null
+            InputDevice.getDevice(pad.deviceId)?.let(::cancelDeviceRumble)
+        }
+        pad.rumbleStop = stop
+        main.postDelayed(stop, RUMBLE_SAFETY_MS)
+    }
+
+    private fun applyDeviceRumble(device: InputDevice, large: Int, small: Int) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                val vm = device.vibratorManager
+                val ids = vm.vibratorIds
+                if (ids.isEmpty()) return
+                if (ids.size >= 2) {
+                    val parallel = CombinedVibration.startParallel()
+                    if (large > 0) parallel.addVibrator(ids[0], VibrationEffect.createOneShot(RUMBLE_SAFETY_MS, large))
+                    if (small > 0) parallel.addVibrator(ids[1], VibrationEffect.createOneShot(RUMBLE_SAFETY_MS, small))
+                    vm.vibrate(parallel.combine())
+                } else {
+                    val amp = maxOf(large, small)
+                    vm.vibrate(CombinedVibration.createParallel(VibrationEffect.createOneShot(RUMBLE_SAFETY_MS, amp)))
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val v = device.vibrator
+                if (v.hasVibrator()) {
+                    v.vibrate(VibrationEffect.createOneShot(RUMBLE_SAFETY_MS, maxOf(large, small)))
+                }
+            }
+        }.onFailure { Log.w(TAG, "rumble failed on ${device.name}: ${it.message}") }
+    }
+
+    private fun cancelDeviceRumble(device: InputDevice) {
+        runCatching {
+            if (Build.VERSION.SDK_INT >= 31) {
+                device.vibratorManager.cancel()
+            } else {
+                @Suppress("DEPRECATION")
+                device.vibrator.cancel()
+            }
+        }
+    }
+
+    private fun stopAllRumble() {
+        for (pad in pads.values) {
+            pad.rumbleStop?.let { main.removeCallbacks(it); pad.rumbleStop = null }
+            InputDevice.getDevice(pad.deviceId)?.let(::cancelDeviceRumble)
+        }
+    }
+
+    /**
      * Input stops going to the computer (the bar opened, the app went away, the session
-     * ended): every controller that was off neutral goes back to it there.
+     * ended): every controller that was off neutral goes back to it there and stops vibrating.
      */
     fun release() {
+        stopAllRumble()
         val h = handle
         for (pad in pads.values) {
             if (pad.neutral()) continue
@@ -133,6 +214,7 @@ class Gamepads {
     /** A controller was unplugged or switched off: the computer's goes too. */
     fun removed(deviceId: Int) {
         val pad = pads.remove(deviceId) ?: return
+        pad.rumbleStop?.let { main.removeCallbacks(it); pad.rumbleStop = null }
         Log.i(TAG, "controller ${pad.slot} gone: ${pad.name}")
         if (handle != 0L) Core.gamepad(handle, pad.slot, false, 0, 0f, 0f, 0f, 0f, 0f, 0f)
     }
@@ -140,6 +222,7 @@ class Gamepads {
     /** A new connection: what was sent before was to another. */
     fun session(h: Long) {
         if (h == handle) return
+        stopAllRumble()
         handle = h
         for (pad in pads.values) { pad.clear(); pad.sent = null }
     }
@@ -164,7 +247,7 @@ class Gamepads {
         val slot = (0 until 4).firstOrNull { it !in used } ?: return null
         val name = device?.name ?: "injected"
         Log.i(TAG, "controller $slot: $name, right stick on ${if (triggersOnZ(device)) "RX/RY, triggers on Z/RZ" else "Z/RZ"}")
-        return Pad(slot, name).also { pads[id] = it }
+        return Pad(id, slot, name).also { pads[id] = it }
     }
 
     private fun send(h: Long, pad: Pad) {
@@ -191,12 +274,17 @@ class Gamepads {
     companion object {
         const val TAG = "remoteman"
         const val REPEAT_MS = 100L
+        const val RUMBLE_SAFETY_MS = 3000L
         /** Start and Select. */
         const val CHORD = 0x0030
         const val DPAD_UP = 0x0001
         const val DPAD_DOWN = 0x0002
         const val DPAD_LEFT = 0x0004
         const val DPAD_RIGHT = 0x0008
+
+        /** Clamps host rumble motor bytes to Android VibrationEffect's 0..255 amplitude range. */
+        fun clampRumble(large: Int, small: Int): Pair<Int, Int> =
+            large.coerceIn(0, 255) to small.coerceIn(0, 255)
 
         /** Android's keys to XInput's button bits. */
         val BUTTONS = mapOf(
