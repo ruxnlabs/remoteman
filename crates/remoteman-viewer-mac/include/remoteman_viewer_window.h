@@ -38,5 +38,10 @@ void rm_viewer_window_overlay_state(
     double *pill_w,
     double *pill_h);
 
+// True while GPUI draws any visible overlay (pill, figures, menu, dialog, toast, or banner).
+// When false during a live session, hiding GPUI's view lets the video CAMetalLayer scan out
+// directly to the display without WindowServer compositing. Main thread only.
+bool rm_viewer_window_overlay_visible(void);
+
 // Quits the GPUI application cleanly. Main thread only.
 void rm_viewer_window_quit(void);
