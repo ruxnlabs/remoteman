@@ -102,6 +102,34 @@ fn udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
             break;
         }
     }
+    // Mark interactive real-time video traffic (DSCP AF41 = 0x88 -> WMM AC_VI on Wi-Fi/routers).
+    // Best-effort: never fail socket creation if the OS or sandbox refuses TOS/QoS markings.
+    if addr.is_ipv4() {
+        let _ = socket.set_tos_v4(0x88);
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::ffi::{c_int, c_void};
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn setsockopt(socket: c_int, level: c_int, name: c_int, value: *const c_void, len: u32) -> c_int;
+        }
+        // Darwin sys/socket.h: SOL_SOCKET = 0xffff, SO_NET_SERVICE_TYPE = 0x1116,
+        // NET_SERVICE_TYPE_VI (Interactive Video) = 3 -> Apple WMM AC_VI hardware queue.
+        const SOL_SOCKET: c_int = 0xffff;
+        const SO_NET_SERVICE_TYPE: c_int = 0x1116;
+        let svc: c_int = 3;
+        // SAFETY: valid fd and integer option buffer.
+        unsafe {
+            setsockopt(
+                socket.as_raw_fd(),
+                SOL_SOCKET,
+                SO_NET_SERVICE_TYPE,
+                (&svc as *const c_int).cast(),
+                std::mem::size_of::<c_int>() as u32,
+            );
+        }
+    }
     tracing::debug!(receive = socket.recv_buffer_size().ok(), send = socket.send_buffer_size().ok(), "UDP buffers");
     socket.bind(&addr.into())?;
     Ok(socket.into())
