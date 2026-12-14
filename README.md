@@ -31,6 +31,12 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 | <img src="site/public/shots/mac-host.jpg" alt="The remoteman host's menu-bar panel on a Mac: sharing Studio Mac, a MacBook Pro connected as an extra display at 2880 by 1800 and 60 Hz in HEVC 10-bit"> | <img src="site/public/shots/iphone-session.jpg" alt="remoteman on an iPhone in landscape, showing a Mac's desktop with Preview and a note open"> |
 | **Mac host** · menu-bar sharing panel, 10-bit HEVC extra display | **iPhone** · full desktop in landscape |
 
+<br>
+
+| | | |
+|:---:|:---:|:---:|
+| <img src="site/public/shots/ios-card-1.jpg" alt="remoteman on iPhone showing a live Mac desktop and dark frosted session controls sheet with Trackpad, Keyboard, Sound, Clipboard, Files, and key strip"> | <img src="site/public/shots/ios-card-2.jpg" alt="remoteman's Computers list on iPhone with Studio Mac, Design PC, and Render Box desktop thumbnails"> | <img src="site/public/shots/ios-card-3.jpg" alt="remoteman streaming a Mac desktop full-screen in landscape on iPhone at up to 120 Hz over direct TLS 1.3 QUIC"> |
+
 > [!NOTE]
 > **Current releases.** Windows and macOS are on `0.1.29`, Linux on `0.1.28`. The iPhone, iPad, Android, and Android TV viewers are in beta.
 
