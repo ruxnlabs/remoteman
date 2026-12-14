@@ -257,6 +257,19 @@ fn send_camera(conn: &Connection, camera: &std::sync::Mutex<(u16, u32)>, data: &
 pub const CLOSE_DROPPED: u32 = 2;
 pub const CLOSE_REVOKED: u32 = 3;
 
+/// Client-side state for low-latency QUIC input datagrams (`media::KIND_INPUT`).
+#[derive(Default)]
+struct InputDatagramSender {
+    display: u8,
+    pointer_seq: [u32; 2],
+    cum_dx_q8: [i64; 2],
+    cum_dy_q8: [i64; 2],
+    pad_seq: [u32; 4],
+    /// Last `(flags, buttons)` sent per pad: changes go over the reliable input stream so
+    /// discrete button presses/releases and unplug events are never lost.
+    pad_discrete: [Option<(u8, u16)>; 4],
+}
+
 pub struct Client {
     runtime: Option<tokio::runtime::Runtime>,
     /// For starting work from any thread, the core's own callbacks included.
@@ -267,6 +280,7 @@ pub struct Client {
     conn: Connection,
     _endpoint: Endpoint,
     input: tokio::sync::mpsc::UnboundedSender<Event>,
+    input_dgram: std::sync::Mutex<InputDatagramSender>,
     counters: Arc<Counters>,
     /// The host's name and operating system, from its hello.
     pub host_name: String,
@@ -697,6 +711,7 @@ impl Client {
             conn,
             _endpoint: endpoint,
             input,
+            input_dgram: std::sync::Mutex::new(InputDatagramSender::default()),
             counters,
             host_name,
             host_os,
@@ -788,12 +803,91 @@ impl Client {
         self.host_features.iter().any(|f| f == "gamepad")
     }
 
+    /// Whether the host accepts low-latency QUIC input datagrams (`media::KIND_INPUT`).
+    pub fn host_has_input_datagrams(&self) -> bool {
+        self.host_features.iter().any(|f| f == "input_datagram")
+    }
+
     /// Send one input event. Never blocks. A pen event for a host that doesn't list `pen` (and
     /// a gamepad state for one without `gamepad`) is dropped: it would be a type the host can't
-    /// read.
+    /// read. When the host advertises `input_datagram`, high-rate `PointerBy` moves and
+    /// analog-only `Gamepad` updates travel as QUIC datagrams to avoid reliable-stream
+    /// head-of-line stalls on Wi-Fi.
     pub fn send(&self, event: Event) {
         if (matches!(event, Event::Pen { .. }) && !self.host_has_pen()) || (matches!(event, Event::Gamepad { .. }) && !self.host_has_gamepad()) {
             return;
+        }
+        if self.host_has_input_datagrams() {
+            match event {
+                Event::Display(d) => {
+                    if let Ok(mut st) = self.input_dgram.lock() {
+                        st.display = d;
+                    }
+                }
+                Event::PointerBy { dx, dy } => {
+                    let payload = self.input_dgram.lock().ok().and_then(|mut st| {
+                        let idx = st.display as usize;
+                        if idx >= st.pointer_seq.len() {
+                            return None;
+                        }
+                        let dx_q8 = (dx as f64 * 256.0).round() as i64;
+                        let dy_q8 = (dy as f64 * 256.0).round() as i64;
+                        if dx_q8 == 0 && dy_q8 == 0 {
+                            return Some(Vec::new());
+                        }
+                        st.cum_dx_q8[idx] = st.cum_dx_q8[idx].wrapping_add(dx_q8);
+                        st.cum_dy_q8[idx] = st.cum_dy_q8[idx].wrapping_add(dy_q8);
+                        st.pointer_seq[idx] = st.pointer_seq[idx].wrapping_add(1);
+                        let dg = media::InputDatagram::PointerBy {
+                            display: st.display,
+                            seq: st.pointer_seq[idx],
+                            cum_dx_q8: st.cum_dx_q8[idx],
+                            cum_dy_q8: st.cum_dy_q8[idx],
+                        };
+                        Some(dg.write())
+                    });
+                    if let Some(bytes) = payload {
+                        if bytes.is_empty() || self.conn.send_datagram(bytes.into()).is_ok() {
+                            return;
+                        }
+                    }
+                }
+                Event::Gamepad { pad, flags, buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } => {
+                    let analog_only = self.input_dgram.lock().ok().and_then(|mut st| {
+                        let idx = pad as usize;
+                        if idx >= st.pad_seq.len() {
+                            return None;
+                        }
+                        let discrete = (flags, buttons);
+                        if st.pad_discrete[idx] != Some(discrete) {
+                            st.pad_discrete[idx] = Some(discrete);
+                            return None;
+                        }
+                        st.pad_seq[idx] = st.pad_seq[idx].wrapping_add(1);
+                        Some(
+                            media::InputDatagram::Gamepad {
+                                pad,
+                                flags,
+                                seq: st.pad_seq[idx],
+                                buttons,
+                                left_trigger,
+                                right_trigger,
+                                left_x,
+                                left_y,
+                                right_x,
+                                right_y,
+                            }
+                            .write(),
+                        )
+                    });
+                    if let Some(bytes) = analog_only
+                        && self.conn.send_datagram(bytes.into()).is_ok()
+                    {
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
         let _ = self.input.send(event);
     }
