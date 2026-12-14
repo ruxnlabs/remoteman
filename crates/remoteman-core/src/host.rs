@@ -183,6 +183,8 @@ pub enum CursorMsg {
     Message(Message),
     /// One packet of the desktop's sound.
     Sound(Packet),
+    /// Virtual controller vibration back to the client (pad, large motor, small motor).
+    Rumble(u8, u8, u8),
     /// A blob for the client: its kind, its header, and where its content comes from.
     Blob { kind: u8, header: String, content: tokio::sync::mpsc::Receiver<Chunk> },
 }
@@ -311,6 +313,15 @@ impl Link {
     /// marks the first after a pause. Never blocks: a packet the network can't take is dropped.
     pub fn send_sound(&self, start: bool, seq: u32, time_us: u64, data: &[u8]) {
         let _ = self.cursor.send(CursorMsg::Sound(Packet { kind: media::KIND_SOUND, start, seq, time_us, data: data.to_vec() }));
+    }
+
+    /// Send virtual game controller vibration (large low-frequency / small high-frequency motor,
+    /// 0–255) back to the client on `pad` (0–3). Never blocks.
+    pub fn rumble(&self, pad: u8, large: u8, small: u8) {
+        if self.second {
+            return;
+        }
+        let _ = self.cursor.send(CursorMsg::Rumble(pad, large, small));
     }
 
     /// Start sending a blob (`media::BLOB_CLIPBOARD` or `media::BLOB_FILE`) with this JSON
@@ -1483,6 +1494,10 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     let w = packet.write();
                     lead.sound(&w);
                     let _ = conn.send_datagram(w.into());
+                }
+                CursorMsg::Rumble(pad, large, small) => {
+                    let w = media::Rumble { pad, large, small }.write();
+                    let _ = conn.send_datagram(w.to_vec().into());
                 }
                 CursorMsg::Blob { kind, header, content } => {
                     tokio::spawn(blob::send(conn.clone(), kind, header, content));

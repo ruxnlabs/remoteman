@@ -294,6 +294,7 @@ pub fn run_agent(socket: UnixStream, features: Vec<String>, mut handler: impl Ho
                                     CursorMsg::At { x, y, visible } => ToDaemon::CursorAt { x, y, visible },
                                     CursorMsg::Message(m) => ToDaemon::Message(m),
                                     CursorMsg::Sound(p) => ToDaemon::Sound(p),
+                                    CursorMsg::Rumble(_, _, _) => continue,
                                     CursorMsg::Blob { kind, header, mut content } => {
                                         // Carried by a thread of its own, so a long file
                                         // doesn't hold up the cursor or the sound.

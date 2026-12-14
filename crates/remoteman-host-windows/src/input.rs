@@ -209,6 +209,10 @@ pub struct Injector {
 
 impl Injector {
     pub fn new(area: Arc<Mutex<Area>>) -> Self {
+        Self::with_rumble(area, None)
+    }
+
+    pub fn with_rumble(area: Arc<Mutex<Area>>, rumble: Option<crate::gamepad::RumbleSink>) -> Self {
         Self {
             area,
             keys: BTreeSet::new(),
@@ -222,7 +226,7 @@ impl Injector {
             pen_device: None,
             pen_failed: false,
             pen_state: PenState::Away,
-            gamepad: Default::default(),
+            gamepad: crate::gamepad::Gamepad::with_rumble(rumble),
             refused: 0,
             moves: (0, 0.0, std::time::Instant::now(), None),
         }

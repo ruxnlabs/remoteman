@@ -135,6 +135,8 @@ pub trait Handler: Send + 'static {
     /// `Message::Sound { on: true }`). Gaps in `seq` are packets that were lost; the app
     /// conceals them and keeps a small playout buffer.
     fn sound(&mut self, _packet: &Packet) {}
+    /// Controller vibration feedback (large/small motor 0–255) from the host for `pad` (0–3).
+    fn rumble(&mut self, _pad: u8, _large: u8, _small: u8) {}
     /// A blob from the host (what was copied there, a file): opened, its content, closed.
     fn blob(&mut self, _event: &BlobEvent) {}
     /// How far connecting has got. Called on the connecting thread, before
@@ -291,6 +293,7 @@ pub struct Client {
     /// The host wants a code from an authenticator app before it starts the session.
     pub host_second_factor: bool,
     second_factor: Arc<std::sync::Mutex<Ask>>,
+    rumble_cb: Arc<std::sync::Mutex<Option<Box<dyn FnMut(u8, u8, u8) + Send>>>>,
 }
 
 /// Who is told the host wants a code, and what is waiting for someone to tell.
@@ -416,6 +419,8 @@ impl Client {
         // (docs/PROTOCOL.md, "Second factor"): the app is asked through `Client::on_second_factor`.
         let ask = Arc::new(std::sync::Mutex::new(Ask { callback: None, pending: host_second_factor.then_some(None) }));
         let asks = ask.clone();
+        let rumble_cb: Arc<std::sync::Mutex<Option<Box<dyn FnMut(u8, u8, u8) + Send>>>> = Arc::new(std::sync::Mutex::new(None));
+        let rumbles = rumble_cb.clone();
         let counters = Arc::new(Counters::default());
         let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::channel::<Message>(16);
         let control = ctl_tx.clone();
@@ -646,6 +651,15 @@ impl Client {
                                 }
                                 continue;
                             }
+                            Some(&media::KIND_RUMBLE) => {
+                                if let Ok(r) = media::Rumble::parse(&d) {
+                                    handler.rumble(r.pad, r.large, r.small);
+                                    if let Some(cb) = rumbles.lock().unwrap().as_mut() {
+                                        cb(r.pad, r.large, r.small);
+                                    }
+                                }
+                                continue;
+                            }
                             // Something a later version sends: not for us.
                             _ => continue,
                         }
@@ -719,7 +733,14 @@ impl Client {
             host_fingerprint: fingerprint,
             host_second_factor,
             second_factor: ask,
+            rumble_cb,
         })
+    }
+
+    /// Be told when a virtual controller on the host receives vibration feedback (`pad` 0..3,
+    /// `large` low-frequency motor 0..255, `small` high-frequency motor 0..255). Never blocks.
+    pub fn on_rumble(&self, callback: impl FnMut(u8, u8, u8) + Send + 'static) {
+        *self.rumble_cb.lock().unwrap() = Some(Box::new(callback));
     }
 
     /// Be told when the host wants a code from an authenticator app: `callback(None)` the first

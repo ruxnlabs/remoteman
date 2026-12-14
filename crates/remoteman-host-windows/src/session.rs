@@ -340,7 +340,11 @@ impl Host {
         if !cursor_apart {
             tracing::info!("this client doesn't draw the pointer: it is drawn into the picture");
         }
-        let injector = Injector::new(area);
+        let rumble_link = link.clone();
+        let injector = Injector::with_rumble(
+            area,
+            Some(Arc::new(move |pad, large, small| rumble_link.rumble(pad, large, small))),
+        );
         let wanted_refresh = if own.is_some() { given.refresh } else { want.refresh };
         let refresh = started.fps;
         let resize_refresh = (!started.desktop_copy && got.refresh == wanted_refresh).then_some(got.refresh);

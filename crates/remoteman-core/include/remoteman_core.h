@@ -192,6 +192,11 @@ int32_t rm_client_pen(const rm_client *client, uint8_t phase, uint8_t buttons, f
 // rm_client_features, else 1.
 int32_t rm_client_gamepad(const rm_client *client, uint8_t pad, uint8_t flags, uint16_t buttons,
                           float lt, float rt, float lx, float ly, float rx, float ry);
+// Register a callback for virtual game controller vibration from the host (pad 0..3, large/small
+// motor intensity 0..255). Called from the core's receive thread; keep it quick and non-blocking.
+void rm_client_set_rumble_callback(const rm_client *client,
+                                   void (*on_rumble)(void *ctx, uint8_t pad, uint8_t large, uint8_t small),
+                                   void *ctx);
 
 // The second factor, client side (docs/PROTOCOL.md, "Second factor"). A host that asks for a code
 // from an authenticator app (rm_client_second_factor_wanted) sends nothing more until it has
