@@ -40,7 +40,15 @@ pub(crate) struct Bridge {
 #[unsafe(no_mangle)]
 pub extern "C" fn rm_host_window_run(launched: extern "C" fn(*mut c_void), context: *mut c_void) {
     let context = context as usize;
-    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx| {
+    let app = gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit);
+    // Clicking the already-running app in Applications, Spotlight, or Launchpad fires macOS's
+    // reopen event; bring the host window forward instead of silently staying in the menu bar.
+    app.on_reopen(|cx| {
+        if BRIDGE.with(|b| b.borrow().is_some()) {
+            window::show(None, cx);
+        }
+    });
+    app.run(move |cx| {
         cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
         APP.with(|app| *app.borrow_mut() = Some(cx.to_async()));
         launched(context as *mut c_void);
