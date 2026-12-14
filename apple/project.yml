@@ -125,7 +125,7 @@ targets:
   Remoteman:
     type: application
     platform: iOS
-    sources: [Shared, iOS, Support/Assets.xcassets]
+    sources: [Shared, iOS, Support/Assets.xcassets, Support/PrivacyInfo.xcprivacy]
     dependencies:
       - framework: build/RemotemanCore.xcframework
         embed: false
@@ -148,7 +148,6 @@ targets:
         CADisableMinimumFrameDurationOnPhone: true
         # Clicks and drags from a trackpad or mouse arrive as pointer events, not fake touches.
         UIApplicationSupportsIndirectInputEvents: true
-        UIRequiresFullScreen: true
         UIStatusBarHidden: true
         UIFileSharingEnabled: true
         # Files received from a computer show in the Files app, under remoteman.

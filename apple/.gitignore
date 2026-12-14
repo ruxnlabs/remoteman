@@ -1,2 +1,5 @@
 build/
 *.xcodeproj
+# Full-resolution App Store PNGs (rendered locally by store/render-screenshots.swift).
+store/raw/
+store/screenshots/

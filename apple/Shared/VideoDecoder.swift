@@ -174,9 +174,13 @@ final class VideoDecoder {
             VTDecompressionSessionInvalidate(s)
             session = nil
         }
-        let spec: [CFString: Any] = [
-            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true
-        ]
+        #if targetEnvironment(simulator)
+            let spec: [CFString: Any] = [:]
+        #else
+            let spec: [CFString: Any] = [
+                kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true
+            ]
+        #endif
         let pixelFormat: OSType
         if info.chroma == 444 {
             pixelFormat = kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange

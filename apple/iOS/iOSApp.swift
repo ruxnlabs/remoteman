@@ -280,6 +280,13 @@ struct RootView: View {
         }
         guard !started else { return }
         started = true
+        #if targetEnvironment(simulator)
+            if CommandLine.arguments.contains("--landscape"),
+               let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene
+            {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight))
+            }
+        #endif
         // Give the refresh meter a moment before an unattended connect reads it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             let currentSize = windowSize.width > 0 && windowSize.height > 0 ? windowSize : full

@@ -110,4 +110,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         if session.role == .windowExternalDisplayNonInteractive { config.delegateClass = ExternalSceneDelegate.self }
         return config
     }
+
+    #if targetEnvironment(simulator)
+        func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+            if CommandLine.arguments.contains("--landscape") { return .landscapeRight }
+            return .all
+        }
+    #endif
 }

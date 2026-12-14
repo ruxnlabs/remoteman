@@ -211,6 +211,7 @@ struct ComputerSettingsScreen: View {
 struct SettingsScreen: View {
     @EnvironmentObject private var store: ComputerStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
     @AppStorage("figuresInNewSessions") private var figures = false
     @AppStorage(SessionHandle.shownKey) private var showHandle = true
     @State private var editing: Computer?
@@ -324,6 +325,17 @@ struct SettingsScreen: View {
                             }
                         }
                     }
+                    InsetGroup(header: "About") {
+                        Row(title: "Version") { RowValue(text: Self.appVersion) }
+                        Button {
+                            if let url = URL(string: "https://remoteman.ruxn.com/privacy/") { openURL(url) }
+                        } label: {
+                            Row(title: "Privacy policy", subtitle: "remoteman.ruxn.com/privacy", last: true) {
+                                RowValue(text: "", chevron: true)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
             }
@@ -332,6 +344,14 @@ struct SettingsScreen: View {
         .presentationCornerRadius(40)
         .sheet(item: $editing) { ComputerSettingsScreen(computerID: $0.id) }
         .sheet(isPresented: $editingStrip) { KeyStripEditor() }
+    }
+
+    private static var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? ""
+        let build = info?["CFBundleVersion"] as? String ?? ""
+        if short.isEmpty { return build }
+        return build.isEmpty ? short : "\(short) (\(build))"
     }
 
     private func added(_ c: Computer) -> String {

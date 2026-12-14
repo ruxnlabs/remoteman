@@ -994,13 +994,17 @@ final class ViewerSession: ObservableObject {
     }
 
     static var hardwareDecoders: [String] {
-        #if os(macOS)
-            VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
+        #if targetEnvironment(simulator)
+            return ["hevc"]
+        #else
+            #if os(macOS)
+                VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1)
+            #endif
+            var list: [String] = []
+            if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) { list.append("av1") }
+            if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { list += ["hevc444", "hevc"] }
+            return list
         #endif
-        var list: [String] = []
-        if VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) { list.append("av1") }
-        if VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) { list += ["hevc444", "hevc"] }
-        return list
     }
 
     /// What is asked of a computer for this screen: the size chosen for it, and no faster than
