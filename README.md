@@ -11,6 +11,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 [Website](https://remoteman.ruxn.com) · [Download](https://remoteman.ruxn.com/#download) · [Privacy](https://remoteman.ruxn.com/privacy/) · [Protocol](docs/PROTOCOL.md) · [Enterprise](https://ruxn.com/enterprise/) · [Discord](https://discord.gg/rN3VARayZV)
 
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/rN3VARayZV)
+[![Google Play](https://img.shields.io/badge/Android%20%26%20TV-Google%20Play-01875f?style=flat-square&logo=googleplay&logoColor=white)](https://play.google.com/store/apps/details?id=com.ruxn.remoteman)
 [![TestFlight](https://img.shields.io/badge/iPhone%20%26%20iPad-TestFlight%20beta-0d96f6?style=flat-square&logo=apple&logoColor=white)](https://testflight.apple.com/join/5wRbTvXB)
 [![Licence](https://img.shields.io/github/license/ruxnlabs/remoteman?style=flat-square&color=555)](LICENSE)
 
@@ -38,7 +39,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 | <img src="site/public/shots/ios-card-1.jpg" alt="remoteman on iPhone showing a live Mac desktop and dark frosted session controls sheet with Trackpad, Keyboard, Sound, Clipboard, Files, and key strip"> | <img src="site/public/shots/ios-card-2.jpg" alt="remoteman's Computers list on iPhone with Studio Mac, Design PC, and Render Box desktop thumbnails"> | <img src="site/public/shots/ios-card-3.jpg" alt="remoteman streaming a Mac desktop full-screen in landscape on iPhone at up to 120 Hz over direct TLS 1.3 QUIC"> |
 
 > [!NOTE]
-> **Current releases.** Windows and macOS are on `0.1.29`, Linux on `0.1.28`. The iPhone, iPad, Android, and Android TV viewers are in beta.
+> **Current releases.** Windows, macOS, and Android are on `0.1.29`, Linux on `0.1.28`. The iPhone and iPad viewer is in beta on TestFlight.
 
 ## Install
 
@@ -64,7 +65,7 @@ Grab installers and packages for every platform at **[remoteman.ruxn.com/#downlo
 
 ### Android &amp; Android TV
 
-- Viewer beta on Google Play for phones, tablets, and TVs on Android 10 or newer (supports TV remotes and game controllers).
+- Viewer (`0.1.29`) on [Google Play](https://play.google.com/store/apps/details?id=com.ruxn.remoteman) for phones, tablets, and TVs on Android 10 or newer (supports TV remotes and game controllers).
 
 ## What remoteman does
 
