@@ -55,6 +55,8 @@ pub(crate) struct OverlayState {
     pub session: bool,
     /// True while a GPUI menu, dialog, waiting screen, or report must capture all mouse events.
     pub captures_all: bool,
+    /// True while GPUI draws any visible UI over the video surface (pill, figures, menus, notices).
+    pub visible_ui: bool,
     /// Window-local top-left-origin bounds of the floating interactive pill (None when hidden).
     pub pill: Option<RectF64>,
 }
@@ -64,7 +66,7 @@ static NOTIFY: Mutex<Option<Notify>> = Mutex::new(None);
 thread_local! {
     static APP: RefCell<Option<AsyncApp>> = const { RefCell::new(None) };
     static WINDOW: RefCell<Option<WindowHandle<Viewer>>> = const { RefCell::new(None) };
-    static OVERLAY: Cell<OverlayState> = const { Cell::new(OverlayState { session: false, captures_all: true, pill: None }) };
+    static OVERLAY: Cell<OverlayState> = const { Cell::new(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None }) };
     static HOVER_NEAR: Cell<bool> = const { Cell::new(false) };
     static HOVER_DIRTY: Cell<bool> = const { Cell::new(false) };
 }
@@ -273,7 +275,7 @@ impl Platform for MacPlatform {
         let value: Value = serde_json::from_str(&text).ok()?;
         let kind = value.o("screen").s("kind");
         if kind != "session" {
-            set_overlay(OverlayState { session: false, captures_all: true, pill: None });
+            set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
             HOVER_NEAR.with(|h| h.set(false));
         }
         self.thumbnails.update(&value);
@@ -302,7 +304,7 @@ impl Platform for MacPlatform {
 
     fn close(&mut self, _window: &Window) -> i32 {
         WINDOW.with(|w| *w.borrow_mut() = None);
-        set_overlay(OverlayState { session: false, captures_all: true, pill: None });
+        set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
         (self.callbacks.on_close)()
     }
 
@@ -433,6 +435,12 @@ pub unsafe extern "C" fn rm_viewer_window_overlay_state(
             *pill_h = r.h;
         }
     }
+}
+
+/// True while GPUI draws any visible overlay above the video layer.
+#[unsafe(no_mangle)]
+pub extern "C" fn rm_viewer_window_overlay_visible() -> bool {
+    OVERLAY.with(|o| o.get().visible_ui)
 }
 
 /// Requests that the GPUI application quit cleanly.

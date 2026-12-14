@@ -34,10 +34,10 @@ const STAYS: f32 = TOP + PILL + 22.0;
 pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> AnyElement {
     let s = v.state.o("session").clone();
     if s.b("automated") {
-        return render_automated(v, &s, cx);
+        return render_automated(v, &s, window, cx);
     }
     if !s.b("shown") {
-        set_overlay(OverlayState { session: false, captures_all: true, pill: None });
+        set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
         return render_waiting(v, &s, cx);
     }
     render_live(v, &s, window, cx)
@@ -45,11 +45,11 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
 
 // ---- Automated run (--host / --play / --bench / --opus-test) ----
 
-fn render_automated(v: &mut Viewer, s: &Value, cx: &mut Context<Viewer>) -> AnyElement {
+fn render_automated(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Context<Viewer>) -> AnyElement {
     let p = v.palette;
     let report = s.s("report");
     if !report.is_empty() {
-        set_overlay(OverlayState { session: false, captures_all: true, pill: None });
+        set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
         return div()
             .id("auto-report")
             .size_full()
@@ -63,7 +63,7 @@ fn render_automated(v: &mut Viewer, s: &Value, cx: &mut Context<Viewer>) -> AnyE
             .into_any_element();
     }
     if !s.b("active") {
-        set_overlay(OverlayState { session: false, captures_all: true, pill: None });
+        set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
         let reason = s.s("error").to_owned();
         return div()
             .id("auto-idle")
@@ -90,8 +90,13 @@ fn render_automated(v: &mut Viewer, s: &Value, cx: &mut Context<Viewer>) -> AnyE
     }
 
     let dialog_open = !v.state.o("dialog").is_null();
-    set_overlay(OverlayState { session: true, captures_all: dialog_open, pill: None });
     let show_stats = s.b("show_stats");
+    let fullscreen = v.state.b("fullscreen") || window.is_fullscreen();
+    let visible_ui = dialog_open || show_stats || !fullscreen;
+    set_overlay(OverlayState { session: true, captures_all: dialog_open, visible_ui, pill: None });
+    if !visible_ui {
+        return div().id("auto-session").size_full().into_any_element();
+    }
     let stats_text = s.s("stats_text").to_owned();
     let controls = div()
         .id("auto-controls")
@@ -360,10 +365,16 @@ fn render_live(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Context<
     let menu_open = v.open_menu.as_deref().is_some_and(|m| m.starts_with("session."));
     let dialog_open = !v.state.o("dialog").is_null();
     let shown = !hover_mode || hover_near() || menu_open;
+    let figures_on = s.b("show_stats");
+    let has_figures = figures_on && !s.s("figures_line").is_empty();
+    let has_notes = !s.s("transfer").is_empty() || !s.s("notice").is_empty();
+    let has_toast = v.state.get("toast").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
+    let visible_ui = shown || has_figures || menu_open || dialog_open || has_notes || has_toast;
 
     set_overlay(OverlayState {
         session: true,
         captures_all: menu_open || dialog_open,
+        visible_ui,
         pill: None,
     });
 
@@ -381,7 +392,6 @@ fn render_live(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Context<
             }
         }));
 
-    let figures_on = s.b("show_stats");
     let mut top = div()
         .absolute()
         .top(px(TOP))

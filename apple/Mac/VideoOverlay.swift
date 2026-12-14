@@ -15,6 +15,7 @@ import RemotemanCore
 private struct OverlayQuery {
     var session = false
     var capturesAll = true
+    var visibleUi = true
     var pill = NSRect.zero
 
     static func current() -> OverlayQuery {
@@ -22,9 +23,11 @@ private struct OverlayQuery {
         var capturesAll = true
         var x = 0.0, y = 0.0, w = 0.0, h = 0.0
         rm_viewer_window_overlay_state(&session, &capturesAll, &x, &y, &w, &h)
+        let visibleUi = rm_viewer_window_overlay_visible()
         return OverlayQuery(
             session: session,
             capturesAll: capturesAll,
+            visibleUi: visibleUi,
             pill: w > 0 && h > 0 ? NSRect(x: x, y: y, width: w, height: h) : .zero
         )
     }
@@ -160,10 +163,12 @@ final class VideoOverlay {
         if changed {
             applyChrome()
             if visible {
+                syncOverlayFocus()
                 if let viewerView = videoHost?.viewerView, window?.firstResponder !== viewerView {
                     window?.makeFirstResponder(viewerView)
                 }
             } else {
+                gpuiView?.isHidden = false
                 videoHost?.viewerView.releaseInput()
                 lastHoverNear = false
                 rm_viewer_window_set_hover(false)
@@ -175,11 +180,20 @@ final class VideoOverlay {
         }
     }
 
-    /// Keeps firstResponder and cursor rects in sync when a GPUI menu or dialog opens/closes
-    /// during a live session.
+    /// Keeps firstResponder, GPUI overlay visibility, and cursor rects in sync during a live session.
+    /// When GPUI has no visible elements (pill hidden, no figures/menus/dialogs/notices), hiding
+    /// `gpuiView` lets `ViewerView`'s opaque `CAMetalLayer` take macOS's direct-to-display scanout
+    /// path instead of compositing every 4K/120 Hz frame through WindowServer.
     func syncOverlayFocus() {
-        guard sessionActive, let window else { return }
+        guard sessionActive, let window else {
+            gpuiView?.isHidden = false
+            return
+        }
         let q = OverlayQuery.current()
+        let hideGpui = q.session && !q.capturesAll && !q.visibleUi
+        if let gpuiView, gpuiView.isHidden != hideGpui {
+            gpuiView.isHidden = hideGpui
+        }
         if q.capturesAll != lastOverlayCapturesAll {
             lastOverlayCapturesAll = q.capturesAll
             if q.capturesAll {
@@ -320,6 +334,7 @@ final class VideoOverlay {
             }
             if want != lastHoverNear {
                 lastHoverNear = want
+                if want { gpuiView?.isHidden = false }
                 rm_viewer_window_set_hover(want)
                 invalidateCursors()
             }
