@@ -153,7 +153,12 @@ in Play Console): [RELEASE.md](RELEASE.md).
 
 `./gradlew testDebugUnitTest` runs the unit tests (what needs no Android: the advertisement's
 records, the key match, the address chosen, the waking packet's bytes and its sending, broadcast
-addresses).
+addresses, trackpad gesture translation, codec selection/8-bit fallback, and rumble clamping).
+
+`./gradlew connectedDebugAndroidTest` runs the on-device instrumentation smoke suite
+(`RemotemanInstrumentationTest`: native Rust library load + JNI entrypoints, real `MediaCodecList`
+probing, and Compose screen/settings navigation) on a connected emulator, USB device, remote
+physical device (`android device remote`), or Firebase Test Lab (`--type=instrumentation`).
 
 ## Trying it against a throwaway host
 

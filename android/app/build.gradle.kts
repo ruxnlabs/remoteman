@@ -27,6 +27,7 @@ android {
         // versionCode than the last, even on a testing track.
         versionCode = providers.gradleProperty("remoteman.versionCode").get().toInt()
         versionName = providers.gradleProperty("remoteman.versionName").get()
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // armeabi-v7a: many Android TV boxes and sets, and older phones, run a 32-bit system.
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
@@ -88,4 +89,12 @@ dependencies {
 
     // Unit tests on this computer (./gradlew testDebugUnitTest): what needs no Android.
     testImplementation("junit:junit:4.13.2")
+
+    // Instrumentation tests (emulators, physical devices, and Firebase Test Lab).
+    androidTestImplementation(compose)
+    androidTestImplementation("androidx.test.ext:junit:1.3.0")
+    androidTestImplementation("androidx.test:runner:1.7.0")
+    androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
