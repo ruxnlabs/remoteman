@@ -80,6 +80,7 @@ enum HostWindow {
             "loginWindow": c.loginWindowOn,
             "screenRecording": c.screenRecording,
             "accessibility": c.accessibility,
+            "screenRecordingAsked": c.screenRecordingAsked,
             "connections": c.connections.map { [title($0), describe($0)] },
             "address": c.addressToEnter,
             "addresses": c.addresses.map { c.port == "7791" || c.port.isEmpty ? $0 : "\($0):\(c.port)" },
@@ -192,6 +193,7 @@ enum HostWindow {
         case "loginWindow": c.setUnattendedLoginWindow(on)
         case "screenRecording": c.openScreenRecordingSettings()
         case "accessibility": c.openAccessibilitySettings()
+        case "reopen": c.reopen()
         default: hostLog("host: the window asked for \(what), which this host doesn't know")
         }
         rm_host_window_changed()

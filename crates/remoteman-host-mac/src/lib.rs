@@ -69,7 +69,7 @@ pub extern "C" fn rm_host_window_connect(snapshot: extern "C" fn() -> *mut c_cha
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_host_window_show(page: *const c_char) {
     let page = if page.is_null() { None } else { unsafe { CStr::from_ptr(page) }.to_str().ok().and_then(Page::from_tag) };
-    with_app(|cx| window::show(page, cx));
+    with_app(move |cx| window::show(page, cx));
 }
 
 /// The host has changed: the window is drawn again.
@@ -93,8 +93,12 @@ pub extern "C" fn rm_host_window_status() -> *mut c_char {
     std::ffi::CString::new(text).map(|c| c.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-fn with_app(f: impl FnOnce(&mut gpui::App)) {
+/// Runs `f` on the app on the main thread's next turn, never inside the call. Swift may call in
+/// while GPUI holds the app: from the launch callback (`rm_host_window_run`'s `launched`), and
+/// from anything that callback does, such as opening the window on a start by hand. Updating
+/// the app there borrows it twice, and GPUI panics ("RefCell already borrowed").
+fn with_app(f: impl FnOnce(&mut gpui::App) + 'static) {
     let Some(app) = APP.with(|a| a.borrow().clone()) else { return };
-    // Swift calls in from its own events, never while GPUI is handling one.
-    app.update(f);
+    let later = app.clone();
+    app.foreground_executor().spawn(async move { later.update(f) }).detach();
 }
