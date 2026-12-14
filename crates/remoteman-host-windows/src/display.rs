@@ -776,13 +776,18 @@ impl Screen {
     /// Open the driver. `state` is the host's state folder, where the PC's screens are written
     /// down while a device's monitor is on the desktop.
     pub fn open(state: &std::path::Path) -> Result<Self> {
-        let driver = Driver::open()?;
+        let mut driver = Driver::open()?;
         driver.ping()?;
         let layout = state.join("screens.txt");
         let driver_list = driver_names();
         // A PC with screens of its own; or one whose screens a dead host left off (its layout
         // file says so).
         let pc = outputs().iter().any(|o| !driver_list.contains(&o.device)) || layout.exists();
+        if pc {
+            if let Some(reopened) = align_driver_gpu_to_primary_display(&driver, &driver_list) {
+                driver = reopened;
+            }
+        }
         let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if pc {
             {
@@ -1536,6 +1541,64 @@ pub fn nudge(at: (i32, i32)) {
     }
 }
 
+/// Extracts the trimmed `<friendlyname>...</friendlyname>` value from `vdd_settings.xml`.
+fn vdd_friendly_gpu(xml: &str) -> Option<&str> {
+    let open = "<friendlyname>";
+    let close = "</friendlyname>";
+    let start = xml.find(open)? + open.len();
+    let end = start + xml[start..].find(close)?;
+    Some(xml[start..end].trim())
+}
+
+/// On multi-GPU PCs where a secondary compute/AI GPU has more VRAM than the GPU driving the
+/// primary monitor, the UMDF display driver runs in Session 0 where `IDXGIAdapter::EnumOutputs`
+/// returns empty, so `<friendlyname>default</friendlyname>` falls back to highest-VRAM and lands
+/// on the wrong GPU. From Console Session 1 (where DXGI sees physical outputs), if the driver's
+/// settings file still says `default` and the primary physical monitor's GPU differs from the
+/// highest-VRAM hardware GPU, issue `SETGPU "<primary GPU>"` once and reopen the driver.
+fn align_driver_gpu_to_primary_display(driver: &Driver, driver_list: &[String]) -> Option<Driver> {
+    const SETTINGS_PATH: &str = r"C:\ProgramData\remoteman\display\vdd_settings.xml";
+    let xml = std::fs::read_to_string(SETTINGS_PATH).ok()?;
+    let configured = vdd_friendly_gpu(&xml)?;
+    if !configured.eq_ignore_ascii_case("default") && !configured.is_empty() {
+        return None;
+    }
+    let primary = outputs().into_iter().find(|o| o.primary && !driver_list.contains(&o.device))?;
+    let (primary_luid, primary_name) = crate::mirror::adapter_info_of(&primary.device).ok()?;
+    if primary_name.is_empty() || primary_name.contains('"') {
+        return None;
+    }
+    let Some((highest_luid, highest_name)) = crate::mirror::highest_vram_hardware_adapter().ok().flatten() else {
+        return None;
+    };
+    if primary_luid == highest_luid {
+        return None;
+    }
+    tracing::info!(
+        primary_display = %primary.device,
+        primary_gpu = %primary_name,
+        highest_vram_gpu = %highest_name,
+        "vdd_settings.xml uses default GPU on a multi-GPU PC; selecting the primary-display GPU"
+    );
+    if let Err(e) = driver.command(&format!("SETGPU \"{primary_name}\"")) {
+        tracing::warn!("SETGPU failed: {e:#}");
+        return None;
+    }
+    // SETGPU updates vdd_settings.xml and reloads the UMDF device; wait for the interface to return.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(250));
+        if let Ok(reopened) = Driver::open()
+            && reopened.ping().is_ok()
+        {
+            tracing::info!(gpu = %primary_name, "display driver reloaded on primary-display GPU");
+            return Some(reopened);
+        }
+    }
+    tracing::warn!("display driver did not reopen within 6 s after SETGPU");
+    None
+}
+
 /// The frame channel of the driver's monitor, if it is there yet (see [`Driver::open_channel`]).
 pub fn channel(driver: &Driver, monitor: u32) -> Result<Option<Channel>> {
     // Asking about the channel is what makes the driver fill it.
@@ -1649,5 +1712,12 @@ mod tests {
         }
         screen.own = None;
         assert_eq!(screen.monitor(), 0);
+    }
+
+    #[test]
+    fn vdd_friendly_gpu_parses_default_and_explicit_names() {
+        assert_eq!(super::vdd_friendly_gpu("<gpu><friendlyname>default</friendlyname></gpu>"), Some("default"));
+        assert_eq!(super::vdd_friendly_gpu("<gpu><friendlyname>  NVIDIA GeForce RTX 5090 </friendlyname></gpu>"), Some("NVIDIA GeForce RTX 5090"));
+        assert_eq!(super::vdd_friendly_gpu("<gpu></gpu>"), None);
     }
 }
