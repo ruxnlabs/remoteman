@@ -8,3 +8,5 @@ app/src/main/jniLibs/
 # Signing keys never go in the repository (see RELEASE.md).
 *.jks
 *.keystore
+# Uncompressed Play PNG renders (92%-quality JPEGs are committed for git/Play).
+play/screenshots/*/*.png
