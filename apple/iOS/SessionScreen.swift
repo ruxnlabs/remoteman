@@ -14,7 +14,7 @@ struct SessionScreen: View {
     @State private var pictureMenu = false
     @State private var pickingFiles = false
     @State private var leaving = false
-    @AppStorage(InputSettings.touchModeKey) private var touchMode = "direct"
+    @AppStorage(InputSettings.touchModeKey) private var touchMode = "trackpad"
     @State private var confirmingCamera = false
     /// Redraws the "smaller" switch, whose choice is kept in the defaults, not in the session.
     @State private var adaptChanged = 0
@@ -261,6 +261,15 @@ struct SessionScreen: View {
                     keyboardShown.toggle()
                     expanded = false
                 }
+                tile(
+                    touchMode == "trackpad" ? "rectangle.and.hand.point.up.left" : "hand.point.up.left",
+                    touchMode == "trackpad" ? "Trackpad" : "Touch",
+                    on: touchMode == "trackpad"
+                ) {
+                    touchMode = touchMode == "trackpad" ? "direct" : "trackpad"
+                    Haptics.toggle(touchMode == "trackpad")
+                }
+                .available(Features.trackpadMode)
                 tile("speaker.wave.2", "Sound", on: session.soundOn) { Haptics.toggle(!session.soundOn); session.setSound(!session.soundOn) }
                     .available(Features.sound && session.has("sound"))
                 tile("mic", "Microphone", on: session.micOn) { Haptics.toggle(!session.micOn); session.setMic(!session.micOn) }

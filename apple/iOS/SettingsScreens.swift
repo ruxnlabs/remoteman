@@ -216,7 +216,7 @@ struct SettingsScreen: View {
     @State private var editing: Computer?
     @AppStorage(InputSettings.commandKey) private var command = "super"
     @AppStorage(InputSettings.controlKey) private var control = "ctrl"
-    @AppStorage(InputSettings.touchModeKey) private var touch = "direct"
+    @AppStorage(InputSettings.touchModeKey) private var touch = "trackpad"
     @AppStorage(InputSettings.tapToClickKey) private var tapToClick = true
     @AppStorage(InputSettings.twoFingerRightKey) private var twoFinger = true
     @AppStorage(InputSettings.naturalScrollKey) private var natural = true

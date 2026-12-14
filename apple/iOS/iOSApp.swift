@@ -139,10 +139,10 @@ final class AppModel: ObservableObject {
     }
 
     /// The device was turned or its window resized while a session is on: the computer's
-    /// display follows, where it can.
+    /// display follows, where it can (or reconnects if the host can't reconfigure in place).
     func screenChanged() {
         guard let c = current, case .streaming = session.state else { return }
-        session.reconfigure(display: asked(for: c))
+        redisplay(c)
     }
 
     /// Leave the session, keeping its last picture as the computer's thumbnail.
@@ -193,6 +193,11 @@ final class AppModel: ObservableObject {
         if c.name == c.address, !host.name.isEmpty { c.name = host.name }
         store.update(c)
         current = c
+        // If the device rotated or its window resized while connecting, apply the current size now.
+        let want = asked(for: c)
+        if let sent = session.display, sent.width != want.width || sent.height != want.height {
+            screenChanged()
+        }
     }
 }
 
@@ -210,34 +215,43 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var session: ViewerSession
     @State private var started = false
+    /// Edge-to-edge window bounds in points (never double-counting safe-area insets).
+    @State private var windowSize: CGSize = .zero
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                if let report = session.report {
-                    Color.black.ignoresSafeArea()
-                    ScrollView {
-                        Text(report).font(.system(size: 12, design: .monospaced)).foregroundStyle(.white)
-                            .textSelection(.enabled).padding(24).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else {
-                    switch session.state {
-                    case .streaming:
-                        SessionScreen()
-                    case .connecting:
-                        GettingInScreen(failure: nil)
-                    case .failed(let reason) where model.current != nil:
-                        GettingInScreen(failure: reason)
-                    default:
-                        ComputersScreen()
-                        RefreshProbe(meter: session.refreshMeter).frame(width: 1, height: 1).opacity(0)
-                    }
+        ZStack {
+            if let report = session.report {
+                Color.black.ignoresSafeArea()
+                ScrollView {
+                    Text(report).font(.system(size: 12, design: .monospaced)).foregroundStyle(.white)
+                        .textSelection(.enabled).padding(24).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
+                switch session.state {
+                case .streaming:
+                    SessionScreen()
+                case .connecting:
+                    GettingInScreen(failure: nil)
+                case .failed(let reason) where model.current != nil:
+                    GettingInScreen(failure: reason)
+                default:
+                    ComputersScreen()
+                    RefreshProbe(meter: session.refreshMeter).frame(width: 1, height: 1).opacity(0)
                 }
             }
-            .onAppear { sized(geo) }
-            .onChange(of: geo.size) { _, _ in sized(geo) }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ignoresSafeArea(edges: session.isActive ? .all : [])
+        // Measure the full edge-to-edge window bounds independently of session safe-area toggles so
+        // iPhone Dynamic Island / home-indicator insets are never added twice once streaming starts.
+        .background {
+            GeometryReader { fullGeo in
+                Color.clear
+                    .onAppear { sized(fullGeo.size) }
+                    .onChange(of: fullGeo.size) { _, newSize in sized(newSize) }
+            }
+            .ignoresSafeArea()
+        }
         .modifier(UnlockPrompt(unlocker: model.unlocker))
         .modifier(SecondFactorPrompt(session: session))
         .alert("Not the computer you scanned", isPresented: Binding(get: { model.scanMismatch != nil }, set: { if !$0 { model.scanMismatch = nil } })) {
@@ -249,15 +263,14 @@ struct RootView: View {
         .persistentSystemOverlays(session.isActive ? .hidden : .automatic)
     }
 
-    /// The whole screen is what the host is asked for, whatever part of it the list uses.
-    private func sized(_ geo: GeometryProxy) {
-        let insets = geo.safeAreaInsets
-        let full = CGSize(
-            width: geo.size.width + insets.leading + insets.trailing, height: geo.size.height + insets.top + insets.bottom)
+    /// The whole window (edge-to-edge) is what the host is asked for, whatever part of it the list uses.
+    private func sized(_ full: CGSize) {
+        guard full.width > 0, full.height > 0 else { return }
+        windowSize = full
         let now = DeviceDisplay.current(for: full, displayScale: UIScreen.main.scale, measured: session.refreshMeter.rate)
         if now.width != model.display.width || now.height != model.display.height {
             model.display = now
-            // Once the turn has settled.
+            // Once the turn or split-view drag has settled.
             let size = (now.width, now.height)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
                 if (model.display.width, model.display.height) == size { model.screenChanged() }
@@ -269,7 +282,8 @@ struct RootView: View {
         started = true
         // Give the refresh meter a moment before an unattended connect reads it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            let d = DeviceDisplay.current(for: full, displayScale: UIScreen.main.scale, measured: session.refreshMeter.rate)
+            let currentSize = windowSize.width > 0 && windowSize.height > 0 ? windowSize : full
+            let d = DeviceDisplay.current(for: currentSize, displayScale: UIScreen.main.scale, measured: session.refreshMeter.rate)
             model.display = d
             if CommandLine.arguments.contains("--demo-session") {
                 // The session screen with its controls and no computer behind it.
