@@ -805,16 +805,18 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             }
         }
         let again = std::mem::take(&mut p.again);
-        let before = Instant::now();
+        let mut frame_arrived = None::<Instant>;
         let taken = {
             let Picture { source, encoding, gpu, .. } = &mut p;
             source.take(gpu, again, |view, meta| {
+                frame_arrived = Some(Instant::now());
                 encoding.converter.convert(gpu, view);
                 link.now_us().saturating_sub(age_us(meta))
             })?
         };
+        let arrived_at = frame_arrived.unwrap_or_else(Instant::now);
         if matches!(taken, Take::Frame(_)) {
-            took_take.push(before.elapsed().as_secs_f32() * 1000.0);
+            took_take.push(arrived_at.elapsed().as_secs_f32() * 1000.0);
         }
         let stamp = match taken {
             Take::Frame(us) => {
@@ -824,7 +826,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
                     motion.end(None);
                 }
                 quiet_since = Instant::now();
-                taken_at = Some(before);
+                taken_at = Some(arrived_at);
                 Some(us)
             }
             // Asked for the newest frame whatever its state and didn't get it: the driver

@@ -357,3 +357,167 @@ fn write_clips() {
         eprintln!("CLIP {w}x{h} slices {slices}: {total} bytes over 60 frames");
     }
 }
+
+/// Measure bare-metal convert + encode latency on every hardware GPU (NVIDIA NVENC & AMD D3D12)
+/// across gaming resolutions, codecs, and SDR/HDR without touching any display or window.
+#[test]
+#[ignore]
+fn bench_gpu_pipeline() {
+    use std::time::Instant;
+    use windows::Win32::Graphics::Direct3D11::{D3D11_QUERY_DESC, D3D11_QUERY_EVENT};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+
+    // First dump DXGI enumeration order, VRAM, and attached outputs.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+        let mut i = 0u32;
+        while let Ok(a) = factory.EnumAdapters1(i) {
+            let d = a.GetDesc1().unwrap();
+            let name = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned();
+            let mut outputs = Vec::new();
+            let mut j = 0u32;
+            while let Ok(o) = a.EnumOutputs(j) {
+                if let Ok(od) = o.GetDesc() {
+                    outputs.push(String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0').to_owned());
+                }
+                j += 1;
+            }
+            eprintln!("DXGI[{i}]: {name} vendor={:#06x} vram={} MiB luid={:08x}:{:08x} outputs={outputs:?}",
+                d.VendorId, d.DedicatedVideoMemory / (1024 * 1024), d.AdapterLuid.HighPart, d.AdapterLuid.LowPart);
+            i += 1;
+        }
+    }
+
+    let pct = |sorted: &[f64], p: f64| -> f64 {
+        if sorted.is_empty() { 0.0 } else { sorted[((sorted.len() - 1) as f64 * p) as usize] }
+    };
+
+    let bench_one = |gpu: &Gpu, label: &str, mode: Mode, w: u32, h: u32, hdr: bool, fps: u32| {
+        let (fmt, input, output) = if hdr {
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, Input::Linear { white: 3.0 }, Output::Pq { sdr_white: 203.0 })
+        } else {
+            (DXGI_FORMAT_B8G8R8A8_UNORM, Input::Encoded, Output::Sdr)
+        };
+        let bpp = if hdr { 8usize } else { 4usize };
+        let mut views = Vec::new();
+        for f in 0..4u32 {
+            let mut raw = vec![0u8; (w as usize) * (h as usize) * bpp];
+            for y in 0..h as usize {
+                let val = (((y + f as usize * 31) * 5) & 0xff) as u8;
+                let row = &mut raw[y * w as usize * bpp..(y + 1) * w as usize * bpp];
+                row.fill(val);
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default()
+            };
+            let init = D3D11_SUBRESOURCE_DATA { pSysMem: raw.as_ptr() as *const _, SysMemPitch: w * bpp as u32, SysMemSlicePitch: 0 };
+            unsafe {
+                let mut tex = None;
+                gpu.device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).unwrap();
+                let mut srv = None;
+                gpu.device.CreateShaderResourceView(&tex.unwrap(), None, Some(&mut srv)).unwrap();
+                views.push(srv.unwrap());
+            }
+        }
+        let converter = match Converter::new(gpu, w, h, input, output, mode.chroma == Chroma::C444) {
+            Ok(c) => c,
+            Err(e) => { eprintln!("{label}: converter failed: {e:#}"); return; }
+        };
+        let mut encoder = match encode::open(gpu, &converter.output, &Settings { mode, width: w, height: h, fps, bitrate: 150_000_000, hdr, light: None }) {
+            Ok(e) => e,
+            Err(e) => { eprintln!("{label}: encoder failed: {e:#}"); return; }
+        };
+        let q = unsafe {
+            let mut q = None;
+            gpu.device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut q)).unwrap();
+            q.unwrap()
+        };
+
+        // Measure convert-only GPU time (with event query) first
+        let mut conv_gpu = Vec::new();
+        for n in 0..80usize {
+            let t0 = Instant::now();
+            converter.convert(gpu, &views[n % views.len()]);
+            unsafe {
+                gpu.context.End(&q);
+                gpu.context.Flush();
+                let mut done: u32 = 0;
+                while gpu.context.GetData(&q, Some(&mut done as *mut _ as *mut _), 4, 0).is_err() || done == 0 {
+                    std::hint::spin_loop();
+                }
+            }
+            if n >= 15 { conv_gpu.push(t0.elapsed().as_secs_f64() * 1000.0); }
+        }
+        conv_gpu.sort_by(f64::total_cmp);
+
+        // Measure pipelined convert + Flush + encode_how (exact host pipeline path)
+        let mut submit_ms = Vec::new();
+        let mut enc_ms = Vec::new();
+        let mut tot_ms = Vec::new();
+        for n in 0..120u64 {
+            let t0 = Instant::now();
+            converter.convert(gpu, &views[(n as usize) % views.len()]);
+            unsafe { gpu.context.Flush(); }
+            let t1 = Instant::now();
+            let _made = encoder.encode_how(0, n, How { idr: n == 0, first: n == 0, ..How::default() }).unwrap();
+            let t2 = Instant::now();
+            if n >= 20 {
+                submit_ms.push((t1 - t0).as_secs_f64() * 1000.0);
+                enc_ms.push((t2 - t1).as_secs_f64() * 1000.0);
+                tot_ms.push((t2 - t0).as_secs_f64() * 1000.0);
+            }
+        }
+        submit_ms.sort_by(f64::total_cmp);
+        enc_ms.sort_by(f64::total_cmp);
+        tot_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "{label:<36} | conv_gpu p50={:5.2} p99={:5.2} | submit={:4.2} | enc p50={:5.2} p99={:5.2} | total p50={:5.2} p99={:5.2} ms",
+            pct(&conv_gpu, 0.5), pct(&conv_gpu, 0.99),
+            pct(&submit_ms, 0.5),
+            pct(&enc_ms, 0.5), pct(&enc_ms, 0.99),
+            pct(&tot_ms, 0.5), pct(&tot_ms, 0.99),
+        );
+    };
+
+    if let Some(gpu) = nvidia() {
+        eprintln!("=== NVIDIA ({}) ===", gpu.adapter);
+        let av1 = Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 };
+        let hevc = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
+        let h444 = Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 };
+        for (name, w, h) in [("1080p", 1920, 1080), ("1440p", 2560, 1440), ("3024x1986", 3024, 1986), ("4K", 3840, 2160)] {
+            bench_one(&gpu, &format!("NV {name} AV1 SDR @120"), av1, w, h, false, 120);
+            bench_one(&gpu, &format!("NV {name} AV1 HDR @120"), av1, w, h, true, 120);
+            bench_one(&gpu, &format!("NV {name} HEVC SDR @120"), hevc, w, h, false, 120);
+            bench_one(&gpu, &format!("NV {name} H444 SDR @120"), h444, w, h, false, 120);
+        }
+        bench_one(&gpu, "NV 1440p AV1 SDR @240", av1, 2560, 1440, false, 240);
+        bench_one(&gpu, "NV 4K AV1 SDR @240", av1, 3840, 2160, false, 240);
+    }
+
+    // Also benchmark AMD discrete GPU if present
+    let amd_luid = unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+        let mut i = 0u32;
+        let mut best = None;
+        while let Ok(a) = factory.EnumAdapters1(i) {
+            let d = a.GetDesc1().unwrap();
+            if d.VendorId == 0x1002 && d.DedicatedVideoMemory > 4 * 1024 * 1024 * 1024 {
+                best = Some((d.AdapterLuid.LowPart, d.AdapterLuid.HighPart));
+                break;
+            }
+            i += 1;
+        }
+        best
+    };
+    if let Some(luid) = amd_luid {
+        if let Ok(gpu) = Gpu::on_adapter(luid) {
+            eprintln!("=== AMD ({}) ===", gpu.adapter);
+            let hevc = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
+            for (name, w, h) in [("1080p", 1920, 1080), ("1440p", 2560, 1440), ("4K", 3840, 2160)] {
+                bench_one(&gpu, &format!("AMD {name} HEVC SDR @120"), hevc, w, h, false, 120);
+            }
+        }
+    }
+}
