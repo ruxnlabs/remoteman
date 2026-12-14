@@ -1,30 +1,26 @@
 package com.ruxn.remoteman.phone
 
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
 import com.ruxn.remoteman.AppModel
+import com.ruxn.remoteman.RmTheme
 import com.ruxn.remoteman.Screen
+import com.ruxn.remoteman.ThemeChoice
 
-/** Phones and tablets: Material 3, in the device's own colours where it has them (Android 12+). */
+/**
+ * Phones and tablets: PC-matched OLED Dark / Crisp Light design system ([RmTheme]) with Blue,
+ * Mauve, or Lavender accents.
+ */
 @Composable
 fun PhoneApp(model: AppModel) {
-    val dark = isSystemInDarkTheme()
-    val ctx = LocalContext.current
-    val colors = when {
-        Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(ctx)
-        Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(ctx)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (model.prefs.theme) {
+        ThemeChoice.Dark -> true
+        ThemeChoice.Light -> false
+        ThemeChoice.System -> systemDark
     }
-    MaterialTheme(colorScheme = colors) {
+    RmTheme(dark = dark, accent = model.prefs.accent) {
         BackHandler(enabled = model.stack.size > 1) { model.back() }
         when (val s = model.screen) {
             Screen.Computers -> ComputersScreen(model)
@@ -32,7 +28,7 @@ fun PhoneApp(model: AppModel) {
             is Screen.Computer -> ComputerScreen(model, s.id)
             Screen.Settings -> SettingsScreen(model)
             Screen.Scan -> ScanScreen(model)
-            Screen.Session -> MaterialTheme(colorScheme = if (Build.VERSION.SDK_INT >= 31) dynamicDarkColorScheme(ctx) else darkColorScheme()) {
+            Screen.Session -> RmTheme(dark = true, accent = model.prefs.accent) {
                 PhoneSession(model)
             }
         }

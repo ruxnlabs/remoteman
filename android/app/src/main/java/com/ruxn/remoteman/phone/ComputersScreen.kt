@@ -1,44 +1,41 @@
 package com.ruxn.remoteman.phone
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -47,100 +44,218 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.ruxn.remoteman.AppModel
 import com.ruxn.remoteman.Computer
 import com.ruxn.remoteman.Found
+import com.ruxn.remoteman.LocalRmPalette
+import com.ruxn.remoteman.OsChip
+import com.ruxn.remoteman.RemotemanMark
 import com.ruxn.remoteman.Screen
+import com.ruxn.remoteman.StatusPill
+import com.ruxn.remoteman.osPreviewBrush
 
 /** The computers this device knows: tap one to connect; add or pair another. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ComputersScreen(model: AppModel) {
-    val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val p = LocalRmPalette.current
     var forgetting by remember { mutableStateOf<Computer?>(null) }
-    // Look for computers on this network while this screen is in sight.
     DisposableEffect(Unit) {
         model.lookNearby(true)
         onDispose { model.lookNearby(false) }
     }
-    Scaffold(
-        modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
-        topBar = {
-            LargeTopAppBar(
-                title = { Text("Computers") },
-                actions = {
-                    IconButton(onClick = { model.push(Screen.Settings) }) { Icon(Icons.Default.Settings, contentDescription = "Settings") }
-                },
-                scrollBehavior = scroll,
-            )
-        },
-        floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { model.push(Screen.Add) },
-                icon = { Icon(Icons.Default.Add, contentDescription = null) },
-                text = { Text("Add computer") },
-            )
-        },
-    ) { padding ->
-        val computers = model.store.computers.sortedByDescending { it.lastUsed ?: it.added }
-        Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
-            LazyColumn(
-                modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                model.note?.let { note ->
-                    item {
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                            Text(note, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer)
-                        }
+    val computers = model.store.computers.sortedByDescending { it.lastUsed ?: it.added }
+    val nearby = model.nearbyNew
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(p.base)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        // Brand top bar matching desktop remoteman
+        Row(
+            Modifier
+                .widthIn(max = 720.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                RemotemanMark(size = 30.dp)
+                Text("Computers", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(p.accent)
+                        .clickable { model.push(Screen.Add) }
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(16.dp))
+                    Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.onAccent)
+                }
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(p.card)
+                        .border(1.dp, p.border, CircleShape)
+                        .clickable { model.push(Screen.Settings) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = p.text, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
+
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 720.dp).fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 32.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            model.note?.let { note ->
+                item {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(p.redBg)
+                            .border(1.dp, p.red.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .padding(14.dp),
+                    ) {
+                        Text(note, fontSize = 13.sp, color = p.red)
                     }
                 }
-                model.info?.let { info ->
-                    item {
-                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                            ListItem(
-                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                                headlineContent = { Text(info) },
-                                trailingContent = { TextButton(onClick = { model.cancelWake() }) { Text("Cancel") } },
+            }
+            model.info?.let { info ->
+                item {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(p.accentBg)
+                            .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(info, fontSize = 13.sp, color = p.text, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { model.cancelWake() }) { Text("Cancel", color = p.accent) }
+                    }
+                }
+            }
+
+            if (computers.isEmpty()) {
+                item { Empty(model) }
+            }
+
+            items(computers, key = { it.id }) { c ->
+                ComputerCard(
+                    c = c,
+                    online = model.seen(c) != null,
+                    canWake = model.canWake(c),
+                    onConnect = { model.connect(c) },
+                    onSettings = { model.push(Screen.Computer(c.id)) },
+                    onWake = { model.wake(c) },
+                    onForget = { forgetting = c },
+                )
+            }
+
+            // Nearby grouped inset section
+            item(key = "nearby-section") {
+                Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            "NEARBY ON THIS NETWORK",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.8.sp,
+                            color = p.muted,
+                        )
+                        if (model.nearby.looking && !model.nearbyNeedsPermission) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Box(Modifier.size(6.dp).clip(CircleShape).background(p.green))
+                                Text("Scanning", fontSize = 11.sp, color = p.green)
+                            }
+                        }
+                    }
+
+                    if (model.nearbyNeedsPermission) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(p.card)
+                                .border(1.dp, p.border, RoundedCornerShape(18.dp))
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text("remoteman can find computers on this network once it may reach them.", fontSize = 13.sp, color = p.subtext)
+                            OutlinedButton(onClick = { model.allowNearby() }) { Text("Find computers nearby") }
+                        }
+                    } else if (nearby.isNotEmpty()) {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(p.card)
+                                .border(1.dp, p.border, RoundedCornerShape(18.dp)),
+                        ) {
+                            nearby.forEachIndexed { idx, f ->
+                                if (idx > 0) Box(Modifier.fillMaxWidth().height(1.dp).background(p.border))
+                                NearbyRow(f, onPair = { model.pairNearby(f) })
+                            }
+                        }
+                    } else {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(p.card)
+                                .border(1.dp, p.border, RoundedCornerShape(18.dp))
+                                .padding(16.dp),
+                        ) {
+                            Text(
+                                if (model.nearby.looking) "Looking for computers running remoteman on this network…"
+                                else "Not looking: this ${model.session.deviceKind} may not be on a network.",
+                                fontSize = 13.sp,
+                                color = p.muted,
                             )
                         }
                     }
-                }
-                if (computers.isEmpty()) item { Empty(model) }
-                items(computers, key = { it.id }) { c ->
-                    ComputerRow(
-                        c, online = model.seen(c) != null, canWake = model.canWake(c),
-                        onConnect = { model.connect(c) }, onSettings = { model.push(Screen.Computer(c.id)) },
-                        onWake = { model.wake(c) }, onForget = { forgetting = c },
-                    )
-                }
-                // Nearby: computers advertising on this network that this device doesn't have.
-                val nearby = model.nearbyNew
-                item(key = "nearby") {
-                    Column(Modifier.padding(top = 16.dp, start = 4.dp, end = 4.dp)) {
-                        Text("Nearby", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Or pair by QR code or address", fontSize = 12.sp, color = p.muted)
                         Text(
-                            when {
-                                model.nearbyNeedsPermission -> "remoteman can find computers on this network once it may reach them."
-                                nearby.isNotEmpty() -> "Running remoteman on this network, not paired with this ${model.session.deviceKind}."
-                                model.nearby.looking -> "Looking for computers running remoteman on this network…"
-                                else -> "Not looking: this ${model.session.deviceKind} may not be on a network."
-                            },
-                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            "Scan QR",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.accent,
+                            modifier = Modifier.clickable { model.push(Screen.Scan) }.padding(vertical = 4.dp, horizontal = 4.dp),
                         )
-                        if (model.nearbyNeedsPermission) {
-                            OutlinedButton(onClick = { model.allowNearby() }, modifier = Modifier.padding(top = 8.dp)) { Text("Find computers nearby") }
-                        }
                     }
                 }
-                items(nearby, key = { "nearby:" + it.name }) { f -> NearbyRow(f, onPair = { model.pairNearby(f) }) }
             }
         }
     }
@@ -149,93 +264,188 @@ fun ComputersScreen(model: AppModel) {
 
 @Composable
 private fun Empty(model: AppModel) {
-    Column(Modifier.fillMaxWidth().padding(top = 48.dp, start = 16.dp, end = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Text("No computers yet", style = MaterialTheme.typography.headlineSmall)
-        Spacer(Modifier.height(8.dp))
+    val p = LocalRmPalette.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .background(p.card)
+            .border(1.dp, p.border, RoundedCornerShape(22.dp))
+            .padding(28.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        RemotemanMark(size = 44.dp)
+        Text("No computers yet", fontSize = 19.sp, fontWeight = FontWeight.SemiBold, color = p.text)
         Text(
-            "Start remoteman on your computer with pairing on, then add it here by its code or its address.",
-            style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            "Start remoteman on your computer with pairing on, then add it here by its code or address.",
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center,
+            color = p.muted,
         )
-        Spacer(Modifier.height(24.dp))
-        Button(onClick = { model.push(Screen.Add) }) { Text("Add a computer") }
+        Spacer(Modifier.height(4.dp))
+        Button(
+            onClick = { model.push(Screen.Add) },
+            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+            shape = CircleShape,
+        ) {
+            Text("Add a computer", fontWeight = FontWeight.SemiBold)
+        }
     }
 }
 
 @Composable
-private fun ComputerRow(c: Computer, online: Boolean, canWake: Boolean, onConnect: () -> Unit, onSettings: () -> Unit, onWake: () -> Unit, onForget: () -> Unit) {
+private fun ComputerCard(
+    c: Computer,
+    online: Boolean,
+    canWake: Boolean,
+    onConnect: () -> Unit,
+    onSettings: () -> Unit,
+    onWake: () -> Unit,
+    onForget: () -> Unit,
+) {
+    val p = LocalRmPalette.current
     var menu by remember { mutableStateOf(false) }
-    Card(onClick = onConnect, modifier = Modifier.fillMaxWidth()) {
-        ListItem(
-            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-            leadingContent = { Monogram(c.name, online) },
-            headlineContent = { Text(c.name, style = MaterialTheme.typography.titleMedium) },
-            supportingContent = {
-                val parts = listOfNotNull(if (online) "On this network" else null, c.osLine.takeIf { it != c.address }, c.address, c.usedLine() ?: if (!c.paired) "Not paired yet" else null)
-                Text(parts.joinToString(" · "))
-            },
-            trailingContent = {
-                Box {
-                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More for ${c.name}") }
-                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("Connect") }, onClick = { menu = false; onConnect() })
-                        if (canWake) DropdownMenuItem(text = { Text("Wake and connect") }, onClick = { menu = false; onWake() })
-                        DropdownMenuItem(text = { Text("Computer settings") }, onClick = { menu = false; onSettings() })
-                        DropdownMenuItem(text = { Text("Forget…") }, onClick = { menu = false; onForget() })
-                    }
+    val shape = RoundedCornerShape(20.dp)
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(p.card)
+            .border(1.dp, p.border, shape)
+            .clickable(onClick = onConnect),
+    ) {
+        // OS-tinted preview header matching desktop cards
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(74.dp)
+                .background(osPreviewBrush(c.os))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.Bottom,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            OsChip(c.osLine.takeIf { it != c.address } ?: "Computer")
+            StatusPill(online = online, canWake = canWake)
+        }
+
+        // Card footer with host details + primary action + overflow
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(c.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(2.dp))
+                val meta = listOfNotNull(c.address, c.usedLine() ?: if (!c.paired) "Not paired yet" else null).joinToString(" · ")
+                Text(meta, fontSize = 12.sp, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+
+            if (!online && canWake) {
+                Box(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(p.surface0)
+                        .border(1.dp, p.borderStrong, CircleShape)
+                        .clickable(onClick = onWake)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text("Wake", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.text)
                 }
-            },
-        )
+            } else {
+                Box(
+                    Modifier
+                        .clip(CircleShape)
+                        .background(if (online) p.accent else p.surface0)
+                        .border(if (online) 0.dp else 1.dp, if (online) Color.Transparent else p.borderStrong, CircleShape)
+                        .clickable(onClick = onConnect)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                ) {
+                    Text("Connect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (online) p.onAccent else p.text)
+                }
+            }
+
+            Box {
+                Box(
+                    Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(p.surface0)
+                        .clickable { menu = true },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "More for ${c.name}", tint = p.subtext, modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Connect") }, onClick = { menu = false; onConnect() })
+                    if (canWake) DropdownMenuItem(text = { Text("Wake and connect") }, onClick = { menu = false; onWake() })
+                    DropdownMenuItem(text = { Text("Computer settings") }, onClick = { menu = false; onSettings() })
+                    DropdownMenuItem(text = { Text("Forget…", color = p.red) }, onClick = { menu = false; onForget() })
+                }
+            }
+        }
     }
 }
 
 /** A computer seen on this network that this device isn't paired with: Pair goes through the usual pairing. */
 @Composable
 private fun NearbyRow(f: Found, onPair: () -> Unit) {
-    Card(
-        onClick = onPair, enabled = f.address != null, modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+    val p = LocalRmPalette.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(enabled = f.address != null, onClick = onPair)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ListItem(
-            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-            leadingContent = { Monogram(f.name, online = true) },
-            headlineContent = { Text(f.name, style = MaterialTheme.typography.titleMedium) },
-            supportingContent = { Text(listOfNotNull(f.osLine.ifEmpty { null }, f.address ?: "Finding its address…").joinToString(" · ")) },
-            trailingContent = { OutlinedButton(onClick = onPair, enabled = f.address != null) { Text("Pair") } },
-        )
-    }
-}
-
-/** The computer's initial; [online]: a dot for "seen on this network now". */
-@Composable
-fun Monogram(name: String, online: Boolean = false) {
-    Box(Modifier.size(44.dp)) {
-        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(44.dp)) {
-            Box(contentAlignment = Alignment.Center) {
-                Text(name.trim().take(1).uppercase(), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
-            }
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(p.surface0),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(f.name.trim().take(1).uppercase(), fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
         }
-        if (online) {
-            Box(
-                Modifier.align(Alignment.BottomEnd).size(14.dp)
-                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
-                    .background(OnlineGreen, CircleShape),
+        Column(Modifier.weight(1f)) {
+            Text(f.name, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                listOfNotNull(f.osLine.ifEmpty { null }, f.address ?: "Finding its address…").joinToString(" · "),
+                fontSize = 12.sp,
+                color = p.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
+        Box(
+            Modifier
+                .clip(CircleShape)
+                .background(p.surface0)
+                .border(1.dp, p.borderStrong, CircleShape)
+                .clickable(enabled = f.address != null, onClick = onPair)
+                .padding(horizontal = 13.dp, vertical = 6.dp),
+        ) {
+            Text("Pair", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (f.address != null) p.text else p.muted)
+        }
     }
 }
 
-/** The dot of a computer seen on this network. */
-val OnlineGreen = Color(0xFF34A853)
+/** The dot of a computer seen on this network (kept for TV/compatibility). */
+val OnlineGreen = Color(0xFFA6E3A1)
 
 @Composable
 fun ForgetDialog(model: AppModel, c: Computer, onDone: () -> Unit, after: () -> Unit = {}) {
+    val p = LocalRmPalette.current
     AlertDialog(
         onDismissRequest = onDone,
-        title = { Text("Forget ${c.name}?") },
-        text = { Text("Its key is removed from this ${model.session.deviceKind}, so connecting again needs pairing again. Revoke this ${model.session.deviceKind} on the computer too.") },
+        containerColor = p.card,
+        title = { Text("Forget ${c.name}?", color = p.text) },
+        text = { Text("Its key is removed from this ${model.session.deviceKind}, so connecting again needs pairing again. Revoke this ${model.session.deviceKind} on the computer too.", color = p.subtext) },
         confirmButton = {
-            TextButton(onClick = { model.store.forget(c); onDone(); after() }) { Text("Forget", color = MaterialTheme.colorScheme.error) }
+            TextButton(onClick = { model.store.forget(c); onDone(); after() }) { Text("Forget", color = p.red) }
         },
-        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel", color = p.subtext) } },
     )
 }

@@ -3,13 +3,19 @@ package com.ruxn.remoteman.phone
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +28,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -30,15 +37,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -48,6 +53,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
@@ -57,22 +63,29 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ruxn.remoteman.AppModel
+import com.ruxn.remoteman.LocalRmPalette
 import com.ruxn.remoteman.Phase
-import com.ruxn.remoteman.Placement
+import com.ruxn.remoteman.RemotemanMark
+import com.ruxn.remoteman.StatsHudCard
+import com.ruxn.remoteman.TouchMode
 
-/** Connecting, pairing, the second factor, the picture with its controls, and the end. */
+/** Connecting, pairing, the second factor, the picture with thumb-reachable controls, and the end. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PhoneSession(model: AppModel) {
     val session = model.session
-    // The keyboard put away by the system (its own Back) is put away here too.
     val ime = WindowInsets.isImeVisible
     var imeSeen by remember { mutableStateOf(false) }
     LaunchedEffect(ime) {
         if (ime) imeSeen = true else if (imeSeen) { imeSeen = false; model.keyboard = false }
+    }
+    // If the phone rotated while connecting, reconcile once streaming starts.
+    LaunchedEffect(session.phase) {
+        if (session.phase == Phase.Streaming) model.scheduleScreenChanged()
     }
     Box(Modifier.fillMaxSize().background(Color.Black)) {
         com.ruxn.remoteman.Picture(model)
@@ -81,64 +94,114 @@ fun PhoneSession(model: AppModel) {
             is Phase.SecondFactor -> Backdrop { SecondFactor(model, p.left) }
             is Phase.Ended -> Backdrop { Ended(model, p) }
             Phase.Streaming -> Controls(model)
-            Phase.Idle -> Backdrop { Box(Modifier.size(48.dp)) { CircularProgressIndicator() } }
+            Phase.Idle -> Backdrop {
+                Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(Modifier.size(36.dp), color = LocalRmPalette.current.accent)
+                }
+            }
         }
     }
 }
 
-/** The dark ground the getting-in states sit on, over the (not yet shown) picture. */
+/** The OLED dark ground the getting-in states sit on, over the (not yet shown) picture. */
 @Composable
 private fun Backdrop(content: @Composable () -> Unit) {
+    val p = LocalRmPalette.current
     Box(
-        Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF1B2430), Color(0xFF0B0D12)))).safeDrawingPadding().imePadding(),
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(p.accentBg.copy(alpha = 0.25f), p.base, p.mantle)))
+            .safeDrawingPadding()
+            .imePadding(),
         contentAlignment = Alignment.Center,
     ) {
-        Surface(
-            color = Color.White.copy(alpha = 0.06f), shape = RoundedCornerShape(32.dp),
-            modifier = Modifier.padding(20.dp).widthIn(max = 560.dp).fillMaxWidth(),
-        ) {
-            Column(
-                Modifier.verticalScroll(rememberScrollState()).padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(20.dp),
-            ) { content() }
-        }
+        Column(
+            Modifier
+                .padding(20.dp)
+                .widthIn(max = 460.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(28.dp))
+                .background(p.card)
+                .border(1.dp, p.border, RoundedCornerShape(28.dp))
+                .verticalScroll(rememberScrollState())
+                .padding(22.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) { content() }
     }
 }
 
 @Composable
-private fun Connecting(model: AppModel, p: Phase.Connecting) {
+private fun Connecting(model: AppModel, st: Phase.Connecting) {
+    val p = LocalRmPalette.current
     val c = model.session.computer
-    // Until the computer has said its name, it's "the computer", not its address twice.
     val name = c?.name?.takeIf { it != c.address } ?: "the computer"
     val device = model.session.deviceKind
     val placement = c?.placement ?: model.prefs.placement
-    Text("Connecting to $name", style = MaterialTheme.typography.headlineSmall, color = Color.White)
-    Text(
-        if (c?.paired == false) "Pairing this $device with the computer." else "Reaching your session.",
-        style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.7f),
-    )
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Step(if (p.stage >= 2) StepState.Done else StepState.Current, "Reaching $name", "At ${c?.address ?: "its address"}.")
-        Step(
-            when { p.stage >= 2 -> StepState.Done; p.stage == 1 -> StepState.Current; else -> StepState.Pending },
-            "Recognising it by its key", if (c?.paired == false) "This first connection pairs the two." else null,
-        )
-        Step(if (p.stage >= 2) StepState.Current else StepState.Pending, placement.becomes(device), null)
+
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        RemotemanMark(size = 36.dp)
+        Column {
+            Text(
+                if (st.code != null) "Pairing with $name" else "Connecting to $name",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.text,
+            )
+            Text(
+                c?.address ?: "Reaching your session",
+                fontSize = 12.sp,
+                color = p.muted,
+            )
+        }
     }
-    p.code?.let { code -> PairingCode(code, name) }
-    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Step(if (st.stage >= 2) StepState.Done else StepState.Current, "Reaching $name", "At ${c?.address ?: "its address"}")
+        Step(
+            when { st.stage >= 2 -> StepState.Done; st.stage == 1 -> StepState.Current; else -> StepState.Pending },
+            "Verifying its key",
+            if (c?.paired == false) "First connection pairs this $device" else null,
+        )
+        Step(if (st.stage >= 2) StepState.Current else StepState.Pending, placement.becomes(device), null)
+    }
+
+    st.code?.let { code -> PairingCode(code, name) }
+
+    OutlinedButton(
+        onClick = { model.leaveSession() },
+        modifier = Modifier.fillMaxWidth().height(44.dp),
+        shape = CircleShape,
+    ) { Text("Cancel") }
 }
 
 @Composable
 private fun PairingCode(code: String, name: String) {
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    val p = LocalRmPalette.current
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(p.well)
+            .border(1.dp, p.border, RoundedCornerShape(18.dp))
+            .padding(vertical = 16.dp, horizontal = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text("PAIRING CODE", fontSize = 10.sp, letterSpacing = 1.6.sp, color = p.muted)
         Text(
-            code, color = Color.White, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, fontSize = 40.sp, letterSpacing = 2.sp,
+            code,
+            color = p.text,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            fontSize = 36.sp,
+            letterSpacing = 3.sp,
             modifier = Modifier.semantics { contentDescription = "Pairing code $code" },
         )
         Text(
-            "${name.replaceFirstChar { it.uppercase() }} is waiting for its owner. Check that it shows the same code, then confirm the pairing there.",
-            style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.7f), textAlign = TextAlign.Center,
+            "Check that ${name.replaceFirstChar { it.uppercase() }} shows the same code and confirm there.",
+            fontSize = 12.sp,
+            color = p.muted,
+            textAlign = TextAlign.Center,
         )
     }
 }
@@ -147,103 +210,335 @@ private enum class StepState { Done, Current, Pending }
 
 @Composable
 private fun Step(state: StepState, title: String, sub: String?) {
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+    val p = LocalRmPalette.current
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
             when (state) {
-                StepState.Done -> Icon(Icons.Default.CheckCircle, contentDescription = "Done", tint = Color(0xFF45D166))
-                StepState.Current -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
-                StepState.Pending -> Box(Modifier.size(18.dp).background(Color.White.copy(alpha = 0.15f), RoundedCornerShape(9.dp)))
+                StepState.Done -> Icon(Icons.Default.CheckCircle, contentDescription = "Done", tint = p.green, modifier = Modifier.size(20.dp))
+                StepState.Current -> CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = p.accent)
+                StepState.Pending -> Box(Modifier.size(16.dp).background(p.surface0, CircleShape))
             }
         }
         Column {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = if (state == StepState.Pending) Color.White.copy(alpha = 0.6f) else Color.White)
-            sub?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.6f)) }
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = if (state == StepState.Pending) p.muted else p.text)
+            sub?.let { Text(it, fontSize = 12.sp, color = p.muted) }
         }
     }
 }
 
 @Composable
 private fun SecondFactor(model: AppModel, left: Int) {
+    val p = LocalRmPalette.current
     val name = model.session.computer?.name ?: "The computer"
     var code by remember { mutableStateOf("") }
     var remember by remember { mutableStateOf(true) }
     val send = { if (code.isNotBlank()) model.session.secondFactor(code, remember) }
-    Text("Code from your authenticator app", style = MaterialTheme.typography.headlineSmall, color = Color.White)
+
+    Text("Authenticator code", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = p.text)
     Text(
-        if (left >= 0) "That code wasn't right. $left ${if (left == 1) "try" else "tries"} left." else "$name asks for the six-digit code its owner's authenticator app shows for it.",
-        style = MaterialTheme.typography.bodyMedium, color = if (left >= 0) MaterialTheme.colorScheme.error else Color.White.copy(alpha = 0.7f),
+        if (left >= 0) "That code wasn't right. $left ${if (left == 1) "try" else "tries"} left."
+        else "$name asks for the six-digit code its owner's authenticator app shows.",
+        fontSize = 13.sp,
+        color = if (left >= 0) p.red else p.subtext,
     )
     OutlinedTextField(
-        value = code, onValueChange = { code = it.filter(Char::isDigit).take(8) }, label = { Text("Code") }, singleLine = true,
+        value = code,
+        onValueChange = { code = it.filter(Char::isDigit).take(8) },
+        label = { Text("Code") },
+        singleLine = true,
+        shape = RoundedCornerShape(14.dp),
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Go),
-        keyboardActions = KeyboardActions(onGo = { send() }), modifier = Modifier.fillMaxWidth(),
+        keyboardActions = KeyboardActions(onGo = { send() }),
+        modifier = Modifier.fillMaxWidth(),
     )
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked = remember, onCheckedChange = { remember = it })
-        Text("Don't ask on this ${model.session.deviceKind} for a while", color = Color.White)
+        Text("Don't ask on this ${model.session.deviceKind} for a while", fontSize = 13.sp, color = p.text)
     }
-    Button(onClick = send, enabled = code.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("Continue") }
-    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth()) { Text("Cancel") }
+    Button(
+        onClick = send,
+        enabled = code.isNotBlank(),
+        modifier = Modifier.fillMaxWidth().height(44.dp),
+        shape = CircleShape,
+        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+    ) { Text("Continue", fontWeight = FontWeight.SemiBold) }
+    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth().height(44.dp), shape = CircleShape) { Text("Cancel") }
 }
 
 @Composable
-private fun Ended(model: AppModel, p: Phase.Ended) {
+private fun Ended(model: AppModel, end: Phase.Ended) {
+    val p = LocalRmPalette.current
     val c = model.session.computer
-    Text(p.headline, style = MaterialTheme.typography.headlineSmall, color = Color.White)
-    Text(p.reason, style = MaterialTheme.typography.bodyMedium, color = Color.White.copy(alpha = 0.7f))
-    if (c != null && p.retry) {
-        Button(onClick = { if (p.keyChanged) model.pairAgain(c) else model.connect(c) }, modifier = Modifier.fillMaxWidth()) {
-            Text(when { p.keyChanged -> "Forget the key and pair again"; p.mustPairAgain -> "Pair again"; p.leftApp || p.byHost -> "Connect again"; else -> "Try again" })
-        }
-    }
-    // It didn't answer: it may be asleep, and its cards are known.
-    if (c != null && p.noAnswer && model.canWake(c)) {
-        OutlinedButton(onClick = { model.wake(c) }, modifier = Modifier.fillMaxWidth()) { Text("Wake it and connect") }
-    }
-    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth()) { Text("Back to computers") }
-}
-
-/** Over the picture: a small handle at the top; tapped (or Back), the session's controls. */
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun Controls(model: AppModel) {
-    val session = model.session
-    Box(Modifier.fillMaxSize().safeDrawingPadding()) {
-        if (model.prefs.showStats) {
+    Text(end.headline, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+    Text(end.reason, fontSize = 13.sp, color = p.subtext)
+    if (c != null && end.retry) {
+        Button(
+            onClick = { if (end.keyChanged) model.pairAgain(c) else model.connect(c) },
+            modifier = Modifier.fillMaxWidth().height(44.dp),
+            shape = CircleShape,
+            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+        ) {
             Text(
-                listOf(session.stream, session.stats).filter { it.isNotEmpty() }.joinToString("\n"),
-                color = Color.White, style = MaterialTheme.typography.labelSmall,
-                modifier = Modifier.align(Alignment.TopStart).padding(8.dp).background(Color.Black.copy(alpha = 0.5f), RoundedCornerShape(8.dp)).padding(8.dp),
+                when {
+                    end.keyChanged -> "Forget key and pair again"
+                    end.mustPairAgain -> "Pair again"
+                    end.leftApp || end.byHost -> "Connect again"
+                    else -> "Try again"
+                },
+                fontWeight = FontWeight.SemiBold,
             )
         }
-        AnimatedVisibility(!model.controls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopCenter)) {
-            Surface(
-                onClick = { model.controls = true }, shape = RoundedCornerShape(50), color = Color.White.copy(alpha = 0.25f),
-                modifier = Modifier.padding(top = 6.dp).semantics { contentDescription = "Session controls" },
-            ) { Box(Modifier.width(56.dp).height(8.dp)) }
+    }
+    if (c != null && end.noAnswer && model.canWake(c)) {
+        OutlinedButton(onClick = { model.wake(c) }, modifier = Modifier.fillMaxWidth().height(44.dp), shape = CircleShape) {
+            Text("Wake it and connect")
         }
-        AnimatedVisibility(model.controls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopCenter)) {
-            Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, tonalElevation = 6.dp, modifier = Modifier.padding(12.dp)) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f, fill = false)) {
-                            Text(session.computer?.name ?: "", style = MaterialTheme.typography.titleMedium)
-                            if (session.stream.isNotEmpty()) Text(session.stream, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth().height(44.dp), shape = CircleShape) {
+        Text("Back to computers")
+    }
+}
+
+/**
+ * Over the live picture:
+ * - Top-left: structured 3-column [StatsHudCard] when enabled.
+ * - Top-right: compact translucent pill to open/hide controls (also opened by Back).
+ * - Bottom: thumb-reachable dark-glass sheet matching iOS (2×3 action tiles + modifier key strip).
+ */
+@Composable
+private fun Controls(model: AppModel) {
+    val p = LocalRmPalette.current
+    val session = model.session
+    val trackpadOn = model.prefs.touchMode == TouchMode.Trackpad
+
+    BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 12.dp, vertical = 8.dp)) {
+        val shortScreen = maxHeight < 540.dp
+        // Structured PC-style Stats HUD (top-left); tuck away while the bottom sheet is open on
+        // short landscape phones so the two overlays never collide.
+        if (model.prefs.showStats && !(shortScreen && model.controls)) {
+            StatsHudCard(
+                snapshot = session.snapshot,
+                stream = session.stream,
+                compact = true,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
+        }
+
+        // Compact translucent trigger pill (top-right, clear of punch-hole camera)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .clip(CircleShape)
+                .background(p.glassBg)
+                .border(1.dp, p.glassBorder, CircleShape)
+                .clickable { model.controls = !model.controls }
+                .padding(horizontal = 12.dp, vertical = 7.dp)
+                .semantics { contentDescription = "Session controls" },
+        ) {
+            Box(Modifier.size(7.dp).clip(CircleShape).background(p.glassGreen))
+            Text(
+                if (model.controls) "Hide" else (session.computer?.name ?: "Controls"),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = p.glassText,
+                maxLines = 1,
+            )
+        }
+
+        // Thumb-reachable dark-glass bottom sheet (matching iOS SessionScreen)
+        AnimatedVisibility(
+            visible = model.controls,
+            enter = fadeIn() + slideInVertically { it / 2 },
+            exit = fadeOut() + slideOutVertically { it / 2 },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 500.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(28.dp))
+                    .background(p.glassBg)
+                    .border(1.dp, p.glassBorder, RoundedCornerShape(28.dp))
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Sheet grabber
+                Box(
+                    Modifier
+                        .align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x55FFFFFF)),
+                )
+
+                // Header row: host name + stream info + Disconnect pill + Close circle
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(p.glassGreen))
+                            Text(
+                                session.computer?.name ?: "Connected",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.glassText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                        IconButton(onClick = { model.controls = false }) { Icon(Icons.Default.Close, contentDescription = "Hide the controls") }
+                        if (session.stream.isNotEmpty()) {
+                            Text(
+                                session.stream,
+                                fontSize = 11.sp,
+                                color = p.glassMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = { model.keyboard = !model.keyboard; model.controls = false }) { Text(if (model.keyboard) "Hide keyboard" else "Keyboard") }
-                        if (model.session.soundOffered) FilledTonalButton(onClick = { model.sound(!model.prefs.sound) }) { Text(if (model.prefs.sound) "Sound off" else "Sound on") }
-                        FilledTonalButton(onClick = { model.prefs.showStats(!model.prefs.showStats) }) { Text(if (model.prefs.showStats) "Hide statistics" else "Statistics") }
-                        Button(
-                            onClick = { model.leaveSession() },
-                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error, contentColor = MaterialTheme.colorScheme.onError),
-                        ) { Text("Disconnect") }
+
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(p.glassRedBg)
+                            .border(1.dp, p.glassRedBorder, CircleShape)
+                            .clickable { model.leaveSession() }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                    ) {
+                        Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.glassRed)
                     }
-                    // The microphone, the camera, the clipboard and files go here when they come.
+
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(p.glassTile)
+                            .clickable { model.controls = false },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = "Hide controls", tint = p.glassText, modifier = Modifier.size(16.dp))
+                    }
+                }
+
+                // 2x3 glass action tile grid
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassTile(
+                        title = "Keyboard",
+                        subtitle = if (model.keyboard) "Shown" else "Type",
+                        active = model.keyboard,
+                        modifier = Modifier.weight(1f),
+                        onClick = { model.keyboard = !model.keyboard; model.controls = false },
+                    )
+                    GlassTile(
+                        title = if (trackpadOn) "Trackpad" else "Direct",
+                        subtitle = "Touch mode",
+                        active = trackpadOn,
+                        modifier = Modifier.weight(1f),
+                        onClick = { model.touchMode(if (trackpadOn) TouchMode.Direct else TouchMode.Trackpad) },
+                    )
+                    GlassTile(
+                        title = "Sound",
+                        subtitle = if (!session.soundOffered) "Unavailable" else if (model.prefs.sound) "On" else "Off",
+                        active = session.soundOffered && model.prefs.sound,
+                        enabled = session.soundOffered,
+                        modifier = Modifier.weight(1f),
+                        onClick = { model.sound(!model.prefs.sound) },
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassTile(
+                        title = "Capture",
+                        subtitle = if (model.prefs.pointerCapture) "Relative" else "Mouse",
+                        active = model.prefs.pointerCapture,
+                        modifier = Modifier.weight(1f),
+                        onClick = { model.pointerCapture(!model.prefs.pointerCapture) },
+                    )
+                    GlassTile(
+                        title = "Stats",
+                        subtitle = if (model.prefs.showStats) "Visible" else "Hidden",
+                        active = model.prefs.showStats,
+                        modifier = Modifier.weight(1f),
+                        onClick = { model.prefs.showStats(!model.prefs.showStats) },
+                    )
+                    GlassTile(
+                        title = model.prefs.codec.title,
+                        subtitle = "Codec",
+                        active = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = { model.codec(model.prefs.codec.next()) },
+                    )
+                }
+
+                // Quick desktop modifier/special key strip (matching iOS)
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    val keys = listOf(
+                        "Esc" to 0x29,
+                        "Tab" to 0x2B,
+                        "Super" to 0xE3,
+                        "Ctrl" to 0xE0,
+                        "Alt" to 0xE2,
+                        "Shift" to 0xE1,
+                    )
+                    for ((label, usage) in keys) {
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(p.glassTile)
+                                .border(1.dp, Color(0x16FFFFFF), RoundedCornerShape(10.dp))
+                                .clickable { model.tapKey(usage) }
+                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                        ) {
+                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.glassText)
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun GlassTile(
+    title: String,
+    subtitle: String,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val p = LocalRmPalette.current
+    val shape = RoundedCornerShape(16.dp)
+    val bg = when {
+        !enabled -> Color(0x0BFFFFFF)
+        active -> p.glassAccentBg
+        else -> p.glassTile
+    }
+    val border = if (active && enabled) p.glassAccent else Color(0x14FFFFFF)
+    val fg = when {
+        !enabled -> p.glassMuted.copy(alpha = 0.55f)
+        active -> p.glassAccent
+        else -> p.glassText
+    }
+    Column(
+        modifier
+            .clip(shape)
+            .background(bg)
+            .border(1.dp, border, shape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(subtitle, fontSize = 10.sp, color = if (active && enabled) fg.copy(alpha = 0.85f) else p.glassMuted, maxLines = 1)
     }
 }

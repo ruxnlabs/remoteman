@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -42,6 +43,28 @@ sealed interface Phase {
 
 /** The display asked for: pixels, scale and refresh rate. */
 data class DisplayRequest(val width: Int, val height: Int, val scale: Float, val refresh: Int)
+
+/** Structured metrics shown in the PC-style 3-column [StatsHudCard]. */
+@Immutable
+data class StatsSnapshot(
+    val fps: Int = 0,
+    val decoded: Int = 0,
+    val dropped: Int = 0,
+    val lost: Int = 0,
+    val keyframes: Int = 0,
+    val rttUs: Int = 0,
+    val ageUs: Int = -1,
+    val bitrateBps: Int = 0,
+    val hostUs: Int = 0,
+    val soundHeldUs: Long = -1L,
+    val soundOutUs: Long = -1L,
+) {
+    val fpsLabel: String get() = if (decoded > 0) "$fps" else "–"
+    val ageLabel: String get() = if (ageUs >= 0) "%.1f ms".format(ageUs / 1000.0) else "–"
+    val rttLabel: String get() = if (rttUs > 0) "%.1f ms".format(rttUs / 1000.0) else "–"
+    val bitrateLabel: String get() = if (bitrateBps > 0) "%.1f Mb/s".format(bitrateBps / 1_000_000.0) else "–"
+    val soundLabel: String get() = if (soundHeldUs >= 0) "%.0f ms".format(soundHeldUs / 1000.0) else "Off"
+}
 
 /**
  * One connection at a time: connecting (with pairing and the second factor), the picture, and
@@ -94,17 +117,28 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         private set
     var stats by mutableStateOf("")
         private set
+    var snapshot by mutableStateOf(StatsSnapshot())
+        private set
+
+    /** The display and codec last sent to the host (for detecting settled rotation/resize changes). */
+    var sentDisplay: DisplayRequest? = null
+        private set
+    var sentPlacement: Placement? = null
+        private set
+    var sentCodec: CodecChoice = CodecChoice.Auto
+        private set
 
     /** The live connection's handle (0 none); main thread only. */
     var handle = 0L
         private set
     /** Bumped whenever a connection is started or left: callbacks of older ones are ignored. */
     private var generation = 0
+    private var lastDecoded = 0
 
     val active: Boolean get() = phase !is Phase.Idle && phase !is Phase.Ended
 
     /** Start connecting to [c], the picture going to [surface]. */
-    fun start(c: Computer, surface: Surface, display: DisplayRequest, placement: Placement) {
+    fun start(c: Computer, surface: Surface, display: DisplayRequest, placement: Placement, codec: CodecChoice = CodecChoice.Auto) {
         stop()
         val gen = ++generation
         computer = c
@@ -112,7 +146,12 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         stream = ""
         streamSize = 0 to 0
         stats = ""
-        val decoders = Decoders.list()
+        snapshot = StatsSnapshot()
+        lastDecoded = 0
+        sentDisplay = display
+        sentPlacement = placement
+        sentCodec = codec
+        val decoders = Decoders.list(codec)
         Decoders.choose()
         val listener = Conn(gen)
         Thread {
@@ -120,6 +159,39 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
             val h = Core.connect(c.address, stateDir, device, true, display.width, display.height, display.scale, display.refresh, decoders, placement.core, surface, listener)
             main.post { connected(gen, h) }
         }.start()
+    }
+
+    /**
+     * Ask the host to change display size/rate/placement and/or codec in place without dropping the
+     * session. Returns false if the host doesn't advertise `configure` or isn't connected.
+     */
+    fun reconfigure(display: DisplayRequest?, placement: Placement?, codec: CodecChoice?): Boolean {
+        val h = handle
+        if (h == 0L || !Core.hasConfigure(h)) return false
+        val d = display
+        val p = placement ?: sentPlacement ?: Placement.Mirror
+        val decoders = codec?.let {
+            Decoders.choose()
+            Decoders.list(it)
+        }.orEmpty()
+        val ok = Core.configure(
+            h,
+            d?.width ?: 0,
+            d?.height ?: 0,
+            d?.scale ?: 1f,
+            d?.refresh ?: 0,
+            p.core,
+            decoders,
+        )
+        if (ok) {
+            if (d != null) {
+                sentDisplay = d
+                sentPlacement = p
+            }
+            if (codec != null) sentCodec = codec
+            Log.i(TAG, "reconfigured: display=$d placement=$p decoders=$decoders")
+        }
+        return ok
     }
 
     private fun connected(gen: Int, h: Long) {
@@ -219,15 +291,40 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
 
     private fun tick(gen: Int) {
         if (gen != generation || handle == 0L) return
-        Core.stats(handle)?.let { s ->
-            val age = if (s[5] >= 0) "%.1f ms".format(s[5] / 1000.0) else "–"
-            stats = "shown ${s[3]} · dropped ${s[4]} · lost ${s[0]} · keyframes ${s[1]} · round trip %.1f ms · age $age".format(s[2] / 1000.0)
+        var soundHeld = -1L
+        var soundOut = -1L
+        val sSound = Core.soundStats(handle)
+        if (sSound != null) {
+            soundHeld = sSound[4]
+            soundOut = sSound[5]
         }
-        Core.soundStats(handle)?.let { s ->
-            val out = if (s[5] >= 0) "%.0f ms".format(s[5] / 1000.0) else "–"
-            val line = "sound: buffer %.0f ms · out $out · concealed ${s[1]} of ${s[0] + s[1]} · late ${s[2]} · underruns ${s[6]}".format(s[4] / 1000.0)
+        Core.stats(handle)?.let { s ->
+            val decoded = s[3]
+            val fps = (decoded - lastDecoded).coerceAtLeast(0)
+            lastDecoded = decoded
+            val bitrate = if (s.size > 6) s[6] else 0
+            val hostUs = if (s.size > 7) s[7] else 0
+            snapshot = StatsSnapshot(
+                fps = fps,
+                decoded = decoded,
+                dropped = s[4],
+                lost = s[0],
+                keyframes = s[1],
+                rttUs = s[2],
+                ageUs = s[5],
+                bitrateBps = bitrate,
+                hostUs = hostUs,
+                soundHeldUs = soundHeld,
+                soundOutUs = soundOut,
+            )
+            val age = if (s[5] >= 0) "%.1f ms".format(s[5] / 1000.0) else "–"
+            stats = "shown $decoded · dropped ${s[4]} · lost ${s[0]} · keyframes ${s[1]} · round trip %.1f ms · age $age".format(s[2] / 1000.0)
+        }
+        if (sSound != null) {
+            val out = if (sSound[5] >= 0) "%.0f ms".format(sSound[5] / 1000.0) else "–"
+            val line = "sound: buffer %.0f ms · out $out · concealed ${sSound[1]} of ${sSound[0] + sSound[1]} · late ${sSound[2]} · underruns ${sSound[6]}".format(sSound[4] / 1000.0)
             stats += "\n" + line
-            if (++soundTicks % 5 == 0) Log.i(TAG, "$line · depth ${s[11]} · peak %.2f · AAudio ${s[7]} frames (burst ${s[8]}), ${if (s[9] == 1L) "exclusive low-latency" else "shared or not low-latency"}".format(s[10] / 1000.0))
+            if (++soundTicks % 5 == 0) Log.i(TAG, "$line · depth ${sSound[11]} · peak %.2f · AAudio ${sSound[7]} frames (burst ${sSound[8]}), ${if (sSound[9] == 1L) "exclusive low-latency" else "shared or not low-latency"}".format(sSound[10] / 1000.0))
         }
         main.postDelayed({ tick(gen) }, 1000)
     }
@@ -252,6 +349,10 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         }
 
         override fun onSecondFactor(left: Int) = post { phase = Phase.SecondFactor(left) }
+
+        override fun onRumble(pad: Int, large: Int, small: Int) = post {
+            gamepads.rumble(pad, large, small)
+        }
 
         override fun onClosed(reason: String) = post {
             Log.i(TAG, "closed: $reason")

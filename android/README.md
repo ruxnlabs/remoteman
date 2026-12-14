@@ -10,8 +10,9 @@ The viewer for phones, tablets and TVs. One app; Kotlin around the shared Rust c
 
 ## The interface
 
-Native to Android, as the other platforms are to theirs: Jetpack Compose with Material 3 on
-phones and tablets (the device's own colours on Android 12+), Compose for TV
+Native to Android while matching the PC apps' visual language (`Theme.kt`, tokens from
+`crates/remoteman-ui/src/theme.rs`): deep OLED dark and crisp light themes with Blue, Mauve, or
+Lavender accents; Jetpack Compose on phones and tablets, Compose for TV
 (`androidx.tv:tv-material`) on TVs, chosen at start by `android.software.leanback`. One
 activity, one model (`AppModel`: a stack of screens, the computers, the settings, the session);
 `phone/` and `tv/` draw it.
@@ -28,18 +29,27 @@ activity, one model (`AppModel`: a stack of screens, the computers, the settings
   confirms, the authenticator code if the host asks (`onSecondFactor`), and the end in plain
   words with what to do next: try again, connect again, pair again (the host revoked this
   device), or forget a changed key.
-- **Session**: the picture full screen and immersive, fitted to its proportions. Touch is
-  touch; a mouse is a mouse; hardware keys go by scan code; game controllers are the
-  computer's controllers (below). Phone: a small handle at the top opens the controls (keyboard,
-  sound, statistics, disconnect); Back does too. TV: the remote's Back opens a bar (back to the
-  picture, sound, statistics, disconnect) instead of leaving. Back, Home, volume and the like
-  never go to the computer; the volume keys set the volume the computer's sound plays at.
+- **Session**: the picture full screen and immersive, fitted to its proportions, with display
+  cutouts handled edge-to-edge. On phones, finger input defaults to **Trackpad** mode (drag to
+  move pointer, tap to click, tap-and-hold to drag, two-finger tap to right-click, two-finger
+  drag to scroll) with a quick toggle to **Direct** touch; external mice support absolute pointer
+  or **Mouse Pointer Capture** (relative `PointerBy` over QUIC input datagrams); hardware keys go
+  by scan code; game controllers are the computer's controllers with rumble feedback (below).
+  Rotating or resizing the window reconfigures the remote display live (`Message::Configure`)
+  when `Resolution` is set to the screen's own. Phone: a top-right translucent pill (or Back)
+  opens the thumb-reachable dark-glass bottom controls sheet (keyboard, trackpad/direct, sound,
+  pointer capture, statistics HUD, codec, modifier bar, disconnect). TV: the remote's Back (or
+  Start+Select on a controller) opens the floating dark-glass pill at the bottom (resume, sound,
+  pointer capture, statistics HUD, codec, disconnect). Back, Home, volume and the like never go
+  to the computer; the volume keys set the volume the computer's sound plays at.
 - **Sound** (when the computer offers it; off until turned on in Settings or the session's
   controls, as on the other viewers, since it moves the computer's sound away from its own
   speakers): see "Sound" below.
-- **Settings**: where this device's display goes on the computer (mirror, extra, main, only;
-  also per computer), the resolution and refresh rate asked for (default: the screen's own;
-  1280×720 at 60 on the emulator), statistics, the computer's sound.
+- **Settings**: display placement (mirror, extra, main, only; also per computer), resolution,
+  refresh rate, video codec preference (`Auto` / `HEVC` / `AV1`, 10-bit hardware preferred with
+  8-bit fallback), touch mode (`Trackpad` / `Direct`), mouse pointer capture, controller rumble,
+  sound, structured statistics HUD, and appearance (OLED Dark / Light / System + Blue / Mauve /
+  Lavender accents).
 - **Leaving the app** ends the session (the host sees a clean close); coming back shows
   "Disconnected" with Connect again.
 - **Nearby** (`Nearby.kt`, `Advert.kt`): while the computers screen is in sight (and the app
@@ -57,8 +67,7 @@ activity, one model (`AppModel`: a stack of screens, the computers, the settings
   answer. The magic packet (six 0xFF, the card sixteen times) goes to the network's broadcast
   address, 255.255.255.255 and the computer's last IPv4 address, on UDP ports 9 and 7; ten
   seconds later the app connects (Cancel on the list stops that).
-- Not yet (each has a marked place in the session's controls): microphone, camera,
-  clipboard, files; rumble back to a controller (not in the protocol yet).
+- Not yet: microphone, camera, clipboard, files.
 
 ## Sound
 
@@ -69,11 +78,12 @@ a computer that lists `sound`. Packets go from the core's thread into `remoteman
 device has them, usage Game) pulls from it in its data callback, which decodes a frame when its
 turn comes. So nothing of the sound crosses JNI but the switch and the figures.
 
-- **The playout buffer** holds 3 frames of 10 ms (30 ms) before it plays, and grows a frame at a
-  time (up to 80 ms) when packets keep arriving just after their turn. A lost packet (a hole in
-  `seq`) is made up with Opus's concealment; after the sender pauses, two made-up frames fade
-  out, then silence, and it starts again at its depth with the next packet. Too much held
-  (a burst after a stall) is dropped down to its depth.
+- **The playout buffer** holds 2 frames of 10 ms (20 ms) before it plays, grows a frame at a
+  time (up to 80 ms) when packets keep arriving just after their turn, and decays back down
+  after a clean stretch (`remoteman-audio`). A lost packet (a hole in `seq`) is made up with
+  Opus's concealment; after the sender pauses, two made-up frames fade out, then silence, and it
+  starts again at its depth with the next packet. Too much held (a burst after a stall) is
+  dropped down to its depth.
 - **AAudio's own buffer** is set to two bursts. Underruns are counted, not chased.
 - **Sound focus**: the app asks for it as a game does. A call or another app taking it silences
   the computer's sound (packets still go through the buffer, so it comes back in time); coming
@@ -106,8 +116,12 @@ they're first used.
   zone (`MotionRange.flat`, at least 0.05). Triggers: `LTRIGGER/RTRIGGER`, `BRAKE/GAS`, or Z/RZ
   as just said; L2/R2 keys as full triggers only on controllers without analog ones (a
   DualShock sends both).
-- Each change goes at once with the whole state; it's repeated every 100 ms while anything is
-  off neutral. A controller unplugged is unplugged on the computer.
+- **Rumble**: host rumble datagrams (`KIND_RUMBLE`) drive the controller's dual-motor
+  `VibratorManager` on Android 12+ (or single `Vibrator` on Android 10–11), with a safety cutoff
+  and immediate stop on release, disconnect, or toggling Rumble off in Settings.
+- Each change goes at once with the whole state (analog-only updates ride QUIC input datagrams);
+  it's repeated every 100 ms while anything is off neutral. A controller unplugged is unplugged
+  on the computer.
 - Back stays this device's, a controller's own Back key too: on a TV the remote's Back opens the
   bar while a controller is in use. With only a controller in hand, **Start and Select
   together** open it. While the bar or the controls are up, the controllers held go back to
@@ -125,7 +139,9 @@ Needs Android Studio's SDK (platform 37), the NDK (SDK Manager → SDK Tools →
 `cargo install cargo-ndk`, and `rustup target add aarch64-linux-android x86_64-linux-android`.
 
 ```sh
-android/build-core.sh                     # the Rust side, into app/src/main/jniLibs
+android/build-core.sh                     # Linux/macOS: the Rust side, into app/src/main/jniLibs
+# On Windows PowerShell:
+#   powershell -ExecutionPolicy Bypass -File android\build-core.ps1
 cd android && JAVA_HOME=/opt/android-studio/jbr ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```

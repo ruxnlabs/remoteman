@@ -62,8 +62,9 @@ pub struct Decoder {
 
 const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 
-/// Which decoder to use for each type (mime, name), as the app chose it: the first one for a
-/// type is often not the one that does 10-bit (the emulator's goldfish HEVC decoder doesn't).
+/// Which decoder to use for each type (`"mime:depth"` or `"mime"`), as the app chose it: the first
+/// one for a type is often not the one that does 10-bit (the emulator's goldfish HEVC decoder
+/// doesn't), and 8-bit streams may use a different hardware decoder than 10-bit.
 pub static CHOSEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 /// How long a frame may wait for room in the decoder before it is dropped: a moment in a
@@ -150,7 +151,14 @@ impl Decoder {
             Codec::Hevc => "video/hevc",
             Codec::Av1 => "video/av01",
         };
-        let chosen = CHOSEN.lock().unwrap().iter().find(|(m, _)| m == mime).map(|(_, n)| n.clone());
+        let depth_key = format!("{mime}:{}", info.mode.depth);
+        let chosen = {
+            let map = CHOSEN.lock().unwrap();
+            map.iter()
+                .find(|(m, _)| *m == depth_key)
+                .or_else(|| map.iter().find(|(m, _)| *m == mime))
+                .map(|(_, n)| n.clone())
+        };
         let make = || -> anyhow::Result<MediaCodec> {
             match &chosen {
                 Some(name) => MediaCodec::from_codec_name(name).ok_or_else(|| anyhow::anyhow!("no decoder called {name}")),

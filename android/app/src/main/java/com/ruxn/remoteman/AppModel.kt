@@ -70,22 +70,82 @@ class AppModel(
     private var nearbyWanted = 0
     private var started = true
     private var wakeThenConnect: Runnable? = null
-
-    init {
-        nearby.changed = ::rememberCards
-    }
+    private var resizeDebounce: Runnable? = null
 
     private var surface: Surface? = null
     private var pending: Computer? = null
 
     init {
+        nearby.changed = ::rememberCards
         session.soundWanted = prefs.sound
+        session.gamepads.rumbleEnabled = prefs.rumble
     }
 
     /** The computer's sound here or not: kept as the setting, and applied to the session now. */
     fun sound(on: Boolean) {
         prefs.sound(on)
         session.soundWanted = on
+    }
+
+    /** Enable or disable game controller vibration feedback. */
+    fun rumble(on: Boolean) {
+        prefs.rumble(on)
+        session.gamepads.rumbleEnabled = on
+    }
+
+    /** Switch between relative Trackpad and Direct touch modes (phones/tablets). */
+    fun touchMode(mode: TouchMode) {
+        prefs.touchMode(mode)
+    }
+
+    /** Enable or disable relative mouse pointer capture (`PointerBy` over QUIC datagrams). */
+    fun pointerCapture(on: Boolean) {
+        prefs.pointerCapture(on)
+    }
+
+    /** Choose preferred codec and apply in place if a live session supports `configure`. */
+    fun codec(choice: CodecChoice) {
+        prefs.codec(choice)
+        if (session.phase == Phase.Streaming && session.handle != 0L) {
+            session.reconfigure(display = null, placement = null, codec = choice)
+        }
+    }
+
+    /** Tap a single USB HID key (page 7) on the live host — used by the phone modifier bar. */
+    fun tapKey(usage: Int) {
+        val h = session.handle
+        if (h == 0L) return
+        Core.key(h, usage, true)
+        Core.key(h, usage, false)
+    }
+
+    /**
+     * The device rotated or its window resized (split-screen / foldable). Debounce until the
+     * transition settles, then reconfigure the remote display when `Resolution.Screen` is active.
+     */
+    fun scheduleScreenChanged() {
+        if (screen != Screen.Session || session.phase != Phase.Streaming || prefs.resolution != Resolution.Screen) return
+        resizeDebounce?.let(main::removeCallbacks)
+        val r = Runnable {
+            resizeDebounce = null
+            applyScreenChange()
+        }
+        resizeDebounce = r
+        main.postDelayed(r, 600L)
+    }
+
+    private fun applyScreenChange() {
+        if (screen != Screen.Session || session.phase != Phase.Streaming || prefs.resolution != Resolution.Screen) return
+        val c = session.computer ?: return
+        val want = displayRequest()
+        val sent = session.sentDisplay
+        if (sent != null && sent.width == want.width && sent.height == want.height && sent.refresh == want.refresh) return
+        val placement = c.placement ?: prefs.placement
+        if (!session.reconfigure(want, placement, null)) {
+            // Host doesn't support live `configure`: reconnect cleanly with the new size.
+            val s = surface ?: return
+            session.start(c, s, want, placement, prefs.codec)
+        }
     }
 
     fun push(s: Screen) { stack += s }
@@ -152,6 +212,8 @@ class AppModel(
      */
     fun surfaceGone() {
         surface = null
+        resizeDebounce?.let(main::removeCallbacks)
+        resizeDebounce = null
         if (session.active) session.stop(leftApp = true)
     }
 
@@ -159,12 +221,14 @@ class AppModel(
         val c = pending ?: return
         val s = surface ?: return
         pending = null
-        session.start(c, s, displayRequest(), c.placement ?: prefs.placement)
+        session.start(c, s, displayRequest(), c.placement ?: prefs.placement, prefs.codec)
     }
 
     /** Disconnect (or stop connecting) and go back to the computers. */
     fun leaveSession() {
         pending = null
+        resizeDebounce?.let(main::removeCallbacks)
+        resizeDebounce = null
         controls = false
         keyboard = false
         session.reset()
@@ -176,6 +240,8 @@ class AppModel(
         started = false
         updateNearby()
         cancelWake()
+        resizeDebounce?.let(main::removeCallbacks)
+        resizeDebounce = null
         pending = null
         keyboard = false
         if (session.active) session.stop(leftApp = true)

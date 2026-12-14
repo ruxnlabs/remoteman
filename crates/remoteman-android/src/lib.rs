@@ -13,7 +13,7 @@ mod sound;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValueOwned};
 use jni::sys::{jboolean, jfloat, jint, jintArray, jlong, jlongArray, jstring};
@@ -56,6 +56,8 @@ struct Session {
     /// (the handler can't reach the client itself).
     want_keyframe: Arc<AtomicBool>,
     sound: Arc<SoundSlot>,
+    bitrate_bps: Arc<AtomicU32>,
+    host_us: Arc<AtomicU32>,
 }
 
 /// The sound, shared by the core's thread (packets, the format) and the app's calls (on, off).
@@ -115,18 +117,39 @@ impl Handler for Session {
     }
 
     fn message(&mut self, message: &Message) {
-        if let Message::SoundFormat { codec, rate, channels, frame_us } = message {
-            log::info!("sound format: {codec} {rate} Hz, {channels} channels, {frame_us} µs a packet");
-            if codec != "opus" || *rate != remoteman_audio::SAMPLE_RATE || *frame_us as u64 != remoteman_audio::FRAME_US {
-                log::warn!("sound: this format can't be played here");
+        match message {
+            Message::SoundFormat { codec, rate, channels, frame_us } => {
+                log::info!("sound format: {codec} {rate} Hz, {channels} channels, {frame_us} µs a packet");
+                if codec != "opus" || *rate != remoteman_audio::SAMPLE_RATE || *frame_us as u64 != remoteman_audio::FRAME_US {
+                    log::warn!("sound: this format can't be played here");
+                }
+                self.sound.mono.store(*channels == 1, Ordering::Relaxed);
+                // A player for another channel count is made anew.
+                let playing = self.sound.player.lock().unwrap().is_some();
+                if playing {
+                    self.sound.set(true);
+                }
             }
-            self.sound.mono.store(*channels == 1, Ordering::Relaxed);
-            // A player for another channel count is made anew.
-            let playing = self.sound.player.lock().unwrap().is_some();
-            if playing {
-                self.sound.set(true);
+            Message::Status { bitrate, host_us } => {
+                if let Some(b) = bitrate {
+                    self.bitrate_bps.store(*b, Ordering::Relaxed);
+                }
+                if let Some(h) = host_us {
+                    self.host_us.store(*h, Ordering::Relaxed);
+                }
             }
+            _ => {}
         }
+    }
+
+    fn rumble(&mut self, pad: u8, large: u8, small: u8) {
+        self.listener.call("onRumble", "(III)V", |_| {
+            Ok(vec![
+                JValueOwned::Int(pad as i32),
+                JValueOwned::Int(large as i32),
+                JValueOwned::Int(small as i32),
+            ])
+        });
     }
 
     fn sound(&mut self, packet: &Packet) {
@@ -158,6 +181,8 @@ struct Handle {
     decoder: Arc<decoder::Stats>,
     want_keyframe: Arc<AtomicBool>,
     sound: Arc<SoundSlot>,
+    bitrate_bps: Arc<AtomicU32>,
+    host_us: Arc<AtomicU32>,
 }
 
 impl Handle {
@@ -196,6 +221,29 @@ pub extern "system" fn JNI_OnLoad(_vm: JavaVM, _: *mut std::ffi::c_void) -> jint
     jni::sys::JNI_VERSION_1_6
 }
 
+fn parse_modes(decoders: &str) -> Vec<Mode> {
+    decoders
+        .split(',')
+        .filter_map(|d| match d.trim() {
+            "av1" => Some(Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 }),
+            "av1-8" => Some(Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 }),
+            "hevc444" => Some(Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 }),
+            "hevc" => Some(Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 }),
+            "hevc-8" => Some(Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn parse_placement(placement: jint) -> Placement {
+    match placement {
+        1 => Placement::Main,
+        2 => Placement::Only,
+        3 => Placement::Mirror,
+        _ => Placement::Extend,
+    }
+}
+
 /// `Core.connect(host, stateDir, name, pair, width, height, scale, refresh, decoders, placement,
 /// surface, listener)`: placement 0 an extra display, 1 the main one, 2 the only one, 3 a mirror: blocks until the host answers, so call it off the main thread. Returns a handle,
 /// or 0 after `listener.onClosed(reason)`.
@@ -225,30 +273,19 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_connect<'l>(
             listener.string("onClosed", "the picture's surface isn't there");
             return 0;
         };
-        let modes: Vec<Mode> = decoders
-            .split(',')
-            .filter_map(|d| match d.trim() {
-                "av1" => Some(Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 }),
-                "hevc444" => Some(Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 }),
-                "hevc" => Some(Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 }),
-                _ => None,
-            })
-            .collect();
+        let modes = parse_modes(&decoders);
         let host = with_port(&host);
         let decoder = Decoder::new(window);
         let stats = decoder.stats();
         let want_keyframe = Arc::new(AtomicBool::new(false));
+        let bitrate_bps = Arc::new(AtomicU32::new(0));
+        let host_us = Arc::new(AtomicU32::new(0));
         let options = Options {
             host,
             state: PathBuf::from(state),
             name,
             pair: pair != 0,
-            display: Display { width: width as u32, height: height as u32, scale, refresh: refresh as u32, placement: match placement {
-                1 => Placement::Main,
-                2 => Placement::Only,
-                3 => Placement::Mirror,
-                _ => Placement::Extend,
-            }, hdr: false, headroom: 0.0 },
+            display: Display { width: width as u32, height: height as u32, scale, refresh: refresh as u32, placement: parse_placement(placement), hdr: false, headroom: 0.0 },
             decoders: modes,
             test_drop_one_in: None,
             test_delay_lost_ms: None,
@@ -258,7 +295,14 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_connect<'l>(
             wan_relay: None,
         };
         let sound = Arc::new(SoundSlot::default());
-        let session = Session { listener: listener.clone(), decoder, want_keyframe: want_keyframe.clone(), sound: sound.clone() };
+        let session = Session {
+            listener: listener.clone(),
+            decoder,
+            want_keyframe: want_keyframe.clone(),
+            sound: sound.clone(),
+            bitrate_bps: bitrate_bps.clone(),
+            host_us: host_us.clone(),
+        };
         match Client::connect(options, session) {
             Ok(client) => {
                 // The host may want a code from an authenticator app before the picture starts.
@@ -267,7 +311,7 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_connect<'l>(
                     let left = left.map_or(-1, |n| n as i32);
                     asked.call("onSecondFactor", "(I)V", |_| Ok(vec![JValueOwned::Int(left)]));
                 });
-                Box::into_raw(Box::new(Handle { client, decoder: stats, want_keyframe, sound })) as jlong
+                Box::into_raw(Box::new(Handle { client, decoder: stats, want_keyframe, sound, bitrate_bps, host_us })) as jlong
             }
             Err(e) => {
                 log::warn!("connect: {e:#}");
@@ -291,7 +335,8 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_close(_env: JNIEnv, _class: 
 }
 
 /// `Core.stats(handle)`: [frames lost, keyframes asked for, round trip µs, frames decoded,
-/// frames dropped before the decoder, newest frame's age when shown in µs (-1 not known)].
+/// frames dropped before the decoder, newest frame's age when shown in µs (-1 not known),
+/// current host bitrate in bits/s (0 if unknown), host encode/capture latency in µs (0 if unknown)].
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_ruxn_remoteman_Core_stats<'l>(env: JNIEnv<'l>, _class: JClass<'l>, h: jlong) -> jintArray {
     guard(std::ptr::null_mut(), || {
@@ -299,7 +344,16 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_stats<'l>(env: JNIEnv<'l>, _
         handle.keyframe_if_wanted();
         let s = handle.client.stats();
         let d = &handle.decoder;
-        let values = [s.lost as i32, s.keyframe_requests as i32, s.round_trip_us as i32, d.decoded.load(Ordering::Relaxed) as i32, d.dropped.load(Ordering::Relaxed) as i32, d.age_us.load(Ordering::Relaxed)];
+        let values = [
+            s.lost as i32,
+            s.keyframe_requests as i32,
+            s.round_trip_us as i32,
+            d.decoded.load(Ordering::Relaxed) as i32,
+            d.dropped.load(Ordering::Relaxed) as i32,
+            d.age_us.load(Ordering::Relaxed),
+            handle.bitrate_bps.load(Ordering::Relaxed).min(i32::MAX as u32) as i32,
+            handle.host_us.load(Ordering::Relaxed).min(i32::MAX as u32) as i32,
+        ];
         let Ok(array) = env.new_int_array(values.len() as i32) else { return std::ptr::null_mut() };
         let _ = env.set_int_array_region(&array, 0, &values);
         array.into_raw()
@@ -338,6 +392,17 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_pointerTo(_env: JNIEnv, _cla
     guard((), || {
         if let Some(handle) = handle(h) {
             handle.client.send(Event::PointerTo { x, y });
+        }
+    })
+}
+
+/// `Core.pointerBy(handle, dx, dy)`: relative pointer movement in display pixels (captured mouse;
+/// sent over QUIC input datagrams when the host supports `input_datagram`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ruxn_remoteman_Core_pointerBy(_env: JNIEnv, _class: JClass, h: jlong, dx: jfloat, dy: jfloat) {
+    guard((), || {
+        if let Some(handle) = handle(h) {
+            handle.client.send(Event::PointerBy { dx, dy });
         }
     })
 }
@@ -474,6 +539,63 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_useDecoder<'l>(mut env: JNIE
         let mut chosen = decoder::CHOSEN.lock().unwrap();
         chosen.retain(|(m, _)| *m != mime);
         chosen.push((mime, name));
+    })
+}
+
+/// `Core.useDecoderDepth(mime, depth, name)`: decode `mime` at `depth` bits (8 or 10) with `name`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ruxn_remoteman_Core_useDecoderDepth<'l>(mut env: JNIEnv<'l>, _class: JClass<'l>, mime: JString<'l>, depth: jint, name: JString<'l>) {
+    guard((), move || {
+        let (mime, name) = (text(&mut env, &mime), text(&mut env, &name));
+        let key = format!("{mime}:{depth}");
+        let mut chosen = decoder::CHOSEN.lock().unwrap();
+        chosen.retain(|(m, _)| *m != key);
+        chosen.push((key, name));
+    })
+}
+
+/// `Core.hasConfigure(handle)`: whether the host supports in-place display/codec reconfiguration.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ruxn_remoteman_Core_hasConfigure(_env: JNIEnv, _class: JClass, h: jlong) -> jboolean {
+    guard(0, || handle(h).is_some_and(|h| h.client.host_features.iter().any(|f| f == "configure")) as jboolean)
+}
+
+/// `Core.configure(handle, width, height, scale, refresh, placement, decoders)`: reconfigure
+/// display and/or decoders in place without dropping the session. Empty `decoders` leaves them
+/// unchanged; `width <= 0` leaves display unchanged.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_ruxn_remoteman_Core_configure<'l>(
+    mut env: JNIEnv<'l>,
+    _class: JClass<'l>,
+    h: jlong,
+    width: jint,
+    height: jint,
+    scale: jfloat,
+    refresh: jint,
+    placement: jint,
+    decoders: JString<'l>,
+) -> jboolean {
+    guard(0, move || {
+        let decoders = text(&mut env, &decoders);
+        let Some(handle) = handle(h) else { return 0 };
+        if !handle.client.host_features.iter().any(|f| f == "configure") {
+            return 0;
+        }
+        let display = (width > 0 && height > 0).then(|| Display {
+            width: width as u32,
+            height: height as u32,
+            scale,
+            refresh: refresh.max(1) as u32,
+            placement: parse_placement(placement),
+            hdr: false,
+            headroom: 0.0,
+        });
+        let modes = if decoders.trim().is_empty() { None } else { Some(parse_modes(&decoders)) };
+        if display.is_none() && modes.is_none() {
+            return 0;
+        }
+        handle.client.send_message(Message::Configure { display, bitrate: None, decoders: modes, adapt: None });
+        1
     })
 }
 

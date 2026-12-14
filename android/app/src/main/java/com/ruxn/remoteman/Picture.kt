@@ -2,6 +2,7 @@ package com.ruxn.remoteman
 
 import android.content.Context
 import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -18,39 +19,75 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInteropFilter
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 
 /**
  * The computer's picture: a SurfaceView the Rust decoder draws into, the largest box of the
- * stream's proportions that fits. Touches go to the computer as touches, a mouse as a mouse.
- * The connection starts once its surface is there and ends when it goes.
+ * stream's proportions that fits.
+ *
+ * - Finger touches on phones/tablets follow [Prefs.touchMode]: [TouchMode.Trackpad] by default
+ *   (drag moves cursor, tap clicks, two-finger tap right-clicks, two-finger drag scrolls), or
+ *   [TouchMode.Direct] (multi-touch forwarded directly).
+ * - External mice send absolute pointer/buttons/scroll normally, or relative `Core.pointerBy`
+ *   deltas (over QUIC input datagrams) while [Prefs.pointerCapture] is on and controls are hidden.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun Picture(model: AppModel) {
     val (w, h) = model.session.streamSize
+    val density = LocalDensity.current.density
+    val trackpad = remember(density) { TrackpadController(density) }
+    val captureWanted = model.prefs.pointerCapture && model.session.phase == Phase.Streaming && !model.controls && !model.keyboard
+
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
         val box = if (w > 0 && h > 0) {
             val s = minOf(maxWidth.value / w, maxHeight.value / h)
             Modifier.size((w * s).dp, (h * s).dp)
         } else Modifier.fillMaxSize()
-        var view by remember { mutableStateOf<View?>(null) }
+        var view by remember { mutableStateOf<SurfaceView?>(null) }
+
+        LaunchedEffect(captureWanted, view) {
+            val v = view ?: return@LaunchedEffect
+            if (captureWanted) {
+                v.isFocusable = true
+                v.isFocusableInTouchMode = true
+                v.requestFocus()
+                v.post { if (v.hasWindowFocus() && !v.hasPointerCapture()) v.requestPointerCapture() }
+            } else {
+                if (v.hasPointerCapture()) v.releasePointerCapture()
+                if (model.isTv) {
+                    v.isFocusable = false
+                    v.isFocusableInTouchMode = false
+                }
+            }
+        }
+
         AndroidView(
             // Touches and the mouse's buttons come through Compose, which hands the picture's
             // view only what it routes there itself; same MotionEvents, view-relative.
             modifier = box.pointerInteropFilter { e ->
                 val v = view ?: return@pointerInteropFilter false
-                if (e.isFromSource(InputDevice.SOURCE_MOUSE)) mouse(model, v, e) else touch(model, v, e)
+                if (e.isFromSource(InputDevice.SOURCE_MOUSE)) {
+                    if (captureWanted && !v.hasPointerCapture() && e.actionMasked == MotionEvent.ACTION_DOWN) {
+                        v.requestFocus()
+                        v.requestPointerCapture()
+                    }
+                    mouse(model, v, e)
+                } else {
+                    touch(model, v, e, trackpad)
+                }
                 true
             },
             factory = { ctx ->
@@ -73,6 +110,7 @@ fun Picture(model: AppModel) {
                     })
                     view = this
                     setOnGenericMotionListener { v, e -> e.isFromSource(InputDevice.SOURCE_MOUSE) && mouse(model, v, e) }
+                    setOnCapturedPointerListener { _, e -> capturedMouse(model, e) }
                 }
             },
         )
@@ -81,11 +119,26 @@ fun Picture(model: AppModel) {
     }
 }
 
-private fun touch(model: AppModel, v: View, e: MotionEvent) {
+private fun touch(model: AppModel, v: View, e: MotionEvent, trackpad: TrackpadController) {
     val h = model.session.handle
     if (h == 0L || v.width == 0 || v.height == 0) return
     // A touch on the picture puts the controls away.
-    if (e.actionMasked == MotionEvent.ACTION_DOWN && model.controls) model.controls = false
+    if (e.actionMasked == MotionEvent.ACTION_DOWN && model.controls) {
+        model.controls = false
+        return
+    }
+    if (model.prefs.touchMode == TouchMode.Trackpad) {
+        val actions = trackpad.onTouch(e, v.width.toFloat(), v.height.toFloat())
+        for (a in actions) {
+            when (a) {
+                is TrackpadAction.PointerTo -> Core.pointerTo(h, a.x, a.y)
+                is TrackpadAction.Button -> Core.button(h, a.button, a.down)
+                is TrackpadAction.Scroll -> Core.scroll(h, a.dx, a.dy)
+                TrackpadAction.HapticClick -> v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+        return
+    }
     fun send(phase: Int, i: Int) =
         Core.touch(h, phase, e.getPointerId(i), (e.getX(i) / v.width).coerceIn(0f, 1f), (e.getY(i) / v.height).coerceIn(0f, 1f))
     when (e.actionMasked) {
@@ -100,6 +153,29 @@ private fun mouse(model: AppModel, v: View, e: MotionEvent): Boolean {
     val h = model.session.handle
     if (h == 0L || v.width == 0 || v.height == 0) return false
     Core.pointerTo(h, (e.x / v.width).coerceIn(0f, 1f), (e.y / v.height).coerceIn(0f, 1f))
+    mouseButtonsAndWheel(h, e)
+    return true
+}
+
+/**
+ * Relative mouse while Android Pointer Capture is active: `e.x` and `e.y` are raw relative deltas
+ * (in pixels) sent over QUIC input datagrams via `Core.pointerBy`.
+ */
+private fun capturedMouse(model: AppModel, e: MotionEvent): Boolean {
+    val h = model.session.handle
+    if (h == 0L || model.controls) return false
+    when (e.actionMasked) {
+        MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+            val dx = e.x
+            val dy = e.y
+            if (dx != 0f || dy != 0f) Core.pointerBy(h, dx, dy)
+        }
+        else -> mouseButtonsAndWheel(h, e)
+    }
+    return true
+}
+
+private fun mouseButtonsAndWheel(h: Long, e: MotionEvent) {
     when (e.actionMasked) {
         MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> {
             val b = when (e.actionButton) {
@@ -113,7 +189,6 @@ private fun mouse(model: AppModel, v: View, e: MotionEvent): Boolean {
         MotionEvent.ACTION_SCROLL ->
             Core.scroll(h, e.getAxisValue(MotionEvent.AXIS_HSCROLL) * 48f, -e.getAxisValue(MotionEvent.AXIS_VSCROLL) * 48f)
     }
-    return true
 }
 
 /**
