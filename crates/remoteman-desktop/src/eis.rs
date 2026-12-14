@@ -24,6 +24,7 @@ use zbus::{Connection, Proxy};
 /// A device KWin lets us drive, while it does.
 struct Live {
     device: ei::Device,
+    rel_pointer: Option<ei::Pointer>,
     pointer: Option<ei::PointerAbsolute>,
     touch: Option<ei::Touchscreen>,
     /// For its regions: the monitors it covers.
@@ -119,6 +120,16 @@ impl Eis {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
     }
 
+    /// Move the pointer by `(dx, dy)` relative to its current position.
+    pub(crate) fn pointer_by(&self, dx: f32, dy: f32) -> bool {
+        let s = self.state.lock().unwrap();
+        let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.rel_pointer.is_some()) else { return false };
+        l.rel_pointer.as_ref().unwrap().motion_relative(dx, dy);
+        l.device.frame(l.serial, Self::now());
+        let _ = self.context.flush();
+        true
+    }
+
     /// Move the pointer to a point of `output`. False if KWin gives us no device for it.
     pub(crate) fn pointer_to(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32) -> bool {
         let s = self.state.lock().unwrap();
@@ -160,12 +171,12 @@ async fn read(events: &mut reis::tokio::EiConvertEventStream, state: &Mutex<Stat
     while let Some(Ok(event)) = events.next().await {
         let mut s = state.lock().unwrap();
         match event {
-            EiEvent::SeatAdded(e) => e.seat.bind_capabilities(DeviceCapability::PointerAbsolute | DeviceCapability::Touch),
+            EiEvent::SeatAdded(e) => e.seat.bind_capabilities(DeviceCapability::Pointer | DeviceCapability::PointerAbsolute | DeviceCapability::Touch),
             EiEvent::DeviceAdded(e) => {
                 let d = &e.device;
-                if d.has_capability(DeviceCapability::PointerAbsolute) || d.has_capability(DeviceCapability::Touch) {
+                if d.has_capability(DeviceCapability::Pointer) || d.has_capability(DeviceCapability::PointerAbsolute) || d.has_capability(DeviceCapability::Touch) {
                     tracing::debug!(name = ?d.name(), regions = ?d.regions(), "an input device of KWin's");
-                    s.devices.push(Live { device: d.device().clone(), pointer: d.interface(), touch: d.interface(), info: d.clone(), serial: 0 });
+                    s.devices.push(Live { device: d.device().clone(), rel_pointer: d.interface(), pointer: d.interface(), touch: d.interface(), info: d.clone(), serial: 0 });
                 }
             }
             EiEvent::DeviceResumed(e) => {

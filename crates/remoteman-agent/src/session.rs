@@ -83,6 +83,8 @@ struct Live {
     clipboard: Option<(Arc<Clipboard>, tokio::task::JoinHandle<()>)>,
     /// What the client copied, on its way in: its type and the content so far.
     copied: BTreeMap<u32, (String, Vec<u8>)>,
+    /// Virtual Xbox 360 game controllers + `FF_RUMBLE` forwarding, while connected.
+    gamepad: crate::gamepad::HostGamepad,
 }
 
 /// A file on its way in.
@@ -360,7 +362,11 @@ impl Agent {
                 tracing::warn!("couldn't make the display {:?}: {e:#}", screen.placement);
             }
         });
-        self.live = Some(Live { mixer: Default::default(), second: None, target: 0, desktop, pipeline, size: (screen.width, screen.height), pointed: None, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
+        let rumble_link = link.clone();
+        let gamepad = crate::gamepad::HostGamepad::with_rumble(Some(Arc::new(move |pad, large, small| {
+            let _ = rumble_link.rumble(pad, large, small);
+        })));
+        self.live = Some(Live { mixer: Default::default(), second: None, target: 0, desktop, pipeline, size: (screen.width, screen.height), pointed: None, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new(), gamepad });
         // The clipboard belongs to the display's session, so a new display shares it anew.
         self.share_clipboard(self.clipboard_wanted);
         *self.allowed.link.lock().unwrap() = self.live.as_ref().map(|l| l.link.clone());
@@ -1058,6 +1064,10 @@ impl HostHandler for Agent {
     fn input(&mut self, event: Event) {
         self.clipboard_switched_off();
         let Some(l) = &mut self.live else { return };
+        if matches!(event, Event::Gamepad { .. }) {
+            l.gamepad.inject(&event);
+            return;
+        }
         // The desktop takes a moment to notice where a new display's pointer has first been
         // put: a button pressed sooner lands on nothing (seen on GNOME Shell 51: a click
         // 80 ms after the first position is lost, one 190 ms after lands). A tap on a touch
@@ -1096,7 +1106,8 @@ impl HostHandler for Agent {
         self.drop_camera();
         self.drop_microphone();
         self.sound = None;
-        if let Some(l) = self.stop() {
+        if let Some(mut l) = self.stop() {
+            l.gamepad.release();
             drop(l.pipeline);
             self.runtime.block_on(l.desktop.close());
             // A headless login screen exists for one client; when that client has logged in

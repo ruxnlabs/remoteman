@@ -77,6 +77,8 @@ pub enum ToDaemon {
     /// A frame of the session's second display, and its picture starting (afresh).
     Frame2 { key: bool, recovery: bool, capture_us: u64, data: Vec<u8> },
     Restart2(Accept),
+    /// Controller rumble for `pad` (`large` low-frequency, `small` high-frequency, 0..=255).
+    Rumble { pad: u8, large: u8, small: u8 },
 }
 
 fn put_blob(w: &mut impl Write, kind: u8, event: &BlobEvent) -> io::Result<()> {
@@ -199,6 +201,7 @@ impl ToDaemon {
             ToDaemon::Restart(accept) => put(w, 0x0A, &[&serde_json::to_vec(accept)?]),
             ToDaemon::Frame2 { key, recovery, capture_us, data } => put(w, 0x0B, &[&[*key as u8 | (*recovery as u8) << 1], &capture_us.to_le_bytes(), data]),
             ToDaemon::Restart2(accept) => put(w, 0x0C, &[&serde_json::to_vec(accept)?]),
+            ToDaemon::Rumble { pad, large, small } => put(w, 0x0D, &[&[*pad, *large, *small]]),
         }
     }
 
@@ -222,6 +225,7 @@ impl ToDaemon {
             0x0A => ToDaemon::Restart(serde_json::from_slice(&b)?),
             0x0B if b.len() >= 9 => ToDaemon::Frame2 { key: b[0] & 1 != 0, recovery: b[0] & 2 != 0, capture_us: u64::from_le_bytes(b[1..9].try_into().unwrap()), data: b[9..].to_vec() },
             0x0C => ToDaemon::Restart2(serde_json::from_slice(&b)?),
+            0x0D if b.len() == 3 => ToDaemon::Rumble { pad: b[0], large: b[1], small: b[2] },
             _ => return Err(bad("unknown message for the daemon")),
         }))
     }
@@ -294,7 +298,7 @@ pub fn run_agent(socket: UnixStream, features: Vec<String>, mut handler: impl Ho
                                     CursorMsg::At { x, y, visible } => ToDaemon::CursorAt { x, y, visible },
                                     CursorMsg::Message(m) => ToDaemon::Message(m),
                                     CursorMsg::Sound(p) => ToDaemon::Sound(p),
-                                    CursorMsg::Rumble(_, _, _) => continue,
+                                    CursorMsg::Rumble(pad, large, small) => ToDaemon::Rumble { pad, large, small },
                                     CursorMsg::Blob { kind, header, mut content } => {
                                         // Carried by a thread of its own, so a long file
                                         // doesn't hold up the cursor or the sound.

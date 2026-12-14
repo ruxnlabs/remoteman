@@ -19,6 +19,41 @@ use crate::pads::{Change, Source};
 const DIR: &str = "/dev/input";
 const KEY_BYTES: usize = 0x300 / 8;
 const ABS_COUNT: usize = 0x40;
+const FF_BYTES: usize = 0x80 / 8;
+const EV_FF: u16 = 0x15;
+const FF_RUMBLE: u16 = 0x50;
+const EVIOCSFF: libc::c_ulong = 0x4030_4580;
+const EVIOCRMFF: libc::c_ulong = 0x4004_4581;
+
+#[repr(C)]
+struct FfTrigger {
+    button: u16,
+    interval: u16,
+}
+
+#[repr(C)]
+struct FfReplay {
+    length: u16,
+    delay: u16,
+}
+
+#[repr(C)]
+struct FfRumble {
+    strong_magnitude: u16,
+    weak_magnitude: u16,
+    _pad: [u8; 28],
+}
+
+#[repr(C)]
+struct FfEffect {
+    type_: u16,
+    id: i16,
+    direction: u16,
+    trigger: FfTrigger,
+    replay: FfReplay,
+    _align: u16,
+    rumble: FfRumble,
+}
 
 /// `_IOR('E', nr, size)`, as <linux/input.h> builds its requests.
 const fn request(nr: u32, size: usize) -> libc::c_ulong {
@@ -38,6 +73,10 @@ fn bit(bits: &[u8], n: u16) -> bool {
 struct Pad {
     number: u32,
     file: File,
+    writable: bool,
+    has_rumble: bool,
+    ff_id: Option<i16>,
+    last_rumble: (u8, u8),
     layout: Layout,
     /// Each axis's least and greatest value.
     ranges: [(i32, i32); ABS_COUNT],
@@ -45,7 +84,56 @@ struct Pad {
     reading: Reading,
 }
 
+impl Drop for Pad {
+    fn drop(&mut self) {
+        if self.writable
+            && let Some(id) = self.ff_id.take()
+        {
+            self.write_ff(id, false);
+            // SAFETY: `EVIOCRMFF` takes the uploaded effect ID by integer value on Linux evdev.
+            unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCRMFF as _, id as libc::c_int) };
+        }
+    }
+}
+
 impl Pad {
+    fn write_ff(&self, id: i16, play: bool) {
+        // SAFETY: zeroed `timeval` + `EV_FF` event matches Linux `input_event` ABI.
+        let ev = libc::input_event { time: libc::timeval { tv_sec: 0, tv_usec: 0 }, type_: EV_FF, code: id as u16, value: if play { 1 } else { 0 } };
+        // SAFETY: `ev` is valid and initialized for `size_of::<libc::input_event>()` bytes.
+        unsafe { libc::write(self.file.as_raw_fd(), &ev as *const libc::input_event as *const libc::c_void, size_of::<libc::input_event>()) };
+    }
+
+    fn rumble(&mut self, large: u8, small: u8) {
+        if !self.writable || !self.has_rumble || self.last_rumble == (large, small) {
+            return;
+        }
+        let active = large > 0 || small > 0;
+        if !active {
+            if let Some(id) = self.ff_id {
+                self.write_ff(id, false);
+            }
+            self.last_rumble = (0, 0);
+            return;
+        }
+        let mut eff = FfEffect {
+            type_: FF_RUMBLE,
+            id: self.ff_id.unwrap_or(-1),
+            direction: 0,
+            trigger: FfTrigger { button: 0, interval: 0 },
+            replay: FfReplay { length: 0, delay: 0 },
+            _align: 0,
+            rumble: FfRumble { strong_magnitude: (large as u16) * 257, weak_magnitude: (small as u16) * 257, _pad: [0; 28] },
+        };
+        // SAFETY: `eff` is exact 48-byte Linux `struct ff_effect`.
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), EVIOCSFF as _, &mut eff as *mut FfEffect) } < 0 {
+            return;
+        }
+        self.ff_id = Some(eff.id);
+        self.write_ff(eff.id, true);
+        self.last_rumble = (large, small);
+    }
+
     /// The whole state, asked of the device.
     fn sync(&mut self) {
         self.reading = Reading::default();
@@ -156,7 +244,15 @@ impl Evdev {
         if self.others.contains(&number) || self.pads.iter().any(|p| p.number == number) {
             return;
         }
-        let Ok(file) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC).open(format!("{DIR}/event{number}")) else { return };
+        let path = format!("{DIR}/event{number}");
+        let flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        let (file, writable) = match std::fs::OpenOptions::new().read(true).write(true).custom_flags(flags).open(&path) {
+            Ok(f) => (f, true),
+            Err(_) => match std::fs::OpenOptions::new().read(true).custom_flags(flags).open(&path) {
+                Ok(f) => (f, false),
+                Err(_) => return,
+            },
+        };
         let (mut keys, mut abs) = ([0u8; KEY_BYTES], [0u8; ABS_COUNT / 8]);
         let controller = ask(&file, 0x20 + evdev::EV_KEY as u32, &mut keys[..])
             && ask(&file, 0x20 + evdev::EV_ABS as u32, &mut abs[..])
@@ -167,6 +263,8 @@ impl Evdev {
             self.others.insert(number);
             return;
         }
+        let mut ff_bits = [0u8; FF_BYTES];
+        let has_rumble = writable && ask(&file, 0x20 + EV_FF as u32, &mut ff_bits[..]) && bit(&ff_bits, FF_RUMBLE);
         // SAFETY: plain integers; all zero is a value.
         let mut id: libc::input_id = unsafe { std::mem::zeroed() };
         ask(&file, 0x02, &mut id);
@@ -174,7 +272,7 @@ impl Evdev {
         ask(&file, 0x06, &mut name[..]);
         let name = String::from_utf8_lossy(name.split(|b| *b == 0).next().unwrap_or_default()).into_owned();
         let axes: Vec<u16> = (0..ABS_COUNT as u16).filter(|c| bit(&abs, *c)).collect();
-        let mut pad = Pad { number, file, layout: Layout::of(id.vendor, &axes), ranges: [(0, 0); ABS_COUNT], axes, reading: Reading::default() };
+        let mut pad = Pad { number, file, writable, has_rumble, ff_id: None, last_rumble: (0, 0), layout: Layout::of(id.vendor, &axes), ranges: [(0, 0); ABS_COUNT], axes, reading: Reading::default() };
         pad.sync();
         out.push(Change::Found(number, if name.is_empty() { format!("event{number}") } else { name }));
         out.push(Change::State(number, pad.reading.state()));
@@ -269,5 +367,24 @@ impl Source for Evdev {
             // SAFETY: an eventfd takes eight bytes; the descriptor lives as long as this does.
             unsafe { libc::write(wake.as_raw_fd(), &1u64 as *const u64 as *const libc::c_void, 8) };
         }))
+    }
+
+    fn rumble(&mut self, number: u32, large: u8, small: u8) {
+        if let Some(pad) = self.pads.iter_mut().find(|p| p.number == number) {
+            pad.rumble(large, small);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ff_effect_matches_linux_uapi_layout() {
+        assert_eq!(size_of::<FfEffect>(), 48);
+        assert_eq!(std::mem::offset_of!(FfEffect, id), 2);
+        assert_eq!(std::mem::offset_of!(FfEffect, replay), 10);
+        assert_eq!(std::mem::offset_of!(FfEffect, rumble), 16);
     }
 }

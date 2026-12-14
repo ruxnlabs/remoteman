@@ -202,6 +202,16 @@ impl<K: Copy + PartialEq> Tracker<K> {
         known
     }
 
+    /// What device key currently owns `pad`, if plugged in.
+    pub fn key(&self, pad: u8) -> Option<K> {
+        self.slots.get(pad as usize).and_then(|s| s.as_ref().map(|s| s.key))
+    }
+
+    /// `(pad, key)` pairs for every currently plugged controller.
+    pub fn plugged(&self) -> Vec<(u8, K)> {
+        self.slots.iter().enumerate().filter_map(|(i, s)| s.as_ref().map(|s| (i as u8, s.key))).collect()
+    }
+
     /// Another computer, or none: nothing has been told to it. The pads keep their numbers.
     pub fn forget(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
