@@ -326,7 +326,22 @@ impl HostWindow {
 
         let mut permissions = Card::new(Some("Permissions"));
         let allowed = |yes: bool, id: &str, what: &'static str| if yes { shared::value("Allowed", p) } else { button(id, "Open System Settings…", BtnKind::Primary, true, what, p) };
-        permissions.row("Screen Recording", Some("To send this Mac's picture to your devices"), Some(allowed(mac.screen_recording, "screen-recording", "screenRecording")));
+        if !mac.screen_recording && mac.screen_recording_asked {
+            // macOS may let the app record only once it has opened again.
+            let reopen = div()
+                .flex()
+                .gap(px(8.0))
+                .child(button("screen-recording", "Open System Settings…", BtnKind::Secondary, true, "screenRecording", p))
+                .child(button("reopen", "Reopen remoteman host", BtnKind::Primary, true, "reopen", p))
+                .into_any_element();
+            permissions.row(
+                "Screen Recording",
+                Some("To send this Mac's picture to your devices. Once it's switched on in System Settings, reopen remoteman host for it to take effect"),
+                Some(reopen),
+            );
+        } else {
+            permissions.row("Screen Recording", Some("To send this Mac's picture to your devices"), Some(allowed(mac.screen_recording, "screen-recording", "screenRecording")));
+        }
         permissions.row("Accessibility", Some("To pass on the keyboard, pointer and touch from your devices"), Some(allowed(mac.accessibility, "accessibility", "accessibility")));
         extras.sharing.push(permissions);
 

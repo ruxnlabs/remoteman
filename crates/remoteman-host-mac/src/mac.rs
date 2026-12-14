@@ -51,6 +51,8 @@ pub struct Mac {
     pub login_window: bool,
     pub screen_recording: bool,
     pub accessibility: bool,
+    /// The owner was sent to allow Screen Recording since the app opened.
+    pub screen_recording_asked: bool,
     /// Newest first: what happened, and when and from where.
     pub connections: Vec<(String, String)>,
     /// What to enter on a device, and this Mac's other addresses.
