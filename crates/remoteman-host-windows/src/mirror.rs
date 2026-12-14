@@ -58,6 +58,54 @@ pub fn adapter_of(device: &str) -> Result<(u32, i32)> {
     locate(device).map(|(luid, _)| luid)
 }
 
+/// The LUID and DXGI description (e.g. `"NVIDIA GeForce RTX 5090"`) of the adapter driving
+/// `device` (`\\.\DISPLAY1`).
+pub fn adapter_info_of(device: &str) -> Result<((u32, i32), String)> {
+    // SAFETY: plain DXGI enumeration calls; out-parameters are live for each call.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else { break };
+                let desc = output.GetDesc().context("an output's description")?;
+                let name = String::from_utf16_lossy(&desc.DeviceName).trim_end_matches('\0').to_owned();
+                if name.eq_ignore_ascii_case(device) {
+                    let ad = adapter.GetDesc1().context("the adapter's description")?;
+                    let gpu = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').trim().to_owned();
+                    return Ok(((ad.AdapterLuid.LowPart, ad.AdapterLuid.HighPart), gpu));
+                }
+            }
+        }
+    }
+    bail!("DXGI lists no output {device}")
+}
+
+/// The hardware DXGI adapter with the largest dedicated video memory (what Session-0 UMDF
+/// `CompareGPUs` selects when `vdd_settings.xml` says `<friendlyname>default</friendlyname>`
+/// and `EnumOutputs` returns empty in Session 0).
+pub fn highest_vram_hardware_adapter() -> Result<Option<((u32, i32), String)>> {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    // SAFETY: plain DXGI enumeration calls.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
+        let mut best: Option<(usize, (u32, i32), String)> = None;
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(ad) = adapter.GetDesc1() else { continue };
+            if ad.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || ad.VendorId == 0x1414 {
+                continue;
+            }
+            let vram = ad.DedicatedVideoMemory;
+            if best.as_ref().is_none_or(|b| vram > b.0) {
+                let gpu = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').trim().to_owned();
+                best = Some((vram, (ad.AdapterLuid.LowPart, ad.AdapterLuid.HighPart), gpu));
+            }
+        }
+        Ok(best.map(|(_, luid, gpu)| (luid, gpu)))
+    }
+}
+
 /// The screen as Desktop Duplication has it.
 pub struct Duplication {
     device: String,
