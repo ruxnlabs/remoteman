@@ -7,8 +7,13 @@ publish.workspace = true
 
 # A client with no screen, on the same core the apps use: connects to a host, takes the stream, measures it, and can save it
 # and send input. For testing hosts without an iPad in hand.
+[features]
+default = ["c-opus"]
+c-opus = ["remoteman-audio/c-opus"]
+ropus = ["remoteman-audio/ropus"]
+
 [dependencies]
 remoteman-core = { path = "../remoteman-core" }
 anyhow = "1"
-remoteman-audio = { path = "../remoteman-audio" }
+remoteman-audio = { path = "../remoteman-audio", default-features = false }
 serde_json = "1"

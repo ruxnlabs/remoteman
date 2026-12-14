@@ -9,8 +9,13 @@ use crate::codec::Decoder;
 use crate::{Channels, FRAME_SAMPLES, Packet};
 
 /// How much sound is held before playing starts, in frames of 10 ms. It is what absorbs packets
-/// arriving unevenly; the plan asks for 20 to 40 ms.
-pub const JITTER_FRAMES: usize = 3;
+/// arriving unevenly; 20 ms on a clean link, growing up to 80 ms on jitter and decaying back down
+/// after a clean stretch.
+pub const JITTER_FRAMES: usize = 2;
+
+/// Consecutive cleanly played frames (5 seconds at 10 ms/frame) before an elevated jitter depth
+/// steps back down by one frame toward the initial target.
+const DECAY_CLEAN_FRAMES: u32 = 500;
 
 /// The most frames the buffer holds back before playing (80 ms): where it starts if asked for
 /// more, and as far as it grows by itself when packets keep arriving after their turn.
@@ -60,7 +65,10 @@ pub struct JitterStats {
 pub struct JitterBuffer {
     decoder: Decoder,
     channels: usize,
+    min_depth: usize,
     depth: usize,
+    /// Consecutive cleanly played frames since the last late or concealed packet.
+    clean_streak: u32,
     /// The packets waiting, the one for `next_seq` first. `None`: not here (yet).
     slots: VecDeque<Option<Vec<u8>>>,
     next_seq: u32,
@@ -86,7 +94,9 @@ impl JitterBuffer {
         Ok(Self {
             decoder: Decoder::new(channels)?,
             channels: channels.count(),
+            min_depth: depth,
             depth,
+            clean_streak: 0,
             slots: VecDeque::with_capacity(RESYNC_FRAMES as usize),
             next_seq: 0,
             anchored: false,
@@ -154,6 +164,7 @@ impl JitterBuffer {
             // (One that comes long after its turn is a straggler, and says nothing of that.)
             if ahead >= -JUST_MISSED && self.depth < MAX_DEPTH && !self.filling {
                 self.depth += 1;
+                self.clean_streak = 0;
                 self.filling = true;
                 self.waited = 0;
             }
@@ -233,10 +244,21 @@ impl JitterBuffer {
                 match self.decoder.decode(&data, &mut self.frame) {
                     Ok(()) => {
                         self.stats.played += 1;
+                        if self.depth > self.min_depth {
+                            self.clean_streak += 1;
+                            if self.clean_streak >= DECAY_CLEAN_FRAMES {
+                                self.depth -= 1;
+                                self.clean_streak = 0;
+                                if self.slots.len() > self.depth + 1 {
+                                    self.catch_up();
+                                }
+                            }
+                        }
                         Ok(())
                     }
                     // Not a packet of ours: treat it as lost.
                     Err(_) => {
+                        self.clean_streak = 0;
                         self.stats.concealed += 1;
                         self.decoder.conceal(None, &mut self.frame)
                     }
@@ -244,12 +266,14 @@ impl JitterBuffer {
             }
             // A hole with later packets behind it: lost.
             Some(None) => {
+                self.clean_streak = 0;
                 self.stats.concealed += 1;
                 let next = self.slots.front().and_then(|p| p.as_deref());
                 self.decoder.conceal(next, &mut self.frame)
             }
             // Nothing held at all: late, lost, or the sender went quiet.
             None => {
+                self.clean_streak = 0;
                 if self.dry >= DRY_CONCEAL_FRAMES {
                     // The frames made up stood in for packets that were taken for late. They
                     // weren't: nothing came at all. Their turn comes again, so that a sender
@@ -465,5 +489,19 @@ mod tests {
         out.extend(pull_frames(&mut buffer, 2));
         assert!(peak(&out) > 0.4);
         assert_eq!(buffer.stats(), JitterStats { played: 20, ..Default::default() });
+    }
+
+    #[test]
+    fn decays_back_down_after_clean_stretch() {
+        let mut buffer = JitterBuffer::new(Channels::Mono, 2).unwrap();
+        let packets = tone_packets(0, 600);
+        // Play a few frames cleanly, then provoke one late packet to ratchet depth 2 -> 3.
+        stream(&mut buffer, &packets[..10]);
+        pull_frames(&mut buffer, 3);
+        buffer.push(packets[9].clone());
+        assert_eq!(buffer.depth(), 3);
+        // After a long clean stretch (500+ frames), depth decays back down to 2.
+        stream(&mut buffer, &packets[10..550]);
+        assert_eq!(buffer.depth(), 2);
     }
 }
