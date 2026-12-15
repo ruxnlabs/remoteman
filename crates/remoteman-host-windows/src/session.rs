@@ -865,7 +865,7 @@ impl HostHandler for Host {
     }
 
     fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
-        if std::env::var("RM_INPUT_WORKER").as_deref() != Ok("1") {
+        if !crate::input::default_on(std::env::var("RM_INPUT_WORKER").ok().as_deref()) {
             return None;
         }
         Some(Box::new(self.input.worker()))

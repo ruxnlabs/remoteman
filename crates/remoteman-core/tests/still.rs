@@ -272,7 +272,7 @@ fn cursor_same_motion_only_reports_a_changed_position_after_down() {
 }
 
 #[test]
-#[ignore = "set RM_CURSOR_PREDICT=1 and RM_CURSOR_SWIFT_TEST to the cursor-feedback test executable"]
+#[ignore = "set RM_CURSOR_SWIFT_TEST to the Mac cursor-feedback test executable"]
 fn cursor_swift_loopback() {
     let dir = tempfile::tempdir().unwrap();
     let (links, link) = mpsc::channel();

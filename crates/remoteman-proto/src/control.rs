@@ -147,6 +147,9 @@ pub enum Message {
         /// The client accepts optional host timings for the primary picture (kind 10).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         frame_timing: bool,
+        /// Accept cursor positions tagged with the last applied input record.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cursor_motion: bool,
         /// Accept reliable cursor samples taken immediately after a button down.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cursor_click: bool,
@@ -417,7 +420,8 @@ mod tests {
     fn hello_matches_the_spec() {
         let json = r#"{"t":"client_hello","proto":0,"name":"Anna's iPad","display":{"width":2752,"height":2064,"scale":2.0,"refresh":120},"decoders":[{"codec":"av1","chroma":"420","depth":10},{"codec":"hevc","chroma":"444","depth":10}]}"#;
         let m = Message::parse(json.as_bytes()).unwrap();
-        let Message::ClientHello { display, decoders, cursor, frame_timing, cursor_click, .. } = &m else { panic!("{m:?}") };
+        let Message::ClientHello { display, decoders, cursor, frame_timing, cursor_motion, cursor_click, .. } = &m else { panic!("{m:?}") };
+        assert!(!cursor_motion);
         assert!(!cursor_click);
         assert!(!cursor);
         assert!(!frame_timing);
