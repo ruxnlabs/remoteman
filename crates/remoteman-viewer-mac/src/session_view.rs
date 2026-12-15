@@ -365,7 +365,9 @@ fn render_live(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Context<
     let menu_open = v.open_menu.as_deref().is_some_and(|m| m.starts_with("session."));
     let dialog_open = !v.state.o("dialog").is_null();
     let shown = !hover_mode || hover_near() || menu_open;
-    let figures_on = s.b("show_stats");
+    // Keep the GPUI strip as a fallback. The Metal card itself must not
+    // keep the transparent view above the video visible in fullscreen.
+    let figures_on = s.b("show_stats") && !s.b("metal_stats");
     let has_figures = figures_on && !s.s("figures_line").is_empty();
     let has_notes = !s.s("transfer").is_empty() || !s.s("notice").is_empty();
     let has_toast = v.state.get("toast").and_then(Value::as_str).is_some_and(|t| !t.is_empty());

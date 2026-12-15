@@ -1,5 +1,6 @@
 # Local macOS replay prototype tools
 
+- `tools/test-macos-stats.sh` tests presentation ordering, the Metal card, and local input routing. Build its core with `apple/build-core.sh mac`.
 - `tools/test-macos-media-loopback.sh` sends generated camera and microphone samples over local QUIC and checks the decoded output on the Mac. Build its core with `apple/build-core.sh mac`.
 - `DEVELOPER_DIR=/Applications/Xcode-27.2.0.app/Contents/Developer tools/build-viewer-app.sh` builds and verifies the ad-hoc-signed Apple silicon viewer at `../viewer/Remoteman Viewer.app` for opening in Finder. Use the full Xcode developer directory when the command line tools are selected.
 - Add `--dmg` to make `../viewer/remoteman-gpui-viewer-VERSION-BUILD-macos-arm64.dmg` with the app, an Applications shortcut, and a `.sha256` file. Run `shasum -a 256 -c FILE.dmg.sha256` from the directory containing both files.

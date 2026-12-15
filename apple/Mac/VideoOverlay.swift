@@ -36,6 +36,7 @@ private struct OverlayQuery {
 /// Hosts `ViewerView` underneath GPUI and accepts files dropped from Finder onto the picture.
 final class VideoHostView: NSView {
     let viewerView: ViewerView
+    override var acceptsFirstResponder: Bool { true }
     var onFilesDropped: (([URL]) -> Bool)?
     var onSizeChanged: ((CGSize) -> Void)?
 
@@ -83,6 +84,9 @@ final class VideoOverlay {
     private(set) weak var window: NSWindow?
     private(set) var videoHost: VideoHostView?
     private var refreshProbe: RefreshProbeView?
+    private var statistics: MetalStats?
+    private(set) var metalStatsVisible = false
+    var onStatsChanged: (() -> Void)?
 
     private var observers: [NSObjectProtocol] = []
     private var eventMonitor: Any?
@@ -140,6 +144,14 @@ final class VideoOverlay {
         if !sessionActive {
             window.makeFirstResponder(gpuiView)
         }
+        if !isAutomated(), let renderer = session.renderer {
+            MainActor.assumeIsolated {
+                statistics = MetalStats(session: session, renderer: renderer, view: host.viewerView) { [weak self] visible in
+                    self?.metalStatsVisible = visible
+                    DispatchQueue.main.async { [weak self] in self?.onStatsChanged?() }
+                }
+            }
+        }
 
         watchWindow(window)
         installEventMonitor()
@@ -171,6 +183,7 @@ final class VideoOverlay {
             }
         }
 
+        MainActor.assumeIsolated { statistics?.setActive(visible) }
         if changed {
             applyChrome()
             if visible {
@@ -214,7 +227,8 @@ final class VideoOverlay {
     func syncOverlayFocus() {
         guard sessionActive, let window else {
             gpuiView?.isHidden = false
-            if let window, window.isKeyWindow, let gpuiView, window.firstResponder === videoHost?.viewerView {
+            if let window, window.isKeyWindow, let gpuiView,
+               window.firstResponder === videoHost?.viewerView || window.firstResponder === videoHost {
                 window.makeFirstResponder(gpuiView)
             }
             return
@@ -227,6 +241,7 @@ final class VideoOverlay {
         if q.capturesAll != lastOverlayCapturesAll {
             lastOverlayCapturesAll = q.capturesAll
             if q.capturesAll {
+                MainActor.assumeIsolated { statistics?.cancelInteraction() }
                 videoHost?.viewerView.releaseInput()
                 if let gpuiView { window.makeFirstResponder(gpuiView) }
             } else if let viewerView = videoHost?.viewerView {
@@ -262,6 +277,10 @@ final class VideoOverlay {
 
     func teardown() {
         stopSyncTimer()
+        MainActor.assumeIsolated {
+            statistics?.setActive(false)
+            statistics = nil
+        }
         applyChrome(leavingFullScreen: true)
         videoHost?.viewerView.setDisplayLinkPaused(true)
         videoHost?.viewerView.releaseInput()
@@ -315,7 +334,8 @@ final class VideoOverlay {
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 guard let self else { return }
                 if !self.sessionActive {
-                    if let gpuiView = self.gpuiView, window.firstResponder === self.videoHost?.viewerView {
+                    if let gpuiView = self.gpuiView,
+                       window.firstResponder === self.videoHost?.viewerView || window.firstResponder === self.videoHost {
                         window.makeFirstResponder(gpuiView)
                     }
                     return
@@ -331,7 +351,13 @@ final class VideoOverlay {
     }
 
     private func installEventMonitor() {
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .keyDown, .keyUp]) { [weak self] e in
+        let events: NSEvent.EventTypeMask = [
+            .mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
+            .rightMouseDown, .rightMouseDragged, .rightMouseUp,
+            .otherMouseDown, .otherMouseDragged, .otherMouseUp,
+            .scrollWheel, .magnify, .keyDown, .keyUp,
+        ]
+        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] e in
             guard let self else { return e }
             return self.intercept(e)
         }
@@ -340,6 +366,16 @@ final class VideoOverlay {
     private func intercept(_ e: NSEvent) -> NSEvent? {
         guard !isAutomated(), sessionActive, let window, e.window === window else { return e }
         let overlay = OverlayQuery.current()
+
+        if let statistics, let view = videoHost?.viewerView {
+            let consumed = MainActor.assumeIsolated {
+                let point = view.convert(e.locationInWindow, from: nil)
+                let pill = !overlay.pill.isEmpty && overlay.pill.insetBy(dx: -4, dy: -4).contains(point)
+                let allow = overlay.session && !overlay.capturesAll && (view.capturing || !pill || e.type == .keyDown)
+                return statistics.route(e, captured: view.capturing, allowStart: allow)
+            }
+            if consumed { return nil }
+        }
 
         // AppKit never hands a view the keyUp of a key pressed with ⌘ held: forward it so keys
         // like right ⌘Q (AltGr) or Alt+F4 don't stay stuck on the remote computer.
@@ -363,6 +399,8 @@ final class VideoOverlay {
             }
             return e
         }
+
+        guard e.type == .mouseMoved || e.type == .leftMouseDragged else { return e }
 
         // Top-edge hover reveal for the floating pill (when hidden in hover mode or fullscreen).
         if bareChrome, isHoverMode() || isFullScreen, videoHost?.viewerView.capturing != true, let content = window.contentView {

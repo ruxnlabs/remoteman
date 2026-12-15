@@ -119,6 +119,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xnixy.remoteman.viewer
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) REMOTEMAN_METAL_STATS"
         PRODUCT_NAME: remoteman
         OTHER_SWIFT_FLAGS: "$(inherited) -D REMOTEMAN_FRAME_TIMING"
         ENABLE_HARDENED_RUNTIME: YES
