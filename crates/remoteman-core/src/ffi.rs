@@ -58,7 +58,14 @@ pub struct RmCallbacks {
 unsafe impl Send for RmCallbacks {}
 
 thread_local! {
+    static CURRENT_MOTION: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static CURRENT_FRAME: std::cell::Cell<(Option<FrameTiming>, u64)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+/// During on_cursor_at only. Zero is the initial position, UINT64_MAX means unknown.
+#[unsafe(no_mangle)]
+pub extern "C" fn rm_current_cursor_motion() -> u64 {
+    CURRENT_MOTION.get().unwrap_or(u64::MAX)
 }
 
 /// During `on_frame`, return 1 for matching host timestamps. The clock sample's round trip
@@ -157,9 +164,11 @@ impl Handler for RmCallbacks {
         }
     }
 
-    fn cursor_at(&mut self, x: f32, y: f32, visible: bool) {
+    fn cursor_at_motion(&mut self, x: f32, y: f32, visible: bool, motion: Option<u64>) {
         if let Some(f) = self.on_cursor_at {
+            let previous = CURRENT_MOTION.replace(motion);
             f(self.ctx, x, y, visible as u8);
+            CURRENT_MOTION.set(previous);
         }
     }
 
@@ -551,8 +560,25 @@ input!(/// The pointer at (x, y), as fractions of the display from its top left.
     rm_client_pointer_to(x: f32, y: f32) => Event::PointerTo { x, y });
 input!(/// The pointer moved by (dx, dy) display pixels.
     rm_client_pointer_by(dx: f32, dy: f32) => Event::PointerBy { dx, dy });
+
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_pointer_by_tracked(client: *const Client, dx: f32, dy: f32) -> u64 {
+    unsafe { &*client }.pointer_by_tracked(dx, dy)
+}
+fn mouse_button(button: u8) -> Button {
+    match button { 1 => Button::Right, 2 => Button::Middle, 3 => Button::Back, 4 => Button::Forward, _ => Button::Left }
+}
+
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_button_tracked(client: *const Client, button: u8) -> u64 {
+    unsafe { &*client }.button_tracked(mouse_button(button))
+}
 input!(/// A mouse button: 0 left, 1 right, 2 middle, 3 back, 4 forward.
-    rm_client_button(button: u8, down: u8) => Event::Button { button: match button { 1 => Button::Right, 2 => Button::Middle, 3 => Button::Back, 4 => Button::Forward, _ => Button::Left }, down: down != 0 });
+    rm_client_button(button: u8, down: u8) => Event::Button { button: mouse_button(button), down: down != 0 });
 input!(/// Scrolling by (dx, dy) display pixels; positive dy moves towards the end of a document.
     rm_client_scroll(dx: f32, dy: f32) => Event::Scroll { dx, dy });
 input!(/// A key by USB HID usage (page 7), modifiers included.

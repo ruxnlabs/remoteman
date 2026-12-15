@@ -124,11 +124,14 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
         }
     };
     assert!(!has(&features, "input") && !has(&features, "pen") && !has(&features, "sound"));
+    assert!(!has(&features, "input_preview_v1"));
     assert!(!has(&features, "output_volume"));
     assert!(has(&features, "clipboard") && has(&features, "video"));
 
     // An old client sends it all anyway: none of it gets to the handler.
     client.send(Event::PointerTo { x: 0.9, y: 0.9 });
+    client.send(Event::Key { usage: 4, down: true });
+    client.send(Event::Button { button: remoteman_core::Button::Left, down: true });
     client.send(Event::Pen { phase: remoteman_core::PenPhase::Down, buttons: 0, x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0 });
     client.send_message(mixer.clone());
     client.send_message(Message::Sound { on: true });
@@ -147,6 +150,7 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
     drop(client);
     let (again, _) = connect(&rig);
     assert!(!has(&again.host_features, "input") && !has(&again.host_features, "sound") && has(&again.host_features, "files"));
+    assert!(!has(&again.host_features, "input_preview_v1"));
     let after = Permissions { input: false, sound: false, ..Permissions::default() };
     assert_eq!(rig.host.permissions(&fp), after);
     rig.host.set_permissions(&fp, Permissions::default()).unwrap();

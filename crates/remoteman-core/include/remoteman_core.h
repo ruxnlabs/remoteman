@@ -179,6 +179,12 @@ uint32_t rm_client_latest_round_trip_us(const rm_client *client);
 // Input. None of these block. Positions are fractions (0 to 1) of the display from its top left.
 void rm_client_pointer_to(const rm_client *client, float x, float y);
 void rm_client_pointer_by(const rm_client *client, float dx, float dy);          // display pixels
+// Same move, returning a one-based ordered input ID, or zero when untracked.
+uint64_t rm_client_pointer_by_tracked(const rm_client *client, float dx, float dy);
+// Sends one button down even if it returns zero (no dedicated click feedback).
+uint64_t rm_client_button_tracked(const rm_client *client, uint8_t button);
+// Only during on_cursor_at. Zero before any motion, UINT64_MAX if unavailable.
+uint64_t rm_current_cursor_motion(void);
 void rm_client_button(const rm_client *client, uint8_t button, uint8_t down);    // 0 left, 1 right, 2 middle, 3 back, 4 forward
 void rm_client_scroll(const rm_client *client, float dx, float dy);              // display pixels
 void rm_client_key(const rm_client *client, uint16_t usage, uint8_t down);       // USB HID usage, page 7

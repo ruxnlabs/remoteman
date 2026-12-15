@@ -20,7 +20,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use remoteman_core::CursorShape;
 use remoteman_core::host::Link;
@@ -28,6 +28,61 @@ use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO};
 
 use crate::display::Area;
+
+/// The hot spot in display fractions. A point on the right or bottom edge is
+/// already outside this display, even if Windows shows the cursor there.
+fn position_on(info: &CURSORINFO, a: Area) -> (f32, f32, bool) {
+    let (x, y) = (info.ptScreenPos.x - a.left, info.ptScreenPos.y - a.top);
+    let on = x >= 0 && y >= 0 && (x as u32) < a.width && (y as u32) < a.height;
+    let visible = info.flags.0 & CURSOR_SHOWING.0 != 0 && on;
+    (x as f32 / a.width.max(1) as f32, y as f32 / a.height.max(1) as f32, visible)
+}
+
+/// Read on the input thread, independent of the cursor thread's polling interval.
+pub struct ClickProbe {
+    area: Arc<Mutex<Area>>,
+    timing: Option<(u64, Duration)>,
+}
+
+impl ClickProbe {
+    pub fn new(area: Arc<Mutex<Area>>) -> Self {
+        let timing = (std::env::var("RM_CLICK_TIMING").as_deref() == Ok("1")).then_some((0, Duration::ZERO));
+        Self { area, timing }
+    }
+
+    pub fn before(&self) -> Option<[f32; 2]> {
+        // Keep RM_CLICK_TIMING specific to the original post-injection query.
+        Self::query(&self.area, None)
+    }
+
+    pub fn after(&mut self) -> Option<[f32; 2]> {
+        Self::query(&self.area, self.timing.as_mut())
+    }
+
+    fn query(area: &Mutex<Area>, timing: Option<&mut (u64, Duration)>) -> Option<[f32; 2]> {
+        // Both queries run on the input thread after following the desktop.
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let start = timing.as_ref().map(|_| Instant::now());
+        // SAFETY: `info` is sized as the call wants.
+        let result = unsafe { GetCursorInfo(&mut info) };
+        if let (Some(start), Some((count, total))) = (start, timing) {
+            *total += start.elapsed();
+            *count += 1;
+        }
+        result.ok()?;
+        // Never hold up subsequent input while the display area is being updated.
+        let (x, y, visible) = position_on(&info, *area.try_lock().ok()?);
+        visible.then_some([x, y])
+    }
+}
+
+impl Drop for ClickProbe {
+    fn drop(&mut self) {
+        if let Some((queries, total)) = self.timing && queries > 0 {
+            tracing::info!(queries, mean_us = total.as_secs_f64() * 1e6 / queries as f64, "GetCursorInfo after button down");
+        }
+    }
+}
 
 /// The pointer as a picture draws it: its image (RGBA, colour premultiplied), where its top
 /// left corner is in the picture's pixels, and whether it is shown. `serial` counts changes;
@@ -111,9 +166,14 @@ impl Cursor {
                 // host the service started).
                 crate::desk::follow();
                 let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+                let before = link.as_ref().and_then(Link::cursor_motion);
                 // SAFETY: `info` is sized as the call wants.
-                match unsafe { GetCursorInfo(&mut info) } {
+                let result = unsafe { GetCursorInfo(&mut info) };
+                let after = link.as_ref().and_then(Link::cursor_motion);
+                match result {
                     Ok(()) => {
+                        // The core skips unstable visible samples on tracked links.
+                        let motion = before.filter(|&id| after == Some(id));
                         let showing = info.flags.0 & CURSOR_SHOWING.0 != 0;
                         let handle = info.hCursor.0 as isize;
                         if showing && shown != Some(handle) {
@@ -139,14 +199,13 @@ impl Cursor {
                             }
                         }
                         let a = *area.lock().unwrap();
-                        let (x, y) = (info.ptScreenPos.x - a.left, info.ptScreenPos.y - a.top);
-                        let on = x >= 0 && y >= 0 && (x as u32) < a.width && (y as u32) < a.height;
+                        let (x, y, visible) = position_on(&info, a);
                         if let Some(link) = &link {
-                            link.cursor_at(x as f32 / a.width.max(1) as f32, y as f32 / a.height.max(1) as f32, showing && on);
+                            link.cursor_at_motion(x, y, visible, motion);
                         }
                         if let Some(d) = &drawn {
                             let (hx, hy) = sent.as_ref().map_or((0, 0), |s| (s.hot_x, s.hot_y));
-                            let (cx, cy, visible) = (x - hx, y - hy, showing && on);
+                            let (cx, cy) = (info.ptScreenPos.x - a.left - hx, info.ptScreenPos.y - a.top - hy);
                             d.changed(|p| {
                                 let moved = (p.x, p.y, p.visible) != (cx, cy, visible);
                                 (p.x, p.y, p.visible) = (cx, cy, visible);
@@ -161,7 +220,10 @@ impl Cursor {
                             tracing::warn!("Windows wouldn't say where the cursor is ({e}). Said once.");
                         }
                         if let Some(link) = &link {
-                            link.cursor_at(0.0, 0.0, false);
+                            link.cursor_at_motion(0.0, 0.0, false, None);
+                        }
+                        if let Some(d) = &drawn {
+                            d.changed(|p| std::mem::replace(&mut p.visible, false));
                         }
                     }
                 }
@@ -304,4 +366,24 @@ fn shape(cursor: HICON) -> Option<CursorShape> {
     };
     tracing::debug!(width = made.width, height = made.height, hot_x, hot_y, "cursor: {kind}");
     Some(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::POINT;
+
+    #[test]
+    fn cursor_position_uses_visible_pixels_of_the_current_display() {
+        let area = Area { left: -8, top: 10, width: 8, height: 4 };
+        let at = |x, y| CURSORINFO { flags: CURSOR_SHOWING, ptScreenPos: POINT { x, y }, ..Default::default() };
+        assert_eq!(position_on(&at(-8, 10), area), (0.0, 0.0, true));
+        assert_eq!(position_on(&at(-1, 13), area), (0.875, 0.75, true));
+        for (x, y) in [(-9, 10), (-8, 9), (0, 10), (-8, 14)] {
+            assert!(!position_on(&at(x, y), area).2);
+        }
+        let hidden = CURSORINFO { ptScreenPos: POINT { x: -4, y: 12 }, ..Default::default() };
+        assert!(!position_on(&hidden, area).2);
+        assert!(!position_on(&at(-8, 10), Area { width: 0, ..area }).2);
+    }
 }

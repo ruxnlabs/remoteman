@@ -5,15 +5,20 @@
 //!
 //! One client at a time: a new one takes the place of the old.
 
+mod input;
+pub use input::InputBackend;
+use input::{Delivery, Fence, Input, Worker};
+
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use remoteman_proto::control::{Message, encode_bytes};
-use remoteman_proto::input::Event;
+use remoteman_proto::input::{Button, Event};
 use remoteman_proto::media::{self, Packet};
 use remoteman_proto::video::{CursorAt, FrameTiming, Reassembler, fragment};
 use remoteman_transport::{Connection, Identity, RecvStream, Trust, WanRelay, listen_with_relay, peer_fingerprint, read_message, write_message};
@@ -25,7 +30,7 @@ use crate::join::{self, Lead, LeadEnd, LeadSlot};
 use crate::permissions::{ConnectionLog, PermissionStore};
 use crate::second_factor::{self, Check, SecondFactorStore};
 use crate::rate::RateController;
-use crate::{CursorShape, Display, Mode};
+use crate::{CursorShape, Display, Mode, input_preview};
 
 pub struct HostOptions {
     /// Where to listen, e.g. `0.0.0.0:7791`.
@@ -109,11 +114,38 @@ pub struct Accept {
     pub peak: u32,
 }
 
-/// The host program's side. All calls come from one thread, one at a time, and may block.
+/// Cursor positions around a new, accepted down on the primary display.
+pub struct ClickSample {
+    pub before: Option<[f32; 2]>,
+    pub after: [f32; 2],
+}
+
+/// Host-local timestamps for one delivered mouse or physical key event. All three
+/// are ticks of the handler's clock. No client time, input values or key codes.
+#[derive(Clone, Copy, Debug)]
+pub struct InputStamp {
+    pub kind: &'static str,
+    pub route: &'static str,
+    /// Ordered stream position, or zero on a legacy transport.
+    pub seq: u64,
+    /// Return from the QUIC read that completed the event (shared by a batch).
+    pub recv: i64,
+    /// After parsing, permission and order checks, just before sending the call.
+    pub queued: i64,
+    /// Return from the consuming thread's receive, before dispatch.
+    pub dequeued: i64,
+}
+
+/// The host program's side. After input_clock() at startup, all calls come from
+/// one thread, one at a time, and may block.
 pub trait HostHandler: Send + 'static {
     /// A trusted client said hello. Make its display and start the picture, sending frames
     /// through `link`; say what they are, or refuse with a reason the client is shown.
     fn connected(&mut self, client: &ClientInfo, link: Link) -> Result<Accept, String>;
+    /// Called once after each successful connected(). Return a session-local
+    /// backend to take over all input callbacks on a dedicated thread.
+    /// None keeps input on this handler's thread.
+    fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> { None }
     /// The client lost a frame: make the next one a keyframe.
     fn keyframe(&mut self);
     /// The client missed frames from `first` on (counting the frames sent to it from 0). A host
@@ -141,6 +173,20 @@ pub trait HostHandler: Send + 'static {
     }
     /// The client's input, in order.
     fn input(&mut self, event: Event);
+    /// Optional diagnostic clock, queried once at host startup. The returned function
+    /// must be cheap and comparable across the readers and the handler thread.
+    fn input_clock(&self) -> Option<fn() -> i64> { None }
+    /// Bracket one measured input() or click() call, excluding feedback and cursor wake.
+    fn begin_input(&mut self, _stamp: InputStamp) {}
+    fn end_input(&mut self) {}
+    /// Dispatch one button down and sample the cursor before the next input.
+    /// Only probe before injection if the host explicitly requested it.
+    fn click(&mut self, button: Button, _probe: bool) -> Option<ClickSample> {
+        self.input(Event::Button { button, down: true });
+        None
+    }
+    /// Wake the OS cursor sampler after input and publication of any motion number.
+    fn pointer_moved(&mut self) {}
     /// One of the feature messages from the client (`sound`, `mic`, `camera`, `configure`,
     /// `clipboard`, `file_result`): see docs/PROTOCOL.md, "Features". A host that lists a
     /// feature in its hello acts on that feature's messages; the rest it leaves alone.
@@ -184,7 +230,8 @@ pub enum Out {
 /// What a [`Link`] carries that isn't the picture.
 pub enum CursorMsg {
     Shape(CursorShape),
-    At { x: f32, y: f32, visible: bool },
+    At { x: f32, y: f32, visible: bool, motion: Option<u64>, sampled_epoch: Option<u16> },
+    MotionRefused,
     /// A feature message for the client.
     Message(Message),
     /// One packet of the desktop's sound.
@@ -242,6 +289,8 @@ pub(crate) fn monotonic_us() -> u64 {
 /// The way to one connected client. Cheap to clone; usable from any thread.
 #[derive(Clone)]
 pub struct Link {
+    motion: Option<Arc<AtomicU64>>,
+    cursor_epoch: Option<Arc<AtomicU32>>,
     frames: tokio::sync::mpsc::Sender<Out>,
     cursor: tokio::sync::mpsc::UnboundedSender<CursorMsg>,
     clock: Instant,
@@ -278,7 +327,7 @@ impl Link {
         let elapsed_us = origin.map_or(elapsed_us, |start| monotonic_us().saturating_sub(start));
         let now = Instant::now();
         let clock = now.checked_sub(Duration::from_micros(elapsed_us)).unwrap_or(now);
-        (Link { frames, cursor, clock, frame_timing: origin.is_some(), second: false }, LinkEnd { frames: frame_rx, cursor: cursor_rx })
+        (Link { frames, cursor, clock, frame_timing: origin.is_some(), second: false, motion: None, cursor_epoch: None }, LinkEnd { frames: frame_rx, cursor: cursor_rx })
     }
 
     pub fn measure_frames(&self) -> bool {
@@ -328,10 +377,31 @@ impl Link {
 
     /// Where the cursor is, as fractions of the display; `visible` false when it isn't on it.
     pub fn cursor_at(&self, x: f32, y: f32, visible: bool) {
-        if self.second {
+        self.cursor_at_motion(x, y, visible, None);
+    }
+
+    /// Sample before and after the OS cursor query. An input callback in
+    /// progress has no stable motion number to attach to that position.
+    pub fn cursor_motion(&self) -> Option<u64> {
+        let id = self.motion.as_ref()?.load(Ordering::SeqCst);
+        (id != u64::MAX).then_some(id)
+    }
+
+    pub fn cursor_at_motion(&self, x: f32, y: f32, visible: bool, motion: Option<u64>) {
+        // A poll overlapping injection cannot anchor a visible pointer. The
+        // post-publication wake requests a fresh sample. Always pass hides.
+        if self.second || (visible && self.motion.is_some() && motion.is_none()) {
             return;
         }
-        let _ = self.cursor.send(CursorMsg::At { x, y, visible });
+        let sampled_epoch = self.cursor_epoch.as_ref().map(|epoch| epoch.load(Ordering::Relaxed) as u16);
+        let _ = self.cursor.send(CursorMsg::At { x, y, visible, motion, sampled_epoch });
+    }
+
+    /// Call inside the input callback, before the next motion ID is visible.
+    pub fn motion_refused(&self) {
+        if self.motion.is_some() {
+            let _ = self.cursor.send(CursorMsg::MotionRefused);
+        }
     }
 
     /// Send one of the feature messages (`sound_format`, `camera_keyframe`, `status`,
@@ -366,11 +436,11 @@ impl Link {
 }
 
 pub(crate) enum Call {
-    Connected(ClientInfo, Link, tokio::sync::oneshot::Sender<Result<Accept, String>>),
+    Connected(ClientInfo, Link, tokio::sync::oneshot::Sender<Result<Accept, String>>, mpsc::Receiver<input::Work>),
     Keyframe,
     Lost(u32, u32),
-    Input(Event),
-    Message(Message),
+    Input(Input),
+    Message(Message, Option<Fence>),
     Mic(Packet),
     Camera(remoteman_proto::video::Frame),
     /// With what holds the sender back until the handler has dealt with it.
@@ -382,6 +452,8 @@ pub(crate) enum Call {
 /// The permissions and the log, shared by the host's tasks. A [`Gate`] asks them about one
 /// device.
 pub(crate) struct State {
+    input: Mutex<Option<input::Route>>,
+    input_clock: Option<fn() -> i64>,
     perms: PermissionStore,
     log: ConnectionLog,
     /// Called, on the handler's thread, with each notice (see [`Host::set_notice_hook`]).
@@ -406,8 +478,10 @@ impl State {
 }
 
 /// What the device being served may do, asked again at each use so a change applies at once.
-#[derive(Clone)]
 pub(crate) struct Gate {
+    conn: Connection,
+    lead: Option<Arc<Gate>>,
+    ended: AtomicBool,
     pub(crate) state: Arc<State>,
     pub(crate) fingerprint: String,
 }
@@ -449,6 +523,10 @@ fn with_parity(mut features: Vec<String>) -> Vec<String> {
     }
     if features.iter().any(|f| f == "input") && !features.iter().any(|f| f == "input_datagram") {
         features.push("input_datagram".into());
+    }
+    features.retain(|f| f != input_preview::FEATURE);
+    if input_preview::enabled() && features.iter().any(|f| f == "input") {
+        features.push(input_preview::FEATURE.into());
     }
     features
 }
@@ -596,18 +674,24 @@ impl Host {
         let (done, handler_done) = mpsc::channel::<()>();
         let link: Arc<Mutex<Option<Link>>> = Arc::default();
         let hook: Arc<Mutex<Option<BitrateHook>>> = Arc::default();
-        let state = Arc::new(State { perms: PermissionStore::load(&options.state.join("host/permissions.json")), log: ConnectionLog::open(&options.state.join("connections.log")), notice: Mutex::default(), factor: SecondFactorStore::load(&options.state.join("host/second_factor.json")), factor_wait: 60_000.into(), name: options.name.clone(), second: (std::fs::read_to_string(options.state.join("host/second_device")).ok().and_then(|s| SecondDevice::parse(&s)).unwrap_or_default() as u8).into(), second_path: options.state.join("host/second_device") });
+        let state = Arc::new(State { input: Mutex::default(), input_clock: handler.input_clock(), perms: PermissionStore::load(&options.state.join("host/permissions.json")), log: ConnectionLog::open(&options.state.join("connections.log")), notice: Mutex::default(), factor: SecondFactorStore::load(&options.state.join("host/second_factor.json")), factor_wait: 60_000.into(), name: options.name.clone(), second: (std::fs::read_to_string(options.state.join("host/second_device")).ok().and_then(|s| SecondDevice::parse(&s)).unwrap_or_default() as u8).into(), second_path: options.state.join("host/second_device") });
         let (thread_link, thread_hook, thread_state) = (link.clone(), hook.clone(), state.clone());
         std::thread::Builder::new().name("remoteman host".into()).spawn(move || {
             let (link, hook, state) = (thread_link, thread_hook, thread_state);
             let clock = Instant::now();
             let mut follow = Follow::default();
+            let mut worker = None;
+            // Drop pending configuration fences before joining on unwind.
+            let inbox = call_rx;
             loop {
-                let call = match call_rx.recv_timeout(Duration::from_millis(250)) {
+                let mut call = match inbox.recv_timeout(Duration::from_millis(250)) {
                     Ok(call) => Some(call),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
+                if let Some(Call::Input(input)) = &mut call {
+                    input.dequeued();
+                }
                 let now = clock.elapsed().as_millis() as u64;
                 // The bitrate following the network: a step up after a clean stretch.
                 let mut step = follow.control.as_mut().and_then(|c| c.tick(now));
@@ -616,8 +700,20 @@ impl Host {
                     continue;
                 };
                 match call {
-                    Call::Connected(client, link_to_client, reply) => {
-                        let answer = handler.connected(&client, link_to_client);
+                    Call::Connected(client, link_to_client, reply, rx) => {
+                        drop(worker.take());
+                        let answer = handler.connected(&client, link_to_client).and_then(|accept| {
+                            match Worker::start(&state, handler.input_backend(), rx) {
+                                Ok(started) => {
+                                    worker = started;
+                                    Ok(accept)
+                                }
+                                Err(e) => {
+                                    handler.left();
+                                    Err(format!("cannot start input worker: {e}"))
+                                }
+                            }
+                        });
                         follow = if answer.is_ok() { Follow::start(&mut *handler, &hook) } else { Follow::default() };
                         step = None;
                         let _ = reply.send(answer);
@@ -627,8 +723,9 @@ impl Host {
                         handler.lost(first, last);
                         step = follow.control.as_mut().and_then(|c| c.loss(now)).or(step);
                     }
-                    Call::Input(event) => handler.input(event),
-                    Call::Message(message) => {
+                    Call::Input(input) => input.deliver(&mut *handler),
+                    Call::Message(message, fence) => {
+                        let _resume = fence.map(Fence::wait);
                         handler.message(&message);
                         if let Message::Configure { bitrate, .. } = &message {
                             follow.configured(*bitrate);
@@ -647,6 +744,7 @@ impl Host {
                         }
                     }
                     Call::Left => {
+                        drop(worker.take());
                         handler.left();
                         follow = Follow::default();
                         step = None;
@@ -656,6 +754,7 @@ impl Host {
             }
             // Nothing more will come: whatever the handler still holds is let go of here,
             // and whoever is stopping the host is told when that is done.
+            drop(worker);
             drop(handler);
             let _ = done.send(());
         })?;
@@ -825,7 +924,7 @@ impl Host {
     /// for the connected client (`Message::Clipboard { on: false }` when its owner stops
     /// allowing the clipboard, say).
     pub fn tell_handler(&self, message: Message) {
-        let _ = self.calls.lock().unwrap().send(Call::Message(message));
+        self.state.message(&self.calls.lock().unwrap(), message);
     }
 
     /// What a device that connects while another is using this computer does. Takes effect for
@@ -1227,7 +1326,11 @@ async fn confirm_held(conn: &Connection, confirm: &Confirm, fingerprint: &str, n
 
 async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, calls: &mpsc::Sender<Call>, current_link: &Mutex<Option<Link>>, lead_slot: &LeadSlot, trust: &Trust, state: &Arc<State>, features: Vec<String>, held: Option<Arc<Confirm>>, fresh: bool, join: Option<(Arc<Lead>, bool)>, greeted: Option<Greeted>) -> Result<bool, (bool, anyhow::Error)> {
     let no = |e: anyhow::Error| (false, e);
-    let gate = Gate { state: state.clone(), fingerprint: fingerprint.clone() };
+    let gate = Arc::new(Gate {
+        state: state.clone(), fingerprint: fingerprint.clone(), conn: conn.clone(),
+        lead: join.as_ref().map(|(lead, _)| lead.gate.clone()),
+        ended: AtomicBool::new(false),
+    });
     let address = conn.remote_address().to_string();
     // Writes the event to the log and tells the handler (which may show a notice).
     let record = |event: ConnectionEvent| {
@@ -1242,7 +1345,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         Some(g) => g,
         None => greet(conn).await.map_err(no)?,
     };
-    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, frame_timing } = hello else {
+    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, frame_timing, cursor_click } = hello else {
         return Err(no(anyhow::anyhow!("the first message wasn't client_hello")));
     };
     // A new device, held for the owner's word: it is told to wait (and can show the code),
@@ -1273,6 +1376,20 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     }
     // Parity only where both sides said so.
     let parity = parity && features.iter().any(|f| f == "parity");
+    let motion = (cursor && options.os == "windows" && join.is_none() && input_preview::predict_cursor()
+        && features.iter().any(|f| f == "input") && features.iter().any(|f| f == "cursor"))
+        .then(|| Arc::new(AtomicU64::new(0)));
+    if motion.is_some() {
+        if !features.iter().any(|f| f == input_preview::FEATURE) {
+            features.push(input_preview::FEATURE.into());
+        }
+        features.push(input_preview::CURSOR_MOTION.into());
+    }
+    let click_feedback = cursor_click && motion.is_some() && input_preview::click_feedback();
+    if click_feedback {
+        features.push(input_preview::CURSOR_CLICK.into());
+    }
+    let ordered = features.iter().any(|f| f == input_preview::FEATURE);
     write_message(&mut send, &Message::HostHello { proto: remoteman_proto::PROTO, name: options.name.clone(), os: options.os.clone(), features, second_factor: factor.then(|| "totp".to_owned()) }).await.map_err(no)?;
     // The list of trusted devices shows the name the device gives itself.
     if !name.trim().is_empty() {
@@ -1289,14 +1406,27 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         ask_second_factor(&mut send, &mut recv, state, &gate.fingerprint, name.trim(), &address, &record).await.map_err(no)?;
     }
 
+    // A completed or cancelled serve may still have a stream reader in a
+    // synchronous parse, even when QUIC hasn't signalled closure yet.
+    let _end_input = input::EndDevice(&gate);
     // A device that joins another's session has no handler session of its own.
     if let Some((lead, control)) = join {
-        return join::serve(conn, send, recv, &lead, control, name.trim().to_owned(), &decoders, parity, calls, gate, address, &record).await;
+        return join::serve(conn, send, recv, &lead, control, name.trim().to_owned(), &decoders, parity, calls, gate.clone(), address, &record).await;
     }
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Out>(4);
     let (cursor_tx, mut cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
-    let link = Link { frames: frame_tx, cursor: cursor_tx, clock, frame_timing, second: false };
+    let epoch = Arc::new(AtomicU32::new(1));
+    let cursor_epoch = motion.as_ref().map(|_| epoch.clone());
+    let preview = ordered.then(|| Arc::new(OrderedInput {
+        receiver: Mutex::default(),
+        motion: motion.clone(),
+        clicks: motion.as_ref().filter(|_| click_feedback).map(|progress| Arc::new(ClickSink {
+            cursor: cursor_tx.downgrade(), motion: progress.clone(), epoch: epoch.clone(),
+            probe: std::env::var("RM_CURSOR_PROBE").as_deref() == Ok("1"),
+        })),
+    }));
+    let link = Link { frames: frame_tx, cursor: cursor_tx, clock, frame_timing, second: false, motion, cursor_epoch };
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let client_name = name.trim().to_owned();
     #[cfg(target_os = "linux")]
@@ -1307,7 +1437,9 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     // Reachable through `Host::link` before the handler hears of the client, so nothing it
     // sends from the start is lost.
     *current_link.lock().unwrap() = Some(link.clone());
-    calls.send(Call::Connected(info, link, reply_tx)).ok().context("the host is shutting down").map_err(no)?;
+    let _input_session = input::Session::open(state, conn, |rx| {
+        calls.send(Call::Connected(info, link, reply_tx, rx)).is_ok()
+    }).context("the host is shutting down").map_err(no)?;
     let accept = match reply_rx.await {
         Ok(Ok(a)) => a,
         Ok(Err(message)) => {
@@ -1337,12 +1469,11 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     let _left = LeftLog::new(state.clone(), conn.clone(), client_name, gate.fingerprint.clone(), address.clone(), false);
     let yes = |e: anyhow::Error| (true, e);
     // Counts up each time the picture starts afresh.
-    let epoch = std::sync::atomic::AtomicU32::new(1);
     let now = || epoch.load(std::sync::atomic::Ordering::Relaxed) as u16;
     let first_stream = Message::Stream { epoch: now(), mode: accept.mode, width: accept.width, height: accept.height, refresh: accept.refresh, colour: accept.colour, index: 0, sdr_white: accept.sdr_white, peak: accept.peak };
     write_message(&mut send, &first_stream).await.map_err(yes)?;
     // From here devices may join this session; it ends for them when it ends.
-    let lead = Arc::new(Lead::new(gate.fingerprint.clone(), first_stream));
+    let lead = Arc::new(Lead::new(gate.clone(), first_stream));
     *lead_slot.lock().unwrap() = Some(lead.clone());
     let _lead_end = LeadEnd { lead: lead.clone(), slot: lead_slot.clone() };
     // Three things write to the control stream: answers to the client, cursor shapes, and a
@@ -1509,7 +1640,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                 m @ (Message::OutputVolume { .. } | Message::Sound { .. } | Message::Mic { .. } | Message::Camera { .. } | Message::Configure { .. } | Message::Clipboard { .. } | Message::FileResult { .. } | Message::Display { .. } | Message::DisplayKeyframe { .. }) => {
                     // What the device isn't allowed is dropped here, whatever it was told.
                     if message_allowed(&m, &gate.get()) {
-                        let _ = calls.send(Call::Message(m));
+                        state.message(calls, m);
                     }
                 }
                 _ => {}
@@ -1520,7 +1651,8 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     let cursor = async {
         // The shape goes on the control stream (it must arrive); the position goes as a
         // datagram (only the newest matters).
-        let mut last = None;
+        let numbered = preview.as_ref().is_some_and(|p| p.motion.is_some()) || std::env::var("RM_CURSOR_FEEDBACK").as_deref() == Ok("1");
+        let mut positions = crate::cursor_feedback::Sender::new(numbered);
         while let Some(c) = cursor_rx.recv().await {
             match c {
                 CursorMsg::Shape(s) => {
@@ -1528,16 +1660,23 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     lead.cursor_shape(&m);
                     write_message(&mut *send.lock().await, &m).await?;
                 }
-                CursorMsg::At { x, y, visible } => {
-                    let at = CursorAt { epoch: now(), visible, x, y };
-                    if last != Some(at) {
-                        last = Some(at);
-                        let w = at.write();
+                CursorMsg::MotionRefused => positions.interrupt(Instant::now()),
+                CursorMsg::At { x, y, visible, motion, sampled_epoch } => {
+                    let epoch = now();
+                    // Windows polls again at rest. Discard a queued position
+                    // from the previous desktop instead of relabelling it.
+                    if sampled_epoch.is_some_and(|sampled| sampled != epoch) { continue; }
+                    let at = CursorAt { epoch, visible, x, y };
+                    if let Some(w) = positions.sample(at, Instant::now(), motion) {
                         lead.cursor_at(&w);
                         let _ = conn.send_datagram(w.into());
                     }
                 }
                 CursorMsg::Message(m) => {
+                    if let Message::CursorClick { epoch, .. } = &m
+                        && (!click_feedback || *epoch != now() || !positions.motion_valid(Instant::now())) {
+                        continue;
+                    }
                     if matches!(m, Message::SoundFormat { .. }) {
                         lead.sound_format(&m);
                     }
@@ -1571,6 +1710,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
             let mut stream = conn.accept_uni().await?;
             blob_id = blob_id.wrapping_add(1);
             let (calls, room, id, gate) = (calls.clone(), room.clone(), blob_id, gate.clone());
+            let preview = preview.clone();
             // Each stream is read by a task of its own from its very first byte: a stream is
             // announced as soon as a later one carries data, so the input stream can turn up
             // here long before the client has typed anything.
@@ -1595,7 +1735,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     })
                     .await;
                 } else {
-                    let _ = read_input(stream, first[0], &calls, &gate).await;
+                    read_input(stream, first[0], &calls, &gate, preview.as_deref()).await;
                 }
             });
         }
@@ -1610,6 +1750,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         let mut input_dgram = InputDatagramReceiver::default();
         loop {
             let d = conn.read_datagram().await?;
+            let recv = if d.first() == Some(&media::KIND_INPUT) { gate.state.input_clock.map(|tick| tick()) } else { None };
             match d.first() {
                 Some(&media::KIND_MIC) if !gate.get().mic => {}
                 Some(&media::KIND_CAMERA) if !gate.get().camera => {}
@@ -1620,9 +1761,20 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     }
                 }
                 Some(&media::KIND_INPUT) => {
-                    if let Ok(dg) = media::InputDatagram::parse(&d) {
+                    if d.get(1) == Some(&media::INPUT_SUB_PREVIEW) {
+                        if let Some(order) = &preview {
+                            let mut rx = order.receiver.lock().unwrap();
+                            if gate.get().input {
+                                rx.datagram(&d, |event, id| {
+                                    let stamp = gate.state.stamp(&event, "preview", id, recv);
+                                    gate.enqueue(calls, order.delivery(event, id), stamp);
+                                });
+                            }
+                        }
+                    } else if let Ok(dg) = media::InputDatagram::parse(&d) {
                         for event in input_dgram.apply(dg) {
-                            let _ = calls.send(Call::Input(event));
+                            let stamp = gate.state.stamp(&event, "datagram", 0, recv);
+                            gate.enqueue(calls, Delivery::Plain(event), stamp);
                         }
                     }
                 }
@@ -1671,17 +1823,20 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
 /// stepped over: ending here would leave the client with a picture and no input for the rest
 /// of its session, and nothing to tell it so. Only a type this version doesn't know at all
 /// ends the input, since there is no telling where its event stops (docs/PROTOCOL.md, "Input").
-fn take_events(buf: &mut Vec<u8>, mut sink: impl FnMut(Event)) -> Result<()> {
+fn take_events(buf: &mut Vec<u8>, mut sink: impl FnMut(Option<Event>)) -> Result<()> {
     let mut at = 0;
     let result = loop {
         match Event::parse(&buf[at..]) {
             Ok(Some((event, used))) => {
                 at += used;
-                sink(event);
+                sink(Some(event));
             }
             Ok(None) => break Ok(()),
             Err(e) => match Event::length(&buf[at..]) {
-                Some(n) if buf.len() - at >= n => at += n,
+                Some(n) if buf.len() - at >= n => {
+                    at += n;
+                    sink(None);
+                }
                 _ => break Err(e.into()),
             },
         }
@@ -1740,19 +1895,76 @@ impl InputDatagramReceiver {
     }
 }
 
-pub(crate) async fn read_input(mut stream: RecvStream, first: u8, calls: &mpsc::Sender<Call>, gate: &Gate) -> Result<()> {
+pub(crate) struct ClickSink {
+    probe: bool,
+    cursor: tokio::sync::mpsc::WeakUnboundedSender<CursorMsg>,
+    motion: Arc<AtomicU64>,
+    epoch: Arc<AtomicU32>,
+}
+
+pub(crate) struct OrderedInput {
+    receiver: Mutex<input_preview::Receiver>,
+    motion: Option<Arc<AtomicU64>>,
+    clicks: Option<Arc<ClickSink>>,
+}
+
+// Do not identify keys or buttons, or sample text, touch or game controller input.
+// Only the winning transport copy reaches this point.
+impl State {
+    fn stamp(&self, event: &Event, route: &'static str, seq: u64, recv: Option<i64>) -> Option<InputStamp> {
+        let recv = recv?;
+        let kind = match event {
+            Event::PointerBy { .. } => "rel",
+            Event::PointerTo { .. } => "abs",
+            Event::Button { down: true, .. } => "button_down",
+            Event::Button { down: false, .. } => "button_up",
+            Event::Key { down: true, .. } => "key_down",
+            Event::Key { down: false, .. } => "key_up",
+            _ => return None,
+        };
+        Some(InputStamp { kind, route, seq, recv, queued: (self.input_clock?)(), dequeued: 0 })
+    }
+}
+
+impl OrderedInput {
+    fn delivery(&self, event: Event, id: u64) -> Delivery {
+        if matches!(event, Event::PointerBy { .. }) && let Some(progress) = &self.motion {
+            Delivery::Motion(event, id, progress.clone())
+        } else if let Event::Button { button, down: true } = event && let Some(sink) = &self.clicks {
+            Delivery::Click(button, id, sink.clone())
+        } else {
+            Delivery::Plain(event)
+        }
+    }
+}
+
+pub(crate) async fn read_input(stream: RecvStream, first: u8, calls: &mpsc::Sender<Call>, gate: &Arc<Gate>, preview: Option<&OrderedInput>) {
+    if read_events(stream, first, calls, gate, preview).await.is_err() {
+        gate.reader_failed();
+    }
+}
+
+async fn read_events(mut stream: RecvStream, first: u8, calls: &mpsc::Sender<Call>, gate: &Arc<Gate>, preview: Option<&OrderedInput>) -> Result<()> {
     // `first` was read off the stream to see what it was.
     let mut buf = vec![first];
     let mut chunk = [0u8; 4096];
     while let Some(n) = stream.read(&mut chunk).await? {
+        let recv = gate.state.input_clock.map(|tick| tick());
         buf.extend_from_slice(&chunk[..n]);
         let mut gone = false;
         // A view-only device's events (of every kind) are read and thrown away.
+        let mut rx = preview.map(|p| (p, p.receiver.lock().unwrap()));
         let input = gate.get().input;
         take_events(&mut buf, |event| {
-            if input {
-                gone |= calls.send(Call::Input(event)).is_err();
-            }
+            if rx.as_mut().is_some_and(|(_, rx)| !rx.stream()) || !input { return; }
+            let Some(event) = event else { return };
+            let id = rx.as_ref().map_or(0, |(_, rx)| rx.position());
+            let stamp = gate.state.stamp(&event, "stream", id, recv);
+            let delivery = match &rx {
+                Some((order, _)) => order.delivery(event, id),
+                None => Delivery::Plain(event),
+            };
+            gone |= !gate.enqueue(calls, delivery, stamp);
         })?;
         if gone {
             bail!("the host is shutting down");
@@ -1802,7 +2014,7 @@ mod tests {
                 write_message(&mut send, &Message::ClientHello {
                     proto: crate::PROTO, name: "viewer".into(), decoders: vec![MODE], cursor: false,
                     display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
-                    unlock: None, way_in: None, parity: false, frame_timing,
+                    unlock: None, way_in: None, parity: false, frame_timing, cursor_click: false,
                 }).await?;
                 let next = || tokio::time::timeout(Duration::from_secs(2), conn.read_datagram());
                 for (i, flags) in FLAGS.into_iter().enumerate() {
@@ -1851,7 +2063,7 @@ mod tests {
         Event::Button { button: Button::Left, down: true }.write(&mut buf);
         buf.extend_from_slice(&[5, 4]); // half a key
         let mut got = Vec::new();
-        take_events(&mut buf, |e| got.push(e)).expect("input ended at an event that could have been stepped over");
+        take_events(&mut buf, |e| got.extend(e)).expect("input ended at an event that could have been stepped over");
         assert_eq!(got, [Event::Key { usage: 4, down: true }, Event::Button { button: Button::Left, down: true }]);
         assert_eq!(buf, [5, 4]);
         // A type nobody knows still ends it: its length can't be known.

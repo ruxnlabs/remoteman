@@ -303,7 +303,8 @@ pub fn run_agent(socket: UnixStream, features: Vec<String>, mut handler: impl Ho
                             while let Some(c) = end.cursor.blocking_recv() {
                                 let m = match c {
                                     CursorMsg::Shape(s) => ToDaemon::CursorShape(s),
-                                    CursorMsg::At { x, y, visible } => ToDaemon::CursorAt { x, y, visible },
+                                    CursorMsg::MotionRefused => continue,
+                                    CursorMsg::At { x, y, visible, .. } => ToDaemon::CursorAt { x, y, visible },
                                     CursorMsg::Message(m) => ToDaemon::Message(m),
                                     CursorMsg::Sound(p) => ToDaemon::Sound(p),
                                     CursorMsg::Rumble(pad, large, small) => ToDaemon::Rumble { pad, large, small },

@@ -34,7 +34,7 @@ impl Permissions {
         features
             .iter()
             .filter(|f| match f.as_str() {
-                "input" | "pen" | "input_datagram" => self.input,
+                "input" | "pen" | "input_datagram" | crate::input_preview::FEATURE => self.input,
                 "clipboard" => self.clipboard,
                 "files" => self.files,
                 "output_volume" => self.input && self.sound,
