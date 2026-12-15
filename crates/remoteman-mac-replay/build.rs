@@ -104,6 +104,10 @@ fn main() {
         }
         for source in [
             "../../apple/Mac/ComputerStore.swift",
+            "../../apple/Mac/CursorFeedback.swift",
+            "../../apple/Mac/CursorGain.swift",
+            "../../apple/Mac/CursorPrediction.swift",
+            "../../apple/Mac/CursorQuality.swift",
             "../../apple/Mac/SystemKeys.swift",
             "../../apple/Mac/Kit.swift",
             "../../apple/Mac/SessionCapsule.swift",

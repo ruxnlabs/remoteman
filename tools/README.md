@@ -18,6 +18,10 @@
 
 - With a streaming session in the foreground and the window toolbar set to slide in, run `python3 tools/check-viewer-hover.py PID`. The check reveals and dismisses all four menus in windowed and fullscreen mode, verifies native menu items via Accessibility, and restores the original window mode. It needs Accessibility and Screen Recording access for the test tools. Temporary images are deleted when it exits.
 
+## Captured pointer on macOS
+
+- `tools/test-macos-cursor.sh` runs the Mac viewer’s cursor prediction and feedback tests with synthetic input. No connection or mouse capture is needed.
+
 ## First decoded picture on macOS
 
 From the repository root, build the client core and the probe with the macOS SDK from Xcode.

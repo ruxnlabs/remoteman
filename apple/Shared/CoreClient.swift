@@ -249,6 +249,20 @@ final class CoreClient: SharingLink {
     func pointerOn(_ index: UInt8) { with { rm_client_pointer_on($0, index) } }
     func pointerTo(x: Float, y: Float) { with { rm_client_pointer_to($0, x, y) } }
     func pointerBy(dx: Float, dy: Float) { with { rm_client_pointer_by($0, dx, dy) } }
+    #if os(macOS)
+    func trackedPointerBy(dx: Float, dy: Float) -> UInt64 {
+        var id: UInt64 = 0
+        with { id = rm_client_pointer_by_tracked($0, dx, dy) }
+        return id
+    }
+
+    /// The down event is sent even if the host offers no click receipts.
+    func trackedButton(_ button: UInt8) -> UInt64 {
+        var id: UInt64 = 0
+        with { id = rm_client_button_tracked($0, button) }
+        return id
+    }
+    #endif
     func button(_ b: UInt8, down: Bool) { with { rm_client_button($0, b, down ? 1 : 0) } }
     func scroll(dx: Float, dy: Float) { with { rm_client_scroll($0, dx, dy) } }
     func key(usage: UInt16, down: Bool) { with { rm_client_key($0, usage, down ? 1 : 0) } }

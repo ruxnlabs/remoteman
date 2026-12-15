@@ -664,11 +664,16 @@ fn build_pill(
     // ---- Pointer menu ----
     let captured = s.b("pointer_captured");
     let local_ptr = s.b("local_pointer");
+    let capture_label = if s.b("cursor_prediction") {
+        "Captured with prediction (⌃⌥ to release)"
+    } else {
+        "Captured (⌃⌥ to release)"
+    };
     let ptr_items = vec![
         MenuItem::note("Pointer movement"),
         MenuItem::new("Normal", Viewer::act(cx, "session-pointer", json!({"captured": false})))
             .checked(!captured),
-        MenuItem::new("Captured (⌃⌥ to release)", Viewer::act(cx, "session-pointer", json!({"captured": true})))
+        MenuItem::new(capture_label, Viewer::act(cx, "session-pointer", json!({"captured": true})))
             .checked(captured),
         MenuItem::note("Cursor"),
         MenuItem::new("Draw pointer on this Mac (next connection)", Viewer::act(cx, "session-local-pointer", Value::Null))

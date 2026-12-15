@@ -1429,6 +1429,7 @@ final class ViewerController {
             "bitrate_limit": session.bitrateLimit,
             "bitrates": bitrateChoices,
             "pointer_captured": InputSettings.captured,
+            "cursor_prediction": session.canPredictCursor && session.input != nil,
             "local_pointer": InputSettings.localPointer,
             "has_sound": Features.sound && session.has("sound"),
             "sound": session.soundOn,

@@ -164,7 +164,16 @@ final class VideoRenderer {
     private var cursorOverlay = CursorOverlay()
     private var cursorPipelines: [String: MTLRenderPipelineState] = [:]
 
-    func setCapturedCursor(image: CGImage?, hotX: Int, hotY: Int, x: Float, y: Float, visible: Bool) {
+    #if os(macOS)
+    struct CursorStamp {
+        let capture: UUID
+        let sequence: UInt64
+        let size: CGSize
+    }
+    private var cursorStamp: CursorStamp?
+
+    func setCapturedCursor(image: CGImage?, hotX: Int, hotY: Int, x: Float, y: Float, visible: Bool,
+                           stamp: CursorStamp? = nil) {
         var newTex: MTLTexture?
         var newId: ObjectIdentifier?
         var width = 0, height = 0
@@ -196,6 +205,15 @@ final class VideoRenderer {
             }
         }
         lock.lock()
+        // A raw move can arrive while the main thread prepares the texture.
+        // Keep the new shape, but never undo that newer movement.
+        let newer = visible && newTex != nil && stamp.map {
+            cursorStamp?.capture == $0.capture && cursorStamp?.size == $0.size
+                && (cursorStamp?.sequence ?? 0) > $0.sequence
+        } == true
+        let x = newer ? cursorOverlay.x : x
+        let y = newer ? cursorOverlay.y : y
+        if !newer { cursorStamp = visible && newTex != nil ? stamp : nil }
         let changed = cursorOverlay.visible != (visible && newTex != nil)
             || cursorOverlay.imageId != newId
             || cursorOverlay.hotX != hotX || cursorOverlay.hotY != hotY
@@ -209,6 +227,31 @@ final class VideoRenderer {
         cursorOverlay.height = height
         cursorOverlay.imageId = newId
         cursorOverlay.texture = newTex
+        endCursorUpdate(changed: changed)
+    }
+
+    /// The mouse queue may only move an existing overlay. Never wait for Metal
+    /// here. The next main-thread refresh picks up a missed update.
+    func moveCapturedCursor(x: Float, y: Float, stamp: CursorStamp) -> Bool {
+        guard lock.try() else { return false }
+        guard cursorOverlay.visible, let old = cursorStamp, old.capture == stamp.capture,
+              old.sequence < stamp.sequence, old.size == stamp.size,
+              let pb = (pending ?? current)?.pixelBuffer,
+              CVPixelBufferGetWidth(pb) == Int(stamp.size.width),
+              CVPixelBufferGetHeight(pb) == Int(stamp.size.height) else {
+            lock.unlock()
+            return false
+        }
+        let moved = cursorOverlay.x != x || cursorOverlay.y != y
+        cursorStamp = stamp
+        cursorOverlay.x = x
+        cursorOverlay.y = y
+        endCursorUpdate(changed: moved)
+        return true
+    }
+
+    // Called with lock held. Share the queued draw with incoming video.
+    private func endCursorUpdate(changed: Bool) {
         if changed { needsRedraw = true }
         let startDraw = changed && Self.onArrival && !drawQueued
         if startDraw { drawQueued = true }
@@ -223,6 +266,7 @@ final class VideoRenderer {
             }
         }
     }
+    #endif
 
     private func cursorPipeline(_ format: MTLPixelFormat, hdr: Bool) -> MTLRenderPipelineState? {
         let key = "cur-\(format.rawValue)-\(hdr)"

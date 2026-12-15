@@ -34,7 +34,11 @@ enum InputSettings {
     static var naturalScroll: Bool { flag(naturalScrollKey, default: true) }
     static var pinchZooms: Bool { flag(pinchZoomsKey, default: true) }
     static var localPointer: Bool { flag(localPointerKey, default: true) }
+    #if os(macOS)
+    static var captured: Bool { flag(capturedKey, default: true) }
+    #else
     static var captured: Bool { flag(capturedKey, default: false) }
+    #endif
     static var trackpadTouch: Bool { (d.string(forKey: touchModeKey) ?? "trackpad") == "trackpad" }
     static var viewZoom: Bool { flag(viewZoomKey, default: true) }
     static var tapToClick: Bool { flag(tapToClickKey, default: true) }

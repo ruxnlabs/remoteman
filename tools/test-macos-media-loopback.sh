@@ -12,7 +12,8 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 xcrun --sdk macosx swiftc -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework SystemConfiguration -framework Security \
+    Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback}.swift \
     Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,ViewerSession,ViewerView,HIDKeys}.swift \
-    Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,PictureProfile,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
+    Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,PictureProfile,PictureSizeMigration,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
     Host/{HostCamera,HostMicrophone}.swift Tests/media-loopback/*.swift -o "$tmp/loopback"
 CFFIXED_USER_HOME="$tmp" "$tmp/loopback" "$tmp"
