@@ -65,6 +65,8 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
+    /// Hide typed characters behind bullets (for password fields).
+    masked: bool,
     /// At most this many characters, if set (a code's six digits).
     max_chars: Option<usize>,
     selected_range: Range<usize>,
@@ -84,6 +86,7 @@ impl TextInput {
             focus_handle: cx.focus_handle(),
             content: SharedString::default(),
             placeholder: SharedString::from(placeholder.to_owned()),
+            masked: false,
             max_chars: None,
             selected_range: 0..0,
             selection_reversed: false,
@@ -98,6 +101,44 @@ impl TextInput {
     pub fn max_chars(mut self, n: usize) -> Self {
         self.max_chars = Some(n);
         self
+    }
+
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
+    }
+
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            cx.notify();
+        }
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
+        if self.placeholder.as_ref() != placeholder {
+            self.placeholder = SharedString::from(placeholder.to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Maps a UTF-8 byte offset in `self.content` to the corresponding UTF-8 byte offset in the
+    /// rendered display string (accounting for bullet masking when `self.masked` is true).
+    fn display_index_for_content_offset(&self, offset: usize) -> usize {
+        if !self.masked {
+            return offset.min(self.content.len());
+        }
+        let clamped = offset.min(self.content.len());
+        self.content[..clamped].chars().count() * "•".len()
+    }
+
+    /// Inverse of `display_index_for_content_offset`.
+    fn content_offset_for_display_index(&self, display_index: usize) -> usize {
+        if !self.masked {
+            return display_index.min(self.content.len());
+        }
+        let char_idx = display_index / "•".len();
+        self.content.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(self.content.len())
     }
 
     pub fn text(&self) -> &str {
@@ -202,13 +243,13 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
             self.replace_text_in_range(None, "", window, cx)
         }
@@ -236,7 +277,8 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        let display_idx = line.closest_index_for_x(position.x - bounds.left());
+        self.content_offset_for_display_index(display_idx)
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -361,16 +403,19 @@ impl EntityInputHandler for TextInput {
     fn bounds_for_range(&mut self, range_utf16: Range<usize>, bounds: Bounds<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        let start = self.display_index_for_content_offset(range.start);
+        let end = self.display_index_for_content_offset(range.end);
         Some(Bounds::from_corners(
-            point(bounds.left() + last_layout.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + last_layout.x_for_index(range.end), bounds.bottom()),
+            point(bounds.left() + last_layout.x_for_index(start), bounds.top()),
+            point(bounds.left() + last_layout.x_for_index(end), bounds.bottom()),
         ))
     }
 
     fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let utf8_index = last_layout.index_for_x(point.x - line_point.x)?;
+        let display_index = last_layout.index_for_x(line_point.x)?;
+        let utf8_index = self.content_offset_for_display_index(display_index);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -424,17 +469,25 @@ impl Element for TextElement {
             None => (gpui::rgba(0x89b4faff), gpui::rgba(0x89b4fa4d), gpui::rgba(0x80808080)),
         };
 
-        let (display_text, text_color) = if content.is_empty() { (input.placeholder.clone(), muted.into()) } else { (content, style.color) };
+        let (display_text, text_color) = if content.is_empty() {
+            (input.placeholder.clone(), muted.into())
+        } else if input.masked {
+            (SharedString::from("•".repeat(content.chars().count())), style.color)
+        } else {
+            (content, style.color)
+        };
         let run = TextRun { len: display_text.len(), font: style.font(), color: text_color, background_color: None, underline: None, strikethrough: None };
         let runs = if let Some(marked_range) = input.marked_range.as_ref() {
+            let marked_start = input.display_index_for_content_offset(marked_range.start);
+            let marked_end = input.display_index_for_content_offset(marked_range.end);
             vec![
-                TextRun { len: marked_range.start, ..run.clone() },
+                TextRun { len: marked_start, ..run.clone() },
                 TextRun {
-                    len: marked_range.end - marked_range.start,
+                    len: marked_end.saturating_sub(marked_start),
                     underline: Some(UnderlineStyle { color: Some(run.color), thickness: px(1.0), wavy: false }),
                     ..run.clone()
                 },
-                TextRun { len: display_text.len() - marked_range.end, ..run },
+                TextRun { len: display_text.len().saturating_sub(marked_end), ..run },
             ]
             .into_iter()
             .filter(|run| run.len > 0)
@@ -445,15 +498,19 @@ impl Element for TextElement {
 
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line = window.text_system().shape_line(display_text, font_size, &runs, None);
-        let cursor_pos = if input.content.is_empty() { px(0.) } else { line.x_for_index(cursor) };
+        let cursor_pos = if input.content.is_empty() {
+            px(0.)
+        } else {
+            line.x_for_index(input.display_index_for_content_offset(cursor))
+        };
         let (selection, cursor) = if selected_range.is_empty() {
             (None, Some(fill(Bounds::new(point(bounds.left() + cursor_pos, bounds.top()), size(px(1.5), bounds.bottom() - bounds.top())), caret)))
         } else {
             (
                 Some(fill(
                     Bounds::from_corners(
-                        point(bounds.left() + line.x_for_index(selected_range.start), bounds.top()),
-                        point(bounds.left() + line.x_for_index(selected_range.end), bounds.bottom()),
+                        point(bounds.left() + line.x_for_index(input.display_index_for_content_offset(selected_range.start)), bounds.top()),
+                        point(bounds.left() + line.x_for_index(input.display_index_for_content_offset(selected_range.end)), bounds.bottom()),
                     ),
                     selection_bg,
                 )),
@@ -560,4 +617,34 @@ pub fn field(input: &Entity<TextInput>, label: &str, p: &Palette, cx: &mut App) 
         entity.update(app, |i, cx| i.set_text(value, cx));
     });
     input.clone()
+}
+
+#[cfg(test)]
+mod tests {
+    fn display_index(content: &str, masked: bool, offset: usize) -> usize {
+        if !masked {
+            return offset.min(content.len());
+        }
+        let clamped = offset.min(content.len());
+        content[..clamped].chars().count() * "•".len()
+    }
+
+    fn content_offset(content: &str, masked: bool, display_index: usize) -> usize {
+        if !masked {
+            return display_index.min(content.len());
+        }
+        let char_idx = display_index / "•".len();
+        content.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(content.len())
+    }
+
+    #[test]
+    fn masked_offset_roundtrip_ascii_and_utf8() {
+        let s = "p@ss€🔑!";
+        for (byte_idx, _) in s.char_indices() {
+            let d = display_index(s, true, byte_idx);
+            assert_eq!(content_offset(s, true, d), byte_idx);
+        }
+        assert_eq!(content_offset(s, true, display_index(s, true, s.len())), s.len());
+        assert_eq!(content_offset(s, false, 4), 4);
+    }
 }

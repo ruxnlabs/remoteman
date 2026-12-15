@@ -86,10 +86,14 @@ final class VideoOverlay {
 
     private var observers: [NSObjectProtocol] = []
     private var eventMonitor: Any?
+    private var syncTimer: Timer?
     private var sessionActive = false
     private var bareChrome = false
     private var lastOverlayCapturesAll = true
     private var lastHoverNear = false
+
+    var capturesAll: Bool { OverlayQuery.current().capturesAll }
+    var isGpuiHidden: Bool { gpuiView?.isHidden == true }
 
     var onSizeChanged: ((CGSize) -> Void)?
     var onFullScreenChanged: ((Bool) -> Void)?
@@ -130,6 +134,10 @@ final class VideoOverlay {
         host.onFilesDropped = { [weak self] urls in self?.onFilesDropped?(urls) ?? false }
         parent.addSubview(host, positioned: .below, relativeTo: gpuiView)
         self.videoHost = host
+        host.viewerView.setDisplayLinkPaused(true)
+        if !sessionActive {
+            window.makeFirstResponder(gpuiView)
+        }
 
         watchWindow(window)
         installEventMonitor()
@@ -155,6 +163,7 @@ final class VideoOverlay {
             if host.isHidden == visible {
                 host.isHidden = !visible
             }
+            host.viewerView.setDisplayLinkPaused(!visible)
             if visible, let gpuiView {
                 host.frame = gpuiView.frame
             }
@@ -163,11 +172,14 @@ final class VideoOverlay {
         if changed {
             applyChrome()
             if visible {
+                startSyncTimer()
                 syncOverlayFocus()
                 if let viewerView = videoHost?.viewerView, window?.firstResponder !== viewerView {
                     window?.makeFirstResponder(viewerView)
                 }
             } else {
+                stopSyncTimer()
+                lastOverlayCapturesAll = true
                 gpuiView?.isHidden = false
                 videoHost?.viewerView.releaseInput()
                 lastHoverNear = false
@@ -180,6 +192,18 @@ final class VideoOverlay {
         }
     }
 
+    private func startSyncTimer() {
+        syncTimer?.invalidate()
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
+            self?.syncOverlayFocus()
+        }
+    }
+
+    private func stopSyncTimer() {
+        syncTimer?.invalidate()
+        syncTimer = nil
+    }
+
     /// Keeps firstResponder, GPUI overlay visibility, and cursor rects in sync during a live session.
     /// When GPUI has no visible elements (pill hidden, no figures/menus/dialogs/notices), hiding
     /// `gpuiView` lets `ViewerView`'s opaque `CAMetalLayer` take macOS's direct-to-display scanout
@@ -187,6 +211,9 @@ final class VideoOverlay {
     func syncOverlayFocus() {
         guard sessionActive, let window else {
             gpuiView?.isHidden = false
+            if let window, window.isKeyWindow, let gpuiView, window.firstResponder === videoHost?.viewerView {
+                window.makeFirstResponder(gpuiView)
+            }
             return
         }
         let q = OverlayQuery.current()
@@ -231,7 +258,9 @@ final class VideoOverlay {
     }
 
     func teardown() {
+        stopSyncTimer()
         applyChrome(leavingFullScreen: true)
+        videoHost?.viewerView.setDisplayLinkPaused(true)
         videoHost?.viewerView.releaseInput()
         if let monitor = eventMonitor {
             NSEvent.removeMonitor(monitor)
@@ -280,10 +309,18 @@ final class VideoOverlay {
         )
         observers.append(
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
-                guard let self, self.sessionActive else { return }
+                guard let self else { return }
+                if !self.sessionActive {
+                    if let gpuiView = self.gpuiView, window.firstResponder === self.videoHost?.viewerView {
+                        window.makeFirstResponder(gpuiView)
+                    }
+                    return
+                }
                 let q = OverlayQuery.current()
                 if !q.capturesAll, let viewerView = self.videoHost?.viewerView {
                     window.makeFirstResponder(viewerView)
+                } else if q.capturesAll, let gpuiView = self.gpuiView {
+                    window.makeFirstResponder(gpuiView)
                 }
             }
         )
@@ -324,13 +361,14 @@ final class VideoOverlay {
         }
 
         // Top-edge hover reveal for the floating pill (when hidden in hover mode or fullscreen).
-        if bareChrome, isHoverMode() || isFullScreen, let content = window.contentView {
+        if bareChrome, isHoverMode() || isFullScreen, videoHost?.viewerView.capturing != true, let content = window.contentView {
+            let insideX = e.locationInWindow.x >= 0 && e.locationInWindow.x <= content.bounds.width
             let fromTop = content.bounds.height - e.locationInWindow.y
             let want: Bool
             if !lastHoverNear {
-                want = fromTop <= 4 && fromTop >= 0
+                want = insideX && fromTop <= 4 && fromTop >= 0
             } else {
-                want = fromTop <= (isFullScreen ? 92 : 84)
+                want = insideX && fromTop >= 0 && fromTop <= (isFullScreen ? 92 : 84)
             }
             if want != lastHoverNear {
                 lastHoverNear = want

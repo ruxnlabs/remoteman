@@ -70,7 +70,10 @@ final class RefreshMeter {
                 self, selector: #selector(screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
             screenChanged()
         }
-        @objc private func tick(_ l: CADisplayLink) { meter.tick(l.timestamp) }
+        @objc private func tick(_ l: CADisplayLink) {
+            meter.tick(l.timestamp)
+            if meter.rate != nil { link?.isPaused = true }
+        }
         /// Which screen, and the rate its mode says. The notifications also come when nothing
         /// of the kind changed (full screen, HDR, the Dock), and a rate measured afresh with a
         /// picture up is the picture's, not the screen's.
@@ -81,6 +84,7 @@ final class RefreshMeter {
             if now != measuredOn {
                 if !measuredOn.isEmpty { meter.reset() }
                 measuredOn = now
+                link?.isPaused = false
             }
         }
     }
@@ -297,11 +301,19 @@ final class RefreshMeter {
             }
             NotificationCenter.default.addObserver(self, selector: #selector(lostKey), name: NSWindow.didResignKeyNotification, object: window)
             let l = displayLink(target: self, selector: #selector(tick))
+            l.isPaused = isHiddenOrHasHiddenAncestor
             l.add(to: .main, forMode: .common)
             link = l
             window.acceptsMouseMovedEvents = true
-            window.makeFirstResponder(self)
+            // Don't steal first responder from the launcher UI when mounted hidden under GPUIView.
+            if !isHiddenOrHasHiddenAncestor {
+                window.makeFirstResponder(self)
+            }
             resize()
+        }
+
+        func setDisplayLinkPaused(_ paused: Bool) {
+            link?.isPaused = paused
         }
 
         override func updateTrackingAreas() {

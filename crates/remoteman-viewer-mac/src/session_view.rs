@@ -435,7 +435,13 @@ fn build_pill(
         let hook = move |btn: WindowButton, el: gpui::Stateful<Div>| {
             let view = view.clone();
             el.on_click(move |_, window, cx| match btn {
-                WindowButton::Minimize => window.minimize_window(),
+                WindowButton::Minimize => {
+                    if fullscreen {
+                        cx.hide();
+                    } else {
+                        window.minimize_window();
+                    }
+                }
                 WindowButton::Maximize => window.toggle_fullscreen(),
                 WindowButton::Close => {
                     let _ = view.update(cx, |v, cx| v.command(&crate::close_window_cmd(), window, cx));

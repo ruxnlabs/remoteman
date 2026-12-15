@@ -116,6 +116,20 @@ final class ViewerSession: ObservableObject {
     /// How many times brighter than SDR white this device's screen can go (1: no HDR), and how
     /// many it shows right now (it changes with the brightness setting and the room).
     static var forcedHeadroom: Float?
+    #if os(macOS)
+        /// The screen the viewer window is currently on (set by the Mac controller).
+        var windowScreen: (() -> NSScreen?)?
+
+        static func screenHeadroom(for screen: NSScreen?) -> Float {
+            if let f = forcedHeadroom { return f }
+            return Float((screen ?? NSScreen.main)?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1)
+        }
+
+        static func headroomNow(for screen: NSScreen?) -> Float {
+            if let f = forcedHeadroom { return f }
+            return Float((screen ?? NSScreen.main)?.maximumExtendedDynamicRangeColorComponentValue ?? 1)
+        }
+    #endif
     static var screenHeadroom: Float {
         if let f = forcedHeadroom { return f }
         #if os(macOS)
@@ -142,6 +156,24 @@ final class ViewerSession: ObservableObject {
         return ViewerPrefs.hdr && h > 1.05 ? h : nil
     }
 
+    private var currentHDRAsk: Float? {
+        if let f = Self.forcedHeadroom { return f > 1.05 ? f : nil }
+        #if os(macOS)
+            let h = Self.screenHeadroom(for: windowScreen?())
+        #else
+            let h = Self.screenHeadroom
+        #endif
+        return ViewerPrefs.hdr && h > 1.05 ? h : nil
+    }
+
+    private func currentHeadroomNow() -> Float {
+        #if os(macOS)
+            return Self.headroomNow(for: windowScreen?())
+        #else
+            return Self.headroomNow
+        #endif
+    }
+
     /// The most a computer's picture may use, chosen per computer, in Mbit/s (0: the computer decides).
     enum BitrateCap {
         static let choices = [0, 20, 50, 100, 150, 300, 500]
@@ -157,8 +189,23 @@ final class ViewerSession: ObservableObject {
         static func save(_ on: Bool, for host: String) { UserDefaults.standard.set(on, forKey: "adapt." + host) }
     }
 
-    /// A computer's address as sessions know it (with the port).
-    static func key(for address: String) -> String { address.contains(":") ? address : address + ":7791" }
+    /// A computer's address as sessions know it (with the port). Handles IPv4, hostnames, and IPv6.
+    static func key(for address: String) -> String {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("[") {
+            if let close = trimmed.firstIndex(of: "]") {
+                let after = trimmed.index(after: close)
+                if after < trimmed.endIndex, trimmed[after] == ":" { return trimmed }
+                return trimmed + ":7791"
+            }
+            return trimmed
+        }
+        // Bare IPv6 address (multiple colons, no brackets): bracket it and append default port.
+        let colonCount = trimmed.filter { $0 == ":" }.count
+        if colonCount > 1 { return "[\(trimmed)]:7791" }
+        return colonCount == 1 ? trimmed : trimmed + ":7791"
+    }
 
     /// Where this device's display sits among the host's own.
     enum Placement: String, CaseIterable, Identifiable {
@@ -818,7 +865,7 @@ final class ViewerSession: ObservableObject {
         let p = newPlacement ?? placement
         guard let d else { return false }
         let ask = Self.asked(d, for: target, profile: activeProfile)
-        let headroom = Self.hdrAsk
+        let headroom = currentHDRAsk
         if ask != sentDisplay || headroom != sentHeadroom || p != placement {
             var message: [String: Any] = ["width": ask.width, "height": ask.height, "scale": Double(ask.scale), "refresh": ask.refresh, "placement": p.rawValue]
             if let headroom {
@@ -889,6 +936,7 @@ final class ViewerSession: ObservableObject {
                 let canConfigure = has("configure")
                 features = list
                 if !canRequestVolume && !usesLocalVolume { resetOutputVolume() }
+                else if canRequestVolume && hostOutput == nil { refreshOutputVolume() }
                 if !canConfigure, let sentDisplay { applyPreferredBitrate(for: sentDisplay) }
                 if list.contains("input"), Self.isViewOnlyNotice(notice) { notice = nil }
                 if secondOn, !has("displays") { endSecond() }
@@ -1018,7 +1066,7 @@ final class ViewerSession: ObservableObject {
     /// Forget a computer's key, so that it has to be paired again. `host` as given to connect.
     @discardableResult
     static func forget(host: String) -> Bool {
-        rm_forget_host(stateDir, host.contains(":") ? host : host + ":7791") == 1
+        rm_forget_host(stateDir, Self.key(for: host)) == 1
     }
 
     /// A state directory of its own for a test run (--state), so that it keeps its own paired hosts.
@@ -1060,7 +1108,7 @@ final class ViewerSession: ObservableObject {
                 unlockPin: unlockPin, attachOnly: attachOnly, pictureProfile: pictureProfile)
         }
         lockedAsk = nil
-        let target = host.contains(":") ? host : host + ":7791"
+        let target = Self.key(for: host)
         state = .connecting(target)
         generation += 1
         let gen = generation
@@ -1078,7 +1126,7 @@ final class ViewerSession: ObservableObject {
         manualBitrate = false
         let display = Self.asked(display, for: target, profile: profile)
         sentDisplay = display
-        let headroom = Self.hdrAsk
+        let headroom = currentHDRAsk
         sentHeadroom = headroom
         // Unless given (a test), in the order this computer's picture profile wants them.
         let decoders = decoders ?? Self.decoderList(for: profile)
@@ -1240,6 +1288,7 @@ final class ViewerSession: ObservableObject {
                     self.applyPreferredBitrate(for: self.sentDisplay ?? display)
                     // A computer lets its picture get smaller unless told not to.
                     if !Adapt.saved(for: self.target) { self.setAdapt(false) }
+                    if self.canRequestVolume { self.refreshOutputVolume() }
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1412,7 +1461,7 @@ final class ViewerSession: ObservableObject {
     private func streamStarted(_ info: StreamInfo, generation gen: Int) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == gen, self.isActive else { return }
-            self.renderer?.headroom = { ViewerSession.headroomNow }
+            self.renderer?.headroom = { [weak self] in self?.currentHeadroomNow() ?? ViewerSession.headroomNow }
             self.renderer?.setHDR(info.hdr)
             self.streamHDR = info.hdr
         }
@@ -1758,6 +1807,9 @@ final class ViewerSession: ObservableObject {
             let snapshot = self.takeStats()
             self.stats = snapshot
             self.statsText = snapshot.text
+            if self.canRequestVolume, self.hostOutput == nil || ProcessInfo.processInfo.systemUptime - self.lastVolumePoll >= 2.0 {
+                self.refreshOutputVolume()
+            }
             #if os(macOS)
                 self.figuresLog.add(snapshot, streaming: { if case .streaming = self.state { true } else { false } }())
             #endif

@@ -118,7 +118,7 @@ fn take_c_string(raw: *mut c_char) -> Option<String> {
 
 actions!(
     remoteman_mac_viewer,
-    [About, CheckUpdates, OpenSettings, HideApp, QuitApp]
+    [About, CheckUpdates, OpenSettings, HideApp, CloseWindow, QuitApp]
 );
 
 #[derive(Clone, PartialEq, Eq)]
@@ -222,6 +222,13 @@ impl Platform for MacPlatform {
             cx.defer(|cx| dispatch_to_window(cx, cmd("settings", Value::Null)));
         });
         cx.on_action(|_: &HideApp, cx| cx.hide());
+        cx.on_action(|_: &CloseWindow, cx| {
+            let handle = WINDOW.with(|w| *w.borrow());
+            if let Some(handle) = handle {
+                let _ = handle.update(cx, |v, window, _| v.close(window));
+            }
+            cx.quit();
+        });
         cx.on_action(|_: &QuitApp, cx| {
             let handle = WINDOW.with(|w| *w.borrow());
             if let Some(handle) = handle {
@@ -232,6 +239,7 @@ impl Platform for MacPlatform {
         cx.bind_keys([
             KeyBinding::new("cmd-,", OpenSettings, None),
             KeyBinding::new("cmd-h", HideApp, None),
+            KeyBinding::new("cmd-w", CloseWindow, None),
             KeyBinding::new("cmd-q", QuitApp, None),
         ]);
         cx.set_menus(vec![
@@ -252,11 +260,16 @@ impl Platform for MacPlatform {
             Menu {
                 name: "Edit".into(),
                 items: vec![
-                    MenuItem::action("Cut", text_input::Cut),
-                    MenuItem::action("Copy", text_input::Copy),
-                    MenuItem::action("Paste", text_input::Paste),
-                    MenuItem::action("Select All", text_input::SelectAll),
+                    MenuItem::os_action("Cut", text_input::Cut, gpui::OsAction::Cut),
+                    MenuItem::os_action("Copy", text_input::Copy, gpui::OsAction::Copy),
+                    MenuItem::os_action("Paste", text_input::Paste, gpui::OsAction::Paste),
+                    MenuItem::os_action("Select All", text_input::SelectAll, gpui::OsAction::SelectAll),
                 ],
+                disabled: false,
+            },
+            Menu {
+                name: "Window".into(),
+                items: vec![MenuItem::action("Close Window", CloseWindow)],
                 disabled: false,
             },
         ]);
@@ -277,8 +290,8 @@ impl Platform for MacPlatform {
         if kind != "session" {
             set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
             HOVER_NEAR.with(|h| h.set(false));
+            self.thumbnails.update(&value);
         }
-        self.thumbnails.update(&value);
         Some(value)
     }
 

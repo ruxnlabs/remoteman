@@ -104,6 +104,8 @@ private func storeErrorText(_ english: String, _ german: String) -> String {
 final class ComputerStore: ObservableObject {
     @Published private(set) var computers: [SavedComputer] = []
     private(set) var storageError: String?
+    /// True if reading an existing computers.json failed at launch; prevents overwriting it.
+    private var loadFailed = false
     private let url: URL?
 
     /// The list on disk. A first run takes over the address the old connect form remembered.
@@ -119,7 +121,10 @@ final class ComputerStore: ObservableObject {
                 // Keep generated IDs stable across a reload of a legacy list.
                 if let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
                    rows.contains(where: { $0["id"] == nil }) { save() }
-            } catch { storageError = storeErrorText("Could not read the VM list. ", "Die VM-Liste konnte nicht gelesen werden. ") + error.localizedDescription }
+            } catch {
+                loadFailed = true
+                storageError = storeErrorText("Could not read the VM list. ", "Die VM-Liste konnte nicht gelesen werden. ") + error.localizedDescription
+            }
         } else if ViewerSession.stateOverride == nil, let old = UserDefaults.standard.string(forKey: "host")?.trimmingCharacters(in: .whitespaces), !old.isEmpty {
             var c = SavedComputer(name: old.split(separator: ":").first.map(String.init) ?? old, address: old)
             c.place = .saved(for: old)
@@ -238,13 +243,14 @@ final class ComputerStore: ObservableObject {
 
     @discardableResult
     private func save(_ updated: [SavedComputer]? = nil) -> Bool {
-        guard storageError == nil else { return false }
+        guard !loadFailed else { return false }
         guard let url else { return true }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             try encoder.encode(updated ?? computers).write(to: url, options: .atomic)
+            storageError = nil
             return true
         } catch {
             storageError = storeErrorText("Could not save the VM list. ", "Die VM-Liste konnte nicht gespeichert werden. ") + error.localizedDescription

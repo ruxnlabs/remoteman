@@ -605,7 +605,10 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             &p,
         ));
     }
-    page.push(div().flex().child(button("about-link", label("remoteman 0.1 · About", "Über Remoteman"), BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null))).into_any_element());
+    let about_ver = s.o("updates").s("version");
+    let about_ver = if about_ver.is_empty() { env!("CARGO_PKG_VERSION") } else { about_ver };
+    let about_lbl = if crate::uses_german() { format!("remoteman {about_ver} · Über remoteman") } else { format!("remoteman {about_ver} · About") };
+    page.push(div().flex().child(button("about-link", &about_lbl, BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null))).into_any_element());
     page
 }
 
@@ -727,13 +730,18 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
     let folder = v.state.o("settings").s("folder").to_owned();
     let a = Some(address.as_str());
     let back = button("back", label("‹ Computers", "‹ Computer"), BtnKind::Ghost, true, &p, Viewer::act(cx, "back", Value::Null));
+    let last_used = if c.s("last").is_empty() {
+        label("never used", "noch nicht verwendet").to_owned()
+    } else {
+        format!("{} {}", label("last used", "zuletzt verwendet"), c.s("last"))
+    };
     let head = div()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .child(div().flex().child(back))
         .child(page_title(c.s("name"), &p))
-        .child(caption(&format!("{} · {} {} · {} {}", c.s("os_name"), label("paired","gekoppelt"), c.s("paired"), label("last used","zuletzt verwendet"), c.s("last")), &p))
+        .child(caption(&format!("{} · {} {} · {last_used}", c.s("os_name"), label("paired","gekoppelt"), c.s("paired")), &p))
         .into_any_element();
     let name_box = div().w(px(260.0)).child(text_input::field(&v.name_input, "Name", &p, cx)).into_any_element();
     let sits = match c.s("placement") {

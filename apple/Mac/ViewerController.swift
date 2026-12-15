@@ -18,20 +18,28 @@ private func formattedFingerprint(_ raw: String) -> String {
     return groups.joined(separator: " ")
 }
 
-/// Normalizes a user-typed host address (trimming whitespace, adding `:7791` when no port).
+/// Normalizes a user-typed host address (trimming whitespace, adding `:7791` when no port, IPv6-safe).
 private func normalizeAddress(_ raw: String) -> String {
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return "" }
-    if trimmed.contains(":") { return trimmed }
-    return trimmed + ":7791"
+    ViewerSession.key(for: raw)
 }
 
 private func shortAddress(_ address: String) -> String {
-    address.hasSuffix(":7791") ? String(address.dropLast(5)) : address
+    let trimmed = address.hasSuffix(":7791") ? String(address.dropLast(5)) : address
+    if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), !trimmed.dropFirst().dropLast().contains("]") {
+        return String(trimmed.dropFirst().dropLast())
+    }
+    return trimmed
 }
 
 private func defaultNameForAddress(_ address: String) -> String {
-    let host = address.split(separator: ":").first.map(String.init) ?? address
+    let host: String
+    if address.hasPrefix("["), let close = address.firstIndex(of: "]") {
+        host = String(address[address.index(after: address.startIndex)..<close])
+    } else if address.filter({ $0 == ":" }).count == 1, let colon = address.lastIndex(of: ":") {
+        host = String(address[..<colon])
+    } else {
+        host = address
+    }
     return host.hasSuffix(".local") ? String(host.dropLast(6)) : host
 }
 
@@ -99,10 +107,10 @@ final class ViewerController {
     private var savedFrame: NSRect?
     private var requested: ViewerSession.Display?
     private var pictureTimer: Timer?
-    private var overlaySyncTimer: Timer?
     private var noticeTimer: Timer?
     private var transferClearTimer: Timer?
-    private var activeFileCancellation: FileSendCancellation?
+    private var activeFileCancellations: [FileSendCancellation] = []
+    private var authenticating = false
     private var pendingWakeTimer: Timer?
     private var pendingWakeAddress: String?
     private var pendingWakeMessage: String?
@@ -137,7 +145,11 @@ final class ViewerController {
     // MARK: Lifecycle
 
     func launched() {
+        session.windowScreen = { [weak self] in self?.overlay.window?.screen }
         setupBindings()
+        if let err = store.storageError {
+            showToast(err)
+        }
         updater.idle = { [weak self] in self?.activeId == nil && self?.automated == false }
         updater.askedInstall = { [weak self] in self?.installUpdate() }
         updater.start(automatic: !automated)
@@ -172,7 +184,6 @@ final class ViewerController {
         if automated {
             overlay.setSessionVisible(true, bare: false)
         }
-        startOverlaySyncTimer()
         notifyChanged()
 
         if !automationStarted {
@@ -185,11 +196,13 @@ final class ViewerController {
                 }
                 if self.automated {
                     let size = self.overlay.pictureSize
+                    let screen = self.overlay.window?.screen
                     Automation.run(
                         session: self.session,
                         display: DeviceDisplay.current(
                             for: size,
-                            displayScale: DeviceDisplay.panelScale(of: self.overlay.window?.screen),
+                            on: screen,
+                            displayScale: DeviceDisplay.panelScale(of: screen),
                             measured: self.session.refreshMeter.rate
                         )
                     )
@@ -206,10 +219,10 @@ final class ViewerController {
     func shutdown() {
         pendingWakeTimer?.invalidate()
         pictureTimer?.invalidate()
-        overlaySyncTimer?.invalidate()
         noticeTimer?.invalidate()
         transferClearTimer?.invalidate()
         toastTimer?.invalidate()
+        systemKeys.stop()
         closeSecondDisplay()
         if activeId != nil {
             keepThumbnail()
@@ -224,13 +237,6 @@ final class ViewerController {
         rm_viewer_window_changed()
     }
 
-    private func startOverlaySyncTimer() {
-        overlaySyncTimer?.invalidate()
-        overlaySyncTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            self?.overlay.syncOverlayFocus()
-        }
-    }
-
     private func setupBindings() {
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.notifyChanged() }
@@ -240,8 +246,35 @@ final class ViewerController {
             DispatchQueue.main.async { self?.stateChanged(state) }
         }.store(in: &sinks)
 
-        session.objectWillChange.sink { [weak self] _ in
+        // UI-relevant session properties always refresh GPUI; stats ticks skip work while GPUI is hidden.
+        let uiSessionChanges: [AnyPublisher<Void, Never>] = [
+            session.$stage.map { _ in () }.eraseToAnyPublisher(),
+            session.$pairingCode.map { _ in () }.eraseToAnyPublisher(),
+            session.$loggingIn.map { _ in () }.eraseToAnyPublisher(),
+            session.$secondFactor.map { _ in () }.eraseToAnyPublisher(),
+            session.$showStats.map { _ in () }.eraseToAnyPublisher(),
+            session.$report.map { _ in () }.eraseToAnyPublisher(),
+            session.$secondOn.map { _ in () }.eraseToAnyPublisher(),
+            session.$features.map { _ in () }.eraseToAnyPublisher(),
+            session.$soundOn.map { _ in () }.eraseToAnyPublisher(),
+            session.$playbackVolume.map { _ in () }.eraseToAnyPublisher(),
+            session.$hostOutput.map { _ in () }.eraseToAnyPublisher(),
+            session.$micOn.map { _ in () }.eraseToAnyPublisher(),
+            session.$clipboardOn.map { _ in () }.eraseToAnyPublisher(),
+            session.$cameraOn.map { _ in () }.eraseToAnyPublisher(),
+            session.$streamHDR.map { _ in () }.eraseToAnyPublisher(),
+            session.$bitrateLimit.map { _ in () }.eraseToAnyPublisher(),
+            session.$hostBitrate.map { _ in () }.eraseToAnyPublisher(),
+        ]
+        Publishers.MergeMany(uiSessionChanges).sink { [weak self] _ in
             DispatchQueue.main.async { self?.notifyChanged() }
+        }.store(in: &sinks)
+
+        session.$stats.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, !self.overlay.isGpuiHidden else { return }
+                self.notifyChanged()
+            }
         }.store(in: &sinks)
 
         session.$notice.sink { [weak self] notice in
@@ -276,6 +309,10 @@ final class ViewerController {
             DispatchQueue.main.async { self?.notifyChanged() }
         }.store(in: &sinks)
 
+        unlocker.$checkingKept.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.notifyChanged() }
+        }.store(in: &sinks)
+
         updater.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.notifyChanged() }
         }.store(in: &sinks)
@@ -293,7 +330,7 @@ final class ViewerController {
 
         systemKeys.active = { [weak self] in
             guard let self, let w = self.overlay.window else { return false }
-            return self.activeId != nil && self.hasPicture && self.fullScreen && w.isKeyWindow && NSApp.isActive
+            return self.activeId != nil && self.hasPicture && self.fullScreen && w.isKeyWindow && NSApp.isActive && !self.overlay.capturesAll
         }
         systemKeys.send = { [weak self] usage, down in self?.session.hardKey(usage, down: down) }
         systemKeys.everyKey = { [weak self] in
@@ -309,6 +346,11 @@ final class ViewerController {
                 }
             )
         }
+        appObservers.append(
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.shutdown()
+            }
+        )
     }
 
     private func showToast(_ text: String) {
@@ -350,7 +392,7 @@ final class ViewerController {
     // MARK: Connecting & Session lifecycle
 
     private func connect(computer c: SavedComputer, mirrorOnce: Bool = false) {
-        guard !session.isActive, activeId == nil else { return }
+        guard !session.isActive, activeId == nil, !authenticating else { return }
         cancelPendingWake()
         unlocker.cancel()
         let ask = c.auth == "always" || (c.auth.isEmpty && ViewerPrefs.requireAuth)
@@ -358,8 +400,10 @@ final class ViewerController {
             connectNow(c, unlock: nil, mirrorOnce: mirrorOnce)
             return
         }
+        authenticating = true
         Gate.pass(for: c.name) { [weak self] ok in
             guard let self else { return }
+            self.authenticating = false
             if ok {
                 self.connectNow(c, unlock: nil, mirrorOnce: mirrorOnce)
             } else {
@@ -487,9 +531,11 @@ final class ViewerController {
                 w.setFrame(f, display: true, animate: true)
             }
         }
+        let screen = overlay.window?.screen
         return capped(DeviceDisplay.current(
             for: size,
-            displayScale: DeviceDisplay.panelScale(of: overlay.window?.screen),
+            on: screen,
+            displayScale: DeviceDisplay.panelScale(of: screen),
             measured: session.refreshMeter.rate
         ))
     }
@@ -500,9 +546,11 @@ final class ViewerController {
         guard let c = store[id] else { return }
         let size = overlay.pictureSize
         let effective = size.width > 0 ? size : CGSize(width: 1280, height: 800)
+        let screen = overlay.window?.screen
         let display = capped(DeviceDisplay.current(
             for: effective,
-            displayScale: DeviceDisplay.panelScale(of: overlay.window?.screen),
+            on: screen,
+            displayScale: DeviceDisplay.panelScale(of: screen),
             measured: session.refreshMeter.rate
         ))
         if !rejoin, session.reconfigure(display: display, placement: c.place) {
@@ -559,9 +607,11 @@ final class ViewerController {
             else { return }
             let size = self.overlay.pictureSize
             guard size.width > 0, size.height > 0 else { return }
+            let screen = self.overlay.window?.screen
             let d = self.capped(DeviceDisplay.current(
                 for: size,
-                displayScale: DeviceDisplay.panelScale(of: self.overlay.window?.screen),
+                on: screen,
+                displayScale: DeviceDisplay.panelScale(of: screen),
                 measured: self.session.refreshMeter.rate
             ))
             if let r = self.requested, abs(r.width - d.width) < 8, abs(r.height - d.height) < 8 { return }
@@ -572,9 +622,22 @@ final class ViewerController {
     private func fullScreenChanged(_ on: Bool) {
         fullScreen = on
         notifyChanged()
-        guard activeId != nil, hasPicture else { return }
+        guard let id = activeId, hasPicture, !automated,
+              let c = store[id], c.place != .mirror,
+              ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)) == .window
+        else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self, self.fullScreen == on, self.hasPicture else { return }
+            guard let self, self.fullScreen == on, self.activeId == id, self.hasPicture else { return }
+            let size = self.overlay.pictureSize
+            guard size.width > 0, size.height > 0 else { return }
+            let screen = self.overlay.window?.screen
+            let d = self.capped(DeviceDisplay.current(
+                for: size,
+                on: screen,
+                displayScale: DeviceDisplay.panelScale(of: screen),
+                measured: self.session.refreshMeter.rate
+            ))
+            if let r = self.requested, abs(r.width - d.width) < 8, abs(r.height - d.height) < 8 { return }
             self.reconnect()
         }
     }
@@ -616,6 +679,9 @@ final class ViewerController {
             }
             if let c = store[id] {
                 effects.append(["do": "title", "text": "\(c.name) · remoteman"])
+                if pairedNow {
+                    session.notice = "Paired with \(c.name)."
+                }
             }
             notifyChanged()
         case .idle:
@@ -667,6 +733,7 @@ final class ViewerController {
         if let started {
             store.update(id) { $0.lastDuration = Date().timeIntervalSince(started) }
         }
+        let hadPicture = hasPicture
         reconnecting = false
         closeSecondDisplay()
         started = nil
@@ -687,7 +754,7 @@ final class ViewerController {
             screen = .problem(address: c.address, name: c.name, kind: problemKind ?? "ended", said: reason)
         } else {
             screen = .computers
-            if pairedNow, let c = computer {
+            if pairedNow, !hadPicture, let c = computer {
                 dialog = .paired(name: c.name, address: c.address, key: formattedFingerprint(c.fingerprint))
             }
         }
@@ -771,11 +838,9 @@ final class ViewerController {
         guard Features.fileTransfer, session.has("files") else { return false }
         for url in urls {
             let cancel = FileSendCancellation()
-            activeFileCancellation = cancel
+            activeFileCancellations.append(cancel)
             session.send(file: url, cancellation: cancel) { [weak self] in
-                if self?.activeFileCancellation === cancel {
-                    self?.activeFileCancellation = nil
-                }
+                self?.activeFileCancellations.removeAll { $0 === cancel }
                 self?.notifyChanged()
             }
         }
@@ -953,6 +1018,8 @@ final class ViewerController {
 
         if Nearby.shared.refused {
             root["discovery"] = "denied"
+        } else if Nearby.shared.searchState == .unavailable {
+            root["discovery"] = "unavailable"
         } else if !Nearby.shared.looking && !Nearby.wanted {
             root["discovery"] = "prompt"
         } else {
@@ -1020,10 +1087,19 @@ final class ViewerController {
         case .session:
             return ["kind": "session"]
         case .problem(let address, let name, let kind, let said):
+            if unlocker.checkingKept {
+                return [
+                    "kind": "connecting",
+                    "name": name,
+                    "address": address,
+                    "message": "Waiting for \(Gate.name)…",
+                ]
+            }
             return [
                 "kind": "problem",
                 "address": address,
                 "name": name,
+                "canRetryMirror": session.mirrorAvailableAfterDisplayFailure,
                 "problem": [
                     "kind": unlocker.asking != nil ? "locked" : kind,
                     "said": unlocker.asking?.words ?? said,
@@ -1052,7 +1128,7 @@ final class ViewerController {
         [
             "mac_settings": false,
             "refresh_choice": Features.refreshRateChoice,
-            "hdr": ViewerSession.screenHeadroom > 1.05,
+            "hdr": ViewerSession.screenHeadroom(for: overlay.window?.screen) > 1.05,
             "system_shortcuts": Features.systemShortcuts,
             "release_shortcut": false,
             "ctrl_as_command": false,
@@ -1084,8 +1160,8 @@ final class ViewerController {
         let themeLabels = ["Match macOS", "Dark", "Light"]
         let backdrops = ["frosted", "subtle", "solid"]
         let backdropLabels = ["Frosted Glass", "Subtle", "Solid"]
-        let accents = ["blue", "teal", "amber", "violet", "rose", "green"]
-        let accentLabels = ["Blue", "Teal", "Amber", "Violet", "Rose", "Green"]
+        let accents = ["blue", "mauve", "lavender"]
+        let accentLabels = ["Blue", "Mauve", "Lavender"]
 
         let controlsIdx = isHoverBarEnabled() ? 1 : 0
         let profileIdx = PictureProfile.allCases.firstIndex(of: ViewerPrefs.profile) ?? 0
@@ -1288,11 +1364,11 @@ final class ViewerController {
         let sizeNow = hostKey.isEmpty ? ViewerSession.PictureSize.window : ViewerSession.PictureSize.saved(for: hostKey)
         let sizeIdx = sizes.firstIndex(of: sizeNow) ?? 0
 
-        // Active transfer status line
+        // Active transfer status line (prefer the currently moving transfer over queued/finished ones)
         var transferText = ""
         var transferMoving = false
         var transferFailed = false
-        if let t = session.transfers.last {
+        if let t = session.transfers.first(where: { $0.state == .moving }) ?? session.transfers.last {
             switch t.state {
             case .moving:
                 let part = t.size > 0 ? " · \(min(100, t.moved * 100 / t.size))%" : ""
@@ -1344,7 +1420,7 @@ final class ViewerController {
             "size": sizeIdx,
             "adapt_can": session.has("adapt"),
             "adapt": adaptOn,
-            "can_hdr": ViewerSession.screenHeadroom > 1.05,
+            "can_hdr": ViewerSession.screenHeadroom(for: overlay.window?.screen) > 1.05,
             "hdr_pref": ViewerPrefs.hdr,
             "stream_hdr": session.streamHDR,
             "max_hz": maxHz,
@@ -1399,21 +1475,25 @@ final class ViewerController {
         // ---- Navigation ----
         case "computers":
             if activeId == nil {
+                cancelPendingWake()
                 screen = .computers
                 dialog = nil
             }
         case "settings":
             if activeId == nil {
+                cancelPendingWake()
                 screen = .settings
                 dialog = nil
             }
         case "computer":
             if let address = cmd["address"] as? String, activeId == nil {
+                cancelPendingWake()
                 screen = .computer(address)
                 dialog = nil
             }
         case "back":
             if activeId == nil {
+                cancelPendingWake()
                 unlocker.cancel()
                 screen = .computers
                 dialog = nil
@@ -1500,11 +1580,21 @@ final class ViewerController {
                 if normalized.isEmpty {
                     dialog = .address(oldAddress: oldAddress, name: name, problem: "Enter a hostname or IP address.")
                 } else if let c = computer(byAddress: oldAddress) {
-                    store.updateAddress(c.id) { $0.address = normalized }
-                    if case .computer(let cur) = screen, cur == oldAddress {
-                        screen = .computer(normalized)
+                    if let other = computer(byAddress: normalized), other.id != c.id {
+                        dialog = .address(oldAddress: oldAddress, name: name, problem: "\(other.name) already uses that address.")
+                    } else {
+                        store.updateAddress(c.id) { $0.address = normalized }
+                        if let err = store.storageError {
+                            dialog = .address(oldAddress: oldAddress, name: name, problem: err)
+                        } else {
+                            if case .computer(let cur) = screen, cur == oldAddress {
+                                screen = .computer(normalized)
+                            } else if case .problem(let cur, let pName, let kind, let said) = screen, cur == oldAddress {
+                                screen = .problem(address: normalized, name: pName, kind: kind, said: said)
+                            }
+                            dialog = nil
+                        }
                     }
-                    dialog = nil
                 }
             }
         case "forget":
@@ -1557,7 +1647,7 @@ final class ViewerController {
             toggleSecondDisplay()
         case "save-thumbnail":
             keepThumbnail()
-            showToast("Thumbnail saved.")
+            session.notice = "Thumbnail saved."
         case "pick":
             if let rawQuality = cmd["quality"] as? String,
                let profile = PictureProfile(rawValue: rawQuality),
@@ -1629,7 +1719,7 @@ final class ViewerController {
         case "send-file":
             openFilePanel()
         case "cancel-transfer":
-            activeFileCancellation?.cancel()
+            activeFileCancellations.forEach { $0.cancel() }
 
         default:
             break
@@ -1694,6 +1784,10 @@ final class ViewerController {
             c.macs = nearby.macs
         }
         store.add(c)
+        if let err = store.storageError {
+            dialog = .pair(address: rawAddress, waiting: "", problem: err)
+            return
+        }
         dialog = nil
         if connectImmediately {
             connect(computer: c)
@@ -1712,7 +1806,7 @@ final class ViewerController {
             let vals = ["frosted", "subtle", "solid"]
             if vals.indices.contains(index) { d.set(vals[index], forKey: Keys.lookBackdrop) }
         case "accent":
-            let vals = ["blue", "teal", "amber", "violet", "rose", "green"]
+            let vals = ["blue", "mauve", "lavender"]
             if vals.indices.contains(index) { d.set(vals[index], forKey: Keys.lookAccent) }
         case "controls":
             d.set(index == 1 ? "slideIn" : "titleBar", forKey: Keys.windowControls)

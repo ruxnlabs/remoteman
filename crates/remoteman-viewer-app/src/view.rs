@@ -395,7 +395,7 @@ impl Viewer {
             #[cfg(target_os = "macos")]
             pair_name_input: input("Name", cx),
             address_input: input(if cfg!(target_os = "macos") { "192.168.1.20" } else { "Address" }, cx),
-            password_input: input(if cfg!(target_os = "macos") { "123456" } else { "Password" }, cx),
+            password_input: input(label("Password", "Passwort"), cx),
             name_input,
             remember: None,
             name_for: String::new(),
@@ -504,10 +504,22 @@ impl Viewer {
                 });
             }
         }
-        if kind != self.state.o("screen").s("kind") {
+        let problem_kind = screen.o("problem").s("kind").to_owned();
+        let prev_problem_kind = self.state.o("screen").o("problem").s("kind").to_owned();
+        if kind != self.state.o("screen").s("kind") || (kind == "problem" && problem_kind != prev_problem_kind) {
             self.platform.say(&format!("screen: {kind}"));
             // What was being typed belongs to the page that was.
-            self.password_input.update(cx, |i, cx| i.set_text("", cx));
+            self.password_input.update(cx, |i, cx| {
+                i.set_text("", cx);
+                if kind == "problem" && problem_kind == "locked" {
+                    i.set_masked(true, cx);
+                    i.set_placeholder(label("Password", "Passwort"), cx);
+                }
+            });
+            #[cfg(target_os = "macos")]
+            if kind == "problem" && problem_kind == "locked" {
+                self.password_input.read(cx).focus_handle(cx).focus(window, cx);
+            }
             self.remember = None;
             self.open_menu = None;
         }
@@ -544,7 +556,13 @@ impl Viewer {
             }
             // A code that was wrong, or a dialog that is over: the field starts empty.
             if now == "second-factor" || was == "second-factor" {
-                self.password_input.update(cx, |i, cx| i.set_text("", cx));
+                self.password_input.update(cx, |i, cx| {
+                    i.set_text("", cx);
+                    if now == "second-factor" {
+                        i.set_masked(false, cx);
+                        i.set_placeholder("123456", cx);
+                    }
+                });
                 self.remember = None;
             }
             self.dialog_key = key;
