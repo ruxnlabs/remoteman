@@ -120,6 +120,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xnixy.remoteman.viewer
         PRODUCT_NAME: remoteman
+        OTHER_SWIFT_FLAGS: "$(inherited) -D REMOTEMAN_FRAME_TIMING"
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_ENTITLEMENTS: Support/Mac.entitlements
   Remoteman:

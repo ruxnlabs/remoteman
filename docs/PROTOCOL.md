@@ -132,7 +132,7 @@ Each message is a `u32` length followed by that many bytes of UTF-8 JSON, an obj
 **Client → host**
 
 - `{"t":"client_hello","proto":0,"name":"Anna's iPad","display":{"width":2752,"height":2064,"scale":2.0,"refresh":120},"decoders":[{"codec":"av1","chroma":"420","depth":10},{"codec":"hevc","chroma":"444","depth":10},{"codec":"hevc","chroma":"420","depth":10}]}`
-  The first message. `display` is the client's screen in pixels, with the scale it wants the desktop drawn at and its refresh rate in Hz. `decoders` lists what it decodes in hardware, most preferred first. An optional `"cursor":true` says the client draws the cursor itself (see Cursor). An optional `"parity":true` says it can use parity datagrams (see Parity). An optional `"placement"` inside `display` says where the display sits among the host's own screens: `"extend"` (the default: an extra display beside them), `"main"` (the main display, the host's own screens kept on beside it) or `"only"` (the host's own screens off while the client is connected). A host that can do this lists `placement` in its features; one that can't gives an extra display whatever is asked. The host's own layout comes back when the client leaves. A fourth value, `"mirror"`, asks for no display of the client's own: the client is shown the host's main monitor as it is, and its input lands there. The `stream` message then carries that monitor's size (not the one the client asked for) and a refresh rate no higher than either side's. A host that can do it lists `mirror` in its features; one that doesn't know the value gives an extra display.
+  The first message. `display` is the client's screen in pixels, with the scale it wants the desktop drawn at and its refresh rate in Hz. `decoders` lists what it decodes in hardware, most preferred first. An optional `"cursor":true` says the client draws the cursor itself (see Cursor). An optional `"parity":true` says it can use parity datagrams (see Parity). An optional `"frame_timing":true` asks for host timestamps (see Frame timing). An optional `"placement"` inside `display` says where the display sits among the host's own screens: `"extend"` (the default: an extra display beside them), `"main"` (the main display, the host's own screens kept on beside it) or `"only"` (the host's own screens off while the client is connected). A host that can do this lists `placement` in its features; one that can't gives an extra display whatever is asked. The host's own layout comes back when the client leaves. A fourth value, `"mirror"`, asks for no display of the client's own: the client is shown the host's main monitor as it is, and its input lands there. The `stream` message then carries that monitor's size (not the one the client asked for) and a refresh rate no higher than either side's. A host that can do it lists `mirror` in its features; one that doesn't know the value gives an extra display.
 - `{"t":"lost","first":812,"last":813,"epoch":1}`: frames 812 to 813 never arrived whole (`last` is the newest frame number the client has seen; `epoch` is the stream epoch the numbers belong to, and a host drops a report about an epoch that is over). See Video, "Loss".
 - `{"t":"keyframe"}`: the client needs a keyframe, with no way round it (at the start of a stream).
 - `{"t":"ping","id":7,"client_us":123456}`: answered at once with `pong`. `client_us` is the client's clock in microseconds.
@@ -165,6 +165,27 @@ u64  capture_us  when the host captured the frame, on the host's clock
 The header is 20 bytes. The host sizes fragments to fit the connection's datagram limit.
 
 There are no B-frames and no periodic keyframes: every frame refers only to earlier ones. Datagrams of an older epoch are dropped.
+
+### Frame timing
+
+Only a client that sends `"frame_timing":true` in `client_hello` may receive kind 10. A host that measures encoding may send one 40-byte datagram immediately before the primary frame's fragments. This applies to keyframes, recovery points and deltas. An older host ignores the request. The video and parity layouts are unchanged.
+
+```
+u8   kind             10 = frame timing
+u8   reserved         0
+u16  epoch            primary stream epoch
+u32  frame            frame number in that epoch
+u64  capture_us       same timestamp as in the video fragments
+u64  encode_start_us  immediately before calling the encoder
+u64  encode_end_us    immediately after the encoder returns the encoded frame
+u64  send_us          after queueing and fragmentation, just before handoff to QUIC
+```
+
+All four times use the host's session clock in microseconds, as in `pong`. Subtracting the encoder timestamps gives the duration of the encoder call. The interval from `send_us` to receipt includes transport queueing and depends on the estimated clock offset (see Clocks and latency).
+
+On Linux the daemon passes the session's monotonic clock origin as optional `frame_clock_us` in the agent handshake. With this field the primary agent may send IPC kind `0x0E`, the flags and capture time of `0x04` followed by the two little-endian 64-bit encoder timestamps and then the frame bytes. Without this field the agent keeps using `0x04`. The daemon accepts both formats and timestamps the handoff to QUIC.
+
+Match `epoch`, `frame` and `capture_us` together. Ignore malformed, late or unmatched measurements. Video never waits for timing, and a missing measurement never triggers loss recovery. A repeat of the same fragments carries no new measurement. Second displays and cameras have none.
 
 ### Loss
 
