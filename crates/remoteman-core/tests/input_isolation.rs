@@ -211,6 +211,12 @@ fn exercise(worker: bool, ticks: &mpsc::Receiver<i64>) {
     let ordered = has("input_preview_v1");
     let numbered = has("cursor_motion_v1");
     let feedback = has("cursor_click_v1");
+    let expect_motion = std::env::var("RM_CURSOR_PREDICT").map_or(cfg!(target_os = "macos"), |v| v == "1");
+    let expect_clicks = expect_motion && ["RM_CURSOR_CLICK", "RM_CURSOR_ADAPT", "RM_CURSOR_QUALITY"]
+        .iter().all(|key| std::env::var(key).as_deref() != Ok("0"));
+    assert_eq!(numbered, expect_motion);
+    assert_eq!(feedback, expect_clicks);
+    assert_eq!(ordered, expect_motion || std::env::var("RM_INPUT_PREVIEW").as_deref() == Ok("1"));
     let next = || log.recv_timeout(WAIT).unwrap();
     let abs = Event::PointerTo { x: 0.5, y: 0.5 };
     let mut input_thread = None;

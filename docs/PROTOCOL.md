@@ -198,9 +198,13 @@ sample after at least 8 ms repeats the last sequence. No move waits for this rep
 ignore repeats and older sequences (signed wrapping difference). A single newest numbered
 position that arrives before its stream announcement is retained until that epoch starts.
 
-With experimental `RM_CURSOR_PREDICT=1` on both endpoints, a Windows host offers
-`cursor_motion_v1` and `input_preview_v1` to primary clients requesting a separate cursor
-with input permission. This enables numbered feedback and ordered input automatically.
+The Mac viewer requests `cursor_motion:true` by default with a separate cursor.
+A Windows host offers `cursor_motion_v1` and `input_preview_v1` together to
+the primary viewer with input permission. Earlier viewers that request only
+`cursor_click:true` also understand motion numbers. Without either request,
+the host keeps the original cursor format. Older hosts ignore the extra fields.
+Set `RM_CURSOR_PREDICT=0` on either endpoint to disable prediction or
+`RM_CURSOR_PREDICT=1` to request it from a test client on another platform.
 Flag bit 2 adds a little-endian `u64` after the sequence. It is the one-based stream
 position of the last relative move whose host input callback returned before the OS
 cursor sample, or zero before any such move. An overlapping visible sample is skipped
@@ -349,10 +353,11 @@ A sequence of events on the input stream, each a `u8` type and then its fields:
 | 9 pen | `u8 phase, u8 buttons, f32 x, f32 y, f32 pressure, f32 tilt_x, f32 tilt_y, f32 twist` | See Pen. 27 bytes with the type. |
 | 10 gamepad | `u8 pad, u8 flags, u16 buttons, f32 left_trigger, f32 right_trigger, f32 left_x, f32 left_y, f32 right_x, f32 right_y` | See Game controllers. 29 bytes with the type. |
 
-### Experimental ordered input (`input_preview_v1`)
+### Ordered input (`input_preview_v1`)
 
-Enable this on both ends with `RM_INPUT_PREVIEW=1` for input-enabled primary sessions,
-or through the cursor prediction experiment above. The initial hello must advertise support.
+Cursor prediction negotiates this automatically. Without prediction, set
+`RM_INPUT_PREVIEW=1` on both ends for input-enabled primary sessions.
+The initial hello must advertise support.
 The reliable stream keeps the existing format. In this mode relative moves use the stream too,
 in place of cumulative mouse datagrams. Each complete stream record counts once from zero,
 including invalid records of known length and records discarded by the permission gate.

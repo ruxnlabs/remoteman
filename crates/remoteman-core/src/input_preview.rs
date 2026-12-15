@@ -9,14 +9,23 @@ pub(crate) const CURSOR_MOTION: &str = "cursor_motion_v1";
 pub(crate) const CURSOR_CLICK: &str = "cursor_click_v1";
 
 pub(crate) fn click_feedback() -> bool {
-    predict_cursor() && std::env::var("RM_CURSOR_CLICK").as_deref() != Ok("0")
+    std::env::var("RM_CURSOR_CLICK").as_deref() != Ok("0")
 }
 const HEADER: usize = 10;
 const WINDOW: usize = 8;
 const MAX_LEAD: u64 = 64;
 
-pub(crate) fn predict_cursor() -> bool {
-    std::env::var("RM_CURSOR_PREDICT").as_deref() == Ok("1")
+// Only the Mac viewer draws a predicted cursor by default. Windows hosts
+// accept the extension from a capable viewer. A diagnostic override still
+// lets another client exercise the protocol or either endpoint opt out.
+pub(crate) fn predict_cursor(default: bool) -> bool {
+    std::env::var("RM_CURSOR_PREDICT").map_or(default, |v| v == "1")
+}
+
+pub(crate) fn accepts_motion(cursor_motion: bool, cursor_click: bool) -> bool {
+    // Earlier preview viewers asked for click receipts before there was a
+    // separate motion flag. They already understand numbered positions.
+    cursor_motion || cursor_click
 }
 
 pub(crate) fn enabled() -> bool {
@@ -126,6 +135,14 @@ impl Receiver {
 mod tests {
     use super::*;
     use crate::Button;
+
+    #[test]
+    fn old_viewers_keep_plain_positions_and_clicks_are_optional() {
+        assert!(!accepts_motion(false, false));
+        assert!(accepts_motion(true, false));
+        assert!(accepts_motion(false, true));
+        assert!(accepts_motion(true, true));
+    }
 
     const DOWN: Event = Event::Key { usage: 4, down: true };
     const UP: Event = Event::Key { usage: 4, down: false };

@@ -31,6 +31,12 @@ use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, PEN_FLAG_BARREL,
 use crate::display::Area;
 use crate::input_timing::{Injection, measure};
 
+/// The dedicated worker and fast desktop check run unless explicitly
+/// disabled. Keep malformed overrides on the conservative path.
+pub(crate) fn default_on(value: Option<&str>) -> bool {
+    matches!(value, None | Some("1"))
+}
+
 /// A synthetic pen device (`CreateSyntheticPointerDevice`), destroyed when dropped.
 struct PenDevice(HSYNTHETICPOINTERDEVICE);
 

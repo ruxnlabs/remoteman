@@ -1313,7 +1313,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         Some(g) => g,
         None => greet(conn).await.map_err(no)?,
     };
-    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, cursor_click } = hello else {
+    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, cursor_motion, cursor_click } = hello else {
         return Err(no(anyhow::anyhow!("the first message wasn't client_hello")));
     };
     // A new device, held for the owner's word: it is told to wait (and can show the code),
@@ -1344,7 +1344,8 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     }
     // Parity only where both sides said so.
     let parity = parity && features.iter().any(|f| f == "parity");
-    let motion = (cursor && options.os == "windows" && join.is_none() && input_preview::predict_cursor()
+    let motion = (cursor && options.os == "windows" && join.is_none()
+        && input_preview::accepts_motion(cursor_motion, cursor_click) && input_preview::predict_cursor(true)
         && features.iter().any(|f| f == "input") && features.iter().any(|f| f == "cursor"))
         .then(|| Arc::new(AtomicU64::new(0)));
     if motion.is_some() {

@@ -107,7 +107,7 @@ impl Drop for RetiredDesktop {
 /// when a full desktop selection after an inconclusive query failed.
 pub fn follow_for_input() -> (Option<String>, &'static str) {
     thread_local! {
-        static FAST: bool = fast_enabled(std::env::var("RM_INPUT_DESKTOP_FAST").ok().as_deref());
+        static FAST: bool = crate::input::default_on(std::env::var("RM_INPUT_DESKTOP_FAST").ok().as_deref());
     }
     select_input(FAST.with(|fast| *fast), thread_input, follow)
 }
@@ -124,10 +124,6 @@ fn thread_input() -> Option<(HDESK, BOOL, u32)> {
         ).ok()?;
         Some((current, io, needed))
     }
-}
-
-fn fast_enabled(value: Option<&str>) -> bool {
-    value == Some("1")
 }
 
 fn select_input(
@@ -157,10 +153,11 @@ mod input_desktop_tests {
     }
 
     #[test]
-    fn only_exact_opt_in_queries_the_desktop() {
-        assert!(fast_enabled(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("01"), Some("1 ")] {
-            assert!(!fast_enabled(value));
+    fn input_defaults_can_be_disabled_and_invalid_values_use_the_full_path() {
+        assert!(crate::input::default_on(None));
+        assert!(crate::input::default_on(Some("1")));
+        for value in ["", "0", "true", "01", "1 "] {
+            assert!(!crate::input::default_on(Some(value)));
         }
         ON.set(Some(("Default".into(), desktop(1))));
         let selected = select_input(false, || panic!("unexpected query"), || Some("Winlogon".into()));

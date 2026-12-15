@@ -397,10 +397,11 @@ impl Client {
         let now_us = move || clock.elapsed().as_micros() as u64;
         handler.stage(Stage::Hello);
         let (mut send, mut recv) = conn.open_bi().await?;
-        let cursor_click = o.cursor && input_preview::click_feedback()
+        let cursor_motion = o.cursor && input_preview::predict_cursor(cfg!(target_os = "macos"));
+        let cursor_click = cursor_motion && input_preview::click_feedback()
             && std::env::var("RM_CURSOR_ADAPT").as_deref() != Ok("0")
             && std::env::var("RM_CURSOR_QUALITY").as_deref() != Ok("0");
-        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, cursor_click }).await?;
+        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, cursor_motion, cursor_click }).await?;
         let (host_name, host_os, host_features, host_second_factor) = loop {
             match read_message(&mut recv).await?.context("the host closed the connection")? {
                 Message::HostHello { name, os, features, second_factor, .. } => break (name, os, features, second_factor.is_some()),
@@ -751,7 +752,7 @@ impl Client {
             input_dgram: std::sync::Mutex::new(InputDatagramSender::default()),
             click_feedback,
             preview_enabled: host_features.iter().any(|f| f == input_preview::FEATURE)
-                && (input_preview::enabled() || (input_preview::predict_cursor() && host_features.iter().any(|f| f == input_preview::CURSOR_MOTION))),
+                && (input_preview::enabled() || (cursor_motion && host_features.iter().any(|f| f == input_preview::CURSOR_MOTION))),
             counters,
             host_name,
             host_os,
