@@ -315,16 +315,18 @@ final class MetalStats {
         view.routeRawMouseLocally(false)
     }
 
-    private func leaveIfOutside() {
-        guard let point = localPoint, localButtons.isEmpty, !frame.contains(point) else { return }
+    @discardableResult
+    private func leaveIfOutside() -> Bool {
+        guard let point = localPoint, localButtons.isEmpty, !frame.contains(point) else { return false }
         endLocalMotion()
         let rect = renderer.videoRect(in: view.bounds.size)
-        guard rect.width > 0, rect.height > 0 else { return }
+        guard rect.width > 0, rect.height > 0 else { return true }
         // Re-anchor once outside the card. Ignore the old host position until
         // another cursor report arrives.
         awaitingHost = true
         session.input?.pointerTo(x: Float((point.x - rect.minX) / rect.width),
                                  y: Float((point.y - rect.minY) / rect.height))
+        return true
     }
 
     func route(_ event: NSEvent, captured: Bool, allowStart: Bool) -> Bool {
@@ -340,8 +342,7 @@ final class MetalStats {
                 localPoint = CGPoint(x: min(area.maxX, max(area.minX, point.x + event.deltaX)),
                                      y: min(area.maxY, max(area.minY, point.y + event.deltaY)))
                 if event.type == .leftMouseDragged, let localPoint { pointer(event.type, localPoint) }
-                leaveIfOutside()
-                view.placeCapturedCursor()
+                if !leaveIfOutside() { view.placeCapturedCursor() }
                 return true
             }
             if moving { return allowStart && visible && position().map(frame.contains) == true }

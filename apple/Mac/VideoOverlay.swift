@@ -224,7 +224,8 @@ final class VideoOverlay {
     func syncOverlayFocus() {
         guard sessionActive, let window else {
             gpuiView?.isHidden = false
-            if let window, window.isKeyWindow, let gpuiView, window.firstResponder === videoHost?.viewerView {
+            if let window, window.isKeyWindow, let gpuiView,
+               window.firstResponder === videoHost?.viewerView || window.firstResponder === videoHost {
                 window.makeFirstResponder(gpuiView)
             }
             return
@@ -329,7 +330,8 @@ final class VideoOverlay {
             center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 guard let self else { return }
                 if !self.sessionActive {
-                    if let gpuiView = self.gpuiView, window.firstResponder === self.videoHost?.viewerView {
+                    if let gpuiView = self.gpuiView,
+                       window.firstResponder === self.videoHost?.viewerView || window.firstResponder === self.videoHost {
                         window.makeFirstResponder(gpuiView)
                     }
                     return

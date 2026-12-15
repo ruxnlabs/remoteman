@@ -156,7 +156,7 @@ final class FastCard {
             let value = sample[keyPath: field]
             guard value.isFinite else { previous = nil; continue }
             let x = width * (1 - (last.time - sample.time) / ConnectionHistory.duration)
-            let point = CGPoint(x: x, y: 4 + 17 * (1 - value / peak))
+            let point = CGPoint(x: x, y: 4 + 17 * (1 - max(0, value) / peak))
             if let previous, sample.time - time < 1.5 {
                 line.addLine(to: point)
                 area.move(to: CGPoint(x: previous.x, y: 25))
