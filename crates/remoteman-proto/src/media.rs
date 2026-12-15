@@ -16,7 +16,7 @@ pub const KIND_CAMERA: u8 = 5;
 /// Client to host: low-latency loss-tolerant gaming input (cumulative relative mouse movement
 /// and continuous analog gamepad states), avoiding reliable-stream head-of-line blocking on Wi-Fi.
 /// Datagram kinds across `video.rs` and `media.rs`: 1 video, 2 cursor, 3 sound, 4 mic, 5 camera,
-/// 6 video2, 7 parity, 8 input, 9 rumble.
+/// 6 video2, 7 parity, 8 input, 9 rumble, 10 frame timing.
 pub const KIND_INPUT: u8 = 8;
 /// Host to client: game controller vibration intensities (`Rumble`), one 4-byte datagram on change.
 pub const KIND_RUMBLE: u8 = 9;

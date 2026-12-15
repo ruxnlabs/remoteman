@@ -5,7 +5,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 
-use crate::{BlobEvent, BlobSender, Button, Chroma, Client, Codec, CursorShape, Display, Event, Frame, Handler, Message, Mode, Options, Packet, Placement, PenPhase, Side, StreamInfo, TouchPhase};
+use crate::{BlobEvent, BlobSender, Button, Chroma, Client, Codec, CursorShape, Display, Event, Frame, FrameTiming, Handler, Message, Mode, Options, Packet, Placement, PenPhase, Side, StreamInfo, TouchPhase};
 
 /// The app's callbacks. They are called from the core's threads, one at a time, with `ctx`.
 #[repr(C)]
@@ -67,6 +67,29 @@ pub extern "C" fn rm_current_cursor_motion() -> u64 {
     CURRENT_MOTION.get().unwrap_or(u64::MAX)
 }
 
+thread_local! {
+    static CURRENT_FRAME: std::cell::Cell<(Option<FrameTiming>, u64)> = const { std::cell::Cell::new((None, 0)) };
+}
+
+/// During `on_frame`, return 1 for matching host timestamps. The clock sample's round trip
+/// is available independently. Missing values are zero.
+///
+/// # Safety
+/// Each non-null output must point to a writable `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_current_frame_timing(
+    encode_start_us: *mut u64, encode_end_us: *mut u64, send_us: *mut u64, sync_rtt_us: *mut u64,
+) -> i32 {
+    let (timing, rtt) = CURRENT_FRAME.get();
+    unsafe {
+        if !encode_start_us.is_null() { *encode_start_us = timing.map_or(0, |t| t.encode_start_us); }
+        if !encode_end_us.is_null() { *encode_end_us = timing.map_or(0, |t| t.encode_end_us); }
+        if !send_us.is_null() { *send_us = timing.map_or(0, |t| t.send_us); }
+        if !sync_rtt_us.is_null() { *sync_rtt_us = rtt; }
+    }
+    timing.is_some() as i32
+}
+
 type OnBlob = extern "C" fn(ctx: *mut c_void, what: u8, id: u32, kind: u8, header: *const c_char, data: *const u8, len: usize, complete: u8);
 
 fn give_blob(f: OnBlob, ctx: *mut c_void, event: &BlobEvent) {
@@ -113,8 +136,14 @@ impl Handler for RmCallbacks {
     }
 
     fn frame(&mut self, frame: &Frame, age_us: Option<i64>) {
+        self.frame_with_timing(frame, age_us, None, None);
+    }
+
+    fn frame_with_timing(&mut self, frame: &Frame, age_us: Option<i64>, timing: Option<&FrameTiming>, sync_rtt_us: Option<u64>) {
         if let Some(f) = self.on_frame {
+            let previous = CURRENT_FRAME.replace((timing.copied(), sync_rtt_us.unwrap_or(0)));
             f(self.ctx, frame.data.as_ptr(), frame.data.len(), frame.key as u8 | (frame.recovery as u8) << 1, frame.number, frame.capture_us, age_us.unwrap_or(-1));
+            CURRENT_FRAME.set(previous);
         }
     }
 
@@ -434,6 +463,15 @@ pub unsafe extern "C" fn rm_client_stats(client: *const Client, lost: *mut u32, 
         *keyframe_requests = s.keyframe_requests;
         *round_trip_us = s.round_trip_us;
     }
+}
+
+/// Latest ping round trip in microseconds, or zero without a recent reply.
+///
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_latest_round_trip_us(client: *const Client) -> u32 {
+    unsafe { &*client }.latest_round_trip_us().unwrap_or(0)
 }
 
 /// Send one feature message, as JSON (docs/PROTOCOL.md, "Features": `sound`, `mic`, `camera`,
@@ -1341,6 +1379,19 @@ pub unsafe extern "C" fn rm_host_send_frame(host: *const Host, data: *const u8, 
         Some(l) => l.send_frame(unsafe { std::slice::from_raw_parts(data, len) }, key != 0, capture_us) as i32,
         None => 0,
     }
+}
+
+/// As rm_host_send_frame, with encoder timestamps on the host's monotonic clock.
+///
+/// # Safety
+/// `host` must come from `rm_host_start`; `data` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_host_send_frame_timed(
+    host: *const Host, data: *const u8, len: usize, key: u8, capture_us: u64, encode_start_us: u64, encode_end_us: u64,
+) -> i32 {
+    let Some(link) = unsafe { &*host }.link() else { return 0 };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+    link.send_frame_with_timing(bytes, key != 0, false, capture_us, Some(encode_start_us..encode_end_us)) as i32
 }
 
 /// The cursor's image changed: `width * height * 4` bytes of premultiplied RGBA, rows top to

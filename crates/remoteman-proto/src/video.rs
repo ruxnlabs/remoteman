@@ -14,6 +14,65 @@ pub const KIND_VIDEO2: u8 = 6;
 pub const KIND_PARITY: u8 = 7;
 /// The fragments one parity datagram covers, as the core's host sends them.
 pub const PARITY_GROUP: usize = 10;
+/// Optional host timestamps for a primary frame, requested with `"frame_timing":true`.
+pub const KIND_FRAME_TIMING: u8 = 10;
+
+/// One measurement on the host's session clock. Match all of epoch, number and capture_us
+/// to the picture. Losing this datagram never holds up a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameTiming {
+    pub epoch: u16,
+    pub number: u32,
+    pub capture_us: u64,
+    pub encode_start_us: u64,
+    pub encode_end_us: u64,
+    /// Just before handing the frame to QUIC, after queueing and fragmentation.
+    pub send_us: u64,
+}
+
+impl FrameTiming {
+    pub const LEN: usize = 40;
+
+    pub fn write(&self) -> Vec<u8> {
+        let mut d = Vec::with_capacity(Self::LEN);
+        d.push(KIND_FRAME_TIMING);
+        d.push(0); // reserved
+        d.extend_from_slice(&self.epoch.to_le_bytes());
+        d.extend_from_slice(&self.number.to_le_bytes());
+        for us in [self.capture_us, self.encode_start_us, self.encode_end_us, self.send_us] {
+            d.extend_from_slice(&us.to_le_bytes());
+        }
+        d
+    }
+
+    pub fn parse(d: &[u8]) -> Result<Self, Error> {
+        if d.len() < Self::LEN {
+            return Err(Error::Truncated("frame timing"));
+        }
+        if d.len() > Self::LEN {
+            return Err(Error::TooLong(d.len()));
+        }
+        if d[0] != KIND_FRAME_TIMING {
+            return Err(Error::Unknown("datagram kind", d[0] as u32));
+        }
+        if d[1] != 0 {
+            return Err(Error::Unknown("frame timing flags", d[1] as u32));
+        }
+        let us = |i: usize| u64::from_le_bytes(d[i..i + 8].try_into().unwrap());
+        let t = Self {
+            epoch: u16::from_le_bytes([d[2], d[3]]),
+            number: u32::from_le_bytes(d[4..8].try_into().unwrap()),
+            capture_us: us(8),
+            encode_start_us: us(16),
+            encode_end_us: us(24),
+            send_us: us(32),
+        };
+        if t.capture_us > t.encode_start_us || t.encode_start_us > t.encode_end_us || t.encode_end_us > t.send_us {
+            return Err(Error::InvalidTiming);
+        }
+        Ok(t)
+    }
+}
 
 /// The host's cursor position, sent to clients that draw the cursor themselves.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -519,6 +578,45 @@ mod tests {
         d[1] |= 4; // Motion without a cursor sequence.
         d.extend_from_slice(&2_u64.to_le_bytes());
         assert!(CursorAt::parse_feedback(&d).is_err());
+    }
+
+    #[test]
+    fn frame_timing_layout_and_validation() {
+        let t = FrameTiming {
+            epoch: 0x0102,
+            number: 0x03040506,
+            capture_us: 0x1112131415161718,
+            encode_start_us: 0x2122232425262728,
+            encode_end_us: 0x3132333435363738,
+            send_us: 0x4142434445464748,
+        };
+        let mut d = t.write();
+        assert_eq!(d, [
+            10, 0, 2, 1, 6, 5, 4, 3,
+            0x18, 0x17, 0x16, 0x15, 0x14, 0x13, 0x12, 0x11,
+            0x28, 0x27, 0x26, 0x25, 0x24, 0x23, 0x22, 0x21,
+            0x38, 0x37, 0x36, 0x35, 0x34, 0x33, 0x32, 0x31,
+            0x48, 0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41,
+        ]);
+        assert_eq!(FrameTiming::parse(&d).unwrap(), t);
+        for n in 0..d.len() {
+            assert!(FrameTiming::parse(&d[..n]).is_err());
+        }
+        d[0] = KIND_VIDEO;
+        assert!(FrameTiming::parse(&d).is_err());
+        d[0] = KIND_FRAME_TIMING;
+        d[1] = 1;
+        assert!(FrameTiming::parse(&d).is_err());
+        d[1] = 0;
+        d.push(0);
+        assert!(FrameTiming::parse(&d).is_err());
+        for bad in [
+            FrameTiming { capture_us: t.encode_start_us + 1, ..t },
+            FrameTiming { encode_end_us: t.encode_start_us - 1, ..t },
+            FrameTiming { send_us: t.encode_end_us - 1, ..t },
+        ] {
+            assert!(matches!(FrameTiming::parse(&bad.write()), Err(Error::InvalidTiming)));
+        }
     }
 
     #[test]

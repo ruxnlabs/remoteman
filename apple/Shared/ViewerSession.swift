@@ -334,8 +334,7 @@ final class ViewerSession: ObservableObject {
         let d = VideoDecoder(
             info: info,
             onFrame: { [weak self] f in
-                self?.renderer2?.submit(
-                    VideoRenderer.Frame(pixelBuffer: f.pixelBuffer, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs))
+                self?.renderer2?.submit(f)
             },
             // A picture that can't be decoded: ask for a whole one.
             onError: { [weak self] _ in self?.client?.send(["t": "display_keyframe", "index": 1]) })
@@ -1228,15 +1227,21 @@ final class ViewerSession: ObservableObject {
                         self?.frame2(data, key: flags & 1 != 0, number: number, captureUs: captureUs, ageUs: ageUs, generation: gen)
                     }
                     c.onFrame = { [weak self] data, flags, number, captureUs, ageUs in
+                        let receivedNs = DispatchTime.now().uptimeNanoseconds
+                        var timing = HostFrameTiming()
+                        var start: UInt64 = 0, end: UInt64 = 0, sent: UInt64 = 0
+                        if rm_current_frame_timing(&start, &end, &sent, &timing.syncRTTUs) == 1 {
+                            timing.stages = .init(captureUs: captureUs, encodeStartUs: start, encodeEndUs: end, sendUs: sent)
+                        }
                         // The host's clock against this one, from a frame whose age the core knows.
                         if let self, ageUs >= 0 {
                             self.statsLock.lock()
-                            self.hostOffsetUs = Int64(captureUs) + ageUs - Int64(DispatchTime.now().uptimeNanoseconds / 1000)
+                            self.hostOffsetUs = Int64(captureUs) + ageUs - Int64(receivedNs / 1000)
                             self.statsLock.unlock()
                         }
                         self?.frame(
                             data, key: flags & 1 != 0, recovery: flags & 2 != 0, number: number, captureUs: captureUs,
-                            ageUs: ageUs, generation: gen)
+                            ageUs: ageUs, generation: gen, receivedNs: receivedNs, hostTiming: timing)
                     }
                     // Without this the host draws its cursor into the picture.
                     let here = InputSettings.localPointer
@@ -1529,9 +1534,7 @@ final class ViewerSession: ObservableObject {
                     self.decodeLog.append((DispatchTime.now().uptimeNanoseconds, f.decodeSeconds))
                 }
                 self.statsLock.unlock()
-                self.renderer?.submit(
-                    VideoRenderer.Frame(
-                        pixelBuffer: f.pixelBuffer, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs))
+                self.renderer?.submit(f)
             },
             onError: { [weak self] e in self?.note(error: e) })
         pipeLock.lock()
@@ -1544,7 +1547,8 @@ final class ViewerSession: ObservableObject {
     }
 
     private func frame(
-        _ data: UnsafeRawBufferPointer, key: Bool, recovery: Bool = false, number: UInt32, captureUs: UInt64, ageUs: Int64, generation gen: Int
+        _ data: UnsafeRawBufferPointer, key: Bool, recovery: Bool = false, number: UInt32, captureUs: UInt64, ageUs: Int64,
+        generation gen: Int, receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds, hostTiming: HostFrameTiming = .init()
     ) {
         statsLock.lock()
         received += 1
@@ -1569,7 +1573,8 @@ final class ViewerSession: ObservableObject {
         defer { pipeLock.unlock() }
         guard primaryGeneration == gen, let decoder else { return }
         do {
-            try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs)
+            try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
+                               receivedNs: receivedNs, hostTiming: hostTiming)
         } catch {
             note(error: "\(error)")
         }
@@ -1710,6 +1715,12 @@ final class ViewerSession: ObservableObject {
                 if half { mouse = RawMouse.takeCounts() }
                 guard streaming, half, s.receivedFps > 0 || s.shownFps > 0 else { return }
                 func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "-" : String(format: "%.\(digits)f", x) }
+                let timing = s.frameLatency.map { summary in
+                    let frame = summary.median
+                    return " capture_to_display_est=\(f(frame.totalMs, 2))ms encode=\(f(frame.host.stages?.encodeMs ?? .nan, 2))ms"
+                        + " transport_est=\(f(frame.transportMs, 2))ms encoded_to_display_est=\(f(frame.encodedToDisplayMs, 2))ms"
+                        + " sync_rtt=\(f(Double(frame.host.syncRTTUs) / 1000, 2))ms"
+                } ?? ""
                 let line =
                     "\(stamp.string(from: Date())) \(s.size.replacingOccurrences(of: " × ", with: "x")) \(s.codec.replacingOccurrences(of: " ", with: "-")) \(s.chroma)"
                     + " received=\(f(s.receivedFps, 0))fps shown=\(f(s.shownFps, 0))fps mbit=\(f(s.megabitsPerSecond))"
@@ -1717,6 +1728,7 @@ final class ViewerSession: ObservableObject {
                     + " age_at_present=\(f(s.ageMs))ms arrival_age=\(f(s.arrivalMs))ms host=\(f(s.hostMs))ms network=\(f(s.networkMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
                     + " replaced_unseen=\(s.replaced) decode_errors=\(s.decodeErrors)"
                     + " arrival_to_screen_median=\(f(s.onScreenMedianMs))ms arrival_to_screen_p95=\(f(s.onScreenP95Ms))ms"
+                    + timing
                     + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
                 if handle == nil {
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
@@ -1741,6 +1753,9 @@ final class ViewerSession: ObservableObject {
         var lost: UInt32 = 0
         var keyframeRequests: UInt32 = 0
         var roundTripMs = Double.nan
+        var latestRoundTripMs = Double.nan
+        /// Capture to display for primary frames that actually reached the screen.
+        var frameLatency: FrameLatency.Summary?
         var replaced = 0
         var decodeErrors = 0
         var lastError = ""
@@ -1816,9 +1831,12 @@ final class ViewerSession: ObservableObject {
         }
         s.replaced = counters.1
         if counters.2 >= 0 { s.ageMs = Double(counters.2) / 1000 }
-        if let shown = renderer?.takeOnScreenRecent().sorted(), !shown.isEmpty {
+        if let frames = renderer?.takeOnScreenRecent(), !frames.isEmpty {
+            let shown = frames.map(\.localMs).sorted()
             s.onScreenMedianMs = shown[shown.count / 2]
             s.onScreenP95Ms = shown[min(shown.count - 1, shown.count * 95 / 100)]
+            // One consistent interval for the headline, graph and breakdown.
+            s.frameLatency = FrameLatency.summary(frames, fromCapture: true)
         }
         pipeLock.lock()
         s.label = info?.label ?? "waiting for the stream"
@@ -1833,6 +1851,7 @@ final class ViewerSession: ObservableObject {
             s.lost = cs.lost
             s.keyframeRequests = cs.keyframeRequests
             if cs.roundTripUs > 0 { s.roundTripMs = Double(cs.roundTripUs) / 1000 }
+            if cs.latestRoundTripUs > 0 { s.latestRoundTripMs = Double(cs.latestRoundTripUs) / 1000 }
         }
         s.hostBitrate = hostBitrate
         // Where a frame's time goes before it arrives: at the computer (it says), and the rest on the way.

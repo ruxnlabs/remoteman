@@ -115,6 +115,7 @@ impl Pipeline {
             let mut rate = bitrate;
             // Where the last picture encoded is (it stays there until newer ones have come).
             let mut last = None::<usize>;
+            let measure = out.measure_frames();
             loop {
                 // A still desktop sends no frames, and a new bitrate is answered all the same.
                 let c = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -156,6 +157,7 @@ impl Pipeline {
                         c
                     }
                     None => match last {
+                        // A still retry reuses only the slot. Start a fresh interval after idle.
                         Some(slot) if key.load(Ordering::Relaxed) || lost_r.lock().unwrap().is_some() => Converted { slot, capture_us: out.now_us() },
                         _ => continue,
                     },
@@ -213,8 +215,10 @@ impl Pipeline {
                     how.mark = (0..slots).min_by_key(|&i| kept[i]).map(|i| i as u32);
                 }
                 let started = std::time::Instant::now();
+                let start_us = measure.then(|| out.now_us());
                 match enc.encode_how(c.slot, n, how) {
                     Ok(made) => {
+                        let encode_us = start_us.map(|start| start..out.now_us());
                         times.add(started);
                         let (data, key) = (made.data, made.key);
                         if key && !how.idr {
@@ -240,7 +244,7 @@ impl Pipeline {
                             answer = Some(n);
                         }
                         n += 1;
-                        let sent = if recovery && !key { out.send_recovery_frame(data, c.capture_us) } else { out.send_frame(data, key, c.capture_us) };
+                        let sent = out.send_frame_with_timing(data, key, recovery && !key, c.capture_us, encode_us);
                         if !sent {
                             break;
                         }

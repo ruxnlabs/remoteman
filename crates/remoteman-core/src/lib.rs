@@ -34,11 +34,11 @@ pub use remoteman_proto::control::{Chroma, Codec, Display, Mode, Placement, Side
 pub use remoteman_proto::input::{Button, Event, PenPhase, TouchPhase};
 pub use remoteman_proto::keys;
 pub use remoteman_proto::{PORT, PROTO};
-use remoteman_proto::video::{CursorAt, KIND_CURSOR, KIND_VIDEO, Reassembler};
+use remoteman_proto::video::{CursorAt, KIND_CURSOR, KIND_FRAME_TIMING, KIND_VIDEO, Reassembler};
 pub use blob::{BlobEvent, BlobSender};
 pub use remoteman_proto::control::Message;
 pub use remoteman_proto::media::{self, Packet};
-pub use remoteman_proto::video::Frame;
+pub use remoteman_proto::video::{Frame, FrameTiming};
 use remoteman_transport::{Connection, Endpoint, Expect, Identity, read_message, write_message};
 pub use remoteman_transport::{WanRelay, parse_fingerprint};
 
@@ -127,6 +127,11 @@ pub trait Handler: Send + 'static {
     /// frame handed over is decodable. `age_us` is how long ago the host captured it, once the
     /// clocks have been compared.
     fn frame(&mut self, frame: &Frame, age_us: Option<i64>);
+    /// A primary frame with host timestamps if they arrived in time. `sync_rtt_us` is the
+    /// round trip of the clock sample used for `age_us`, even when `timing` is absent.
+    fn frame_with_timing(&mut self, frame: &Frame, age_us: Option<i64>, _timing: Option<&FrameTiming>, _sync_rtt_us: Option<u64>) {
+        self.frame(frame, age_us);
+    }
     /// The host's cursor changed shape (only with [`Options::cursor`]).
     fn cursor_shape(&mut self, _shape: &CursorShape) {}
     /// Where the host's cursor is, as fractions of the display; `visible` false when it has
@@ -208,6 +213,30 @@ enum FromHost {
     Message(Message),
 }
 
+/// Timing can precede the stream description or outlive a lost frame. Keep it separate
+/// from the video queues so it cannot displace fragments or hold up a picture.
+#[derive(Default)]
+struct PendingTimings(std::collections::VecDeque<FrameTiming>);
+
+impl PendingTimings {
+    const LIMIT: usize = 64;
+
+    fn receive(&mut self, datagram: &[u8]) {
+        let Ok(timing) = FrameTiming::parse(datagram) else { return };
+        if self.0.len() == Self::LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back(timing);
+    }
+
+    fn take(&mut self, frame: &Frame) -> Option<FrameTiming> {
+        let index = self.0.iter().rposition(|t| {
+            t.epoch == frame.epoch && t.number == frame.number && t.capture_us == frame.capture_us
+        })?;
+        self.0.remove(index)
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     /// Frames that never arrived whole.
@@ -225,6 +254,7 @@ struct Counters {
     lost: AtomicU32,
     requests: AtomicU32,
     rtt: AtomicU32,
+    last_pong: std::sync::Mutex<Option<(Instant, u32)>>,
     repaired: AtomicU32,
 }
 
@@ -404,7 +434,7 @@ impl Client {
         let input_preview = o.input_mode >= InputMode::Ordered;
         let cursor_motion = o.cursor && o.input_mode >= InputMode::Motion;
         let cursor_click = cursor_motion && o.input_mode == InputMode::Clicks;
-        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, input_preview, cursor_motion, cursor_click }).await?;
+        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, frame_timing: true, input_preview, cursor_motion, cursor_click }).await?;
         let (host_name, host_os, host_features, host_second_factor) = loop {
             match read_message(&mut recv).await?.context("the host closed the connection")? {
                 Message::HostHello { name, os, features, second_factor, .. } => break (name, os, features, second_factor.is_some()),
@@ -445,7 +475,7 @@ impl Client {
         let (ctl_tx, mut ctl_rx) = tokio::sync::mpsc::channel::<Message>(16);
         let control = ctl_tx.clone();
         let (epoch_tx, mut epoch_rx) = tokio::sync::mpsc::unbounded_channel::<FromHost>();
-        let (offset_tx, offset_rx) = tokio::sync::watch::channel(None::<i64>);
+        let (clock_tx, clock_rx) = tokio::sync::watch::channel(None::<(i64, u64)>);
 
         // Control out: pings and keyframe requests.
         tokio::spawn(async move {
@@ -485,11 +515,15 @@ impl Client {
                         let _ = epoch_tx.send(FromHost::Cursor(shape));
                     }
                     Message::Pong { client_us, host_us, .. } => {
+                        let back_us = now_us();
+                        // Keep the latest network sample separate from the clock's minimum.
+                        let elapsed = back_us.saturating_sub(client_us).min(u32::MAX as u64) as u32;
+                        *c.last_pong.lock().unwrap() = Some((Instant::now(), elapsed));
                         // The shortest recent round trip gives the best clock estimate, and
                         // follows the two clocks' drift (`clock`, issue #37).
-                        if let Some((offset, rtt)) = clock.pong(client_us, now_us(), host_us) {
+                        if let Some((offset, rtt)) = clock.pong(client_us, back_us, host_us) {
                             c.rtt.store(rtt as u32, Ordering::Relaxed);
-                            let _ = offset_tx.send(Some(offset));
+                            let _ = clock_tx.send(Some((offset, rtt)));
                         }
                     }
                     Message::SecondFactorWrong { left } => Ask::fire(&asks, Some(left)),
@@ -548,6 +582,7 @@ impl Client {
         let c = counters.clone();
         tokio::spawn(async move {
             let mut r = Reassembler::new();
+            let mut timings = PendingTimings::default();
             // What the next frame handed on must be: a keyframe at the start, and after a loss a
             // keyframe or a recovery point. `Some(first)`: frames from `first` on were missed.
             let (mut started, mut need_key, mut missed) = (false, true, None::<u32>);
@@ -619,6 +654,10 @@ impl Client {
                 };
                 {
                     {
+                        if d.first() == Some(&KIND_FRAME_TIMING) {
+                            timings.receive(&d);
+                            continue;
+                        }
                         // A picture's datagram for a stream this side hasn't heard of yet (none
                         // at all, or a newer one than the one it knows): kept for when it has.
                         let ahead = matches!(d.first(), Some(&KIND_VIDEO | &remoteman_proto::video::KIND_PARITY)) && (!started || d.get(2..4).is_some_and(|e| { let e = u16::from_le_bytes([e[0], e[1]]); e != r.epoch() && e.wrapping_sub(r.epoch()) < 0x8000 }));
@@ -670,7 +709,7 @@ impl Client {
                                     continue;
                                 }
                                 need_key2 = false;
-                                let age = (*offset_rx.borrow()).map(|offset| now_us() as i64 + offset - frame.capture_us as i64);
+                                let age = (*clock_rx.borrow()).map(|(offset, _)| now_us() as i64 + offset - frame.capture_us as i64);
                                 handler.frame2(&frame, age);
                                 continue;
                             }
@@ -738,8 +777,10 @@ impl Client {
                             continue;
                         }
                         (need_key, missed) = (false, None);
-                        let age = (*offset_rx.borrow()).map(|offset| now_us() as i64 + offset - frame.capture_us as i64);
-                        handler.frame(&frame, age);
+                        let sample = *clock_rx.borrow();
+                        let age = sample.map(|(offset, _)| now_us() as i64 + offset - frame.capture_us as i64);
+                        let timing = timings.take(&frame);
+                        handler.frame_with_timing(&frame, age, timing.as_ref(), sample.map(|(_, rtt)| rtt));
                     }
                 }
             };
@@ -983,6 +1024,12 @@ impl Client {
         }
     }
 
+    /// The latest ping round trip. Expire it after three missed one-second pings.
+    pub fn latest_round_trip_us(&self) -> Option<u32> {
+        let (at, us) = (*self.counters.last_pong.lock().unwrap())?;
+        (at.elapsed() < Duration::from_secs(3)).then_some(us)
+    }
+
     pub fn stats(&self) -> Stats {
         Stats {
             lost: self.counters.lost.load(Ordering::Relaxed),
@@ -1044,5 +1091,94 @@ mod cursor_motion_tests {
             assert_eq!(ffi::rm_current_cursor_motion(), u64::MAX);
         }
         assert_eq!(results, [0, 1 << 40, u64::MAX]);
+    }
+}
+
+#[cfg(test)]
+mod frame_timing_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    const TIMING: FrameTiming = FrameTiming {
+        epoch: 7, number: 12, capture_us: 100, encode_start_us: 101, encode_end_us: 115, send_us: 119,
+    };
+
+    fn frame() -> Frame {
+        Frame {
+            epoch: TIMING.epoch, number: TIMING.number, capture_us: TIMING.capture_us,
+            key: true, recovery: false, data: vec![1],
+        }
+    }
+
+    #[test]
+    fn only_a_complete_match_consumes_the_timing() {
+        let mut pending = PendingTimings::default();
+        pending.receive(&[KIND_FRAME_TIMING]);
+        pending.receive(&FrameTiming { send_us: 110, ..TIMING }.write());
+        assert_eq!(pending.take(&frame()), None);
+        pending.receive(&TIMING.write());
+        pending.receive(&FrameTiming { number: 13, capture_us: 101, ..TIMING }.write());
+        assert_eq!(pending.take(&Frame { epoch: 8, ..frame() }), None);
+        assert_eq!(pending.take(&Frame { number: 13, ..frame() }), None);
+        assert_eq!(pending.take(&Frame { capture_us: 101, ..frame() }), None);
+        assert_eq!(pending.take(&frame()), Some(TIMING));
+        assert_eq!(pending.take(&frame()), None);
+    }
+
+    #[test]
+    fn lost_frames_cannot_grow_the_buffer() {
+        let mut pending = PendingTimings::default();
+        for i in 0..=PendingTimings::LIMIT {
+            pending.receive(&FrameTiming { number: TIMING.number + i as u32, ..TIMING }.write());
+        }
+        assert_eq!(pending.0.len(), PendingTimings::LIMIT);
+        assert_eq!(pending.take(&frame()), None);
+        assert!(pending.take(&Frame { number: TIMING.number + 1, ..frame() }).is_some());
+    }
+
+    #[test]
+    fn existing_handlers_receive_frames_with_or_without_timing() {
+        #[derive(Default)]
+        struct Viewer(Vec<Option<i64>>);
+        impl Handler for Viewer {
+            fn stream(&mut self, _: &StreamInfo) {}
+            fn frame(&mut self, _: &Frame, age: Option<i64>) { self.0.push(age); }
+            fn closed(&mut self, _: &str) {}
+        }
+        let mut viewer = Viewer::default();
+        viewer.frame_with_timing(&frame(), None, None, None);
+        viewer.frame_with_timing(&frame(), Some(23), Some(&TIMING), Some(6));
+        assert_eq!(viewer.0, [None, Some(23)]);
+    }
+
+    #[test]
+    fn c_timing_is_scoped_to_the_primary_callback_and_its_thread() {
+        fn read() -> (i32, [u64; 4]) {
+            let [mut start, mut end, mut send, mut rtt] = [u64::MAX; 4];
+            let valid = unsafe { ffi::rm_current_frame_timing(&mut start, &mut end, &mut send, &mut rtt) };
+            (valid, [start, end, send, rtt])
+        }
+        extern "C" fn record(ctx: *mut c_void, _: *const u8, _: usize, _: u8, _: u32, _: u64, _: i64) {
+            let results = unsafe { &mut *ctx.cast::<Vec<(i32, [u64; 4])>>() };
+            results.push(read());
+            if results.len() == 1 {
+                results.push(std::thread::spawn(read).join().unwrap());
+            }
+        }
+        let mut results = Vec::<(i32, [u64; 4])>::new();
+        let mut callbacks = ffi::RmCallbacks {
+            ctx: std::ptr::from_mut(&mut results).cast(), on_frame: Some(record), on_frame2: Some(record),
+            on_stream: None, on_closed: None, on_cursor_shape: None, on_cursor_at: None, on_message: None,
+            on_sound: None, on_blob: None, on_stage: None, on_pairing: None, on_stream2: None,
+        };
+        callbacks.frame_with_timing(&frame(), Some(23), Some(&TIMING), Some(6));
+        assert_eq!(read(), (0, [0; 4]));
+        callbacks.frame_with_timing(&frame(), Some(25), None, Some(8));
+        callbacks.frame_with_timing(&frame(), None, Some(&TIMING), None);
+        callbacks.frame2(&frame(), Some(29));
+        assert_eq!(results, [
+            (1, [101, 115, 119, 6]), (0, [0; 4]), (0, [0, 0, 0, 8]),
+            (1, [101, 115, 119, 0]), (0, [0; 4]),
+        ]);
     }
 }
