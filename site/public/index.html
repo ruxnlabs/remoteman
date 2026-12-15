@@ -3,14 +3,58 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>remoteman: your computers, from any of your devices</title>
-<meta name="description" content="remoteman streams your computer's desktop to your other devices at full quality, with sound, microphone, camera, pen and game controllers. Direct and encrypted end to end. Windows, Mac, Linux, iPhone, iPad, Android and Android TV.">
+<title>remoteman: Open-Source Low-Latency Remote Desktop</title>
+<meta name="description" content="remoteman streams your computer's desktop to your other devices at up to 240 Hz in 10-bit HDR, with sound, mic, camera, pen and game controllers. Direct, TLS 1.3 QUIC encrypted, no accounts. Windows, Mac, Linux, iPhone, iPad, Android and Android TV.">
 <meta name="theme-color" content="#06060a" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#eff1f5" media="(prefers-color-scheme: light)">
 <meta name="color-scheme" content="dark light">
+<link rel="canonical" href="https://remoteman.ruxn.com/">
+<link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
 <link rel="preload" href="/fonts/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/jetbrains-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
+<meta property="og:site_name" content="remoteman · ruxn labs">
+<meta property="og:title" content="remoteman: Open-Source Low-Latency Remote Desktop">
+<meta property="og:description" content="Stream your desktop at up to 240 Hz in 10-bit HDR with AV1, sound, mic, camera, pen and game controllers. Direct, end-to-end encrypted, no accounts.">
+<meta property="og:url" content="https://remoteman.ruxn.com/">
+<meta property="og:type" content="website">
+<meta property="og:image" content="https://remoteman.ruxn.com/og-image.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="remoteman remote desktop streaming a Windows 11 computer at 240 Hz in 10-bit HDR with end-to-end TLS 1.3 QUIC encryption.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="remoteman: Open-Source Low-Latency Remote Desktop">
+<meta name="twitter:description" content="Stream your desktop at up to 240 Hz in 10-bit HDR with AV1, sound, mic, camera, pen and game controllers. Direct, encrypted end to end, no accounts.">
+<meta name="twitter:image" content="https://remoteman.ruxn.com/og-image.jpg">
+<meta name="twitter:image:alt" content="remoteman remote desktop streaming a Windows 11 computer at 240 Hz in 10-bit HDR with end-to-end TLS 1.3 QUIC encryption.">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "remoteman",
+  "url": "https://remoteman.ruxn.com/",
+  "downloadUrl": "https://files.ruxn.com/p/remoteman/",
+  "codeRepository": "https://github.com/ruxnlabs/remoteman",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows, macOS, Linux, iOS, iPadOS, Android, Android TV",
+  "license": "https://www.gnu.org/licenses/gpl-3.0.html",
+  "description": "Open-source, low-latency, end-to-end encrypted remote desktop streaming up to 240 Hz in 10-bit HDR with AV1/HEVC/H.264, audio, microphone, camera, pen, and game controller support.",
+  "screenshot": "https://remoteman.ruxn.com/shots/windows-viewer.jpg",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  },
+  "author": {
+    "@type": "Organization",
+    "name": "ruxn labs",
+    "legalName": "RUXN LLC",
+    "url": "https://ruxn.com/"
+  }
+}
+</script>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body class="rm">
@@ -51,7 +95,10 @@
 
   <section class="band px" aria-label="The viewer">
     <figure class="hero-shot">
-      <img src="/shots/windows-viewer.jpg" width="1904" height="1063" alt="The remoteman viewer on Windows showing another computer's Windows 11 desktop at 1920 by 1080 and 240 Hz, with its session bar: Disconnect, Send keys, Display, Picture, sound, microphone, camera and sharing.">
+      <picture>
+        <source srcset="/shots/windows-viewer.avif" type="image/avif">
+        <img src="/shots/windows-viewer.jpg" width="1904" height="1063" fetchpriority="high" alt="The remoteman viewer on Windows showing another computer's Windows 11 desktop at 1920 by 1080 and 240 Hz, with its session bar: Disconnect, Send keys, Display, Picture, sound, microphone, camera and sharing.">
+      </picture>
       <figcaption>Windows 11 computer desktop in the remoteman viewer, 1920 x 1080 at 240 Hz.</figcaption>
     </figure>
   </section>
