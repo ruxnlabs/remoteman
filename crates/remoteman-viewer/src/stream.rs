@@ -120,8 +120,9 @@ struct Feed {
     /// To the second display's decoder.
     tx2: mpsc::SyncSender<Msg>,
     shared: Arc<Shared>,
-    /// Copies from the computer that are still arriving.
-    arriving: HashMap<u32, (String, Vec<u8>)>,
+    /// Copies from the computer that are still arriving: (seq, mime, bytes).
+    arriving: HashMap<u32, (u32, String, Vec<u8>)>,
+    last_copy_seq: u32,
     /// Files from the computer that are still arriving.
     files: remoteman_core::receive::Receiver,
     pairing: Arc<Mutex<Option<(String, u32)>>>,
@@ -182,25 +183,33 @@ impl Handler for Feed {
         }
         match event {
             BlobEvent::Open { id, kind, header } if *kind == BLOB_CLIPBOARD => {
-                if let Ok(h) = serde_json::from_str::<ClipboardHeader>(header) {
-                    if h.size <= CLIPBOARD_LIMIT {
-                        self.arriving.insert(*id, (h.mime, Vec::with_capacity(h.size as usize)));
+                if self.arriving.len() < 8 {
+                    if let Ok(h) = serde_json::from_str::<ClipboardHeader>(header) {
+                        let fresh = h.seq == 0 || h.seq > self.last_copy_seq;
+                        if fresh && h.size <= CLIPBOARD_LIMIT {
+                            self.arriving.insert(*id, (h.seq, h.mime, Vec::with_capacity(h.size as usize)));
+                        }
                     }
                 }
             }
             BlobEvent::Open { .. } => {}
             BlobEvent::Data { id, bytes } => {
                 let over = self.arriving.get_mut(id).is_some_and(|copy| {
-                    copy.1.extend_from_slice(bytes);
-                    copy.1.len() as u64 > CLIPBOARD_LIMIT
+                    copy.2.extend_from_slice(bytes);
+                    copy.2.len() as u64 > CLIPBOARD_LIMIT
                 });
                 if over {
                     self.arriving.remove(id);
                 }
             }
             BlobEvent::Close { id, complete } => {
-                if let (Some(copy), true) = (self.arriving.remove(id), *complete) {
-                    self.shared.copies.lock().unwrap().push(copy);
+                if let (Some((seq, mime, bytes)), true) = (self.arriving.remove(id), *complete) {
+                    if seq == 0 || seq > self.last_copy_seq {
+                        if seq != 0 {
+                            self.last_copy_seq = seq;
+                        }
+                        self.shared.copies.lock().unwrap().push((mime, bytes));
+                    }
                 }
             }
         }
@@ -259,6 +268,8 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
         let mut barren: (u32, Option<std::time::Instant>) = (0, None);
         let mut in_step = 0u32;
         let mut asked: Option<std::time::Instant> = None;
+        let mut had_picture = false;
+        let mut errors_in_a_row = 0u32;
         while let Ok(msg) = rx.recv() {
             match msg {
                 Msg::Stream(info) => match Decoder::new(info.mode.codec) {
@@ -266,6 +277,8 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
                         *s.stream_mode.lock().unwrap() = Some(info.mode);
                         *s.decoder.lock().unwrap() = format!("{} {}×{}", d.name, info.width, info.height);
                         decoder = Some(d);
+                        had_picture = false;
+                        errors_in_a_row = 0;
                     }
                     Err(e) => {
                         *s.closed.lock().unwrap() = Some(format!("{e:#}"));
@@ -281,6 +294,8 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
                     s.fed.fetch_add(1, Ordering::Relaxed);
                     match d.decode(&data) {
                         Ok(Some(picture)) => {
+                            had_picture = true;
+                            errors_in_a_row = 0;
                             barren = (0, None);
                             in_step = in_step.saturating_add(1);
                             s.pictures.fetch_add(1, Ordering::Relaxed);
@@ -329,8 +344,20 @@ fn decoding(shared: Arc<Shared>, main: bool) -> Result<mpsc::SyncSender<Msg>> {
                             }
                         }
                         Err(e) => {
-                            *s.closed.lock().unwrap() = Some(format!("{e:#}"));
-                            return;
+                            if had_picture && errors_in_a_row < 5 {
+                                errors_in_a_row += 1;
+                                eprintln!("remoteman: decode error (recovering with keyframe): {e:#}");
+                                d.flush();
+                                if asked.is_none_or(|a| a.elapsed() > std::time::Duration::from_millis(250)) {
+                                    s.stuck.store(true, Ordering::Relaxed);
+                                    asked = Some(std::time::Instant::now());
+                                }
+                                barren = (0, None);
+                                in_step = 0;
+                            } else {
+                                *s.closed.lock().unwrap() = Some(format!("{e:#}"));
+                                return;
+                            }
                         }
                     }
                 }
@@ -527,7 +554,7 @@ impl Session {
         let tx2 = decoding(second.clone(), false)?;
         let hostname = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "Linux".into());
         let options = Options { host: r.host, state: r.state, name: hostname, pair: r.pair, display: r.display, decoders: r.decoders, input_mode: Default::default(), test_drop_one_in: None, test_delay_lost_ms: None, unlock: r.unlock.clone(), attach_only: r.attach_only, cursor: r.cursor, wan_relay: None };
-        let client = Client::connect(options, Feed { tx, tx2, shared: shared.clone(), arriving: HashMap::new(), files: Default::default(), pairing: r.pairing.clone() })?;
+        let client = Client::connect(options, Feed { tx, tx2, shared: shared.clone(), arriving: HashMap::new(), last_copy_seq: 0, files: Default::default(), pairing: r.pairing.clone() })?;
         // What it said in its hello, unless it has already said otherwise since.
         if !shared.features_changed.load(Ordering::Relaxed) {
             *shared.features.lock().unwrap() = client.host_features.clone();

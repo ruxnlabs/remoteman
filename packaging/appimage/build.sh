@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build remoteman's two AppImages: the viewer, and the host (Remoteman Host with the agent and
-# the daemon inside it). The programs are built in a container of Ubuntu 25.10
+# the daemon inside it). The programs are built in a container of Ubuntu 24.04 LTS
 # (packaging/appimage/Dockerfile), so they run there and on anything newer; this computer's
 # own build in target/release is not touched. Needs docker, and the Rust toolchain from rustup
 # (it is lent to the container, with the crates already downloaded).

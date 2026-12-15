@@ -102,35 +102,86 @@ fn main() -> Result<()> {
     gpu::set_choice(saved.graphics == "integrated");
     let features = control::features(&allowed);
     if daemon {
-        // The system service's socket if it is there, else one run by hand as this user.
-        let socket = socket.unwrap_or_else(|| {
-            let system = remoteman_core::relay::socket_path(true);
-            if system.exists() { system } else { remoteman_core::relay::socket_path(false) }
-        });
+        // Explicit --socket stays fixed; otherwise prefer the system daemon socket whenever it
+        // appears (recovers from boot races where the user agent starts before remotemand).
+        let resolve_socket = || {
+            socket.clone().unwrap_or_else(|| {
+                let system = remoteman_core::relay::socket_path(true);
+                if system.exists() { system } else { remoteman_core::relay::socket_path(false) }
+            })
+        };
+        let initial_socket = resolve_socket();
         // The owner's programs ask this agent how things stand, as they ask the standalone
         // host; what is the daemon's to say is asked of the daemon.
         let control_at = control_at.clone().unwrap_or_else(|| control::default_path(remoteman_core::PORT));
-        control::serve(&control_at, control::Behind::Daemon(socket.clone()), allowed.clone(), state.clone());
-        // The daemon may start after us, or be restarted: keep trying.
+        control::serve(&control_at, control::Behind::Daemon(initial_socket), allowed.clone(), state.clone());
+        // Catch SIGTERM / SIGINT so systemd stop/upgrade tears down the active session cleanly
+        // (restoring disabled physical monitors on Hyprland and the PipeWire default sink).
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let active_stream: std::sync::Arc<std::sync::Mutex<Option<std::os::unix::net::UnixStream>>> = std::sync::Arc::default();
+        {
+            let stop = stop.clone();
+            let active_stream = active_stream.clone();
+            std::thread::Builder::new().name("signal".into()).spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    rt.block_on(async {
+                        if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {}
+                                _ = term.recv() => {}
+                            }
+                        } else {
+                            let _ = tokio::signal::ctrl_c().await;
+                        }
+                    });
+                }
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                if let Some(s) = active_stream.lock().unwrap().take() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            })?;
+        }
+        // The daemon may start after us, or be restarted: keep trying until signalled to stop.
         let mut said = false;
-        loop {
-            match std::os::unix::net::UnixStream::connect(&socket) {
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let current_socket = resolve_socket();
+            match std::os::unix::net::UnixStream::connect(&current_socket) {
                 Ok(stream) => {
-                    tracing::info!("attached to the daemon at {}", socket.display());
+                    tracing::info!("attached to the daemon at {}", current_socket.display());
                     said = false;
+                    if let Ok(dup) = stream.try_clone() {
+                        *active_stream.lock().unwrap() = Some(dup);
+                    }
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
                     if let Err(e) = remoteman_core::relay::run_agent(stream, features.clone(), session::Agent::new(bitrate * 1_000_000, refs, allowed.clone(), take_output)?) {
-                        tracing::warn!("{e:#}");
+                        if !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            tracing::warn!("{e:#}");
+                        }
+                    }
+                    active_stream.lock().unwrap().take();
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
                     }
                     tracing::info!("the daemon went away");
                 }
                 Err(e) if !said => {
-                    tracing::info!("no daemon at {} yet ({e}); waiting for it", socket.display());
+                    tracing::info!("no daemon at {} yet ({e}); waiting for it", current_socket.display());
                     said = true;
                 }
                 Err(_) => {}
             }
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            for _ in 0..20 {
+                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
+        let _ = std::fs::remove_file(&control_at);
+        return Ok(());
     }
     let name = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "linux".into());
     let said_name = advertise_as.unwrap_or_else(|| name.clone());

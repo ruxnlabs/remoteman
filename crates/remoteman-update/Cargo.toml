@@ -9,6 +9,10 @@ publish.workspace = true
 # compare, the `.sha256` beside each file and the signature over it. On Linux also the fetching
 # (the system's curl) and an AppImage that replaces itself (appimage.rs). Apart from
 # remoteman-core so that Remoteman Host on Linux, which needs nothing else of it, can have it.
+[features]
+# Enables REMOTEMAN_UPDATE_* environment overrides for integration tests.
+test-env = []
+
 [dependencies]
 ring = "0.17"
 

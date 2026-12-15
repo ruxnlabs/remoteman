@@ -20,7 +20,7 @@
 
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
@@ -270,9 +270,20 @@ impl Inner {
             crate::signed(&sums, &signature, &self.source.key, &release.file)?;
         }
         let want = crate::sha256_of(&sums, &release.file)?;
-        // Hidden, beside it: the same file system, so the rename can't fail half done.
-        let part = dir.join(format!(".{}.part", release.file));
-        let _ = std::fs::remove_file(&part);
+        // Hidden, unique temp file beside the AppImage (same filesystem, O_CREAT | O_EXCL to
+        // prevent symlink/TOCTOU attacks in shared directories).
+        let unique = format!(
+            ".{}.{}.{}.part",
+            release.file,
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        );
+        let part = dir.join(unique);
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true).mode(0o600);
+            opts.open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        }
         let gone = |why: String| {
             let _ = std::fs::remove_file(&part);
             why
@@ -282,7 +293,7 @@ impl Inner {
         if got != want {
             return Err(gone(format!("{} doesn't match the SHA-256 published beside it ({got}, not {want}): deleted, not used", release.file)));
         }
-        let mode = std::fs::metadata(&path).map(|m| m.permissions().mode()).unwrap_or(0o755) | 0o500;
+        let mode = (std::fs::metadata(&path).map(|m| m.permissions().mode()).unwrap_or(0o755) & 0o755) | 0o500;
         std::fs::set_permissions(&part, std::fs::Permissions::from_mode(mode)).map_err(|e| gone(format!("{}: {e}", part.display())))?;
         std::fs::File::open(&part).and_then(|f| f.sync_all()).map_err(|e| gone(format!("{}: {e}", part.display())))?;
         std::fs::rename(&part, &path).map_err(|e| gone(format!("{} couldn't be replaced: {e}", path.display())))?;

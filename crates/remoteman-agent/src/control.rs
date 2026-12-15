@@ -152,21 +152,23 @@ pub fn serve(path: &Path, behind: Behind, allowed: Allowed, state: PathBuf) {
     let _ = std::thread::Builder::new().name("control".into()).spawn(move || {
         for stream in listener.incoming().flatten() {
             // SAFETY: a plain struct filled in by the kernel, with its size passed along.
-            let uid = unsafe {
+            let peer_uid = unsafe {
                 let mut cred: libc::ucred = std::mem::zeroed();
                 let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-                libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len);
-                cred.uid
+                let rc = libc::getsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut cred).cast(), &mut len);
+                (rc == 0 && len as usize == std::mem::size_of::<libc::ucred>()).then_some(cred.uid)
             };
             // SAFETY: no arguments, no state.
-            if uid != unsafe { libc::geteuid() } {
+            if peer_uid != Some(unsafe { libc::geteuid() }) {
                 continue;
             }
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
             let mut line = String::new();
-            if BufReader::new(&stream).read_line(&mut line).is_err() {
+            if BufReader::new(std::io::Read::take(&stream, 4096)).read_line(&mut line).is_err() && line.is_empty() {
                 continue;
             }
+            let line = line.lines().next().unwrap_or("");
             let answer = match &behind {
                 Behind::Own(host) => match host.upgrade() {
                     Some(host) => answer(&Back::Own(host), &allowed, &state, line.trim()),

@@ -494,9 +494,22 @@ pub unsafe extern "C" fn rm_client_send_message(client: *const Client, json: *co
 ///
 /// # Safety
 /// `client` must come from `rm_client_connect`; `data` must be readable for `len` bytes.
+#[inline]
+unsafe fn raw_slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 || data.is_null() {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `data` is readable for `len` bytes.
+        unsafe { std::slice::from_raw_parts(data, len) }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_client_send_mic(client: *const Client, data: *const u8, len: usize, start: u8, seq: u32, time_us: u64) {
-    unsafe { &*client }.send_mic(start != 0, seq, time_us, unsafe { std::slice::from_raw_parts(data, len) });
+    if client.is_null() {
+        return;
+    }
+    unsafe { &*client }.send_mic(start != 0, seq, time_us, unsafe { raw_slice(data, len) });
 }
 
 /// Send one whole frame of this device's camera (H.264 or HEVC, Annex-B). Never blocks.
@@ -505,7 +518,10 @@ pub unsafe extern "C" fn rm_client_send_mic(client: *const Client, data: *const 
 /// `client` must come from `rm_client_connect`; `data` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_client_send_camera(client: *const Client, data: *const u8, len: usize, key: u8, time_us: u64) {
-    unsafe { &*client }.send_camera(unsafe { std::slice::from_raw_parts(data, len) }, key != 0, time_us);
+    if client.is_null() {
+        return;
+    }
+    unsafe { &*client }.send_camera(unsafe { raw_slice(data, len) }, key != 0, time_us);
 }
 
 /// Start sending a blob to the host: `kind` 0x40 clipboard, 0x41 file; `header` its JSON.
@@ -526,7 +542,10 @@ pub unsafe extern "C" fn rm_client_blob_open(client: *const Client, kind: u8, he
 /// be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_blob_write(blob: *const BlobSender, data: *const u8, len: usize) -> i32 {
-    unsafe { &*blob }.write(unsafe { std::slice::from_raw_parts(data, len) }) as i32
+    if blob.is_null() {
+        return 0;
+    }
+    unsafe { &*blob }.write(unsafe { raw_slice(data, len) }) as i32
 }
 
 /// That was all of the blob. Frees it.
@@ -999,8 +1018,11 @@ pub unsafe extern "C" fn rm_host_send_message(host: *const Host, json: *const c_
 /// `host` must come from `rm_host_start`; `data` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_host_send_sound(host: *const Host, data: *const u8, len: usize, start: u8, seq: u32, time_us: u64) {
+    if host.is_null() {
+        return;
+    }
     if let Some(l) = unsafe { &*host }.link() {
-        l.send_sound(start != 0, seq, time_us, unsafe { std::slice::from_raw_parts(data, len) });
+        l.send_sound(start != 0, seq, time_us, unsafe { raw_slice(data, len) });
     }
 }
 
@@ -1052,8 +1074,11 @@ pub unsafe extern "C" fn rm_host_second_start(host: *const Host, accept: *const 
 /// `host` must come from `rm_host_start`; `data` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_host_send_frame2(host: *const Host, data: *const u8, len: usize, key: u8, capture_us: u64) -> i32 {
+    if host.is_null() {
+        return 0;
+    }
     match unsafe { &*host }.link() {
-        Some(l) => l.second().send_frame(unsafe { std::slice::from_raw_parts(data, len) }, key != 0, capture_us) as i32,
+        Some(l) => l.second().send_frame(unsafe { raw_slice(data, len) }, key != 0, capture_us) as i32,
         None => 0,
     }
 }
@@ -1375,8 +1400,11 @@ pub unsafe extern "C" fn rm_host_now_us(host: *const Host) -> u64 {
 /// `host` must come from `rm_host_start`; `data` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_host_send_frame(host: *const Host, data: *const u8, len: usize, key: u8, capture_us: u64) -> i32 {
+    if host.is_null() {
+        return 0;
+    }
     match unsafe { &*host }.link() {
-        Some(l) => l.send_frame(unsafe { std::slice::from_raw_parts(data, len) }, key != 0, capture_us) as i32,
+        Some(l) => l.send_frame(unsafe { raw_slice(data, len) }, key != 0, capture_us) as i32,
         None => 0,
     }
 }
@@ -1402,9 +1430,18 @@ pub unsafe extern "C" fn rm_host_send_frame_timed(
 /// `host` must come from `rm_host_start`; `rgba` must be readable for `width * height * 4` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_host_cursor_shape(host: *const Host, rgba: *const u8, width: u32, height: u32, hot_x: i32, hot_y: i32) {
+    if host.is_null() {
+        return;
+    }
+    const MAX_CURSOR_DIM: u32 = 512;
     if let Some(l) = unsafe { &*host }.link() {
-        let n = width as usize * height as usize * 4;
-        let rgba = if n == 0 || rgba.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(rgba, n) }.to_vec() };
+        let Some(n) = (width <= MAX_CURSOR_DIM && height <= MAX_CURSOR_DIM)
+            .then(|| (width as usize).checked_mul(height as usize)?.checked_mul(4))
+            .flatten()
+        else {
+            return;
+        };
+        let rgba = if n == 0 || rgba.is_null() { Vec::new() } else { unsafe { raw_slice(rgba, n) }.to_vec() };
         l.cursor_shape(CursorShape { width, height, hot_x, hot_y, rgba });
     }
 }

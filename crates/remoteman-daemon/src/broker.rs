@@ -582,6 +582,18 @@ impl HostHandler for Broker {
         }
         tracing::info!("client gone");
     }
+
+    fn may_join(&mut self, lead_fingerprint: &str, joining_fingerprint: &str) -> bool {
+        if let Some(host) = self.0.host() {
+            self.0.settle(&host, &mut self.0.pairing.lock().unwrap());
+        }
+        let lead_user = self.0.user_of(lead_fingerprint);
+        let join_user = self.0.user_of(joining_fingerprint);
+        if self.0.users.off(join_user) {
+            return false;
+        }
+        lead_user == join_user
+    }
 }
 
 /// Take agents (and `remotemand ctl`) as they connect.

@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "dynlink_loader.h"
 
@@ -117,12 +120,14 @@ int rm_cuda_import(rm_cuda *c, int fd, uint64_t size, uint64_t *devptr, char *er
     h.handle.fd = fd;
     h.size = size;
     b.size = size;
-    if (c->n_mems >= RM_MAX_INPUTS) { snprintf(err, errlen, "too many inputs"); return -1; }
-    if ((r = c->cu->cuCtxPushCurrent(c->ctx))) return cuda_fail(c, r, "push context", err, errlen);
+    if (c->n_mems >= RM_MAX_INPUTS) { close(fd); snprintf(err, errlen, "too many inputs"); return -1; }
+    if ((r = c->cu->cuCtxPushCurrent(c->ctx))) { close(fd); return cuda_fail(c, r, "push context", err, errlen); }
     r = c->cu->cuImportExternalMemory(&mem, &h);
     if (!r) {
         c->mems[c->n_mems++] = mem;
         r = c->cu->cuExternalMemoryGetMappedBuffer(&ptr, mem, &b);
+    } else {
+        close(fd);
     }
     c->cu->cuCtxPopCurrent(&dummy);
     if (r) return cuda_fail(c, r, "import Vulkan memory", err, errlen);
@@ -494,8 +499,16 @@ int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int
     lock.outputBitstream = e->bitstream;
     if ((s = e->f.nvEncLockBitstream(e->enc, &lock))) { nv_fail(e, s, "lock bitstream"); e->f.nvEncUnmapInputResource(e->enc, map.mappedResource); goto out; }
     if (lock.bitstreamSizeInBytes > e->out_cap) {
-        e->out_cap = lock.bitstreamSizeInBytes * 2;
-        e->out = realloc(e->out, e->out_cap);
+        size_t next_cap = (size_t)lock.bitstreamSizeInBytes * 2;
+        uint8_t *grown = realloc(e->out, next_cap);
+        if (!grown) {
+            snprintf(e->err, sizeof e->err, "out of memory for %u-byte bitstream", lock.bitstreamSizeInBytes);
+            e->f.nvEncUnlockBitstream(e->enc, e->bitstream);
+            e->f.nvEncUnmapInputResource(e->enc, map.mappedResource);
+            goto out;
+        }
+        e->out = grown;
+        e->out_cap = next_cap;
     }
     memcpy(e->out, lock.bitstreamBufferPtr, lock.bitstreamSizeInBytes);
     *data = e->out;

@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,6 +44,8 @@ typedef struct rm_va {
     AVCodecContext *cc;
     AVPacket *pkt;
     int low_power;     // the entrypoint the encoder opened with (Intel has chips with only this)
+    pthread_mutex_t err_mu;
+    int err_mu_init;
     char err[256];
     char note[256];
 } rm_va;
@@ -53,6 +56,16 @@ static void say(char *buf, int len, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, (size_t)len, fmt, ap);
     va_end(ap);
+}
+
+static void say_err(rm_va *r, const char *fmt, ...) {
+    if (!r) return;
+    pthread_mutex_lock(&r->err_mu);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(r->err, sizeof r->err, fmt, ap);
+    va_end(ap);
+    pthread_mutex_unlock(&r->err_mu);
 }
 
 static const char *averr(int e) {
@@ -68,37 +81,56 @@ int rm_va_probe(const char *node, uint32_t *caps, char *vendor, int vendorlen) {
     int fd = open(node, O_RDWR | O_CLOEXEC);
     if (fd < 0) return -1;
     VADisplay d = vaGetDisplayDRM(fd);
+    if (!d) {
+        close(fd);
+        return -1;
+    }
     int ma, mi;
     vaSetErrorCallback(d, NULL, NULL);
     vaSetInfoCallback(d, NULL, NULL);
-    if (!d || vaInitialize(d, &ma, &mi) != VA_STATUS_SUCCESS) {
+    if (vaInitialize(d, &ma, &mi) != VA_STATUS_SUCCESS) {
         close(fd);
         return -1;
     }
     say(vendor, vendorlen, "%s", vaQueryVendorString(d));
     int np = vaMaxNumProfiles(d), ne = vaMaxNumEntrypoints(d);
-    VAProfile profiles[64];
-    VAEntrypoint eps[16];
-    if (np > 64) np = 64;
-    if (ne > 16) ne = 16;
+    if (np <= 0 || ne <= 0 || np > 4096 || ne > 256) {
+        vaTerminate(d);
+        close(fd);
+        return 0;
+    }
+    VAProfile *profiles = (VAProfile *)calloc((size_t)np, sizeof(VAProfile));
+    VAEntrypoint *eps = (VAEntrypoint *)calloc((size_t)ne, sizeof(VAEntrypoint));
+    if (!profiles || !eps) {
+        free(profiles);
+        free(eps);
+        vaTerminate(d);
+        close(fd);
+        return -1;
+    }
     int n = 0;
-    vaQueryConfigProfiles(d, profiles, &n);
-    for (int i = 0; i < n; i++) {
-        int m = 0;
-        if (vaQueryConfigEntrypoints(d, profiles[i], eps, &m) != VA_STATUS_SUCCESS) continue;
-        for (int j = 0; j < m; j++) {
-            if (eps[j] == VAEntrypointVideoProc) *caps |= 16;
-            if (eps[j] != VAEntrypointEncSlice && eps[j] != VAEntrypointEncSliceLP) continue;
-            VAConfigAttrib rt = {VAConfigAttribRTFormat, 0};
-            vaGetConfigAttributes(d, profiles[i], eps[j], &rt, 1);
-            if (profiles[i] == VAProfileHEVCMain) *caps |= 1;
-            if (profiles[i] == VAProfileHEVCMain10) *caps |= 2;
-            if (profiles[i] == VAProfileAV1Profile0) {
-                if (rt.value & VA_RT_FORMAT_YUV420) *caps |= 4;
-                if (rt.value & VA_RT_FORMAT_YUV420_10) *caps |= 8;
+    if (vaQueryConfigProfiles(d, profiles, &n) == VA_STATUS_SUCCESS) {
+        if (n > np) n = np;
+        for (int i = 0; i < n; i++) {
+            int m = 0;
+            if (vaQueryConfigEntrypoints(d, profiles[i], eps, &m) != VA_STATUS_SUCCESS) continue;
+            if (m > ne) m = ne;
+            for (int j = 0; j < m; j++) {
+                if (eps[j] == VAEntrypointVideoProc) *caps |= 16;
+                if (eps[j] != VAEntrypointEncSlice && eps[j] != VAEntrypointEncSliceLP) continue;
+                VAConfigAttrib rt = {VAConfigAttribRTFormat, 0};
+                vaGetConfigAttributes(d, profiles[i], eps[j], &rt, 1);
+                if (profiles[i] == VAProfileHEVCMain) *caps |= 1;
+                if (profiles[i] == VAProfileHEVCMain10) *caps |= 2;
+                if (profiles[i] == VAProfileAV1Profile0) {
+                    if (rt.value & VA_RT_FORMAT_YUV420) *caps |= 4;
+                    if (rt.value & VA_RT_FORMAT_YUV420_10) *caps |= 8;
+                }
             }
         }
     }
+    free(profiles);
+    free(eps);
     vaTerminate(d);
     close(fd);
     return 0;
@@ -170,6 +202,11 @@ rm_va *rm_va_open(const char *node, const rm_va_cfg *cfg, char *err, int errlen)
     }
     rm_va *r = calloc(1, sizeof *r);
     if (!r) return NULL;
+    if (pthread_mutex_init(&r->err_mu, NULL) != 0) {
+        free(r);
+        return NULL;
+    }
+    r->err_mu_init = 1;
     r->cfg = *cfg;
     r->vpp_cfg = VA_INVALID_ID;
     r->vpp_ctx = VA_INVALID_ID;
@@ -216,7 +253,14 @@ fail:
     return NULL;
 }
 
-const char *rm_va_error(rm_va *r) { return r->err; }
+const char *rm_va_error(rm_va *r) {
+    static __thread char tls_err[256];
+    if (!r) return "";
+    pthread_mutex_lock(&r->err_mu);
+    snprintf(tls_err, sizeof tls_err, "%s", r->err);
+    pthread_mutex_unlock(&r->err_mu);
+    return tls_err;
+}
 
 void rm_va_close(rm_va *r) {
     if (!r) return;
@@ -227,6 +271,7 @@ void rm_va_close(rm_va *r) {
     for (int i = 0; i < RM_VA_MAX_SLOTS; i++) av_frame_free(&r->slot[i]);
     av_buffer_unref(&r->frames);
     av_buffer_unref(&r->device);
+    if (r->err_mu_init) pthread_mutex_destroy(&r->err_mu);
     free(r);
 }
 
@@ -263,7 +308,7 @@ int rm_va_import(rm_va *r, int fd, uint64_t modifier, uint32_t offset, uint32_t 
     VASurfaceID s;
     VAStatus st = vaCreateSurfaces(r->dpy, VA_RT_FORMAT_RGB32, r->cfg.width, r->cfg.height, &s, 1, a, 2);
     if (st != VA_STATUS_SUCCESS) {
-        say(r->err, sizeof r->err, "import DMA-BUF (modifier %#llx): %s", (unsigned long long)modifier, vaErrorStr(st));
+        say_err(r, "import DMA-BUF (modifier %#llx): %s", (unsigned long long)modifier, vaErrorStr(st));
         return -1;
     }
     *surface = s;
@@ -302,7 +347,7 @@ int rm_va_convert(rm_va *r, uint32_t src, uint32_t slot) {
     if (s != VA_STATUS_SUCCESS) goto fail;
     return 0;
 fail:
-    say(r->err, sizeof r->err, "convert: %s", vaErrorStr(s));
+    say_err(r, "convert: %s", vaErrorStr(s));
     return -1;
 }
 
@@ -318,7 +363,7 @@ int rm_va_fill(rm_va *r, uint32_t slot, const uint8_t *bgrx, uint32_t stride) {
     VASurfaceID s;
     VAStatus st = vaCreateSurfaces(r->dpy, VA_RT_FORMAT_RGB32, r->cfg.width, r->cfg.height, &s, 1, &a, 1);
     if (st != VA_STATUS_SUCCESS) {
-        say(r->err, sizeof r->err, "test surface: %s", vaErrorStr(st));
+        say_err(r, "test surface: %s", vaErrorStr(st));
         return -1;
     }
     VAImageFormat f;
@@ -346,7 +391,7 @@ int rm_va_fill(rm_va *r, uint32_t slot, const uint8_t *bgrx, uint32_t stride) {
     if (st == VA_STATUS_SUCCESS)
         ret = rm_va_convert(r, s, slot);
     else
-        say(r->err, sizeof r->err, "test picture: %s", vaErrorStr(st));
+        say_err(r, "test picture: %s", vaErrorStr(st));
     vaDestroySurfaces(r->dpy, &s, 1);
     return ret;
 }
@@ -361,16 +406,16 @@ int rm_va_encode(rm_va *r, uint32_t slot, int64_t ts, int idr, const uint8_t **d
     f->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     int e = avcodec_send_frame(r->cc, f);
     if (e < 0) {
-        say(r->err, sizeof r->err, "send a frame: %s", averr(e));
+        say_err(r, "send a frame: %s", averr(e));
         return -1;
     }
     e = avcodec_receive_packet(r->cc, r->pkt);
     if (e == AVERROR(EAGAIN)) {
-        say(r->err, sizeof r->err, "the encoder held a frame back");
+        say_err(r, "the encoder held a frame back");
         return -1;
     }
     if (e < 0) {
-        say(r->err, sizeof r->err, "encode: %s", averr(e));
+        say_err(r, "encode: %s", averr(e));
         return -1;
     }
     *data = r->pkt->data;
@@ -386,7 +431,9 @@ int rm_va_set_bitrate(rm_va *r, uint32_t bitrate) {
     uint32_t was = r->cfg.bitrate;
     r->cfg.bitrate = bitrate;
     r->cc = NULL;
-    if (open_codec(r, r->err, sizeof r->err) < 0) {
+    char tmp_err[256] = {0};
+    if (open_codec(r, tmp_err, sizeof tmp_err) < 0) {
+        say_err(r, "%s", tmp_err);
         r->cc = old;
         r->cfg.bitrate = was;
         return -1;

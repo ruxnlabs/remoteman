@@ -186,7 +186,20 @@ pub enum Stage {
 }
 
 fn known_host(state: &std::path::Path, host: &str) -> PathBuf {
-    state.join("client/hosts").join(host.replace([':', '/'], "_"))
+    let mut name: String = host
+        .chars()
+        .map(|c| if matches!(c, ':' | '/' | '\\' | '\0') { '_' } else { c })
+        .collect();
+    while name.contains("..") {
+        name = name.replace("..", "__");
+    }
+    if name.starts_with('.') {
+        name.replace_range(..1, "_");
+    }
+    if name.is_empty() {
+        name = "_".into();
+    }
+    state.join("client/hosts").join(name)
 }
 
 /// Forget a host this device paired with ("address:port", as it was given to
@@ -508,9 +521,14 @@ impl Client {
                         let _ = epoch_tx.send(if index == 0 { FromHost::Stream(info) } else { FromHost::Stream2(info) });
                     }
                     Message::Cursor { width, height, hot_x, hot_y, rgba } => {
+                        const MAX_CURSOR_DIM: u32 = 512;
                         let rgba = remoteman_proto::control::decode_bytes(&rgba).unwrap_or_default();
-                        // An image that isn't the size it claims is shown as no cursor.
-                        let ok = rgba.len() == width as usize * height as usize * 4;
+                        // An image that isn't the size it claims (or is absurdly large) is shown
+                        // as no cursor. Checked arithmetic prevents 64-bit wraparound.
+                        let expected = (width <= MAX_CURSOR_DIM && height <= MAX_CURSOR_DIM)
+                            .then(|| (width as usize).checked_mul(height as usize)?.checked_mul(4))
+                            .flatten();
+                        let ok = expected == Some(rgba.len());
                         let shape = if ok { CursorShape { width, height, hot_x, hot_y, rgba } } else { CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() } };
                         let _ = epoch_tx.send(FromHost::Cursor(shape));
                     }

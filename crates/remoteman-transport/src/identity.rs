@@ -65,8 +65,11 @@ impl Identity {
     /// The identity kept in `dir`, made on first use. The key file is readable by its owner only.
     pub fn load_or_create(dir: &Path) -> Result<Self> {
         let (cert_path, key_path) = (dir.join("cert.der"), dir.join("key.der"));
-        if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-            return Ok(Self::from_parts(cert, key));
+        match (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+            (Ok(cert), Ok(key)) => return Self::from_der(cert, key).context("loaded identity is invalid"),
+            (Err(ce), Err(ke)) if ce.kind() == std::io::ErrorKind::NotFound && ke.kind() == std::io::ErrorKind::NotFound => {}
+            (Err(e), _) => return Err(e).with_context(|| format!("read {}", cert_path.display())),
+            (_, Err(e)) => return Err(e).with_context(|| format!("read {}", key_path.display())),
         }
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
         let id = Self::generate()?;
@@ -84,7 +87,7 @@ impl Identity {
     }
 }
 
-pub(crate) fn sign_pkcs8(key_der: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn sign_pkcs8_with_scheme(key_der: &[u8], message: &[u8]) -> Result<(u16, Vec<u8>)> {
     let provider = rustls::crypto::ring::default_provider();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
     let signing = provider.key_provider.load_private_key(key).map_err(|e| anyhow::anyhow!("load signing key: {e}"))?;
@@ -96,7 +99,30 @@ pub(crate) fn sign_pkcs8(key_der: &[u8], message: &[u8]) -> Result<Vec<u8>> {
             rustls::SignatureScheme::RSA_PSS_SHA256,
         ])
         .context("no supported signature scheme for identity key")?;
-    signer.sign(message).map_err(|e| anyhow::anyhow!("sign message: {e}"))
+    let scheme = u16::from(signer.scheme());
+    let sig = signer.sign(message).map_err(|e| anyhow::anyhow!("sign message: {e}"))?;
+    Ok((scheme, sig))
+}
+
+pub(crate) fn sign_pkcs8(key_der: &[u8], message: &[u8]) -> Result<Vec<u8>> {
+    Ok(sign_pkcs8_with_scheme(key_der, message)?.1)
+}
+
+pub(crate) fn verify_cert_signature(cert_der: &[u8], expected_fp: &[u8; 32], scheme: u16, sig: &[u8], message: &[u8]) -> bool {
+    let digest = Sha256::digest(cert_der);
+    if digest.as_slice() != expected_fp {
+        return false;
+    }
+    let scheme = rustls::SignatureScheme::from(scheme);
+    let provider = rustls::crypto::ring::default_provider();
+    let Some((_, algs)) = provider.signature_verification_algorithms.mapping.iter().find(|(s, _)| *s == scheme) else {
+        return false;
+    };
+    let cert = CertificateDer::from(cert_der);
+    let Ok(ee) = webpki::EndEntityCert::try_from(&cert) else {
+        return false;
+    };
+    algs.iter().any(|alg| ee.verify_signature(*alg, message, sig).is_ok())
 }
 
 #[cfg(test)]
@@ -150,18 +176,24 @@ impl Trust {
 
     /// While pairing, a client nobody knows gets past the handshake.
     pub fn set_pairing(&self, on: bool) {
-        self.pairing.store(on, Ordering::Relaxed);
+        self.pairing.store(on, Ordering::Release);
     }
 
     pub fn pairing(&self) -> bool {
-        self.pairing.load(Ordering::Relaxed)
+        self.pairing.load(Ordering::Acquire)
+    }
+
+    /// Atomically consume pairing mode, returning `true` only to the single caller that turned
+    /// it off. Prevents multiple unknown devices racing concurrently during pairing.
+    pub fn take_pairing(&self) -> bool {
+        self.pairing.swap(false, Ordering::AcqRel)
     }
 
     /// Trust `fp` from now on, under `name`.
     pub fn add(&self, fp: &str, name: &str) -> Result<()> {
         let mut e = self.entries.lock().unwrap();
         if !e.iter().any(|(f, _)| f == fp) {
-            e.push((fp.to_owned(), name.replace('\n', " ")));
+            e.push((fp.to_owned(), name.replace(['\r', '\n'], " ")));
         }
         self.save(&e)
     }
@@ -175,7 +207,7 @@ impl Trust {
     pub fn rename(&self, fp: &str, name: &str) -> Result<bool> {
         let mut e = self.entries.lock().unwrap();
         let Some(entry) = e.iter_mut().find(|(f, _)| f == fp) else { return Ok(false) };
-        let name = name.replace('\n', " ");
+        let name = name.replace(['\r', '\n'], " ");
         if entry.1 != name {
             entry.1 = name;
             self.save(&e)?;
@@ -201,7 +233,9 @@ impl Trust {
                 std::fs::create_dir_all(dir)?;
             }
             let text: String = entries.iter().map(|(f, n)| format!("{f} {n}\n")).collect();
-            std::fs::write(path, text).with_context(|| format!("write {}", path.display()))?;
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
+            std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
         }
         Ok(())
     }

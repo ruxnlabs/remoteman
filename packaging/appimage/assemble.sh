@@ -37,7 +37,7 @@ fallback() {
         ldd "$program" | awk '$3 ~ /^\// { print $3 }' | grep -vE '^/opt/ffmpeg/|/lib(dav1d|openh264|opus)\.so' | while read -r lib; do
             case $(basename "$lib") in
             ld-linux* | libc.so* | libm.so* | libdl.so* | libpthread.so* | librt.so* | libresolv.so* | libutil.so* | libstdc++.so* | libgcc_s.so* | \
-                libGL.so* | libGLX.so* | libGLdispatch.so* | libEGL.so* | libOpenGL.so* | libgbm.so* | libdrm.so* | \
+                libGL.so* | libGLX.so* | libGLdispatch.so* | libEGL.so* | libOpenGL.so* | libgbm.so* | libdrm.so* | libvulkan.so* | libwayland-client.so* | libfontconfig.so* | \
                 libudev.so* | libsystemd.so* | libpipewire-* | libpam.so* | libva.so* | libva-*) continue ;;
             esac
             cp -L "$lib" "$dest/$(basename "$lib")"

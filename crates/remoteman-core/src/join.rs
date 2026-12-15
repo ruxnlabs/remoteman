@@ -85,6 +85,7 @@ pub(crate) enum JMsg {
 struct Joiner {
     id: u64,
     fingerprint: String,
+    control: bool,
     conn: Connection,
     tx: UnboundedSender<JMsg>,
     queued: Arc<AtomicUsize>,
@@ -104,6 +105,7 @@ struct Inner {
 pub(crate) struct Lead {
     pub gate: Arc<Gate>,
     pub fingerprint: String,
+    pub clock: std::time::Instant,
     inner: Mutex<Inner>,
     last_key: Mutex<Option<std::time::Instant>>,
 }
@@ -118,8 +120,8 @@ pub(crate) enum NotJoined {
 }
 
 impl Lead {
-    pub fn new(gate: Arc<Gate>, stream: Message) -> Self {
-        Self { fingerprint: gate.fingerprint.clone(), gate, inner: Mutex::new(Inner { closed: false, stream, shape: None, sound_format: None, joiners: Vec::new(), next_id: 0 }), last_key: Mutex::new(None) }
+    pub fn new(gate: Arc<Gate>, stream: Message, clock: std::time::Instant) -> Self {
+        Self { fingerprint: gate.fingerprint.clone(), gate, clock, inner: Mutex::new(Inner { closed: false, stream, shape: None, sound_format: None, joiners: Vec::new(), next_id: 0 }), last_key: Mutex::new(None) }
     }
 
     pub fn is_open(&self) -> bool {
@@ -142,6 +144,23 @@ impl Lead {
     pub fn close_device(&self, fingerprint: &str, code: u32, reason: &[u8]) {
         for j in self.inner.lock().unwrap().joiners.iter().filter(|j| j.fingerprint == fingerprint) {
             j.conn.close(code.into(), reason);
+        }
+    }
+
+    /// Notify joined devices of updated host features or per-device permissions, and immediately
+    /// stop sound forwarding to any joiner whose sound permission was revoked.
+    pub fn update_features(&self, host_features: &[String], perms: &crate::permissions::PermissionStore, only_fp: Option<&str>) {
+        let inner = self.inner.lock().unwrap();
+        for j in &inner.joiners {
+            if only_fp.is_some_and(|fp| fp != j.fingerprint) {
+                continue;
+            }
+            let p = perms.get(&j.fingerprint);
+            if !p.sound {
+                j.sound.store(false, Ordering::Relaxed);
+            }
+            let allowed = features(p.filter(host_features), j.control);
+            let _ = j.tx.send(JMsg::Control(Message::Features { features: allowed }));
         }
     }
 
@@ -189,7 +208,8 @@ impl Lead {
         inner.joiners.retain(|j| !j.sound.load(Ordering::Relaxed) || j.tx.send(JMsg::Datagram(d.to_vec())).is_ok());
     }
 
-    fn join(&self, conn: &Connection, fingerprint: &str, decoders: &[Mode], tx: UnboundedSender<JMsg>, queued: Arc<AtomicUsize>, sound: Arc<AtomicBool>) -> Result<u64, NotJoined> {
+    #[allow(clippy::too_many_arguments)]
+    fn join(&self, conn: &Connection, fingerprint: &str, control: bool, decoders: &[Mode], tx: UnboundedSender<JMsg>, queued: Arc<AtomicUsize>, sound: Arc<AtomicBool>) -> Result<u64, NotJoined> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(NotJoined::Gone);
@@ -216,7 +236,7 @@ impl Lead {
         }
         inner.next_id += 1;
         let id = inner.next_id;
-        inner.joiners.push(Joiner { id, fingerprint: fingerprint.to_owned(), conn: conn.clone(), tx, queued, sound });
+        inner.joiners.push(Joiner { id, fingerprint: fingerprint.to_owned(), control, conn: conn.clone(), tx, queued, sound });
         Ok(id)
     }
 
@@ -297,7 +317,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
     let (tx, mut rx): (UnboundedSender<JMsg>, UnboundedReceiver<JMsg>) = tokio::sync::mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
     let sound = Arc::new(AtomicBool::new(false));
-    let id = match lead.join(conn, &gate.fingerprint, decoders, tx, queued.clone(), sound.clone()) {
+    let id = match lead.join(conn, &gate.fingerprint, control, decoders, tx, queued.clone(), sound.clone()) {
         Ok(id) => id,
         Err(why) => {
             let (code, message) = match why {
@@ -325,7 +345,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
         std::future::pending::<()>().await;
         anyhow::Ok(())
     };
-    let clock = std::time::Instant::now();
+    let clock = lead.clock;
     let send = tokio::sync::Mutex::new(send);
     let out = async {
         // The last frame sent, and when it goes once more if nothing follows it.
@@ -402,6 +422,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
     let streams = async {
         let mut readers = tokio::task::JoinSet::new();
         loop {
+            while readers.try_join_next().is_some() {}
             let mut stream = conn.accept_uni().await?;
             let (calls, gate) = (calls.clone(), gate.clone());
             readers.spawn(async move {

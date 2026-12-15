@@ -33,7 +33,6 @@ unsafe extern "C" {
 
 const SUCCESS: c_int = 0;
 const PROMPT_ECHO_OFF: c_int = 1;
-const PROMPT_ECHO_ON: c_int = 2;
 const BUF_ERR: c_int = 5;
 const CONV_ERR: c_int = 19;
 /// What PAM answers when the password (or the user) is simply not right.
@@ -54,7 +53,9 @@ extern "C" fn talk(count: c_int, messages: *mut *const Message, responses: *mut 
         let password = data as *const c_char;
         for i in 0..count as usize {
             let message = *messages.add(i);
-            if !message.is_null() && matches!((*message).style, PROMPT_ECHO_OFF | PROMPT_ECHO_ON) {
+            // Only send the password to no-echo password prompts; never echo it into
+            // PROMPT_ECHO_ON (e.g. username/OTP/fprintd prompts).
+            if !message.is_null() && (*message).style == PROMPT_ECHO_OFF {
                 (*answers.add(i)).text = libc::strdup(password);
             }
         }
@@ -63,16 +64,22 @@ extern "C" fn talk(count: c_int, messages: *mut *const Message, responses: *mut 
     SUCCESS
 }
 
-/// The name of the user this program runs as.
+/// The name of the user this program runs as (thread-safe `getpwuid_r`).
 pub fn user() -> Option<String> {
-    // SAFETY: getpwuid's result is read at once, on this thread.
-    unsafe {
-        let entry = libc::getpwuid(libc::getuid());
-        if entry.is_null() || (*entry).pw_name.is_null() {
-            return None;
-        }
-        Some(CStr::from_ptr((*entry).pw_name).to_string_lossy().into_owned())
+    let uid = unsafe { libc::getuid() };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: reentrant getpwuid_r with caller-owned buffer.
+    let rc = unsafe { libc::getpwuid_r(uid, pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result) };
+    if rc != 0 || result.is_null() {
+        return None;
     }
+    let entry = unsafe { pwd.assume_init() };
+    if entry.pw_name.is_null() {
+        return None;
+    }
+    Some(unsafe { CStr::from_ptr(entry.pw_name) }.to_string_lossy().into_owned())
 }
 
 /// Whether `password` is `user`'s. `Ok(false)`: it is not (or the system won't take more

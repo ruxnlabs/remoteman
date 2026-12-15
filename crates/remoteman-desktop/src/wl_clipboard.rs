@@ -119,8 +119,8 @@ impl Drop for WlClip {
 
 fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    // SAFETY: two ints for the new pipe's ends.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+    // SAFETY: two ints for the new pipe's ends. O_NONBLOCK is required for tokio::net::unix::pipe.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         bail!("pipe: {}", std::io::Error::last_os_error());
     }
     // SAFETY: both just made, and ours.
