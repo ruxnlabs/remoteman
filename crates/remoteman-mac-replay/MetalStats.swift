@@ -2,13 +2,32 @@ import AppKit
 import Combine
 
 enum StatsTarget: Hashable {
-    case details, close, reset, loss, rtt, clicks, p95, sync, transport, presentation
-    static let buttons: [Self] = [.details, .reset, .close]
+    case fps, rtt, latency, details, close, expert, loss, transport, presentation, click, cursor
+    static let metrics: [Self] = [.fps, .rtt, .latency]
+    static let buttons: [Self] = metrics + [.details, .expert, .close]
+    var explanation: [String] {
+        switch self {
+        case .fps:
+            return [viewerText("Video frames displayed on this Mac each second.", "So viele Videobilder zeigt der Mac pro Sekunde."),
+                    viewerText("A still desktop can give a lower reading.", "Bei ruhendem Desktop sind niedrige Werte normal.")]
+        case .rtt:
+            return [viewerText("The latest round trip to the host and back.", "Zeit für eine Nachricht zum Rechner und zurück."),
+                    viewerText("Video processing is measured separately.", "Die Videoverarbeitung wird separat gemessen.")]
+        case .latency:
+            return [viewerText("Estimated median from capture to display.", "Geschätzter Median von Aufnahme bis Anzeige."),
+                    viewerText("Excludes input and the app’s response time.", "Eingabe und App-Reaktion sind nicht enthalten.")]
+        default: return []
+        }
+    }
 }
 
 final class StatsLayout {
     private(set) var frames: [StatsTarget: CGRect] = [:]
     func record(_ key: StatsTarget, _ rect: CGRect) { frames[key] = rect }
+    var buttons: [StatsTarget] { StatsTarget.buttons.filter { frames[$0] != nil } }
+    func scale(by factor: CGFloat) {
+        if factor != 1 { frames = frames.mapValues { $0.applying(.init(scaleX: factor, y: factor)) } }
+    }
 }
 
 /// Statistics share the video render pass. Geometry, tools and accessibility use
@@ -25,7 +44,12 @@ final class MetalStats {
     private var failed = false
     private var history = ConnectionHistory()
     private var latest = ViewerSession.Snapshot()
-    private var diagnosticText = ""
+    private var summary = ""
+    private var viewport = CGSize.zero
+    private var positioned = false
+    private(set) var explanation: StatsTarget?
+    private(set) var expert = false
+
     private(set) var layout = StatsLayout()
     private(set) var frame = CGRect.zero
     private(set) var visible = false
@@ -59,6 +83,12 @@ final class MetalStats {
             self.refresh()
             self.renderer.setNeedsRedraw()
         }.store(in: &readings)
+        session.pointerCaptured = { [weak self] _ in
+            guard let self, self.visible else { return }
+            self.drag = nil
+            self.update(self.latest, history: self.history)
+            self.renderer.setNeedsRedraw()
+        }
         screenChanged()
     }
 
@@ -81,6 +111,7 @@ final class MetalStats {
     func show(_ stats: ViewerSession.Snapshot, history: ConnectionHistory) {
         guard !failed else { return }
         visible = true
+        if expert { renderer.measureInputs(true) }
         update(stats, history: history)
         renderer.setNeedsRedraw()
     }
@@ -88,6 +119,7 @@ final class MetalStats {
     func hide() {
         guard visible else { return }
         visible = false
+        renderer.measureInputs(false)
         releaseFocus()
         view.statisticsRect = .zero
         renderer.hideStats()
@@ -111,7 +143,7 @@ final class MetalStats {
     private func geometryChanged() {
         guard visible, !failed, !view.bounds.isEmpty else { return }
         drag = nil
-        if frame.isEmpty || renderedScale != scale {
+        if frame.isEmpty || renderedScale != scale || view.bounds.size != viewport {
             refresh()
         } else {
             let origin = clamp(frame.origin)
@@ -129,15 +161,22 @@ final class MetalStats {
     private func refresh() {
         guard visible, !failed, !view.bounds.isEmpty else { return }
         let next = StatsLayout()
-        if details {
-            let d = renderer.presentationDiagnostics.snapshot()
-            let maximum = d.maximumMs.map { String(format: "%.2f ms", locale: Locale(identifier: viewerUsesGerman() ? "de_DE" : "en_US"), $0) } ?? "—"
-            let grid = d.gridRuns.map(String.init) ?? "—"
-            diagnosticText = "GPU → " + viewerText("display", "Anzeige") + " max \(maximum)   >10 ms  \(d.over10Ms)   "
-                + viewerText("Grid", "Raster") + "  \(grid)"
+        viewport = view.bounds.size
+        var input = VideoRenderer.InputReadings()
+        var context = ConnectionValues.InputContext()
+        if expert {
+            input = renderer.inputReadings()
+            context = .init(captured: view.capturing, captureEnabled: InputSettings.captured,
+                            interactive: session.input != nil, local: session.pointerHere,
+                            hidden: session.hostCursorAt?.visible == false ||
+                                (view.capturing && renderer.capturedCursorPoint(in: viewport) == nil),
+                            motion: session.has("cursor_motion_v1"), receipts: session.has("cursor_click_v1"))
         }
-        guard let image = fastCard.render(stats: latest, history: history, clicks: renderer.clickSummary,
-            details: details, diagnostics: diagnosticText, scale: scale, layout: next, focus: focus, hdr: renderer.hdr)
+        let data = ConnectionValues(latest, history, hdr: renderer.hdr, details: details, expert: expert, input: input,
+                                    context: context, diagnostics: expert ? renderer.presentationDiagnostics.snapshot() : nil)
+        summary = data.summary
+        guard let image = fastCard.render(data: data, history: history, details: details, expert: expert,
+            explanation: explanation, scale: scale, layout: next, focus: focus, hdr: renderer.hdr, available: cardArea.size)
         else { return fail() }
         publish(image, layout: next, scale: scale)
     }
@@ -145,12 +184,12 @@ final class MetalStats {
     private func publish(_ image: CGImage, layout next: StatsLayout, scale: CGFloat) {
         let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         let bounds = CGRect(origin: .zero, size: size)
-        guard StatsTarget.buttons.allSatisfy({ key in
+        guard StatsTarget.buttons.filter({ $0 != .expert || details }).allSatisfy({ key in
             guard let rect = next.frames[key] else { return false }
             return !rect.isEmpty && bounds.contains(rect)
         }) else { return fail() }
         let previous = frame
-        let start = frame.isEmpty ? CGPoint(x: floor((view.bounds.width - size.width) / 2), y: 68) : frame.origin
+        let start = positioned ? frame.origin : CGPoint(x: view.bounds.width - size.width - 17, y: 73)
         frame.size = size
         frame.origin = clamp(start)
         guard renderer.uploadStats(image, at: pixels, shaderFailure: { [weak self] in self?.fail() })
@@ -170,20 +209,21 @@ final class MetalStats {
     }
 
     private var labels: [StatsTarget: String] {
-        [.close: viewerText("Close statistics", "Statistik schließen"),
-         .details: details ? viewerText("Show graphs", "Kurven anzeigen") :
-                             viewerText("Show video latency by stage", "Bildlatenz aufschlüsseln"),
-         .reset: viewerText("Reset click statistics", "Klickstatistik zurücksetzen"),
-         .loss: viewerText("New losses in the last two seconds", "Neue Verluste der letzten zwei Sekunden"),
-         .rtt: viewerText("Round trip from Mac to host and back", "Vom Mac zum Host und zurück"),
-         .clicks: viewerText("Changes near a click within 1.5 s, including motion", "Änderungen nahe dem Klick innerhalb von 1,5 s, auch durch Bewegung"),
-         .presentation: viewerText(
-            "GPU end to presentation, session maximum and frames over 10 ms. Grid counts runs of 30 or more refresh-aligned intervals on a fixed-rate display.",
-            "GPU-Ende bis Anzeige, Sitzungsmaximum und Bilder über 10 ms. Raster zählt Folgen ab 30 taktsynchronen Abständen bei fester Bildwiederholrate."),
-         .sync: viewerText("Clock alignment uncertainty from half the round trip", "Unsicherheit des Uhrabgleichs aus der halben Umlaufzeit"),
-         .transport: viewerText("Includes queueing and reassembly on the Mac", "Einschließlich Warteschlangen und Zusammensetzen auf dem Mac"),
-         .p95: viewerText("95% of presented frames took this long or less.",
-                          "95 % der angezeigten Bilder waren so schnell oder schneller.")]
+        var names: [StatsTarget: String] = [
+            .close: viewerText("Close statistics", "Statistik schließen"),
+            .details: details ? viewerText("Hide details", "Details ausblenden") : viewerText("Show details", "Details anzeigen"),
+            .expert: expert ? viewerText("Back to details", "Zurück zu Details") : viewerText("Advanced statistics", "Expertenwerte"),
+            .loss: viewerText("New losses over the last 30 seconds or since connecting.", "Neue Bildverluste in den letzten 30 Sekunden oder seit Verbindung."),
+            .click: viewerText("Last mouse-down in the picture on the Mac until confirmation from Windows.",
+                               "Vom Drücken der Maustaste im Bild am Mac bis zur Bestätigung durch Windows."),
+            .cursor: viewerText("Last active interval. Mouse or trackpad input until the captured pointer visibly moves on the Mac.",
+                                "Letzter aktiver Zeitraum. Vom Maus- oder Trackpadsignal bis zur sichtbaren Bewegung des eingefangenen Zeigers am Mac."),
+            .presentation: viewerText("Longest time from GPU completion to display in this session.",
+                                      "Längste Zeit von GPU-Ende bis Anzeige in dieser Sitzung."),
+            .transport: viewerText("Includes queueing and reassembly on the Mac.", "Einschließlich Warteschlangen und Zusammensetzen am Mac.")
+        ]
+        for key in StatsTarget.metrics { names[key] = key.explanation.joined(separator: " ") }
+        return names
     }
 
     private func clearTips() {
@@ -205,30 +245,27 @@ final class MetalStats {
                 tooltipTags.append(view.addToolTip(rect, owner: value, userData: nil))
             }
         }
-        let fps = String(format: "%.0f FPS", latest.shownFps)
-        var summary = "Stats, \(latest.size), \(fps)"
-        if let times = latest.frameLatency {
-            summary += String(format: ", Median %.2f ms, P95 %.2f ms", times.medianMs, times.p95Ms)
-            if details {
-                summary += viewerText(", Mac preparation, decoding, rendering and display wait",
-                                      ", Vorbereitung, Dekodierung, Rendern und Warten auf Anzeige")
-                summary += String(format: " %.2f ms, %.2f ms, %.2f ms", times.median.preparationMs,
-                                  times.median.decodeMs, times.median.displayMs)
-            }
-        }
-        if details, !diagnosticText.isEmpty { summary += ", " + diagnosticText }
         accessibility.update(labels: names, frames: rects, summary: summary, card: frame, focused: focus)
     }
 
+    // Captured motion cannot enter the black bars around the picture.
+    private var cardArea: CGRect {
+        guard view.capturing else { return view.bounds }
+        return view.bounds.intersection(renderer.videoRect(in: view.bounds.size))
+    }
+
     private func clamp(_ point: CGPoint) -> CGPoint {
-        let right = view.bounds.width - frame.width - 8
-        let bottom = view.bounds.height - frame.height - 8
-        return CGPoint(x: max(8, min(right, point.x.rounded())), y: max(64, min(bottom, point.y.rounded())))
+        let area = cardArea
+        let right = area.maxX - frame.width - 8
+        let bottom = area.maxY - frame.height - 8
+        return CGPoint(x: max(ceil(area.minX) + 8, min(floor(right), point.x.rounded())),
+                       y: max(64, ceil(area.minY) + 8, min(floor(bottom), point.y.rounded())))
     }
 
     private func move(to point: CGPoint) {
         let dest = clamp(point)
         guard frame.origin != dest else { return }
+        positioned = true
         frame.origin = dest
         renderer.moveStats(to: pixels)
         updateControls(geometry: true)
@@ -248,29 +285,43 @@ final class MetalStats {
         if visible { refresh(); renderer.setNeedsRedraw() }
     }
 
-    func route(_ event: NSEvent) -> Bool {
-        guard visible, !view.capturing else { return false }
+    func route(_ event: NSEvent, captured: Bool) -> Bool {
+        guard visible else { return false }
+        func position() -> CGPoint? {
+            captured ? renderer.capturedCursorPoint(in: view.bounds.size) : view.convert(event.locationInWindow, from: nil)
+        }
         switch event.type {
-        case .leftMouseDown, .leftMouseDragged, .leftMouseUp:
-            let point = view.convert(event.locationInWindow, from: nil)
-            if event.type == .leftMouseDown {
-                guard frame.contains(point) else { releaseFocus(); return false }
-                view.window?.makeFirstResponder(view.superview)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let button = event.buttonNumber
+            localButtons.remove(button)
+            guard let point = position(), frame.contains(point) else {
+                if event.type == .leftMouseDown, !captured { releaseFocus() }
+                return false
             }
-            return pointer(event.type, point)
-        case .rightMouseDown, .otherMouseDown:
-            let local = frame.contains(view.convert(event.locationInWindow, from: nil))
-            if local { localButtons.insert(event.buttonNumber) }
-            else { localButtons.remove(event.buttonNumber) }
-            return local
-        case .rightMouseDragged, .otherMouseDragged:
-            return localButtons.contains(event.buttonNumber)
-        case .rightMouseUp, .otherMouseUp:
-            return localButtons.remove(event.buttonNumber) != nil
+            localButtons.insert(button)
+            if event.type == .leftMouseDown {
+                // Changing the first responder would release the captured mouse.
+                if !captured { view.window?.makeFirstResponder(view.superview) }
+                pointer(event.type, point)
+            }
+            return true
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            // Ownership follows the down, even past the card edge or a cursor hide.
+            guard localButtons.contains(event.buttonNumber) else { return false }
+            let up = event.type == .leftMouseUp || event.type == .rightMouseUp || event.type == .otherMouseUp
+            if up { localButtons.remove(event.buttonNumber) }
+            // GCMouse moves independently. A trackpad needs the AppKit deltas
+            // to keep moving the captured cursor during a local drag.
+            if captured && !up { view.mouseDragged(with: event) }
+            if event.type == .leftMouseDragged || event.type == .leftMouseUp {
+                if let point = position() { pointer(event.type, point) }
+                else { drag = nil }
+            }
+            return true
         case .scrollWheel, .magnify:
-            return frame.contains(view.convert(event.locationInWindow, from: nil))
+            return position().map { frame.contains($0) } ?? false
         case .keyDown:
-            guard focused, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+            guard !captured, focused, event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
             if event.keyCode == 53 { releaseFocus(); return true }
             if event.isARepeat && !(123...126).contains(event.keyCode) {
                 return [36, 48, 49, 76].contains(event.keyCode)
@@ -284,20 +335,25 @@ final class MetalStats {
         guard visible else { return }
         switch key {
         case .close: session.showStats = false; return
-        case .details: details.toggle()
-        case .reset: renderer.resetClickSummary()
+        case .details:
+            details.toggle()
+            if !details { expert = false }
+        case .expert:
+            guard details else { return }
+            expert.toggle()
+        case .fps, .rtt, .latency:
+            explanation = explanation == key ? nil : key
         default: return
         }
+        renderer.measureInputs(expert)
+        clearTips()
         refresh()
         renderer.setNeedsRedraw()
     }
 
     private func hit(_ p: CGPoint) -> StatsTarget? {
         let local = CGPoint(x: p.x - frame.minX, y: p.y - frame.minY)
-        return StatsTarget.buttons.first { key in
-            guard let box = layout.frames[key], box.contains(local) else { return false }
-            return key != .reset || hypot(local.x - box.midX, local.y - box.midY) <= box.width / 2
-        }
+        return layout.buttons.first { layout.frames[$0]?.contains(local) == true }
     }
 
     // Only a gesture that began inside the card belongs to it, through release.
@@ -331,7 +387,8 @@ final class MetalStats {
         guard visible else { return false }
         switch code {
         case 48:
-            let list = StatsTarget.buttons
+            let list = layout.buttons
+            guard !list.isEmpty else { return false }
             let current = focus.flatMap { list.firstIndex(of: $0) } ?? (reverse ? 0 : -1)
             focus = list[(current + (reverse ? -1 : 1) + list.count) % list.count]
             refresh()

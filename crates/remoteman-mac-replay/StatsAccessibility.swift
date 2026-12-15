@@ -38,7 +38,7 @@ final class StatsAccessibility {
     private weak var view: NSView?
     private let press: (StatsTarget) -> Void
     private let text = Item()
-    private let buttons = [Button(.close), Button(.details), Button(.reset)]
+    private let buttons = StatsTarget.buttons.map { Button($0) }
     private var visible: [Item] = []
     private weak var focusedButton: Button?
 

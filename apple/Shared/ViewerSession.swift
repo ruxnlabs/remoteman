@@ -13,6 +13,42 @@ import Network
 import RemotemanCore
 import VideoToolbox
 
+/// One mailbox per primary stream. If the main queue is busy, draw the newest
+/// confirmed host position when it becomes available, including a hidden cursor.
+final class CursorInbox {
+    typealias Position = (x: Float, y: Float, visible: Bool, motion: UInt64?)
+    private let lock = NSLock()
+    private var pending: (position: Position, reset: Bool, receivedNs: UInt64)?
+
+    // Producer only, before coalescing. A datagram received after the control
+    // message need not have been sampled after it on the host.
+    var awaiting: CoreClient.CursorClick?
+    func nextAfterClick(visible: Bool, motion: UInt64?, at ns: UInt64) -> UInt64? {
+        guard let click = awaiting else { return nil }
+        awaiting = nil
+        guard visible, click.motion == motion, ns > click.receivedNs,
+              ns - click.receivedNs <= 80_000_000 else { return nil }
+        return click.id
+    }
+
+    /// True only for the producer responsible for scheduling a main-queue drain.
+    func offer(_ position: Position, receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> Bool {
+        lock.withLock {
+            let schedule = pending == nil
+            // A hide followed by a show must still reset speculative movement.
+            pending = (position, pending?.reset == true || !position.visible || position.motion == nil, receivedNs)
+            return schedule
+        }
+    }
+
+    func take() -> (position: Position, reset: Bool, receivedNs: UInt64)? {
+        lock.withLock {
+            defer { pending = nil }
+            return pending
+        }
+    }
+}
+
 final class ViewerSession: ObservableObject {
     /// Device permission and capture startup. Routing and sending always belong to this session.
     struct Capture<Sender> {
@@ -405,6 +441,14 @@ final class ViewerSession: ObservableObject {
     /// since ("from the next connection"), and following it mid-session would show two pointers.
     private(set) var pointerHere = true
     private(set) var hostCursorAt: (x: Float, y: Float, visible: Bool)?
+    private(set) var hostCursorMotion: UInt64?
+    private(set) var hostCursorReceivedNs: UInt64?
+    func cursorMatchesStream(_ size: CGSize) -> Bool {
+        guard let stream = shownStream else { return false }
+        return Int(size.width) == stream.width && Int(size.height) == stream.height
+    }
+    var cursorPredictionReset: (() -> Void)?
+    var cursorClicked: ((CoreClient.CursorClick) -> Void)?
     var cursorShapeChanged: (() -> Void)?
     var cursorMoved: ((Float, Float, Bool) -> Void)?
     /// The view saying it has taken or let go of the pointer (a captured pointer on the Mac).
@@ -1370,7 +1414,15 @@ final class ViewerSession: ObservableObject {
                     c.onBlob = { what, id, kind, header, data, complete in
                         sharing.blob(what: what, id: id, kind: kind, header: header, data: data, complete: complete)
                     }
+                    // The core serializes these callbacks. Give each stream its
+                    // own mailbox before scheduling the main-queue reset, so a
+                    // previous drain can never consume its first position.
+                    let env = ProcessInfo.processInfo.environment
+                    let coalesce = env["RM_CURSOR_FEEDBACK"] == "1" || env["RM_CURSOR_PREDICT"] == "1"
+                    let timeClicks = env["RM_CURSOR_TIMING"] == "1"
+                    var streamInbox: CursorInbox?
                     c.onStream = { [weak self] info in
+                        streamInbox = coalesce ? CursorInbox() : nil
                         self?.streamStarted(info, generation: gen)
                         DispatchQueue.main.async { if let self, self.generation == gen { self.letIn?() } }
                     }
@@ -1407,11 +1459,37 @@ final class ViewerSession: ObservableObject {
                         }
                     }
                     }
-                    c.onCursorAt = { [weak self] x, y, visible in
+                    // Button samples are independent of the coalescing motion inbox.
+                    c.onCursorClick = { [weak self] sample in
+                        if timeClicks { streamInbox?.awaiting = sample }
                         DispatchQueue.main.async {
                             guard let self, self.generation == gen else { return }
+                            self.cursorClicked?(sample)
+                        }
+                    }
+                    c.onCursorAt = { [weak self] x, y, visible, motion in
+                        let inbox = streamInbox
+                        if let inbox {
+                            let ns = DispatchTime.now().uptimeNanoseconds
+                            #if os(macOS)
+                            if let id = inbox.nextAfterClick(visible: visible, motion: motion, at: ns) {
+                                DispatchQueue.main.async {
+                                    guard let self, self.generation == gen else { return }
+                                    self.renderer?.cursorFollowup(id: id, point: SIMD2(x, y), receivedNs: ns)
+                                }
+                            }
+                            #endif
+                            if !inbox.offer((x, y, visible, motion), receivedNs: ns) { return }
+                        }
+                        DispatchQueue.main.async {
+                            guard let self, self.generation == gen else { return }
+                            let update = inbox?.take()
+                            let (x, y, visible, id) = update?.position ?? (x, y, visible, motion)
+                            if update?.reset == true { self.cursorPredictionReset?() }
                             let changedDisplay = self.hostCursorAt?.visible != visible
                             self.hostCursorAt = (x, y, visible)
+                            self.hostCursorMotion = id
+                            self.hostCursorReceivedNs = update?.receivedNs
                             if changedDisplay, self.client?.host.os == "macos" { self.cursorShapeChanged?() }
                             self.cursorMoved?(x, y, visible)
                         }
@@ -1650,6 +1728,9 @@ final class ViewerSession: ObservableObject {
         resetGamingMode()
         hostCursor = nil
         hostCursorAt = nil
+        hostCursorMotion = nil
+        hostCursorReceivedNs = nil
+        cursorPredictionReset?()
         cursorShapeChanged?()
     }
 
@@ -1666,6 +1747,11 @@ final class ViewerSession: ObservableObject {
             if let previous = self.shownStream, previous.chroma != info.chroma,
                self.client?.host.os == "windows", self.secondOn, let second = self.secondDisplay {
                 self.setSecondDisplay(second)
+            }
+            if self.shownStream != nil {
+                self.hostCursorMotion = nil
+                self.hostCursorReceivedNs = nil
+                self.cursorPredictionReset?()
             }
             self.shownStream = info
             self.checkGamingMode()
@@ -1982,7 +2068,8 @@ final class ViewerSession: ObservableObject {
             let shown = frames.map(\.localMs).sorted()
             s.onScreenMedianMs = shown[shown.count / 2]
             s.onScreenP95Ms = shown[min(shown.count - 1, shown.count * 95 / 100)]
-            s.frameLatency = FrameLatency.summary(frames)
+            // One consistent interval for the headline, graph and breakdown.
+            s.frameLatency = FrameLatency.summary(frames, fromCapture: true)
         }
         pipeLock.lock()
         s.label = info?.label ?? "waiting for the stream"

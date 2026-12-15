@@ -212,12 +212,14 @@ f32  x, y     fractions (0 to 1) of the display from its top left
 
 The host reports every move, the client's own included, a pipeline's delay later. A client drawing the cursor at its own pointer uses these only when it hasn't moved the pointer itself for a moment, which is how it notices the host moving it.
 
+In captured mode the Mac hides the local pointer and draws the position reported by the host.
 With experimental `RM_CURSOR_FEEDBACK=1` the host sets flag bit 1 and appends a little-endian
 `u32` sequence to the same 12-byte prefix. The sequence advances on each change across the
 connection, including visibility and epoch changes. Windows samples at rest, so one matching
 sample after at least 8 ms repeats the last sequence. No move waits for this repeat. New readers
 ignore repeats and older sequences (signed wrapping difference). A single newest numbered
 position that arrives before its stream announcement is retained until that epoch starts.
+The Mac flag limits outstanding main-queue position updates to one per primary stream.
 
 With experimental `RM_CURSOR_PREDICT=1` on both endpoints, a Windows host offers
 `cursor_motion_v1` and `input_preview_v1` to primary clients requesting a separate cursor
@@ -229,6 +231,31 @@ and sampled again after publication. Hidden positions carry no motion number.
 If Windows rejects a relative injection, the host omits motion numbers for 100 ms
 while continuing to send positions. This exceeds the viewer's pending-input horizon.
 The host drops queued tracked positions sampled before the current stream epoch.
+
+The Mac overlays unconfirmed movements on the last reported position while captured,
+starting at one host pixel per unit and clipping each step. Feedback removes the acknowledged
+prefix. The overlay falls back to the host on hide, large jumps, or after 80 ms without
+progress or more than 256 pending movements. No extra input is sent to correct the
+display. Windows acceleration and game processing can change the eventual position.
+
+The Mac learns a display scale from the acknowledged movement and the measured
+displacement on the primary Windows desktop. The first matching report establishes
+a baseline. The viewer estimates speed from local send intervals of 0.5 to 20 ms.
+Short, aligned steps with similar speeds accumulate to at least four counts. Mixed
+directions, edge contact and large jumps are excluded. Each of eight speed bands
+needs four consistent observations. The scale is limited to 0.5 through 2.5 and
+interpolated between nearby learned speeds. A pending step keeps its original
+estimate until acknowledged. Learning is local to the capture and input source
+and resets on hide, timeout or size change. No samples are persisted or sent.
+Set `RM_CURSOR_ADAPT=0` on the Mac to retain the fixed 1:1 prediction for comparison.
+This option has no effect outside the cursor prediction experiment.
+
+The Mac evaluates the learned and 1:1 projections locally. Each candidate starts
+from the same reported position and clips each pending movement to the display.
+The viewer saves their endpoints before incorporating feedback. A button press
+freezes the current pair after flushing pending motion. Without dedicated click
+feedback only the exact motion ID can score the pair, once, before fitting the
+gain. Skipped IDs have no measured target.
 
 With prediction and quality control enabled, the viewer requests `cursor_click:true`
 in `client_hello`. A Windows host with `cursor_motion_v1` may answer with
@@ -251,6 +278,169 @@ query is synchronous. It does not wait for a later poll. A missing or invalid
 pair leaves the original receipt intact. The original x/y fields and query
 timer still refer to the sample immediately after the accepted down. An
 older client ignores the added field. Neither sample is a game hit test.
+
+The viewer keeps up to 32 pairs for outstanding clicks, separately from motion
+feedback. Only matching click and motion numbers score a pair, within 80 ms
+of its movement. A receipt cannot move the cursor or train the gain. It samples
+the system pointer and cannot establish where a game registered the click.
+Dedicated click votes are grouped by distance between projections (up to 2,
+up to 8, or over 8 host pixels) so small corrections do not govern long strokes.
+
+Within each speed band, motion and button-down samples vote separately. Either
+can favor 1:1 after four of the last five valid errors favor it by more than
+0.125 host pixels. The reverse decision uses the same rule. A click preference
+expires after three seconds without a matched click in that context. When mixed
+gains put the two endpoints within one pixel diagonal, a separate comparison
+starts at 1:1 to account for rounding. Both projections keep running whichever
+is shown. The decision never changes the input sent to Windows.
+Set `RM_CURSOR_QUALITY=0` on the Mac to use the learned
+projection alone. This switch has no effect with fixed prediction or outside
+the experiment.
+
+The Mac viewer can opt into a steadier overlay with `RM_CURSOR_STABLE=1`
+while prediction and quality control are active. This option is local to the
+viewer. The choice of gain for a move is stored when that move is sent.
+Replaying outstanding moves from a new host position keeps those choices.
+The two original projections remain independent for scoring. With coalesced
+reports, a new step can absorb up to one pixel of difference along its own
+direction, limited to 25% of that step and the existing gain bounds.
+On the raw path a second curve learns from individually acknowledged whole
+events of at least four counts. It is eligible after calibration when at least
+six of the last eight reports covering input have isolated a single event.
+This is an empirical model of the observed pointer, not a Windows setting.
+
+After four milliseconds without a new move, intermediate corrections of up
+to one host pixel can wait for the next move or a final report. The final
+report is always applied immediately. The 80 ms limit still clears learning
+and stops prediction. In stable mode the last point can stay visible for
+another 80 ms while waiting for the host to catch up. A hide, capture reset
+or stream change invalidates it. No synthetic corrections are sent as input.
+
+On macOS, `RM_CURSOR_TIMING=1` prints local timing percentiles at renderer
+teardown. Each visible predicted movement carries the times of the first and
+last raw callbacks in its batch. Only a presented drawable containing that
+stamp can contribute a sample. The newest callback supplies `callback_to_present`
+and the oldest supplies `oldest_callback_to_present`. Batches over 250 ms old
+at the newest callback are counted separately. Video samples measure receipt to presentation for
+fresh frames with or without a raw prediction in the previous 100 ms. The
+last 16,384 samples per group supply the median, p95 and p99. These timings
+exclude the physical mouse, panel scanout and the game's own input handling.
+
+With `RM_CURSOR_DIRECT=1` the Mac can update an existing predicted overlay
+directly from the raw mouse queue after sending the move. This changes only
+the local redraw path. The renderer accepts a newer position for the same
+capture and frame size if its lock is immediately available. Otherwise the
+viewer schedules the usual coalesced update on the main queue. Both paths
+share the video redraw queue. Timing reports count direct updates and failed
+attempts separately. The unobserved fraction includes coalesced positions,
+unchanged pixels and batches still awaiting presentation at teardown.
+It cannot measure network loss.
+
+With timing or `RM_CURSOR_SHADOW=1`, the viewer also compares the cursor
+hotspot in the last Metal frame presented strictly before the button event
+with the Windows query for the same click and motion. The renderer keeps 128
+presentations and up to 32 presses open for late callbacks. It skips hidden,
+ambiguous, resized and stale frames (over 250 ms). The motion ID gap counts
+input stream positions, including keys and buttons. The last 4,096 matched
+clicks supply error statistics in host pixels. The press-time estimate is
+reported separately from the presented position.
+
+Shadow mode runs a second estimator that fits a gain curve from displacements
+spanning several moves. Its estimate never drives the overlay or host input.
+The paired statistics compare both press-time estimates on the same clicks.
+Leave shadow mode off when measuring the cost of the redraw paths. Neither
+experiment requires a new protocol feature or changes click delivery.
+
+For an in-session comparison on the Mac, use `RM_CURSOR_ABBA=1` with
+`RM_CURSOR_PREDICT=1 RM_CURSOR_STABLE=1 RM_CURSOR_TIMING=1 RM_CURSOR_SHADOW=0`.
+The live viewer enables local drawing and mouse capture for this process.
+Click in the primary video and move a physical mouse. After 32 numbered raw
+batches the viewer discards the warm-up and measures four seven-second blocks
+in the order main, direct, direct, main. Keep the same scene, window size and
+capture through all four. Release with Control-Option after `ABBA complete`.
+The renderer continues displaying the same prediction across boundaries.
+Only the counters and presentation history restart. Each capture can start
+one comparison. Run `python3 tools/compare-cursor-routes.py SESSION.log` on
+the log of one complete comparison. The four percentiles are reported
+separately. Check the sample counts and direct-use fraction before comparing.
+
+Timing keeps a reorder window of 32 presentation callbacks. A sample requires
+consecutive visible hotspots with matching capture and dimensions and a change
+in position. A move and its reversal coalesced before display contribute no
+cursor sample. Video timing remains independent. A tracked down without a
+prediction anchor can still contribute a shown-position measurement when the
+receipt and frame are usable. The OS cursor must be separate from the stream.
+Games that paint the pointer into their own video need a different measurement.
+
+### Continuous direct cursor test on macOS
+
+Use the live viewer with `RM_CURSOR_PREDICT=1 RM_CURSOR_STABLE=1 RM_CURSOR_TIMING=1
+RM_CURSOR_DIRECT=1 RM_CURSOR_ABBA=0 RM_CURSOR_SHADOW=0`. Keep adaptation, quality
+control and click feedback enabled. Explicit ABBA=0 in this timed direct
+profile enables local drawing and mouse capture for the process only. The
+capture line records the effective settings and available mice. The overlay
+stays on the direct route without timed switches. A batch flushed by a display
+tick can also take that route. Flushes before keys or buttons keep the existing
+send order. A busy renderer still falls back to the coalesced main update.
+Video, cursor and display ticks share one queued draw. A position already
+included in a drawable after acquisition needs no second cursor-only draw.
+Failure to get a drawable or command buffer allows one redraw on the next
+tick for the final direct position. No movement is sent again.
+
+At teardown, `cursor paths` breaks down the numbered raw batches. `main`
+counts regular main updates. `lock`, `overlay`, `stale`, `size` and
+`prediction` count unsuccessful direct attempts. `unanchored` includes raw
+input without a usable tracked batch and is outside `offered`. Its callback
+times still contribute to activity detection. `appkit` counts fallback source
+moves. A reversal is a negative dot product between consecutive same-source
+steps at most 16 ms apart. Anchor age starts at local receipt of the latest
+host position used by the predictor. It can be large after resting.
+
+The last 16,384 presentation timestamps and drawable waits and the last
+65,536 raw batch timestamps supply timing diagnostics. `frame` measures
+all presentations and `video` measures fresh video presentations.
+`next_drawable` includes unsuccessful calls. Between visible hotspot changes,
+gaps over 16 ms in raw activity, including both edges, put the interval in
+`move_pause`. Active intervals need a batch, or at least two for intervals
+of 16 ms or more. Remaining intervals are sparse. Incomplete input coverage
+is unknown. A pause in raw callbacks alone cannot establish that the hand
+stopped. The viewer reports the eight longest runs of consecutive active
+intervals of at least 16 ms, and the longest drawable wait ending in each
+run. An interval needs a closing visible change. `same_id_px` measures
+visible shifts with the same known motion ID. The tail subset starts more
+than 16 ms after the last known raw batch. All thresholds are diagnostic.
+
+Each `cursor second` row covers active intervals ending in one monotonic
+second. `gt_240hz` and `gt_120hz` count intervals longer than 1/240 and
+1/120 second even when they fall below the stall threshold. These counts
+alone do not establish missed refreshes. The other fields describe the
+longest active interval in that second, including its end time, number of
+raw batches, time since the first batch in that gap, longest frame interval
+and longest drawable wait ending inside the gap. That first batch may
+already have been superseded. Its age does not measure the latency of
+the movement ultimately shown.
+
+Each retained matched press has one `cursor click` line when timing is on.
+`shown_px` and `predicted_px` use the post-down query. Their `_before_px`
+counterparts use the optional pre-down query. `host_change_px` measures the
+distance between the two queries, `shown_predicted_px` between the visible
+and estimated positions, and `model_gap_px` between the fixed and learned
+projections. `frame_ms` is frame age at the button event. `event_send_ms`
+ends at the tracked send call. `pending`, `oldest_ms`, `anchor_ms`, `source`,
+`turn_ms` and `switch_ms` describe the estimate at send time. `reply_ms`
+ends at the local receipt callback. The first cursor datagram delivered to
+the viewer after that callback can supply `next_rx_ms` and `next_rx_change_px`
+if visible with the same motion ID within 80 ms, before coalescing. The
+datagram may have been sampled earlier on Windows. Missing values are `na`.
+These lines contain no pointer coordinates, button values or key codes.
+Times ending in `_s` use local monotonic seconds, including the capture
+start, peak times and optional `live-check mark` timestamps.
+
+Use one capture per connection. Run `python3 tools/compare-cursor-routes.py
+--direct SESSION.log` for the summary, `--seconds SESSION.log` for the active
+intervals by second and `--clicks SESSION.log` for matched clicks.
+Check counts, retained history, source changes and missing probes
+before interpreting timing or distances.
 
 ## Features
 

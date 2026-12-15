@@ -175,3 +175,163 @@ meter.complete(first, results: first.map { $0.changed() })
 meter.complete(second, results: second.map { $0.changed() })
 noMatch()
 print("PASS: automatic click average, last, timeout, overlap, reset, stream change, luma, colour, stale callbacks and overload")
+
+
+// Reference test for the former pixel-based estimate, excluded from the live renderer.
+extension VideoRenderer {
+    struct ClickSummary {
+        var total = 0
+        var matched = 0
+        var meanMs: Double?
+        var lastMs: Double?
+
+        mutating func record(_ ms: Double) {
+            matched += 1
+            let previous = meanMs ?? 0
+            meanMs = previous + (ms - previous) / Double(matched)
+            lastMs = ms
+        }
+    }
+
+    struct ClickMeasurement {
+        private static let timeout = 1.5
+        private(set) var summary = ClickSummary()
+        private(set) var generation: UInt64 = 0
+        private var latest: (buffer: CVPixelBuffer, time: Double)?
+        private var pending: [Press] = []
+        private var outstanding = 0
+
+        private struct Press {
+            let id: Int
+            let time, x, y: Double
+            var baseline: CVPixelBuffer
+        }
+
+        // Keep the last confirmed picture for a reset on a stationary desktop.
+        mutating func reset() {
+            summary = ClickSummary()
+            invalidate()
+        }
+
+        mutating func newStream() {
+            latest = nil
+            invalidate()
+        }
+
+        private mutating func invalidate() {
+            generation &+= 1
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        mutating func start(at time: Double, x: Double, y: Double, now: Double) {
+            summary.total += 1
+            guard time > 0, time <= now, now - time < Self.timeout,
+                  (0...1).contains(x), (0...1).contains(y),
+                  let latest, latest.time <= time else { return }
+            // One change in overlapping sample regions should only count once.
+            // Independent targets can respond in either order. Bound retained surfaces.
+            let w = Double(CVPixelBufferGetWidth(latest.buffer))
+            let h = Double(CVPixelBufferGetHeight(latest.buffer))
+            pending.removeAll { time - $0.time > Self.timeout ||
+                (abs($0.x - x) * w <= 48 && abs($0.y - y) * h <= 48) }
+            if pending.count == 4 { pending.removeFirst() }
+            pending.append(Press(id: summary.total, time: time, x: x, y: y, baseline: latest.buffer))
+        }
+
+        mutating func expire(at time: Double) {
+            // Allow work already submitted before the deadline to finish.
+            if outstanding == 0 { pending.removeAll { time - $0.time > Self.timeout } }
+        }
+
+        mutating func presented(_ buffer: CVPixelBuffer, at time: Double, generation id: UInt64,
+                                received: Double) -> [Comparison] {
+            guard id == generation, time.isFinite, time > (latest?.time ?? 0) else { return [] }
+            latest = (buffer, time)
+            guard !pending.isEmpty else { return [] }
+            expire(at: time)
+            var batch: [Comparison] = []
+            for i in pending.indices {
+                let event = pending[i]
+                guard time - event.time <= Self.timeout else { continue }
+                // A frame already on the Mac at mouse-down cannot contain the response.
+                guard time > event.time, received > event.time else {
+                    pending[i].baseline = buffer
+                    continue
+                }
+                batch.append(Comparison(generation: id, press: event.id, ms: (time - event.time) * 1000,
+                                        x: event.x, y: event.y, before: event.baseline, after: buffer))
+            }
+            guard !batch.isEmpty else { return [] }
+            guard outstanding < 2 else {
+                invalidate()
+                return []
+            }
+            outstanding += 1
+            return batch
+        }
+
+        mutating func complete(_ batch: [Comparison], results: [Bool?]) {
+            outstanding -= 1
+            for (comparison, changed) in zip(batch, results) {
+                guard comparison.generation == generation, changed != false,
+                      let i = pending.firstIndex(where: { $0.id == comparison.press }) else { continue }
+                pending.remove(at: i)
+                if changed == true { summary.record(comparison.ms) }
+            }
+        }
+
+        struct Comparison {
+            let generation: UInt64
+            let press: Int
+            let ms: Double
+            let x, y: Double
+            let before, after: CVPixelBuffer
+
+            // Compare video alone, before the viewer overlays its pointer. Sample every
+            // other pixel within 24 source pixels. Require several changes well above
+            // small codec fluctuations, including colour changes at constant luma.
+            func changed() -> Bool? {
+                let w = CVPixelBufferGetWidth(before), h = CVPixelBufferGetHeight(before)
+                let format = CVPixelBufferGetPixelFormatType(before)
+                guard w == CVPixelBufferGetWidth(after), h == CVPixelBufferGetHeight(after),
+                      format == CVPixelBufferGetPixelFormatType(after) else { return nil }
+                let scale: Int
+                switch format {
+                case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: scale = 2
+                case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange: scale = 1
+                default: return nil
+                }
+                if before === after { return false }
+                guard CVPixelBufferLockBaseAddress(before, .readOnly) == kCVReturnSuccess else { return nil }
+                defer { CVPixelBufferUnlockBaseAddress(before, .readOnly) }
+                guard CVPixelBufferLockBaseAddress(after, .readOnly) == kCVReturnSuccess else { return nil }
+                defer { CVPixelBufferUnlockBaseAddress(after, .readOnly) }
+
+                let cx = min(w - 1, Int(x * Double(w))), cy = min(h - 1, Int(y * Double(h)))
+                for plane in 0...1 {
+                    guard let a = CVPixelBufferGetBaseAddressOfPlane(before, plane),
+                          let b = CVPixelBufferGetBaseAddressOfPlane(after, plane) else { return nil }
+                    let rowA = CVPixelBufferGetBytesPerRowOfPlane(before, plane)
+                    let rowB = CVPixelBufferGetBytesPerRowOfPlane(after, plane)
+                    let divisor = plane == 0 ? 1 : scale
+                    let channels = plane + 1
+                    var count = 0
+                    for j in stride(from: max(0, cy - 24), through: min(h - 1, cy + 24), by: 2) {
+                        let p = (a + j / divisor * rowA).assumingMemoryBound(to: UInt16.self)
+                        let q = (b + j / divisor * rowB).assumingMemoryBound(to: UInt16.self)
+                        for i in stride(from: max(0, cx - 24), through: min(w - 1, cx + 24), by: 2) {
+                            let k = i / divisor * channels
+                            // 48 code values in the high ten bits of each 16-bit channel.
+                            if abs(Int(p[k]) - Int(q[k])) >= 48 << 6 ||
+                                (plane == 1 && abs(Int(p[k + 1]) - Int(q[k + 1])) >= 48 << 6) {
+                                count += 1
+                                if count >= 8 { return true }
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        }
+    }
+}

@@ -7,7 +7,7 @@ struct ConnectionHistory {
     struct Sample {
         let time: TimeInterval
         let fps: Double
-        let bitrate: Double
+        var latency: Double = .nan
         let rtt: Double
         let lost: UInt32
     }
@@ -24,8 +24,30 @@ struct ConnectionHistory {
     private(set) var samples: [Sample] = []
 
     mutating func append(_ sample: Sample) {
-        samples.removeAll { sample.time - $0.time > Self.duration }
+        if let last = samples.last, last.lost > sample.lost || last.time >= sample.time {
+            samples.removeAll(keepingCapacity: true)
+            baseline = nil
+        }
+        let cutoff = sample.time - Self.duration
+        if let prior = samples.last(where: { $0.time < cutoff }) { baseline = prior }
+        if let prior = baseline, cutoff - prior.time >= 1.5 { baseline = nil }
+        samples.removeAll { $0.time < cutoff }
         samples.append(sample)
+    }
+
+    // Retain one point before the graph for a monotonic counter crossing its left edge.
+    private var baseline: Sample?
+    var recentLosses: UInt32 {
+        guard let last = samples.last, let first = samples.first else { return 0 }
+        let start = last.time - Self.duration
+        if first.time > start, let baseline, start - baseline.time < 1.5 {
+            return last.lost - baseline.lost
+        }
+        return last.lost - first.lost
+    }
+    var hasFullWindow: Bool {
+        guard let last = samples.last, let first = baseline ?? samples.first else { return false }
+        return last.time - first.time >= Self.duration
     }
 
     // The total is cumulative. Only flag new losses, and clear the warning

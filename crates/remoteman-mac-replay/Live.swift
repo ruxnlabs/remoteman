@@ -89,6 +89,7 @@ public func libraryInit(_ state: UnsafePointer<CChar>?) {
     if let state { ViewerSession.stateOverride = String(cString: state) }
     else { UserDefaults.standard.addSuite(named: "com.xnixy.remoteman.viewer") }
     settingsInit()
+    InputSettings.prepareCursorTest(ProcessInfo.processInfo.environment)
 }
 
 @_cdecl("rm_prefer_420")
@@ -1150,8 +1151,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
               source.attachedSheet == nil, activeMenu == nil, volumePopover == nil else { return e }
         if e.type == .keyDown && !keyboard.allowsLocalShortcutRouting { return e }
         if source === window, let stats = statistics?.metal, stats.visible,
-           (e.type != .leftMouseDown || !capsule.containsControl(at: e.locationInWindow)),
-           stats.route(e) {
+           (picture.capturing || e.type != .leftMouseDown || !capsule.containsControl(at: e.locationInWindow)),
+           stats.route(e, captured: picture.capturing) {
             if e.type == .keyDown { localShortcutCodes.insert(e.keyCode) }
             return nil
         }

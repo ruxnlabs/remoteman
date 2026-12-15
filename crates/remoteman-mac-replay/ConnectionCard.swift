@@ -13,267 +13,195 @@ struct CapsuleStatistics: View {
     }
 }
 
+/// Shared by the Metal view, accessibility and the fallback if a texture is unavailable.
+struct ConnectionValues {
+    struct Metric {
+        let target: StatsTarget
+        let label, value, unit: String
+        let field: KeyPath<ConnectionHistory.Sample, Double>
+    }
+    struct Row {
+        let label, value: String
+        let target: StatsTarget?
+        init(_ label: String, _ value: String, _ target: StatsTarget? = nil) {
+            self.label = label
+            self.value = value
+            self.target = target
+        }
+    }
+    // Free desktop clicks can be acknowledged too. Only the local pointer
+    // duration needs captured motion and a separately drawn, visible cursor.
+    struct InputContext {
+        var captured = true
+        var captureEnabled = true
+        var interactive = true
+        var local = true
+        var hidden = false
+        var motion = true
+        var receipts = true
+    }
+    let metrics: [Metric]
+    let status, format, screen: String
+    let warning: ConnectionHistory.Warning
+    let waiting, loss, ping: Bool
+    var rows: [Row] = []
+    var inputStatus = ""
+
+    init(_ s: ViewerSession.Snapshot, _ history: ConnectionHistory, hdr: Bool, details: Bool,
+         expert: Bool = false, input: VideoRenderer.InputReadings = .init(),
+         context: InputContext = .init(), diagnostics: PresentationDiagnostics.Snapshot? = nil) {
+        let german = viewerUsesGerman()
+        let locale = Locale(identifier: german ? "de_DE" : "en_US")
+        func text(_ en: String, _ de: String) -> String { german ? de : en }
+        func number(_ value: Double?, digits: Int = 1, unit: String = " ms", estimate: Bool = false) -> String {
+            guard let value, value.isFinite else { return "—" }
+            return (estimate ? "≈ " : "") + String(format: "%.\(digits)f", locale: locale, value) + unit
+        }
+        let frame = s.frameLatency?.median
+        let latency = frame?.totalMs
+        let rtt = s.latestRoundTripMs
+        let count = history.recentLosses
+        let level = ConnectionHistory.Warning.latency(rtt)
+        let full = history.hasFullWindow
+        loss = count > 0
+        ping = level != .none
+        waiting = history.samples.isEmpty || (!rtt.isFinite && !loss)
+        warning = level == .high || history.lossWarning == .high ? .high : loss || ping ? .elevated : .none
+        if loss {
+            let item = count == 1 ? text("frame", "Bild") : text("frames", "Bilder")
+            let interval = full ? " in 30 s" : ""
+            status = text("\(count) \(item) lost\(interval)", "\(count) \(item)\(interval) verloren")
+        } else if ping {
+            status = text("High ping to host", "Hoher Ping zum Rechner")
+        } else if waiting {
+            status = text("Waiting for measurements", "Warte auf Messwerte")
+        } else if full {
+            status = text("No lost frames in 30 s", "Keine Bildverluste in 30 s")
+        } else {
+            status = text("No new frame losses", "Keine neuen Bildverluste")
+        }
+        metrics = [
+            Metric(target: .fps, label: text("Frame rate", "Bildrate"),
+                   value: history.samples.isEmpty ? "—" : number(s.shownFps, digits: 0, unit: ""), unit: "FPS", field: \.fps),
+            Metric(target: .rtt, label: "Ping", value: number(rtt, digits: rtt < 10 ? 1 : 0, unit: ""), unit: "ms", field: \.rtt),
+            Metric(target: .latency, label: text("Video latency", "Bildlatenz"),
+                   value: number(latency, digits: 0, unit: "", estimate: true), unit: "ms", field: \.latency)
+        ]
+        let size = s.size.isEmpty ? "—" : s.size
+        screen = s.refreshHz > 0 ? "\(size) · \(s.refreshHz) Hz" : size
+        format = [s.codec, s.chroma, hdr ? "HDR" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        guard details else { return }
+        if expert {
+            let unavailable = text("Unsupported", "Nicht unterstützt")
+            let cursorHint: String, clickHint: String
+            if !context.interactive || !context.local || context.hidden {
+                clickHint = text("No receipt", "Keine Bestätigung")
+                if !context.interactive {
+                    cursorHint = text("View only", "Nur Ansicht")
+                    inputStatus = text("Input disabled", "Eingabe deaktiviert")
+                } else if !context.local {
+                    cursorHint = text("Local pointer off", "Lokaler Zeiger aus")
+                    inputStatus = text("Enable local pointer", "Lokalen Zeiger aktivieren")
+                } else {
+                    cursorHint = text("Pointer hidden", "Zeiger verborgen")
+                    inputStatus = text("Measure with pointer visible", "Mit sichtbarem Zeiger messen")
+                }
+            } else {
+                if !context.motion { cursorHint = unavailable }
+                else if context.captured { cursorHint = text("Move mouse", "Maus bewegen") }
+                else if context.captureEnabled { cursorHint = text("Capture mouse", "Maus einfangen") }
+                else { cursorHint = text("Capture off", "Mausfang aus") }
+                if !context.receipts { clickHint = unavailable }
+                else if input.missingReply { clickHint = text("No reply", "Keine Antwort") }
+                else { clickHint = text("Click in picture", "Im Bild klicken") }
+                if input.missingReply { inputStatus = text("No reply to recent click", "Klick ohne Bestätigung") }
+                else if !context.captured { inputStatus = text("Mouse released", "Maus frei") }
+                else { inputStatus = text("Mouse captured", "Maus eingefangen") }
+            }
+            rows = [
+                Row(text("Local pointer · median", "Lokaler Zeiger · Median"),
+                    input.cursorMs == nil ? cursorHint : number(input.cursorMs, digits: 2), .cursor),
+                Row(text("Last click confirmation", "Letzte Klickbestätigung"),
+                    input.clickMs == nil ? clickHint : number(input.clickMs, digits: 2), .click),
+                Row(text("Capture to display · P95", "Aufnahme bis Anzeige · P95"), number(s.frameLatency?.p95Ms, estimate: true)),
+                Row(text("Encoder", "Kodierung"), number(frame?.host.stages?.encodeMs, digits: 2)),
+                Row(text("Decoder", "Dekodierung"), number(frame?.decodeMs, digits: 2)),
+                Row(text("GPU to display · max", "GPU bis Anzeige · Max."), number(diagnostics?.maximumMs), .presentation)
+            ]
+        } else {
+            rows.append(Row(text("Capture to display", "Aufnahme bis Anzeige"), number(latency, estimate: true)))
+            if let frame, frame.transportMs.isFinite, let stages = frame.host.stages {
+                rows.append(Row(text("Capture and encoding", "Aufnahme und Kodierung"), number(stages.captureToSendMs)))
+                rows.append(Row(text("Transfer to Mac", "Übertragung zum Mac"), number(frame.transportMs, estimate: true), .transport))
+            } else {
+                rows.append(Row(text("Host and network", "Rechner und Netzwerk"), number(frame?.hostAndNetworkMs, estimate: true)))
+                rows.append(Row(text("Separate timings", "Einzelzeiten"), text("Unavailable", "Nicht verfügbar")))
+            }
+            rows.append(Row(text("Decode and display", "Dekodierung und Anzeige"), number(frame?.localMs ?? s.onScreenMedianMs)))
+            rows.append(Row("Bitrate", number(s.megabitsPerSecond, unit: " Mbit/s")))
+            rows.append(Row(text("Lost frames this session", "Bildverluste seit Verbindung"), String(s.lost)))
+        }
+    }
+
+    var summary: String {
+        ([screen] + metrics.map { $0.label + " " + $0.value + ($0.value == "—" ? "" : " " + $0.unit) }
+            + [status] + rows.map { $0.label + " " + $0.value } + [inputStatus.isEmpty ? format : inputStatus]).joined(separator: ", ")
+    }
+}
+
+// Emergency path for unavailable Metal textures or shaders.
 private struct ConnectionFigures: View {
     let stats: ViewerSession.Snapshot
     let history: ConnectionHistory
     let hdr: Bool
-    let clicks: VideoRenderer.ClickSummary
-    let resetClicks: () -> Void
     let close: () -> Void
-    let german = viewerUsesGerman()
-    @State private var showLatency = false
-
-    private func number(_ value: Double, _ digits: Int, _ unit: String) -> String {
-        guard value.isFinite else { return "—" }
-        let locale = Locale(identifier: german ? "de_DE" : "en_US")
-        return String(format: "%.\(digits)f", locale: locale, value) + " " + unit
-    }
-
-    private func metric(_ label: String, _ value: String, warning: ConnectionHistory.Warning = .none) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: label).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-            HStack(spacing: 4) {
-                Text(verbatim: value).monospacedDigit().minimumScaleFactor(0.8)
-                if warning != .none {
-                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
-                        .accessibilityLabel(warning == .high ? viewerText("High", "Hoch") : viewerText("Elevated", "Erhöht"))
-                }
-            }
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(warning == .high ? Color.red : warning == .elevated ? .orange : .white)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-
-    private func chart(_ label: String, _ value: String, _ field: KeyPath<ConnectionHistory.Sample, Double>,
-                       _ color: Color, warning: ConnectionHistory.Warning = .none) -> some View {
-        HStack(spacing: 10) {
-            metric(label, value, warning: warning).frame(width: 114)
-            Canvas { context, size in
-                let samples = history.samples
-                let tint = warning == .high ? Color.red : warning == .elevated ? .orange : color
-                for tick in 0...6 {
-                    let x = size.width * CGFloat(tick) / 6
-                    context.fill(Path(CGRect(x: x, y: 0, width: 1, height: size.height)), with: .color(.white.opacity(0.10)))
-                }
-                guard let last = samples.last else { return }
-                let peak = max(1, samples.lazy.map { $0[keyPath: field] }.filter(\.isFinite).max() ?? 0)
-                var previous: CGPoint?
-                var previousTime = 0.0
-                var line = Path()
-                var fill = Path()
-                for sample in samples {
-                    let reading = sample[keyPath: field]
-                    guard reading.isFinite else { previous = nil; continue }
-                    let x = size.width * (1 - (last.time - sample.time) / ConnectionHistory.duration)
-                    let point = CGPoint(x: x, y: 3 + (size.height - 6) * (1 - reading / peak))
-                    if let previous, sample.time - previousTime < 1.5 {
-                        line.addLine(to: point)
-                        fill.move(to: CGPoint(x: previous.x, y: size.height))
-                        fill.addLine(to: previous)
-                        fill.addLine(to: point)
-                        fill.addLine(to: CGPoint(x: x, y: size.height))
-                        fill.closeSubpath()
-                    } else { line.move(to: point) }
-                    previous = point
-                    previousTime = sample.time
-                }
-                context.fill(fill, with: .linearGradient(Gradient(colors: [tint.opacity(0.26), tint.opacity(0.02)]),
-                                                         startPoint: .zero, endPoint: CGPoint(x: 0, y: size.height)))
-                context.stroke(line, with: .color(tint), style: StrokeStyle(lineWidth: 1.7, lineCap: .round, lineJoin: .round))
-                if let p = previous {
-                    context.fill(Path(ellipseIn: CGRect(x: p.x - 2.5, y: p.y - 2.5, width: 5, height: 5)), with: .color(tint))
-                }
-            }
-            .frame(height: 32)
-            .accessibilityHidden(true)
-        }
-    }
-
-    private var latencyRange: String {
-        stats.frameLatency?.fromEncoder == true
-            ? viewerText("End of encoding → display", "Ende der Kodierung → Anzeige")
-            : viewerText("Capture → display", "Aufnahme → Anzeige")
-    }
-
-    private var latencyButton: some View {
-        let label = viewerText("Video latency", "Bildlatenz")
-        let total = stats.frameLatency.map { "≈ " + number($0.medianMs, 1, "ms") } ?? "—"
-        return Button {
-            showLatency.toggle()
-        } label: {
-            HStack(spacing: 7) {
-                Image(systemName: "timer").foregroundStyle(.cyan)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(label)
-                    Text(latencyRange).font(.system(size: 10)).foregroundStyle(.secondary).minimumScaleFactor(0.8)
-                }
-                Spacer()
-                Text("Median").font(.system(size: 11)).foregroundStyle(.secondary)
-                Text(verbatim: total).font(.system(size: 15, weight: .semibold)).monospacedDigit()
-                Image(systemName: showLatency ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 11, weight: .bold)).foregroundStyle(.cyan)
-            }
-            .font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 10).frame(height: 36)
-            .background(.cyan.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).focusable(false)
-        .accessibilityLabel(label + ", " + latencyRange).accessibilityValue(total)
-        .help(showLatency ? viewerText("Show graphs", "Kurven anzeigen") :
-                viewerText("Show video latency by stage", "Bildlatenz aufschlüsseln"))
-    }
-
-    private var clickStatistics: some View {
-        let label = viewerText("Click → picture change", "Klick → Bildänderung")
-        let mean = clicks.meanMs.map { viewerText("Avg ", "Ø ") + number($0, 1, "ms") } ?? "—"
-        let count = clicks.total == 1
-            ? viewerText("\(clicks.matched) of 1 click", "\(clicks.matched) von 1 Klick")
-            : viewerText("\(clicks.matched) of \(clicks.total) clicks", "\(clicks.matched) von \(clicks.total) Klicks")
-        let last = clicks.lastMs.map { viewerText(" · Last ", " · Zuletzt ") + number($0, 1, "ms") } ?? ""
-        let hint = clicks.total == 0 ? viewerText("Automatic measurement", "Automatische Messung") : count + last
-        let reset = viewerText("Reset click statistics", "Klickstatistik zurücksetzen")
-        return HStack(spacing: 7) {
-            Image(systemName: "cursorarrow.click").foregroundStyle(.mint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.system(size: 13, weight: .medium))
-                Text(verbatim: hint).font(.system(size: 10)).foregroundStyle(.secondary)
-                    .monospacedDigit().minimumScaleFactor(0.8)
-            }
-            Spacer(minLength: 0)
-            Text(verbatim: mean).font(.system(size: 15, weight: .semibold)).monospacedDigit()
-                .layoutPriority(1)
-                .accessibilityLabel(viewerText("Average ", "Durchschnitt ") + mean)
-            Button(action: resetClicks) {
-                Image(systemName: "arrow.counterclockwise").font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.mint).frame(width: 26, height: 26)
-                    .background(.mint.opacity(0.13), in: Circle()).contentShape(Circle())
-            }
-            .buttonStyle(.plain).focusable(false)
-            .accessibilityLabel(reset).help(reset)
-        }
-        .padding(.horizontal, 10).frame(height: 40)
-        .background(.mint.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-        .help(viewerText("Average since connecting or resetting. Only changes near a click within 1.5 s count. Motion can also trigger a reading.",
-                         "Durchschnitt seit Verbindung oder Zurücksetzen. Nur Änderungen am Klickpunkt innerhalb von 1,5 s zählen. Auch Bewegung kann eine Messung auslösen."))
-    }
-
-    private func stage(_ label: String, _ ms: Double?, _ color: Color, estimate: Bool = false) -> some View {
-        let value = number(ms ?? .nan, 2, "ms")
-        return HStack(spacing: 8) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(label)
-            Spacer()
-            Text(verbatim: (estimate && ms?.isFinite == true ? "≈ " : "") + value).monospacedDigit().fontWeight(.semibold)
-        }
-        .font(.system(size: 12))
-        .accessibilityElement(children: .combine)
-    }
-
-    private var latencyDetails: some View {
-        let frame = stats.frameLatency?.median
-        return VStack(spacing: 5) {
-            HStack {
-                Text(viewerText("Breakdown of the median frame", "Zeiten des Medianbilds"))
-                Spacer()
-                Text(verbatim: "P95  " + number(stats.frameLatency?.p95Ms ?? .nan, 1, "ms"))
-                    .monospacedDigit()
-                    .help(viewerText("95% of presented frames were this fast or faster.", "95 % der angezeigten Bilder waren so schnell oder schneller."))
-            }
-            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
-            if let stages = frame?.host.stages {
-                stage(viewerText("Capture to encoder", "Aufnahme bis Encoder"), stages.beforeEncodeMs, .blue)
-                stage(viewerText("Encoding", "Kodierung"), stages.encodeMs, .cyan)
-                stage(viewerText("Waiting to send", "Bis zum Versand"), stages.afterEncodeMs, .indigo)
-                stage(viewerText("Transport to Mac", "Transport zum Mac"), frame?.transportMs, .teal, estimate: true)
-                    .help(viewerText("From sending to the complete frame on the Mac, including queueing and reassembly.",
-                                     "Vom Versand bis zum vollständigen Bild auf dem Mac, inklusive Warteschlangen und Zusammensetzen."))
-            } else {
-                stage(viewerText("Host incl. encoding + network", "Host inkl. Kodierung + Netzwerk"), frame?.hostAndNetworkMs, .cyan, estimate: true)
-                Text(frame == nil ? viewerText("Waiting for a displayed frame with timing data", "Warte auf ein angezeigtes Bild mit Zeitdaten") :
-                        viewerText("No separate encoding timestamps for this frame", "Für dieses Bild fehlen separate Encoder-Zeitstempel"))
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Spacer(minLength: 0)
-            }
-            stage(viewerText("Mac preparation", "Vorbereitung am Mac"), frame?.preparationMs, .orange)
-            stage(viewerText("Decoding", "Dekodierung"), frame?.decodeMs, .mint)
-            stage(viewerText("Rendering + display wait", "Rendern + Warten auf Anzeige"), frame?.displayMs, .purple)
-            Divider()
-            if stats.frameLatency?.fromEncoder == true {
-                stage(viewerText("Capture → display", "Aufnahme → Anzeige"), frame?.totalMs, .cyan, estimate: true)
-            } else {
-                stage(viewerText("Mac arrival → display", "Mac-Empfang → Anzeige"), frame?.localMs ?? stats.onScreenMedianMs, .mint)
-            }
-        }
-        .frame(height: 171)
-    }
+    @State private var details = false
+    @State private var help: StatsTarget?
 
     var body: some View {
-        let resolution = stats.size.isEmpty ? "—" : stats.size
-        let frequency = stats.refreshHz > 0 ? "\(stats.refreshHz) Hz" : "— Hz"
-        let format = [stats.codec, stats.chroma, hdr ? "HDR" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
-        let dismiss = viewerText("Close statistics", "Statistik schließen")
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "chart.bar.fill").foregroundStyle(.cyan).accessibilityHidden(true)
-                Text("Stats").font(.system(size: 14, weight: .bold))
-                Text(verbatim: "\(resolution) · \(frequency)")
-                    .font(.system(size: 13, weight: .medium)).monospacedDigit().foregroundStyle(.secondary)
-                Spacer()
-                Button(action: close) {
-                    Image(systemName: "xmark.circle.fill").font(.system(size: 16))
-                        .foregroundStyle(.secondary).frame(width: 24, height: 24).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).focusable(false).help(dismiss).accessibilityLabel(dismiss)
-            }
-            latencyButton
-            if showLatency {
-                latencyDetails
-            } else {
-                VStack(spacing: 10) {
-                    chart(viewerText("Displayed", "Angezeigt"), number(stats.shownFps, 0, "FPS"), \.fps, .mint)
-                    chart("Bitrate", number(stats.megabitsPerSecond, 1, "Mbit/s"), \.bitrate, .cyan)
-                    chart("Round Trip (RTT)", number(stats.latestRoundTripMs, 1, "ms"), \.rtt, .purple,
-                          warning: .latency(stats.latestRoundTripMs))
-                        .help(viewerText("Mac to host and back. Orange from 50 ms, red from 100 ms.",
-                                         "Vom Mac zum Host und zurück. Orange ab 50 ms, Rot ab 100 ms."))
-                }
-                .frame(height: 116)
-                Divider()
-                HStack(spacing: 8) {
-                    metric(viewerText("Received", "Empfangen"), number(stats.receivedFps, 0, "FPS"))
-                    metric("Decoder", number(stats.decodeMedianMs, 1, "ms"))
-                    metric(viewerText("Lost frames", "Bildverluste"), String(stats.lost), warning: history.lossWarning)
-                        .help(viewerText("Session total. In the last 2 s, orange from 1 new loss, red from 3.",
-                                         "Gesamt seit Verbindung. In den letzten 2 s Orange ab 1 neuem Verlust, Rot ab 3."))
-                }
-            }
-            clickStatistics
+        let data = ConnectionValues(stats, history, hdr: hdr, details: details)
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                if showLatency, let rtt = stats.frameLatency?.median.host.syncRTTUs, rtt > 0 {
-                    Text(verbatim: viewerText("Clock estimate ±", "Uhrabgleich ±") + number(Double(rtt) / 2000, 2, "ms"))
-                        .help(viewerText("Half the round trip used for clock alignment. Asymmetric routes and clock drift can affect estimates.",
-                                         "Halbe Umlaufzeit beim Uhrabgleich. Unterschiedliche Hin- und Rückwege sowie Uhrendrift beeinflussen Schätzwerte."))
-                } else {
-                    Text(verbatim: format.isEmpty ? "—" : format)
-                }
+                Image(systemName: "waveform.path.ecg").foregroundStyle(.cyan)
+                Text(viewerText("Connection", "Verbindung")).bold()
+                Text(verbatim: data.screen).foregroundStyle(.secondary)
                 Spacer()
-                Text(showLatency ? viewerText("Video · 0.5 s", "Video · 0,5 s") : viewerText("Charts · 30 s", "Kurven · 30 s"))
+                Button(action: close) { Image(systemName: "xmark.circle.fill") }
+                    .accessibilityLabel(viewerText("Close statistics", "Statistik schließen"))
             }
-            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            Divider()
+            HStack {
+                ForEach(data.metrics, id: \.target) { metric in
+                    Button { help = help == metric.target ? nil : metric.target } label: {
+                        VStack(alignment: .leading) {
+                            Text(verbatim: metric.label).foregroundStyle(.secondary)
+                            Text(verbatim: metric.value + (metric.value == "—" ? "" : " " + metric.unit))
+                                .font(.system(size: 17, weight: .semibold)).monospacedDigit().minimumScaleFactor(0.7)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
+            if let help { Text(verbatim: help.explanation.joined(separator: " ")).lineLimit(3) }
+            Divider()
+            HStack {
+                Text(verbatim: data.status).foregroundStyle(data.warning == .none ? Color.primary : .orange)
+                Spacer()
+                Button { details.toggle() } label: {
+                    Text("Details")
+                    Image(systemName: details ? "chevron.up" : "chevron.down")
+                }.foregroundStyle(.cyan)
+            }
+            if details {
+                ForEach(data.rows, id: \.label) { row in
+                    HStack { Text(verbatim: row.label); Spacer(); Text(verbatim: row.value).monospacedDigit() }
+                }
+                Text(verbatim: data.format).foregroundStyle(.secondary)
+            }
         }
-        .lineLimit(1)
-        .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 13)
-        .frame(width: 372)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.16)))
+        .buttonStyle(.plain).font(.system(size: 12)).lineLimit(1)
+        .padding(16).frame(width: 360)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
         .environment(\.colorScheme, .dark)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(viewerText("Connection statistics", "Verbindungsstatistik"))
-        .id(german)
     }
 }
 
@@ -294,7 +222,6 @@ final class ConnectionCard: NSView {
 
     init(session: ViewerSession, in clip: NSView, picture: ViewerView) {
         self.session = session
-        session.renderer?.enableClickMeasurement()
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(self)
@@ -333,7 +260,8 @@ final class ConnectionCard: NSView {
             guard let self, streaming else { return }
             latest = stats
             history.append(.init(time: ProcessInfo.processInfo.systemUptime, fps: stats.shownFps,
-                                 bitrate: stats.megabitsPerSecond, rtt: stats.latestRoundTripMs, lost: stats.lost))
+                                 latency: stats.frameLatency?.median.totalMs ?? .nan,
+                                 rtt: stats.latestRoundTripMs, lost: stats.lost))
             metal?.update(stats, history: history)
             if !isHidden { update(stats) }
         }.store(in: &readings)
@@ -368,13 +296,7 @@ final class ConnectionCard: NSView {
     }
 
     private func update(_ stats: ViewerSession.Snapshot) {
-        let card = ConnectionFigures(stats: stats, history: history, hdr: session.streamHDR,
-                                     clicks: session.renderer?.clickSummary ?? .init(),
-                                     resetClicks: { [weak self] in
-                                         guard let self else { return }
-                                         self.session.renderer?.resetClickSummary()
-                                         self.update(self.latest)
-                                     }) { [weak session] in
+        let card = ConnectionFigures(stats: stats, history: history, hdr: session.streamHDR) { [weak session] in
             session?.showStats = false
         }
         if let content { content.rootView = card; return }

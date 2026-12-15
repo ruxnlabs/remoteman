@@ -121,10 +121,24 @@ struct WindowButtons: View {
     }
 }
 
-/// Dragging here moves the window (macOS 15 and later; before that the window is moved from its edges' title strip).
-private struct MovesWindow: ViewModifier {
-    func body(content: Content) -> some View {
-        if #available(macOS 15.0, *) { content.gesture(WindowDragGesture()) } else { content }
+/// The grip and computer name form a single local drag target, including on macOS 14.
+private struct CapsuleDragRegion: NSViewRepresentable {
+    let hint: String
+
+    final class Handle: NSView {
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window, event.window === window, !window.styleMask.contains(.fullScreen) else { return }
+            window.performDrag(with: event)
+        }
+    }
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) {
+        if view.toolTip != hint { view.toolTip = hint }
     }
 }
 
@@ -165,6 +179,18 @@ struct SessionCapsule<Controls: View>: View {
             BarDivider()
             // The computer's name over the picture's size and rate, as on the iPad and the Linux viewer.
             HStack(spacing: 7) {
+                if !fullScreen {
+                    VStack(spacing: 3) {
+                        ForEach(0..<3) { _ in
+                            HStack(spacing: 3) {
+                                Circle().frame(width: 3, height: 3)
+                                Circle().frame(width: 3, height: 3)
+                            }
+                        }
+                    }
+                    .foregroundStyle(.white.opacity(0.82))
+                    .accessibilityHidden(true)
+                }
                 StatusDot(color: Tokens.green)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
@@ -181,13 +207,15 @@ struct SessionCapsule<Controls: View>: View {
                     }
                 }
             }
-            .frame(maxWidth: nameWidth, alignment: .leading)
+            .frame(maxWidth: nameWidth.map { $0 + (fullScreen ? 0 : 16) }, alignment: .leading)
             .padding(.horizontal, 8)
             .frame(height: 48)
             .contentShape(Rectangle())
-            // The window has no title bar in a session: it is moved by the pill's name.
-            .modifier(MovesWindow())
-            .help(localize("Drag to move the window", "Ziehen, um das Fenster zu bewegen"))
+            .overlay {
+                if !fullScreen {
+                    CapsuleDragRegion(hint: localize("Drag to move the window", "Fenster verschieben"))
+                }
+            }
             BarDivider()
             controls
         }

@@ -42,3 +42,8 @@ close(summary.median.transportMs, 12.5)
 close(summary.p95Ms, 41.5)
 close(FrameLatency.summary((1...20).map { sample(Int64($0) * 1000, .init()) })!.p95Ms, 24)
 print("PASS: frame timestamps, clock uncertainty, missing timings, median frame and 95th percentile")
+let capture = FrameLatency.summary([old, frame, sample(6_000)], fromCapture: true)!
+precondition(!capture.fromEncoder)
+close(capture.medianMs, 11)
+close(capture.p95Ms, 22.5)
+print("PASS: capture to display stays consistent with partial encoder timings")

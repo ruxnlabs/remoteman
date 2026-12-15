@@ -39,7 +39,28 @@ final class CoreClient: SharingLink {
     /// Setting this before connecting is what makes the host leave the cursor out of the picture.
     var onCursorShape: ((CGImage?, _ hotX: Int, _ hotY: Int) -> Void)?
     /// Where the host's cursor is, as fractions of the display, and whether it is on it.
-    var onCursorAt: ((Float, Float, Bool) -> Void)?
+    var onCursorAt: ((Float, Float, Bool, UInt64?) -> Void)?
+    struct CursorClick {
+        let id, motion, receivedNs: UInt64
+        let point: SIMD2<Float>
+        let before: SIMD2<Float>?
+
+        init?(_ message: [String: Any], receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+            guard let id = message["click"] as? UInt64, let motion = message["motion"] as? UInt64,
+                  let x = message["x"] as? NSNumber, let y = message["y"] as? NSNumber else { return nil }
+            self.id = id
+            self.motion = motion
+            self.receivedNs = receivedNs
+            point = SIMD2(x.floatValue, y.floatValue)
+            if let pair = message["before"] as? [NSNumber], pair.count == 2,
+               (0..<1).contains(pair[0].floatValue), (0..<1).contains(pair[1].floatValue) {
+                before = SIMD2(pair[0].floatValue, pair[1].floatValue)
+            } else {
+                before = nil
+            }
+        }
+    }
+    var onCursorClick: ((CursorClick) -> Void)?
     /// One of the host's feature messages (sound_format, status, file_result, camera_keyframe).
     var onMessage: (([String: Any]) -> Void)?
     /// One Opus packet of the desktop's sound: the packet, whether it is the first after a
@@ -129,11 +150,16 @@ final class CoreClient: SharingLink {
                 ? nil
                 : { ctx, x, y, visible in
                     let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
-                    me.onCursorAt?(x, y, visible != 0)
+                    let motion = rm_current_cursor_motion()
+                    me.onCursorAt?(x, y, visible != 0, motion == UInt64.max ? nil : motion)
                 },
             on_message: { ctx, json in
                 let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
                 guard let json, let m = CoreClient.object(String(cString: json)) else { return }
+                if m["t"] as? String == "cursor_click" {
+                    if let sample = CursorClick(m) { me.onCursorClick?(sample) }
+                    return
+                }
                 me.onMessage?(m)
             },
             on_sound: { ctx, data, len, start, seq, timeUs in
@@ -253,6 +279,16 @@ final class CoreClient: SharingLink {
     func pointerOn(_ index: UInt8) { with { rm_client_pointer_on($0, index) } }
     func pointerTo(x: Float, y: Float) { with { rm_client_pointer_to($0, x, y) } }
     func pointerBy(dx: Float, dy: Float) { with { rm_client_pointer_by($0, dx, dy) } }
+    func trackedPointerBy(dx: Float, dy: Float) -> UInt64 {
+        var id: UInt64 = 0
+        with { id = rm_client_pointer_by_tracked($0, dx, dy) }
+        return id
+    }
+    func trackedButton(_ b: UInt8) -> UInt64 {
+        var id: UInt64 = 0
+        with { id = rm_client_button_tracked($0, b) }
+        return id
+    }
     func button(_ b: UInt8, down: Bool) { with { rm_client_button($0, b, down ? 1 : 0) } }
     func scroll(dx: Float, dy: Float) { with { rm_client_scroll($0, dx, dy) } }
     func key(usage: UInt16, down: Bool) { with { rm_client_key($0, usage, down ? 1 : 0) } }

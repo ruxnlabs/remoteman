@@ -35,6 +35,19 @@ enum InputSettings {
     static var pinchZooms: Bool { flag(pinchZoomsKey, default: true) }
     static var localPointer: Bool { flag(localPointerKey, default: true) }
     static var captured: Bool { flag(capturedKey, default: false) }
+    #if os(macOS)
+    // Both timed tests require a separately drawn, captured cursor. Requiring
+    // explicit ABBA=0 for the continuous run leaves ordinary direct use alone.
+    static func prepareCursorTest(_ env: [String: String], defaults: UserDefaults = .standard) {
+        guard env["RM_CURSOR_TIMING"] == "1", env["RM_CURSOR_PREDICT"] == "1",
+              env["RM_CURSOR_ABBA"] == "1" ||
+                (env["RM_CURSOR_ABBA"] == "0" && env["RM_CURSOR_DIRECT"] == "1") else { return }
+        var overrides = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        overrides[capturedKey] = true
+        overrides[localPointerKey] = true
+        defaults.setVolatileDomain(overrides, forName: UserDefaults.argumentDomain)
+    }
+    #endif
     static var trackpadTouch: Bool { (d.string(forKey: touchModeKey) ?? "trackpad") == "trackpad" }
     static var viewZoom: Bool { flag(viewZoomKey, default: true) }
     static var tapToClick: Bool { flag(tapToClickKey, default: true) }
