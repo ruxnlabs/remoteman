@@ -126,7 +126,10 @@ mod enctest;
 mod hdr;
 #[cfg(windows)]
 mod gamepad;
+#[cfg(windows)]
 mod input;
+#[cfg(windows)]
+mod input_timing;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]
