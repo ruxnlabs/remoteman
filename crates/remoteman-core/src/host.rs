@@ -6,6 +6,7 @@
 //! One client at a time: a new one takes the place of the old.
 
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use remoteman_proto::control::{Message, encode_bytes};
 use remoteman_proto::input::Event;
 use remoteman_proto::media::{self, Packet};
-use remoteman_proto::video::{CursorAt, Reassembler, fragment};
+use remoteman_proto::video::{CursorAt, FrameTiming, Reassembler, fragment};
 use remoteman_transport::{Connection, Identity, RecvStream, Trust, WanRelay, listen_with_relay, peer_fingerprint, read_message, write_message};
 
 use crate::blob::{self, BlobEvent, BlobSender, Chunk};
@@ -70,6 +71,9 @@ pub struct ClientInfo {
     /// while it is here and the session is locked when it leaves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub logged_in_here: bool,
+    /// Linux daemon to agent only. Also signals support for timed frames over IPC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_clock_us: Option<u64>,
 }
 
 /// What [`Host::second_factor`] says when it is on.
@@ -164,6 +168,8 @@ pub struct Frame {
     pub key: bool,
     pub recovery: bool,
     pub capture_us: u64,
+    /// The encoder call on the same clock as capture, if measured.
+    pub encode_us: Option<Range<u64>>,
 }
 
 /// What a [`Link`] carries besides the cursor.
@@ -226,12 +232,20 @@ impl OutputMixer {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn monotonic_us() -> u64 {
+    use rustix::time::{ClockId, clock_gettime};
+    let t = clock_gettime(ClockId::Monotonic);
+    t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1000
+}
+
 /// The way to one connected client. Cheap to clone; usable from any thread.
 #[derive(Clone)]
 pub struct Link {
     frames: tokio::sync::mpsc::Sender<Out>,
     cursor: tokio::sync::mpsc::UnboundedSender<CursorMsg>,
     clock: Instant,
+    frame_timing: bool,
     /// What is sent through this copy is the second display's picture.
     second: bool,
 }
@@ -253,11 +267,22 @@ impl Link {
     /// client through another process (the Linux agent behind the system daemon). `elapsed_us`
     /// is what the client's session clock reads now, so both processes stamp alike.
     pub fn pipe(elapsed_us: u64) -> (Link, LinkEnd) {
+        Self::agent_pipe(elapsed_us, None)
+    }
+
+    pub(crate) fn agent_pipe(elapsed_us: u64, origin: Option<u64>) -> (Link, LinkEnd) {
         let (frames, frame_rx) = tokio::sync::mpsc::channel::<Out>(4);
         let (cursor, cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
+        // Account for time spent handing off the desktop between processes.
+        #[cfg(target_os = "linux")]
+        let elapsed_us = origin.map_or(elapsed_us, |start| monotonic_us().saturating_sub(start));
         let now = Instant::now();
         let clock = now.checked_sub(Duration::from_micros(elapsed_us)).unwrap_or(now);
-        (Link { frames, cursor, clock, second: false }, LinkEnd { frames: frame_rx, cursor: cursor_rx })
+        (Link { frames, cursor, clock, frame_timing: origin.is_some(), second: false }, LinkEnd { frames: frame_rx, cursor: cursor_rx })
+    }
+
+    pub fn measure_frames(&self) -> bool {
+        self.frame_timing && !self.second
     }
 
     /// Start the picture afresh as something else: another size or codec, or another desktop
@@ -277,13 +302,20 @@ impl Link {
     /// so an encoder calling this is held back and frames get skipped before encoding, never
     /// after. Returns false once the client is gone.
     pub fn send_frame(&self, data: &[u8], key: bool, capture_us: u64) -> bool {
-        self.frames.blocking_send(self.out(Out::Frame(Frame { data: data.to_vec(), key, recovery: false, capture_us }))).is_ok()
+        self.send_frame_with_timing(data, key, false, capture_us, None)
     }
 
     /// As [`Self::send_frame`], for the first frame after a reported loss that leans on nothing
     /// the client missed: the client picks the picture up again at it.
     pub fn send_recovery_frame(&self, data: &[u8], capture_us: u64) -> bool {
-        self.frames.blocking_send(self.out(Out::Frame(Frame { data: data.to_vec(), key: false, recovery: true, capture_us }))).is_ok()
+        self.send_frame_with_timing(data, false, true, capture_us, None)
+    }
+
+    /// As [`Self::send_frame`] or [`Self::send_recovery_frame`], with optional readings of
+    /// [`Self::now_us`] immediately before and after the encoder call.
+    pub fn send_frame_with_timing(&self, data: &[u8], key: bool, recovery: bool, capture_us: u64, encode_us: Option<Range<u64>>) -> bool {
+        let frame = Frame { data: data.to_vec(), key, recovery, capture_us, encode_us };
+        self.frames.blocking_send(self.out(Out::Frame(frame))).is_ok()
     }
 
     /// The cursor's image changed (for clients that draw it themselves). Zero size: no cursor.
@@ -1210,7 +1242,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         Some(g) => g,
         None => greet(conn).await.map_err(no)?,
     };
-    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity } = hello else {
+    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, frame_timing } = hello else {
         return Err(no(anyhow::anyhow!("the first message wasn't client_hello")));
     };
     // A new device, held for the owner's word: it is told to wait (and can show the code),
@@ -1264,10 +1296,14 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Out>(4);
     let (cursor_tx, mut cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
-    let link = Link { frames: frame_tx, cursor: cursor_tx, clock, second: false };
+    let link = Link { frames: frame_tx, cursor: cursor_tx, clock, frame_timing, second: false };
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let client_name = name.trim().to_owned();
-    let info = ClientInfo { name, fingerprint, display, decoders, cursor, unlock, attach_only: way_in.as_deref() == Some("attach"), logged_in_here: false };
+    #[cfg(target_os = "linux")]
+    let frame_clock_us = frame_timing.then(|| monotonic_us().saturating_sub(link.now_us()));
+    #[cfg(not(target_os = "linux"))]
+    let frame_clock_us = None;
+    let info = ClientInfo { name, fingerprint, display, decoders, cursor, unlock, attach_only: way_in.as_deref() == Some("attach"), logged_in_here: false, frame_clock_us };
     // Reachable through `Host::link` before the handler hears of the client, so nothing it
     // sends from the start is lost.
     *current_link.lock().unwrap() = Some(link.clone());
@@ -1396,16 +1432,33 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     continue;
                 }
             };
-            lead.frame(&f.data, f.key, f.capture_us, now(), number);
+            let frame_epoch = now();
+            lead.frame(&f.data, f.key, f.capture_us, frame_epoch, number);
             wait_to_send(conn, behind).await?;
             behind = f.data.len();
             let max = conn.max_datagram_size().context("the client doesn't take datagrams")?;
             // With parity the data is cut a little smaller, and a copy sent later is cut so too.
             let (datagrams, cut) = if parity {
-                (remoteman_proto::video::fragment_with_parity(&f.data, f.key, f.recovery, now(), number, f.capture_us, max, remoteman_proto::video::PARITY_GROUP), remoteman_proto::video::parity_cut(max))
+                (remoteman_proto::video::fragment_with_parity(&f.data, f.key, f.recovery, frame_epoch, number, f.capture_us, max, remoteman_proto::video::PARITY_GROUP), remoteman_proto::video::parity_cut(max))
             } else {
-                (fragment(&f.data, f.key, f.recovery, now(), number, f.capture_us, max), max)
+                (fragment(&f.data, f.key, f.recovery, frame_epoch, number, f.capture_us, max), max)
             };
+            if frame_timing && let Some(encode) = &f.encode_us {
+                let timing = FrameTiming {
+                    epoch: frame_epoch,
+                    number,
+                    capture_us: f.capture_us,
+                    encode_start_us: encode.start,
+                    encode_end_us: encode.end,
+                    send_us: clock.elapsed().as_micros() as u64,
+                };
+                // Try once. Waiting would delay video, and send_datagram could evict queued fragments.
+                tokio::select! {
+                    biased;
+                    _ = conn.send_datagram_wait(timing.write().into()) => {}
+                    _ = std::future::ready(()) => {}
+                }
+            }
             for d in datagrams {
                 sent = sent.wrapping_add(1);
                 if drop_one_in.is_some_and(|n| sent % n == 0) {
@@ -1426,7 +1479,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                 write_message(&mut *send.lock().await, &Message::Status { bitrate: None, host_us: Some(*median) }).await?;
                 took.clear();
             }
-            last[0] = Some((f, now(), number, tokio::time::Instant::now() + REPEAT_AFTER, cut));
+            last[0] = Some((f, frame_epoch, number, tokio::time::Instant::now() + REPEAT_AFTER, cut));
             number = number.wrapping_add(1);
         }
         // The handler dropped its link without the client leaving: nothing more to send.
@@ -1714,6 +1767,60 @@ pub(crate) async fn read_input(mut stream: RecvStream, first: u8, calls: &mpsc::
 mod tests {
     use super::*;
     use remoteman_proto::input::Button;
+
+    #[test]
+    fn frame_timing_is_optional_and_matches_the_primary_frame() -> Result<()> {
+        use remoteman_proto::video::Fragment;
+        use remoteman_transport::{Expect, connect};
+
+        const MODE: Mode = Mode { codec: crate::Codec::Hevc, chroma: crate::Chroma::C420, depth: 8 };
+        const FLAGS: [(bool, bool); 3] = [(true, false), (false, true), (false, false)];
+        struct Desk;
+        impl HostHandler for Desk {
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                for (i, (key, recovery)) in FLAGS.into_iter().enumerate() {
+                    let start = link.now_us();
+                    link.send_frame_with_timing(&[i as u8], key, recovery, i as u64, Some(start..link.now_us()));
+                }
+                link.send_frame(b"untimed", false, link.now_us());
+                Ok(Accept { mode: MODE, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {}
+        }
+
+        for frame_timing in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let host = Host::start(HostOptions {
+                listen: "127.0.0.1:0".parse()?, state: dir.path().into(), name: "test".into(), os: "test".into(),
+                features: vec!["video".into()], pair: true, test_drop_one_in: None, wan_relay: None,
+            }, Desk)?;
+            host.runtime.as_ref().unwrap().block_on(async {
+                let (_endpoint, conn, _) = connect(host.address, &Identity::generate()?, Expect::Anyone).await?;
+                let (mut send, _recv) = conn.open_bi().await?;
+                write_message(&mut send, &Message::ClientHello {
+                    proto: crate::PROTO, name: "viewer".into(), decoders: vec![MODE], cursor: false,
+                    display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
+                    unlock: None, way_in: None, parity: false, frame_timing,
+                }).await?;
+                let next = || tokio::time::timeout(Duration::from_secs(2), conn.read_datagram());
+                for (i, flags) in FLAGS.into_iter().enumerate() {
+                    if frame_timing {
+                        let t = FrameTiming::parse(&next().await??)?;
+                        assert_eq!((t.epoch, t.number, t.capture_us), (1, i as u32, i as u64));
+                    }
+                    let (f, _) = Fragment::parse(&next().await??)?;
+                    assert_eq!((f.epoch, f.frame, f.capture_us), (1, i as u32, i as u64));
+                    assert_eq!((f.key, f.recovery), flags);
+                }
+                let d = next().await??;
+                assert_eq!(Fragment::parse(&d)?.1, b"untimed");
+                anyhow::Ok(())
+            })?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn input_datagram_recovers_dropped_pointer_by_and_ignores_stale() {

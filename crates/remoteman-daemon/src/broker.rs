@@ -710,7 +710,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     }
                 }
             }
-            ToDaemon::Frame { key, recovery, capture_us, data } => {
+            ToDaemon::Frame { key, recovery, capture_us, encode_us, data } => {
                 let _sending = shared.sending.lock().unwrap();
                 let link = {
                     let st = shared.state.lock().unwrap();
@@ -718,11 +718,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                 };
                 // Waits while the network is behind, which holds this agent's encoder back.
                 if let Some(link) = link {
-                    if recovery {
-                        link.send_recovery_frame(&data, capture_us);
-                    } else {
-                        link.send_frame(&data, key, capture_us);
-                    }
+                    link.send_frame_with_timing(&data, key, recovery, capture_us, encode_us);
                 }
             }
             // The second display's picture, the same way.
