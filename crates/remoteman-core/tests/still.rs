@@ -170,7 +170,7 @@ impl Pair {
 }
 
 #[test]
-#[ignore = "run with RM_CURSOR_PREDICT=1"]
+#[cfg_attr(not(target_os = "macos"), ignore = "run with RM_CURSOR_PREDICT=1")]
 fn cursor_motion_reconciles_at_the_click() {
     let p = pair("prediction", None);
     let timeout = Duration::from_secs(2);
@@ -201,7 +201,7 @@ fn cursor_motion_reconciles_at_the_click() {
 }
 
 #[test]
-#[ignore = "run with RM_CURSOR_PREDICT=1"]
+#[cfg_attr(not(target_os = "macos"), ignore = "run with RM_CURSOR_PREDICT=1")]
 fn cursor_click_receipts() {
     let p = pair("clicks", None);
     let timeout = Duration::from_secs(2);
@@ -250,7 +250,7 @@ fn cursor_click_receipts() {
 }
 
 #[test]
-#[ignore = "run with RM_CURSOR_PREDICT=1"]
+#[cfg_attr(not(target_os = "macos"), ignore = "run with RM_CURSOR_PREDICT=1")]
 fn cursor_same_motion_only_reports_a_changed_position_after_down() {
     let p = pair("same-motion", None);
     let timeout = Duration::from_secs(2);

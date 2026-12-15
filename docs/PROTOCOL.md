@@ -369,7 +369,14 @@ occur in the history. Other records end the history and require stream delivery.
 checks the entire datagram, drops gaps and already processed prefixes, and submits the
 remaining records in order at most 64 ahead of the stream. Later stream copies count without
 being submitted again. This trades more traffic for recovery of short gaps. Both paths use the
-same QUIC connection and may share a packet. The experiment is off by default.
+same QUIC connection and may share a packet. If the peers do not negotiate this
+feature, the viewer uses the original input path.
+
+Windows processes input on a dedicated serial worker by default. A quick check
+reuses the current thread's desktop only when it is still the active input
+desktop. An inconclusive result runs the full desktop selection. The two
+local settings are independent of protocol negotiation. Set `RM_INPUT_WORKER=0`
+or `RM_INPUT_DESKTOP_FAST=0` on Windows to disable either one.
 
 ### Pen
 
