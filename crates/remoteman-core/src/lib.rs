@@ -7,8 +7,10 @@
 
 pub mod blob;
 pub mod clock;
+mod cursor_feedback;
 pub mod ffi;
 pub mod host;
+mod input_preview;
 mod join;
 pub mod permissions;
 pub mod rate;
@@ -128,6 +130,10 @@ pub trait Handler: Send + 'static {
     /// left this display. The host reports every move, the app's own included, so an app that
     /// draws the cursor at its own pointer uses this only when it hasn't moved it itself.
     fn cursor_at(&mut self, _x: f32, _y: f32, _visible: bool) {}
+    /// Host position and the last relative motion processed when it was sampled.
+    fn cursor_at_motion(&mut self, x: f32, y: f32, visible: bool, _motion: Option<u64>) {
+        self.cursor_at(x, y, visible);
+    }
     /// One of the feature messages from the host (`sound_format`, `camera_keyframe`, `status`,
     /// `file_result`, ...): see docs/PROTOCOL.md, "Features".
     fn message(&mut self, _message: &Message) {}
@@ -262,6 +268,7 @@ pub const CLOSE_REVOKED: u32 = 3;
 /// Client-side state for low-latency QUIC input datagrams (`media::KIND_INPUT`).
 #[derive(Default)]
 struct InputDatagramSender {
+    preview: input_preview::Sender,
     display: u8,
     pointer_seq: [u32; 2],
     cum_dx_q8: [i64; 2],
@@ -283,6 +290,8 @@ pub struct Client {
     _endpoint: Endpoint,
     input: tokio::sync::mpsc::UnboundedSender<Event>,
     input_dgram: std::sync::Mutex<InputDatagramSender>,
+    preview_enabled: bool,
+    click_feedback: bool,
     counters: Arc<Counters>,
     /// The host's name and operating system, from its hello.
     pub host_name: String,
@@ -388,7 +397,10 @@ impl Client {
         let now_us = move || clock.elapsed().as_micros() as u64;
         handler.stage(Stage::Hello);
         let (mut send, mut recv) = conn.open_bi().await?;
-        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true }).await?;
+        let cursor_click = o.cursor && input_preview::click_feedback()
+            && std::env::var("RM_CURSOR_ADAPT").as_deref() != Ok("0")
+            && std::env::var("RM_CURSOR_QUALITY").as_deref() != Ok("0");
+        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, cursor_click }).await?;
         let (host_name, host_os, host_features, host_second_factor) = loop {
             match read_message(&mut recv).await?.context("the host closed the connection")? {
                 Message::HostHello { name, os, features, second_factor, .. } => break (name, os, features, second_factor.is_some()),
@@ -398,6 +410,8 @@ impl Client {
                 _ => {}
             }
         };
+        let click_feedback = cursor_click && [input_preview::FEATURE, input_preview::CURSOR_MOTION, input_preview::CURSOR_CLICK]
+            .iter().all(|feature| host_features.iter().any(|f| f == feature));
         // The host sends its hello after accepting this device. A cancelled pairing
         // leaves no pin, and concurrent confirmations cannot replace an existing one.
         if pairing {
@@ -476,7 +490,7 @@ impl Client {
                     Message::Error { code, message } => {
                         let _ = failed.send(format!("{code}: {message}"));
                     }
-                    m @ (Message::OutputVolumeState { .. } | Message::SoundFormat { .. } | Message::CameraKeyframe | Message::Status { .. } | Message::FileResult { .. } | Message::Features { .. } | Message::Display { .. }) => {
+                    m @ (Message::CursorClick { .. } | Message::OutputVolumeState { .. } | Message::SoundFormat { .. } | Message::CameraKeyframe | Message::Status { .. } | Message::FileResult { .. } | Message::Features { .. } | Message::Display { .. }) => {
                         let _ = epoch_tx.send(FromHost::Message(m));
                     }
                     _ => {}
@@ -546,6 +560,7 @@ impl Client {
             // be its only one.
             let mut early2 = std::collections::VecDeque::new();
             let mut replay = std::collections::VecDeque::new();
+            let mut cursor_feedback = cursor_feedback::Receiver::default();
             let reason = loop {
                 // Kept datagrams go first, in the order they came.
                 let d = if let Some(d) = replay.pop_front() {
@@ -559,6 +574,9 @@ impl Client {
                             r.reset(info.epoch);
                             (started, need_key, missed) = (true, true, None);
                             handler.stream(&info);
+                            if let Some((c, motion)) = cursor_feedback.stream(info.epoch) {
+                                handler.cursor_at_motion(c.x, c.y, c.visible, motion);
+                            }
                             replay.extend(early.drain(..));
                             continue;
                         }
@@ -574,6 +592,11 @@ impl Client {
                             continue;
                         }
                         FromHost::Message(m) => {
+                            if let Message::CursorClick { epoch, click, motion, x, y, .. } = &m
+                                && (!click_feedback || !started || *epoch != r.epoch() || click <= motion
+                                    || !(0.0..1.0).contains(x) || !(0.0..1.0).contains(y)) {
+                                continue;
+                            }
                             handler.message(&m);
                             continue;
                         }
@@ -609,6 +632,12 @@ impl Client {
                             early2.push_back(d);
                             continue;
                         }
+                        if d.first() == Some(&KIND_CURSOR) {
+                            if let Some((c, motion)) = cursor_feedback.receive(&d, started.then_some(r.epoch())) {
+                                handler.cursor_at_motion(c.x, c.y, c.visible, motion);
+                            }
+                            continue;
+                        }
                         if !started {
                             continue;
                         }
@@ -637,12 +666,6 @@ impl Client {
                                 need_key2 = false;
                                 let age = (*offset_rx.borrow()).map(|offset| now_us() as i64 + offset - frame.capture_us as i64);
                                 handler.frame2(&frame, age);
-                                continue;
-                            }
-                            Some(&KIND_CURSOR) => {
-                                if let Ok(c) = CursorAt::parse(&d) {
-                                    handler.cursor_at(c.x, c.y, c.visible);
-                                }
                                 continue;
                             }
                             Some(&media::KIND_SOUND) => {
@@ -726,6 +749,9 @@ impl Client {
             _endpoint: endpoint,
             input,
             input_dgram: std::sync::Mutex::new(InputDatagramSender::default()),
+            click_feedback,
+            preview_enabled: host_features.iter().any(|f| f == input_preview::FEATURE)
+                && (input_preview::enabled() || (input_preview::predict_cursor() && host_features.iter().any(|f| f == input_preview::CURSOR_MOTION))),
             counters,
             host_name,
             host_os,
@@ -845,7 +871,9 @@ impl Client {
                         st.display = d;
                     }
                 }
-                Event::PointerBy { dx, dy } => {
+                // In preview mode the delta and the following click must share
+                // one sequence, even across a lost movement and a reversal.
+                Event::PointerBy { dx, dy } if !self.preview_enabled => {
                     let payload = self.input_dgram.lock().ok().and_then(|mut st| {
                         let idx = st.display as usize;
                         if idx >= st.pointer_seq.len() {
@@ -910,7 +938,43 @@ impl Client {
                 _ => {}
             }
         }
-        let _ = self.input.send(event);
+        if self.preview_enabled {
+            self.send_ordered(event);
+        } else {
+            let _ = self.input.send(event);
+        }
+    }
+
+    // Assign stream positions in enqueue order even if two input sources race.
+    fn send_ordered(&self, event: Event) -> u64 {
+        let mut st = self.input_dgram.lock().unwrap();
+        if let Some(packet) = st.preview.record(&event) {
+            let _ = self.conn.send_datagram(packet.into());
+        }
+        if self.input.send(event).is_err() { return 0; }
+        st.preview.position()
+    }
+
+    /// Send once, returning its one-based stream position or zero on the legacy path.
+    pub fn pointer_by_tracked(&self, dx: f32, dy: f32) -> u64 {
+        let event = Event::PointerBy { dx, dy };
+        if self.preview_enabled {
+            self.send_ordered(event)
+        } else {
+            self.send(event);
+            0
+        }
+    }
+
+    /// Send a down exactly once. Zero means the host won't provide a dedicated receipt.
+    pub fn button_tracked(&self, button: Button) -> u64 {
+        let event = Event::Button { button, down: true };
+        if self.click_feedback {
+            self.send_ordered(event)
+        } else {
+            self.send(event);
+            0
+        }
     }
 
     pub fn stats(&self) -> Stats {
@@ -949,5 +1013,30 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod cursor_motion_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    #[test]
+    fn cursor_motion_callback_preserves_zero_and_scopes_the_id() {
+        extern "C" fn record(ctx: *mut c_void, _: f32, _: f32, _: u8) {
+            let results = unsafe { &mut *ctx.cast::<Vec<u64>>() };
+            results.push(ffi::rm_current_cursor_motion());
+        }
+        let mut results = Vec::<u64>::new();
+        let mut callbacks = ffi::RmCallbacks {
+            ctx: std::ptr::from_mut(&mut results).cast(), on_frame: None, on_frame2: None,
+            on_stream: None, on_closed: None, on_cursor_shape: None, on_cursor_at: Some(record), on_message: None,
+            on_sound: None, on_blob: None, on_stage: None, on_pairing: None, on_stream2: None,
+        };
+        for id in [Some(0), Some(1 << 40), None] {
+            callbacks.cursor_at_motion(0.5, 0.5, true, id);
+            assert_eq!(ffi::rm_current_cursor_motion(), u64::MAX);
+        }
+        assert_eq!(results, [0, 1 << 40, u64::MAX]);
     }
 }

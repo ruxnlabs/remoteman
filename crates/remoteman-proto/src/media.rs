@@ -23,6 +23,8 @@ pub const KIND_RUMBLE: u8 = 9;
 
 const INPUT_SUB_POINTER_BY: u8 = 1;
 const INPUT_SUB_GAMEPAD: u8 = 2;
+/// Redundant stream events, negotiated separately as input_preview_v1.
+pub const INPUT_SUB_PREVIEW: u8 = 3;
 
 /// True when `seq` is strictly newer than `last` in wrapping 32-bit sequence space.
 pub fn seq_is_newer(seq: u32, last: Option<u32>) -> bool {
