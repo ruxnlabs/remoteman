@@ -1371,7 +1371,12 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let client_name = name.trim().to_owned();
     #[cfg(target_os = "linux")]
-    let frame_clock_us = frame_timing.then(|| monotonic_us().saturating_sub(link.now_us()));
+    let frame_clock_us = frame_timing.then(|| {
+        // Read `link.now_us()` first so any preemption pushes the agent origin later rather
+        // than ahead of this clock, preserving `encode_end_us <= send_us`.
+        let elapsed = link.now_us();
+        monotonic_us().saturating_sub(elapsed)
+    });
     #[cfg(not(target_os = "linux"))]
     let frame_clock_us = None;
     let info = ClientInfo { name, fingerprint, display, decoders, cursor, unlock, attach_only: way_in.as_deref() == Some("attach"), logged_in_here: false, frame_clock_us };
@@ -1516,19 +1521,22 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                 (fragment(&f.data, f.key, f.recovery, frame_epoch, number, f.capture_us, max), max)
             };
             if frame_timing && let Some(encode) = &f.encode_us {
-                let timing = FrameTiming {
-                    epoch: frame_epoch,
-                    number,
-                    capture_us: f.capture_us,
-                    encode_start_us: encode.start,
-                    encode_end_us: encode.end,
-                    send_us: clock.elapsed().as_micros() as u64,
-                };
-                // Try once. Waiting would delay video, and send_datagram could evict queued fragments.
-                tokio::select! {
-                    biased;
-                    _ = conn.send_datagram_wait(timing.write().into()) => {}
-                    _ = std::future::ready(()) => {}
+                let send_us = clock.elapsed().as_micros() as u64;
+                if f.capture_us <= encode.start && encode.start <= encode.end && encode.end <= send_us {
+                    let timing = FrameTiming {
+                        epoch: frame_epoch,
+                        number,
+                        capture_us: f.capture_us,
+                        encode_start_us: encode.start,
+                        encode_end_us: encode.end,
+                        send_us,
+                    };
+                    // Try once. Waiting would delay video, and send_datagram could evict queued fragments.
+                    tokio::select! {
+                        biased;
+                        _ = conn.send_datagram_wait(timing.write().into()) => {}
+                        _ = std::future::ready(()) => {}
+                    }
                 }
             }
             for d in datagrams {
