@@ -18,10 +18,10 @@ use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::StationsAndDesktops::{
-    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetThreadDesktop, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_IO, UOI_NAME,
+    CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId, OpenProcessToken};
-use windows::core::{BOOL, PWSTR};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::PWSTR;
 
 thread_local! {
     /// The desktop this thread was last moved to, by name, with its handle (kept open while the
@@ -81,132 +81,6 @@ pub fn follow() -> Option<String> {
             }
         }
     })
-}
-
-/// An owned OpenInputDesktop handle from a retiring session worker. Windows
-/// cannot close it while its thread is attached. The handler drops it after join.
-pub struct RetiredDesktop(HDESK);
-
-// SAFETY: this process owns the handle. Only the handler closes it after join.
-unsafe impl Send for RetiredDesktop {}
-
-pub fn retire_worker() -> Option<RetiredDesktop> {
-    ON.take().map(|(_, owned)| RetiredDesktop(owned))
-}
-
-impl Drop for RetiredDesktop {
-    fn drop(&mut self) {
-        // SAFETY: ownership came from ON, never from GetThreadDesktop.
-        if let Err(e) = unsafe { CloseDesktop(self.0) } {
-            tracing::warn!(%e, "could not close the retired input worker's desktop");
-        }
-    }
-}
-
-/// Keep the same W11 name lifetime. Report which check actually ran, even
-/// when a full desktop selection after an inconclusive query failed.
-pub fn follow_for_input() -> (Option<String>, &'static str) {
-    thread_local! {
-        static FAST: bool = crate::input::default_on(std::env::var("RM_INPUT_DESKTOP_FAST").ok().as_deref());
-    }
-    select_input(FAST.with(|fast| *fast), thread_input, follow)
-}
-
-fn thread_input() -> Option<(HDESK, BOOL, u32)> {
-    // SAFETY: GetThreadDesktop lends us the calling thread's desktop. Never close
-    // or retain this handle. Both output buffers live through the synchronous call.
-    unsafe {
-        let current = GetThreadDesktop(GetCurrentThreadId()).ok()?;
-        let mut io = BOOL(0);
-        let mut needed = 0;
-        GetUserObjectInformationW(
-            HANDLE(current.0), UOI_IO, Some((&raw mut io).cast()), size_of::<BOOL>() as u32, Some(&mut needed),
-        ).ok()?;
-        Some((current, io, needed))
-    }
-}
-
-fn select_input(
-    fast: bool,
-    query: impl FnOnce() -> Option<(HDESK, BOOL, u32)>,
-    full: impl FnOnce() -> Option<String>,
-) -> (Option<String>, &'static str) {
-    if !fast {
-        return (full(), "full");
-    }
-    let confirmed = ON.with(|on| {
-        let on = on.borrow();
-        let (name, bound) = on.as_ref()?;
-        let (current, io, needed) = query()?;
-        (*bound == current && needed == size_of::<BOOL>() as u32 && io == BOOL(1)).then(|| name.clone())
-    });
-    // follow() may mutably borrow ON, switch desktops and close the old handle.
-    if confirmed.is_some() { (confirmed, "fast") } else { (full(), "fallback") }
-}
-
-#[cfg(test)]
-mod input_desktop_tests {
-    use super::*;
-
-    fn desktop(id: usize) -> HDESK {
-        HDESK(std::ptr::without_provenance_mut(id))
-    }
-
-    #[test]
-    fn input_defaults_can_be_disabled_and_invalid_values_use_the_full_path() {
-        assert!(crate::input::default_on(None));
-        assert!(crate::input::default_on(Some("1")));
-        for value in ["", "0", "true", "01", "1 "] {
-            assert!(!crate::input::default_on(Some(value)));
-        }
-        ON.set(Some(("Default".into(), desktop(1))));
-        let selected = select_input(false, || panic!("unexpected query"), || Some("Winlogon".into()));
-        assert_eq!(selected, (Some("Winlogon".into()), "full"));
-        ON.take();
-    }
-
-    #[test]
-    fn uncertain_results_always_run_full_selection_and_propagate_failure() {
-        ON.set(Some(("Default".into(), desktop(1))));
-        for result in [
-            None,
-            Some((desktop(2), BOOL(1), 4)),
-            Some((desktop(1), BOOL(0), 4)),
-            Some((desktop(1), BOOL(1), 0)),
-            Some((desktop(1), BOOL(1), 8)),
-            Some((desktop(1), BOOL(2), 4)),
-        ] {
-            let mut called = false;
-            let selected = select_input(true, || result, || {
-                called = true;
-                None
-            });
-            assert!(called);
-            assert_eq!(selected, (None, "fallback"));
-        }
-        ON.take();
-    }
-
-    #[test]
-    fn every_send_needs_fresh_confirmation_on_its_own_thread() {
-        let positive = || Some((desktop(1), BOOL(1), 4));
-        let bind = || {
-            ON.set(Some(("Default".into(), desktop(1))));
-            Some("Default".into())
-        };
-        assert_eq!(select_input(true, || panic!("unbound"), bind), (Some("Default".into()), "fallback"));
-        assert_eq!(select_input(true, positive, || panic!("confirmed")), (Some("Default".into()), "fast"));
-        std::thread::spawn(move || {
-            assert_eq!(select_input(true, positive, || None), (None, "fallback"));
-        }).join().unwrap();
-        let switch = || {
-            ON.set(Some(("Winlogon".into(), desktop(2))));
-            Some("Winlogon".into())
-        };
-        assert_eq!(select_input(true, || Some((desktop(1), BOOL(0), 4)), switch), (Some("Winlogon".into()), "fallback"));
-        assert_eq!(select_input(true, || Some((desktop(2), BOOL(1), 4)), || panic!("confirmed")), (Some("Winlogon".into()), "fast"));
-        ON.take();
-    }
 }
 
 /// The SID, as text, of a token's user.

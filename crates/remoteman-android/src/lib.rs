@@ -287,6 +287,7 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_connect<'l>(
             pair: pair != 0,
             display: Display { width: width as u32, height: height as u32, scale, refresh: refresh as u32, placement: parse_placement(placement), hdr: false, headroom: 0.0 },
             decoders: modes,
+            input_mode: Default::default(),
             test_drop_one_in: None,
             test_delay_lost_ms: None,
             cursor: false,

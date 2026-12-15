@@ -55,7 +55,7 @@ impl CursorAt {
 
     pub fn parse_feedback(d: &[u8]) -> Result<(Self, Option<u32>, Option<u64>), Error> {
         let at = Self::parse(d)?;
-        let expected = match d[1] & !1 {
+        let expected = match d[1] & (Self::SEQUENCE | Self::MOTION) {
             0 => Self::LEN,
             Self::SEQUENCE => Self::LEN + 4,
             flags if flags == (Self::SEQUENCE | Self::MOTION) => Self::LEN + 4 + 8,
@@ -64,13 +64,10 @@ impl CursorAt {
         if d.len() < expected {
             return Err(Error::Truncated("cursor feedback"));
         }
-        if d.len() > expected {
-            return Err(Error::TooLong(d.len()));
-        }
         let sequence = (d[1] & Self::SEQUENCE != 0)
             .then(|| u32::from_le_bytes(d[Self::LEN..Self::LEN + 4].try_into().unwrap()));
         let motion = (d[1] & Self::MOTION != 0)
-            .then(|| u64::from_le_bytes(d[Self::LEN + 4..].try_into().unwrap()));
+            .then(|| u64::from_le_bytes(d[Self::LEN + 4..expected].try_into().unwrap()));
         Ok((at, sequence, motion))
     }
 
@@ -506,21 +503,21 @@ mod tests {
     }
 
     #[test]
-    fn cursor_feedback_requires_matching_flags_and_length() {
+    fn cursor_feedback_requires_known_fields_and_ignores_extensions() {
         let c = CursorAt { epoch: 3, visible: true, x: 0.25, y: 0.5 };
         for mut d in [c.write(), c.write_numbered(1), c.write_feedback(1, Some(2))] {
             for n in 0..d.len() {
                 assert!(CursorAt::parse_feedback(&d[..n]).is_err());
             }
-            d.push(0);
-            assert!(CursorAt::parse_feedback(&d).is_err());
+            let known = CursorAt::parse_feedback(&d).unwrap();
+            d[1] |= 0x80;
+            assert_eq!(CursorAt::parse_feedback(&d).unwrap(), known);
+            d.extend_from_slice(&[42, 99]);
+            assert_eq!(CursorAt::parse_feedback(&d).unwrap(), known);
         }
         let mut d = c.write();
         d[1] |= 4; // Motion without a cursor sequence.
         d.extend_from_slice(&2_u64.to_le_bytes());
-        assert!(CursorAt::parse_feedback(&d).is_err());
-        let mut d = c.write_numbered(1);
-        d[1] |= 8;
         assert!(CursorAt::parse_feedback(&d).is_err());
     }
 

@@ -11,6 +11,7 @@ mod cursor_feedback;
 pub mod ffi;
 pub mod host;
 mod input_preview;
+pub use input_preview::InputMode;
 mod join;
 pub mod permissions;
 pub mod rate;
@@ -42,6 +43,8 @@ use remoteman_transport::{Connection, Endpoint, Expect, Identity, read_message, 
 pub use remoteman_transport::{WanRelay, parse_fingerprint};
 
 pub struct Options {
+    /// Highest input extension this viewer wants to negotiate.
+    pub input_mode: InputMode,
     /// `host:port`.
     pub host: String,
     /// Where this device's identity and its known hosts are kept.
@@ -291,6 +294,7 @@ pub struct Client {
     input: tokio::sync::mpsc::UnboundedSender<Event>,
     input_dgram: std::sync::Mutex<InputDatagramSender>,
     preview_enabled: bool,
+    motion_feedback: bool,
     click_feedback: bool,
     counters: Arc<Counters>,
     /// The host's name and operating system, from its hello.
@@ -397,11 +401,10 @@ impl Client {
         let now_us = move || clock.elapsed().as_micros() as u64;
         handler.stage(Stage::Hello);
         let (mut send, mut recv) = conn.open_bi().await?;
-        let cursor_motion = o.cursor && input_preview::predict_cursor(cfg!(target_os = "macos"));
-        let cursor_click = cursor_motion && input_preview::click_feedback()
-            && std::env::var("RM_CURSOR_ADAPT").as_deref() != Ok("0")
-            && std::env::var("RM_CURSOR_QUALITY").as_deref() != Ok("0");
-        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, cursor_motion, cursor_click }).await?;
+        let input_preview = o.input_mode >= InputMode::Ordered;
+        let cursor_motion = o.cursor && o.input_mode >= InputMode::Motion;
+        let cursor_click = cursor_motion && o.input_mode == InputMode::Clicks;
+        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, input_preview, cursor_motion, cursor_click }).await?;
         let (host_name, host_os, host_features, host_second_factor) = loop {
             match read_message(&mut recv).await?.context("the host closed the connection")? {
                 Message::HostHello { name, os, features, second_factor, .. } => break (name, os, features, second_factor.is_some()),
@@ -411,8 +414,10 @@ impl Client {
                 _ => {}
             }
         };
-        let click_feedback = cursor_click && [input_preview::FEATURE, input_preview::CURSOR_MOTION, input_preview::CURSOR_CLICK]
-            .iter().all(|feature| host_features.iter().any(|f| f == feature));
+        let offered = |name| host_features.iter().any(|f| f == name);
+        let preview_enabled = input_preview && offered(input_preview::FEATURE);
+        let motion_feedback = preview_enabled && cursor_motion && offered(input_preview::CURSOR_MOTION);
+        let click_feedback = motion_feedback && cursor_click && offered(input_preview::CURSOR_CLICK);
         // The host sends its hello after accepting this device. A cancelled pairing
         // leaves no pin, and concurrent confirmations cannot replace an existing one.
         if pairing {
@@ -751,8 +756,8 @@ impl Client {
             input,
             input_dgram: std::sync::Mutex::new(InputDatagramSender::default()),
             click_feedback,
-            preview_enabled: host_features.iter().any(|f| f == input_preview::FEATURE)
-                && (input_preview::enabled() || (cursor_motion && host_features.iter().any(|f| f == input_preview::CURSOR_MOTION))),
+            preview_enabled,
+            motion_feedback,
             counters,
             host_name,
             host_os,
@@ -959,7 +964,7 @@ impl Client {
     /// Send once, returning its one-based stream position or zero on the legacy path.
     pub fn pointer_by_tracked(&self, dx: f32, dy: f32) -> u64 {
         let event = Event::PointerBy { dx, dy };
-        if self.preview_enabled {
+        if self.motion_feedback {
             self.send_ordered(event)
         } else {
             self.send(event);

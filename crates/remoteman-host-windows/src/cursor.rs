@@ -20,7 +20,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use remoteman_core::CursorShape;
 use remoteman_core::host::Link;
@@ -38,50 +38,13 @@ fn position_on(info: &CURSORINFO, a: Area) -> (f32, f32, bool) {
     (x as f32 / a.width.max(1) as f32, y as f32 / a.height.max(1) as f32, visible)
 }
 
-/// Read on the input thread, independent of the cursor thread's polling interval.
-pub struct ClickProbe {
-    area: Arc<Mutex<Area>>,
-    timing: Option<(u64, Duration)>,
-}
-
-impl ClickProbe {
-    pub fn new(area: Arc<Mutex<Area>>) -> Self {
-        let timing = (std::env::var("RM_CLICK_TIMING").as_deref() == Ok("1")).then_some((0, Duration::ZERO));
-        Self { area, timing }
-    }
-
-    pub fn before(&self) -> Option<[f32; 2]> {
-        // Keep RM_CLICK_TIMING specific to the original post-injection query.
-        Self::query(&self.area, None)
-    }
-
-    pub fn after(&mut self) -> Option<[f32; 2]> {
-        Self::query(&self.area, self.timing.as_mut())
-    }
-
-    fn query(area: &Mutex<Area>, timing: Option<&mut (u64, Duration)>) -> Option<[f32; 2]> {
-        // Both queries run on the input thread after following the desktop.
-        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-        let start = timing.as_ref().map(|_| Instant::now());
-        // SAFETY: `info` is sized as the call wants.
-        let result = unsafe { GetCursorInfo(&mut info) };
-        if let (Some(start), Some((count, total))) = (start, timing) {
-            *total += start.elapsed();
-            *count += 1;
-        }
-        result.ok()?;
-        // Never hold up subsequent input while the display area is being updated.
-        let (x, y, visible) = position_on(&info, *area.try_lock().ok()?);
-        visible.then_some([x, y])
-    }
-}
-
-impl Drop for ClickProbe {
-    fn drop(&mut self) {
-        if let Some((queries, total)) = self.timing && queries > 0 {
-            tracing::info!(queries, mean_us = total.as_secs_f64() * 1e6 / queries as f64, "GetCursorInfo after button down");
-        }
-    }
+/// Sample only after an accepted down on a known input desktop.
+pub fn click_position(area: &Mutex<Area>) -> Option<[f32; 2]> {
+    let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is sized as the call wants.
+    unsafe { GetCursorInfo(&mut info) }.ok()?;
+    let (x, y, visible) = position_on(&info, *area.try_lock().ok()?);
+    visible.then_some([x, y])
 }
 
 /// The pointer as a picture draws it: its image (RGBA, colour premultiplied), where its top

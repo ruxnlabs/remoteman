@@ -41,7 +41,7 @@ fn connect(name: &str, features: &[&str]) -> (std::path::PathBuf, Host, Client, 
     let (input_tx, input) = mpsc::channel();
     let (links, link) = mpsc::channel();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: features.iter().map(|f| f.to_string()).collect(), pair: true, test_drop_one_in: None, wan_relay: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: features.iter().map(|f| f.to_string()).collect(), pair: true, input_mode: Default::default(), test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, links },
     )
     .unwrap();
@@ -53,6 +53,7 @@ fn connect(name: &str, features: &[&str]) -> (std::path::PathBuf, Host, Client, 
             pair: true,
             display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
             decoders: vec![MODE],
+            input_mode: Default::default(),
             test_drop_one_in: None,
             test_delay_lost_ms: None,
             cursor: false,

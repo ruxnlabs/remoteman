@@ -8,28 +8,46 @@ pub(crate) const FEATURE: &str = "input_preview_v1";
 pub(crate) const CURSOR_MOTION: &str = "cursor_motion_v1";
 pub(crate) const CURSOR_CLICK: &str = "cursor_click_v1";
 
-pub(crate) fn click_feedback() -> bool {
-    std::env::var("RM_CURSOR_CLICK").as_deref() != Ok("0")
-}
 const HEADER: usize = 10;
 const WINDOW: usize = 8;
 const MAX_LEAD: u64 = 64;
 
-// Only the Mac viewer draws a predicted cursor by default. Windows hosts
-// accept the extension from a capable viewer. A diagnostic override still
-// lets another client exercise the protocol or either endpoint opt out.
-pub(crate) fn predict_cursor(default: bool) -> bool {
-    std::env::var("RM_CURSOR_PREDICT").map_or(default, |v| v == "1")
+/// Highest input extension supported by this endpoint. Each level includes
+/// the preceding ones. Both peers must agree before the host enables it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InputMode {
+    #[default]
+    Legacy,
+    Ordered,
+    Motion,
+    Clicks,
 }
 
-pub(crate) fn accepts_motion(cursor_motion: bool, cursor_click: bool) -> bool {
-    // Earlier preview viewers asked for click receipts before there was a
-    // separate motion flag. They already understand numbered positions.
-    cursor_motion || cursor_click
-}
+impl InputMode {
+    pub(crate) fn negotiate(self, features: &[String], preview: bool, motion: bool, click: bool) -> Self {
+        let has = |name| features.iter().any(|f| f == name);
+        if !has("input") || !(preview || motion || click) {
+            Self::Legacy
+        } else if !has("cursor") || !(motion || click) {
+            self.min(Self::Ordered)
+        } else if click {
+            self
+        } else {
+            self.min(Self::Motion)
+        }
+    }
 
-pub(crate) fn enabled() -> bool {
-    std::env::var("RM_INPUT_PREVIEW").as_deref() == Ok("1")
+    pub(crate) fn advertise(self, features: &mut Vec<String>) {
+        if self >= Self::Ordered && features.iter().any(|f| f == "input") {
+            features.push(FEATURE.into());
+            if self >= Self::Motion && features.iter().any(|f| f == "cursor") {
+                features.push(CURSOR_MOTION.into());
+                if self == Self::Clicks {
+                    features.push(CURSOR_CLICK.into());
+                }
+            }
+        }
+    }
 }
 
 fn immediate(event: &Event) -> bool {
@@ -138,10 +156,14 @@ mod tests {
 
     #[test]
     fn old_viewers_keep_plain_positions_and_clicks_are_optional() {
-        assert!(!accepts_motion(false, false));
-        assert!(accepts_motion(true, false));
-        assert!(accepts_motion(false, true));
-        assert!(accepts_motion(true, true));
+        use InputMode::*;
+        let f = ["input".to_string(), "cursor".to_string()];
+        assert_eq!(Clicks.negotiate(&f, false, false, false), Legacy);
+        assert_eq!(Clicks.negotiate(&f, true, false, false), Ordered);
+        assert_eq!(Clicks.negotiate(&f, false, true, false), Motion);
+        assert_eq!(Clicks.negotiate(&f, false, false, true), Clicks);
+        assert_eq!(Motion.negotiate(&f, true, true, true), Motion);
+        assert_eq!(Clicks.negotiate(&f[1..], true, true, true), Legacy);
     }
 
     const DOWN: Event = Event::Key { usage: 4, down: true };

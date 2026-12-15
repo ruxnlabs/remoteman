@@ -179,8 +179,9 @@ impl Lead {
         send_all(&mut inner, || JMsg::Control(m.clone()));
     }
 
-    pub fn cursor_at(&self, d: &[u8]) {
-        send_all(&mut self.inner.lock().unwrap(), || JMsg::Datagram(d.to_vec()));
+    pub fn cursor_at(&self, at: remoteman_proto::video::CursorAt) {
+        // Only the lead negotiated feedback for its own input stream.
+        send_all(&mut self.inner.lock().unwrap(), || JMsg::Datagram(at.write()));
     }
 
     pub fn sound(&self, d: &[u8]) {
@@ -411,7 +412,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
                 if first[0] >= media::BLOB_FIRST || !control {
                     let _ = stream.stop(2u32.into());
                 } else {
-                    read_input(stream, first[0], &calls, &gate, None).await;
+                    let _ = read_input(stream, first[0], &calls, &gate, None).await;
                 }
             });
         }

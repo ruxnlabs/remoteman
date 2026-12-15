@@ -369,7 +369,8 @@ pub unsafe extern "C" fn rm_client_connect_with_attempt(
     }
     // Keep this exact certificate requirement through TLS, even if the pin file changes again.
     let given = crate::Given { expect: unlock_pin, ..Default::default() };
-    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None };
+    let input_mode = if cfg!(target_os = "macos") && callbacks.on_cursor_shape.is_some() { crate::InputMode::Clicks } else { crate::InputMode::Legacy };
+    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, input_mode, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None };
     let result = if let Some(attempt) = unsafe { attempt.as_ref() } {
         let mut rx = attempt.0.subscribe();
         Client::connect_until(options, given, callbacks, async {
@@ -1066,7 +1067,7 @@ pub unsafe extern "C" fn rm_host_start(
         }
     };
     let features = features.split(',').map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect();
-    match Host::start(HostOptions { listen, state: PathBuf::from(state), name, os, features, pair: pair != 0, test_drop_one_in: None, wan_relay: None }, callbacks) {
+    match Host::start(HostOptions { listen, state: PathBuf::from(state), name, os, features, pair: pair != 0, input_mode: Default::default(), test_drop_one_in: None, wan_relay: None }, callbacks) {
         Ok(h) => Box::into_raw(Box::new(h)),
         Err(e) => {
             report(err, err_len, &format!("{e:#}"));

@@ -29,13 +29,6 @@ use windows::Win32::UI::Controls::{CreateSyntheticPointerDevice, DestroySyntheti
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, XBUTTON1, XBUTTON2};
 
 use crate::display::Area;
-use crate::input_timing::{Injection, measure};
-
-/// The dedicated worker and fast desktop check run unless explicitly
-/// disabled. Keep malformed overrides on the conservative path.
-pub(crate) fn default_on(value: Option<&str>) -> bool {
-    matches!(value, None | Some("1"))
-}
 
 /// A synthetic pen device (`CreateSyntheticPointerDevice`), destroyed when dropped.
 struct PenDevice(HSYNTHETICPOINTERDEVICE);
@@ -254,59 +247,30 @@ impl Injector {
         }
         self.send(&[mouse_input(MOUSEEVENTF_MOVE, 1, 0, 0), mouse_input(MOUSEEVENTF_MOVE, -1, 0, 0)]);
     }
-    fn send(&mut self, inputs: &[INPUT]) {
-        self.send_with(inputs, None, |_| {});
-    }
-
-    /// Only a single mouse or key packet from the current input can carry a tag.
-    fn send_one(&mut self, mut input: INPUT, timing: Option<&mut Injection>, before: impl FnOnce(Option<&mut Injection>)) {
-        if let Some(t) = timing.as_ref().filter(|t| t.tag != 0) {
-            match input.r#type {
-                INPUT_MOUSE => input.Anonymous.mi.dwExtraInfo = t.tag,
-                INPUT_KEYBOARD => input.Anonymous.ki.dwExtraInfo = t.tag,
-                _ => unreachable!(),
-            }
+    /// Only accepted input on a known desktop can anchor a cursor receipt.
+    fn send(&mut self, inputs: &[INPUT]) -> bool {
+        #[cfg(test)]
+        if let Some(recorded) = &self.recorded_inputs {
+            recorded.lock().unwrap().extend_from_slice(inputs);
+            return self.recorded_result.0 && self.recorded_result.1;
         }
-        self.send_with(&[input], timing, before);
-    }
-
-    fn send_with(&mut self, inputs: &[INPUT], mut timing: Option<&mut Injection>, before: impl FnOnce(Option<&mut Injection>)) {
         // Started by the service: onto the desktop that takes input now (the sign-in or lock
         // screen's, or the user's).
-        let (name, check) = measure(timing.as_deref_mut().map(|t| &mut t.desk), || {
-            #[cfg(test)]
-            if self.recorded_inputs.is_some() {
-                return (self.recorded_result.0.then(String::new), "full");
-            }
-            crate::desk::follow_for_input()
-        });
-        let desktop = name.is_some();
-        drop(name);
-        // Only sample on a known input desktop. Always attempt the same injection.
-        if desktop {
-            before(timing.as_deref_mut());
-        }
-        let taken = measure(timing.as_deref_mut().map(|t| &mut t.send), || {
-            #[cfg(test)]
-            if let Some(recorded) = &self.recorded_inputs {
-                recorded.lock().unwrap().extend_from_slice(inputs);
-                return if self.recorded_result.1 { inputs.len() as u32 } else { 0 };
-            }
-            // SAFETY: a slice of whole INPUTs and their size.
-            unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
-        });
-        if let Some(t) = timing {
-            t.desktop = desktop;
-            t.desk_path = Some(check);
-            t.requested = inputs.len() as u32;
-            t.accepted = taken;
-        }
+        let desktop = crate::desk::follow().is_some();
+        // SAFETY: a slice of whole INPUTs and their size.
+        let taken = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
         if taken as usize != inputs.len() {
             self.refused += 1;
             if self.refused == 1 {
                 tracing::warn!("Windows didn't take an input event ({}); is this process in the desktop's session, and is the desktop the user's (not the sign-in or a permission prompt)? Said once.", windows::core::Error::from_thread());
             }
+            return false;
         }
+        desktop
+    }
+
+    pub fn refused_count(&self) -> u32 {
+        self.refused
     }
 
     /// A spot on the client's display, as fractions, in desktop pixels.
@@ -314,10 +278,6 @@ impl Injector {
         let a = *self.area.lock().unwrap();
         let on = |f: f32, size: u32| ((f.clamp(0.0, 1.0) * size as f32) as i32).min(size as i32 - 1);
         POINT { x: a.left + on(x, a.width), y: a.top + on(y, a.height) }
-    }
-
-    pub fn refused_count(&self) -> u32 {
-        self.refused
     }
 
     pub fn holds_button(&self, button: Button) -> bool {
@@ -354,18 +314,17 @@ impl Injector {
         (injector, recorded)
     }
 
-    /// Send the usual down, including repeats. Only a new press accepted by Windows
-    /// can anchor a click position.
-    pub fn press(&mut self, button: Button, timing: Option<&mut Injection>, before: impl FnOnce(Option<&mut Injection>)) -> bool {
+    pub fn click(&mut self, button: Button, primary: bool) -> Option<[f32; 2]> {
         let held = self.holds_button(button);
-        let refused = self.refused;
-        self.button(button, true, timing, |timing| {
-            if !held { before(timing); }
-        });
-        !held && self.refused == refused
+        // Always send exactly once, including repeats and secondary displays.
+        if self.button(button, true) && primary && !held {
+            crate::cursor::click_position(&self.area)
+        } else {
+            None
+        }
     }
 
-    fn button(&mut self, button: Button, down: bool, timing: Option<&mut Injection>, before: impl FnOnce(Option<&mut Injection>)) {
+    fn button(&mut self, button: Button, down: bool) -> bool {
         let (press, release, data) = match button {
             Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
             Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
@@ -380,14 +339,10 @@ impl Injector {
         } else {
             self.buttons.retain(|&held| held != button);
         }
-        self.send_one(mouse_input(if down { press } else { release }, 0, 0, data), timing, before);
+        self.send(&[mouse_input(if down { press } else { release }, 0, 0, data)])
     }
 
     pub fn inject(&mut self, event: &Event) {
-        self.inject_with_timing(event, None);
-    }
-
-    pub fn inject_with_timing(&mut self, event: &Event, timing: Option<&mut Injection>) {
         match event {
             Event::PointerTo { x, y } => {
                 // Absolute positions are in 65536ths of the whole desktop (all monitors).
@@ -395,7 +350,7 @@ impl Injector {
                 // SAFETY: no arguments to get wrong.
                 let (left, top, width, height) = unsafe { (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
                 let unit = |at: i32, from: i32, size: i32| (((at - from) as i64 * 65535 + (size as i64 - 1) / 2) / (size as i64 - 1).max(1)) as i32;
-                self.send_one(mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, unit(p.x, left, width), unit(p.y, top, height), 0), timing, |_| {});
+                self.send(&[mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, unit(p.x, left, width), unit(p.y, top, height), 0)]);
             }
             Event::PointerBy { dx, dy } => {
                 // How fast relative moves come (a game's mouse): said every ten seconds of them.
@@ -416,10 +371,10 @@ impl Injector {
                 let (x, y) = (self.moved.0.trunc(), self.moved.1.trunc());
                 if x != 0.0 || y != 0.0 {
                     self.moved = (self.moved.0 - x, self.moved.1 - y);
-                    self.send_one(mouse_input(MOUSEEVENTF_MOVE, x as i32, y as i32, 0), timing, |_| {});
+                    self.send(&[mouse_input(MOUSEEVENTF_MOVE, x as i32, y as i32, 0)]);
                 }
             }
-            Event::Button { button, down } => self.button(*button, *down, timing, |_| {}),
+            Event::Button { button, down } => { self.button(*button, *down); }
             Event::Scroll { dx, dy } => {
                 // Towards the end of a document is a negative wheel turn; to the right is a
                 // positive one on the other wheel.
@@ -451,7 +406,7 @@ impl Injector {
                 } else {
                     self.keys.remove(usage);
                 }
-                self.send_one(key_input(k, *down), timing, |_| {});
+                self.send(&[key_input(k, *down)]);
             }
             Event::Text(text) => {
                 // Each UTF-16 unit as a key that types it, whatever the keyboard layout.
@@ -662,80 +617,6 @@ mod tests {
 
     const SHIFT: u16 = 0xe1;
 
-    fn extra_info(input: &INPUT) -> usize {
-        // SAFETY: the INPUT discriminant selects the active union field.
-        unsafe {
-            match input.r#type {
-                INPUT_MOUSE => input.Anonymous.mi.dwExtraInfo,
-                INPUT_KEYBOARD => input.Anonymous.ki.dwExtraInfo,
-                _ => panic!("unexpected packet"),
-            }
-        }
-    }
-
-    #[test]
-    fn timing_only_marks_submitted_packets_for_this_event() {
-        let (mut injector, recorded) = Injector::recording(Area { left: 0, top: 0, width: 100, height: 100 });
-        let mut fraction = Injection { tag: 0x5201_0001, ..Default::default() };
-        let half = Event::PointerBy { dx: 0.5, dy: 0.0 };
-        injector.inject_with_timing(&half, Some(&mut fraction));
-        assert_eq!((fraction.desktop, fraction.requested, fraction.accepted), (false, 0, 0));
-        assert!(recorded.lock().unwrap().is_empty());
-
-        for (index, event) in [
-            half,
-            Event::PointerTo { x: 0.2, y: 0.5 },
-            Event::Button { button: Button::Back, down: true },
-            Event::Button { button: Button::Back, down: false },
-            Event::Key { usage: SHIFT, down: true },
-            Event::Key { usage: SHIFT, down: false },
-        ].iter().enumerate() {
-            let tag = 0x5201_0002 + index;
-            let mut timing = Injection { tag, ..Default::default() };
-            injector.inject_with_timing(event, Some(&mut timing));
-            assert_eq!((timing.desktop, timing.requested, timing.accepted), (true, 1, 1));
-            let sent = recorded.lock().unwrap();
-            assert_eq!(sent.len(), index + 1);
-            assert_eq!(extra_info(&sent[index]), tag);
-        }
-
-        recorded.lock().unwrap().clear();
-        let mut untagged = Injection::default();
-        injector.inject_with_timing(&Event::Key { usage: SHIFT, down: true }, Some(&mut untagged));
-        let mut press = Injection { tag: 0x5201_0008, ..Default::default() };
-        injector.inject_with_timing(&Event::Button { button: Button::Back, down: true }, Some(&mut press));
-        injector.release_all();
-        injector.wake_pointer();
-        injector.inject(&Event::Text("x".into()));
-        injector.inject(&Event::Scroll { dx: 0.0, dy: 50.0 });
-        let sent = recorded.lock().unwrap();
-        assert_eq!(sent.len(), 9);
-        assert_eq!(extra_info(&sent[0]), 0);
-        assert_eq!(extra_info(&sent[1]), press.tag);
-        assert!(sent[2..].iter().all(|i| extra_info(i) == 0));
-    }
-
-    #[test]
-    fn desktop_and_send_failures_are_independent_and_repeats_never_probe() {
-        let (mut injector, sent) = Injector::recording(Area { left: 0, top: 0, width: 1, height: 1 });
-        let mut t = Injection::default();
-        injector.recorded_result = (false, true);
-        assert!(injector.press(Button::Left, Some(&mut t), |_| panic!("no desktop")));
-        assert_eq!((t.desktop, t.requested, t.accepted), (false, 1, 1));
-        injector.recorded_result = (true, false);
-        let mut refused = Injection { tag: 0x52ff_ffff, ..Default::default() };
-        assert!(!injector.press(Button::Right, Some(&mut refused), |timing| {
-            assert!(timing.is_some());
-            assert_eq!(sent.lock().unwrap().len(), 1);
-        }));
-        assert_eq!((refused.desktop, refused.requested, refused.accepted), (true, 1, 0));
-        assert_eq!(extra_info(&sent.lock().unwrap()[1]), refused.tag);
-        assert_eq!(injector.refused_count(), 1);
-        injector.recorded_result = (true, true);
-        assert!(!injector.press(Button::Right, None, |_| panic!("repeat")));
-        assert_eq!(sent.lock().unwrap().len(), 3);
-    }
-
     fn shift_and_back(injector: &mut Injector) {
         injector.inject(&Event::Key { usage: SHIFT, down: true });
         injector.inject(&Event::Button { button: Button::Back, down: true });
@@ -755,6 +636,19 @@ mod tests {
         let mouse = unsafe { input.Anonymous.mi };
         assert_eq!(mouse.mouseData, u32::from(XBUTTON1));
         assert_eq!(mouse.dwFlags, if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP });
+    }
+
+    #[test]
+    fn click_skips_unknown_desktops_refusals_and_repeats() {
+        let (mut injector, sent) = Injector::recording(Area { left: 0, top: 0, width: 640, height: 480 });
+        injector.recorded_result = (false, true);
+        assert_eq!(injector.click(Button::Left, true), None);
+        injector.recorded_result = (true, false);
+        assert_eq!(injector.click(Button::Right, true), None);
+        injector.recorded_result = (true, true);
+        assert_eq!(injector.click(Button::Left, true), None);
+        assert_eq!(injector.click(Button::Middle, false), None);
+        assert_eq!(sent.lock().unwrap().len(), 4);
     }
 
     #[test]
@@ -826,22 +720,6 @@ mod tests {
         assert_eq!(sent.len(), 4);
         assert_shift(sent[2], false);
         assert_back(sent[3], false);
-    }
-
-    #[test]
-    fn numbered_presses_send_one_packet_each_but_only_fresh_presses_qualify() {
-        let (mut injector, recorded) = Injector::recording(Area { left: 0, top: 0, width: 1, height: 1 });
-        let mut probes = Vec::new();
-        let mut probe = || probes.push(recorded.lock().unwrap().len());
-        assert!(injector.press(Button::Left, None, |_| probe()));
-        assert!(!injector.press(Button::Left, None, |_| probe()));
-        injector.inject(&Event::Button { button: Button::Left, down: false });
-        assert!(injector.press(Button::Left, None, |_| probe()));
-        assert_eq!(probes, [0, 3]);
-        assert_eq!(mouse_packets(&recorded), [
-            (MOUSEEVENTF_LEFTDOWN, 0), (MOUSEEVENTF_LEFTDOWN, 0),
-            (MOUSEEVENTF_LEFTUP, 0), (MOUSEEVENTF_LEFTDOWN, 0),
-        ]);
     }
 
     #[test]

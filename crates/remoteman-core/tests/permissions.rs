@@ -64,7 +64,7 @@ fn start(name: &str) -> Rig {
     let (links, _) = mpsc::channel();
     let features = ["video", "input", "pen", "clipboard", "files", "sound", "output_volume", "mic", "camera"].iter().map(|f| f.to_string()).collect();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, input_mode: remoteman_core::InputMode::Ordered, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, messages: messages_tx, notices: notices_tx, links },
     )
     .unwrap();
@@ -81,6 +81,7 @@ fn connect(rig: &Rig) -> (Client, mpsc::Receiver<Message>) {
             pair: true,
             display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
             decoders: vec![MODE],
+            input_mode: remoteman_core::InputMode::Ordered,
             test_drop_one_in: None,
             test_delay_lost_ms: None,
             cursor: false,

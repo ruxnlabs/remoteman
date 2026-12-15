@@ -191,7 +191,7 @@ f32  x, y     fractions (0 to 1) of the display from its top left
 
 The host reports every move, the client's own included, a pipeline's delay later. A client drawing the cursor at its own pointer uses these only when it hasn't moved the pointer itself for a moment, which is how it notices the host moving it.
 
-With experimental `RM_CURSOR_FEEDBACK=1` the host sets flag bit 1 and appends a little-endian
+With `cursor_motion_v1` the host sets flag bit 1 and appends a little-endian
 `u32` sequence to the same 12-byte prefix. The sequence advances on each change across the
 connection, including visibility and epoch changes. Windows samples at rest, so one matching
 sample after at least 8 ms repeats the last sequence. No move waits for this repeat. New readers
@@ -203,8 +203,9 @@ A Windows host offers `cursor_motion_v1` and `input_preview_v1` together to
 the primary viewer with input permission. Earlier viewers that request only
 `cursor_click:true` also understand motion numbers. Without either request,
 the host keeps the original cursor format. Older hosts ignore the extra fields.
-Set `RM_CURSOR_PREDICT=0` on either endpoint to disable prediction or
-`RM_CURSOR_PREDICT=1` to request it from a test client on another platform.
+Joined devices get the original 12-byte position without the primary viewer's input IDs.
+Readers ignore unknown flag bits and trailing bytes, but require all announced known
+fields. A motion number requires a sequence.
 Flag bit 2 adds a little-endian `u64` after the sequence. It is the one-based stream
 position of the last relative move whose host input callback returned before the OS
 cursor sample, or zero before any such move. An overlapping visible sample is skipped
@@ -213,9 +214,9 @@ If Windows rejects a relative injection, the host omits motion numbers for 100 m
 while continuing to send positions. This exceeds the viewer's pending-input horizon.
 The host drops queued tracked positions sampled before the current stream epoch.
 
-With prediction and quality control enabled, the viewer requests `cursor_click:true`
+A viewer that also wants click receipts requests `cursor_click:true`
 in `client_hello`. A Windows host with `cursor_motion_v1` may answer with
-`cursor_click_v1`. Set `RM_CURSOR_CLICK=0` on either end to disable this extension.
+`cursor_click_v1`.
 The input format is unchanged. For a newly accepted button down on the primary
 display, the host queries the visible OS cursor immediately after injection,
 before processing subsequent input. It can return a reliable control message
@@ -224,16 +225,8 @@ before processing subsequent input. It can return a reliable control message
 relative move (zero before any move). Coordinates are display fractions. No
 receipt is required for input to proceed. Hidden, unavailable or out-of-display
 positions, unstable motion after an injection failure and stale epochs are skipped.
-With `RM_CLICK_TIMING=1` the host logs query count and mean duration on teardown.
-
-For a diagnostic run, `RM_CURSOR_PROBE=1` on the Windows host adds an
-optional `"before":[x,y]` field to this same v1 receipt. Both elements are
-display fractions in [0,1). The host reads the visible cursor on the input
-desktop immediately before injecting a new primary-display down. The extra
-query is synchronous. It does not wait for a later poll. A missing or invalid
-pair leaves the original receipt intact. The original x/y fields and query
-timer still refer to the sample immediately after the accepted down. An
-older client ignores the added field. Neither sample is a game hit test.
+A click receipt is not a game hit test. A new display's stream announcement precedes
+any click receipts for that display.
 
 ## Features
 
@@ -355,9 +348,11 @@ A sequence of events on the input stream, each a `u8` type and then its fields:
 
 ### Ordered input (`input_preview_v1`)
 
-Cursor prediction negotiates this automatically. Without prediction, set
-`RM_INPUT_PREVIEW=1` on both ends for input-enabled primary sessions.
-The initial hello must advertise support.
+A primary viewer requests `input_preview:true` in `client_hello`. A request for
+motion or click feedback with a separate cursor also implies support for ordered input.
+The host must confirm `input_preview_v1` in its hello. Both endpoints keep the
+negotiated mode for this session. Feature updates list only the negotiated
+extensions allowed by the current permissions and host features.
 The reliable stream keeps the existing format. In this mode relative moves use the stream too,
 in place of cumulative mouse datagrams. Each complete stream record counts once from zero,
 including invalid records of known length and records discarded by the permission gate.
@@ -371,12 +366,6 @@ remaining records in order at most 64 ahead of the stream. Later stream copies c
 being submitted again. This trades more traffic for recovery of short gaps. Both paths use the
 same QUIC connection and may share a packet. If the peers do not negotiate this
 feature, the viewer uses the original input path.
-
-Windows processes input on a dedicated serial worker by default. A quick check
-reuses the current thread's desktop only when it is still the active input
-desktop. An inconclusive result runs the full desktop selection. The two
-local settings are independent of protocol negotiation. Set `RM_INPUT_WORKER=0`
-or `RM_INPUT_DESKTOP_FAST=0` on Windows to disable either one.
 
 ### Pen
 

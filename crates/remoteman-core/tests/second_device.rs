@@ -42,6 +42,7 @@ impl HostHandler for Desk {
 }
 
 struct Seen {
+    cursor: mpsc::Sender<Option<u64>>,
     streams: mpsc::Sender<(u16, u32, u32)>,
     frames: mpsc::Sender<(bool, u32, Vec<u8>)>,
     closed: mpsc::Sender<String>,
@@ -54,7 +55,9 @@ impl Handler for Seen {
     fn frame(&mut self, frame: &Frame, _age_us: Option<i64>) {
         let _ = self.frames.send((frame.key, frame.number, frame.data.clone()));
     }
-    fn message(&mut self, _message: &Message) {}
+    fn cursor_at_motion(&mut self, _: f32, _: f32, _: bool, motion: Option<u64>) {
+        let _ = self.cursor.send(motion);
+    }
     fn closed(&mut self, reason: &str) {
         let _ = self.closed.send(reason.to_owned());
     }
@@ -62,6 +65,7 @@ impl Handler for Seen {
 
 struct Device {
     client: Client,
+    cursor: mpsc::Receiver<Option<u64>>,
     streams: mpsc::Receiver<(u16, u32, u32)>,
     frames: mpsc::Receiver<(bool, u32, Vec<u8>)>,
     closed: mpsc::Receiver<String>,
@@ -86,7 +90,7 @@ fn start(name: &str, mode: SecondDevice) -> Rig {
     let (keyframes, lost, connected, left) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
     let features = ["video", "input", "pen", "gamepad", "clipboard", "files", "sound", "mic", "camera", "configure", "cursor"].iter().map(|f| f.to_string()).collect();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, input_mode: remoteman_core::InputMode::Clicks, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, links: links_tx, keyframes: keyframes.clone(), lost: lost.clone(), connected: connected.clone(), left: left.clone() },
     )
     .unwrap();
@@ -96,6 +100,7 @@ fn start(name: &str, mode: SecondDevice) -> Rig {
 
 fn try_connect(rig: &Rig, who: &str, decoders: Vec<Mode>) -> anyhow::Result<Device> {
     rig.host.set_pairing(true);
+    let (cursor_tx, cursor) = mpsc::channel();
     let (streams_tx, streams) = mpsc::channel();
     let (frames_tx, frames) = mpsc::channel();
     let (closed_tx, closed) = mpsc::channel();
@@ -107,16 +112,17 @@ fn try_connect(rig: &Rig, who: &str, decoders: Vec<Mode>) -> anyhow::Result<Devi
             pair: true,
             display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
             decoders,
+            input_mode: remoteman_core::InputMode::Clicks,
             test_drop_one_in: None,
             test_delay_lost_ms: None,
-            cursor: false,
+            cursor: true,
             unlock: None,
             attach_only: false,
             wan_relay: None,
         },
-        Seen { streams: streams_tx, frames: frames_tx, closed: closed_tx },
+        Seen { cursor: cursor_tx, streams: streams_tx, frames: frames_tx, closed: closed_tx },
     )?;
-    Ok(Device { client, streams, frames, closed })
+    Ok(Device { client, cursor, streams, frames, closed })
 }
 
 fn connect(rig: &Rig, who: &str) -> Device {
@@ -161,7 +167,7 @@ fn the_setting_is_kept_with_the_host() {
     let (input_tx, _) = mpsc::channel();
     let (links_tx, _) = mpsc::channel();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, input_mode: remoteman_core::InputMode::Clicks, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, links: links_tx, keyframes: Default::default(), lost: Default::default(), connected: Default::default(), left: Default::default() },
     )
     .unwrap();
@@ -188,6 +194,13 @@ fn a_watching_device_sees_what_the_first_sees_and_cannot_use_the_computer() {
     assert!(has(&first.client.host_features, "input"));
     // The same stream message.
     assert_eq!(second.streams.recv_timeout(WAIT).unwrap(), (epoch, w, h));
+    assert!(has(&first.client.host_features, "cursor_motion_v1"));
+    for feature in ["input_preview_v1", "cursor_motion_v1", "cursor_click_v1"] {
+        assert!(!has(f, feature));
+    }
+    link.cursor_at_motion(0.5, 0.5, true, Some(42));
+    assert_eq!(first.cursor.recv_timeout(WAIT).unwrap(), Some(42));
+    assert_eq!(second.cursor.recv_timeout(WAIT).unwrap(), None);
     // It asked for a keyframe to start from.
     until("the handler is asked for a keyframe", || rig.keyframes.load(Ordering::SeqCst) >= 1);
 
@@ -289,6 +302,7 @@ fn a_device_that_may_control_has_its_input_used() {
     let _ = first.streams.recv_timeout(WAIT).unwrap();
     let second = connect(&rig, "second");
     let f = &second.client.host_features;
+    assert!(!has(f, "input_preview_v1") && !has(f, "cursor_motion_v1") && !has(f, "cursor_click_v1"));
     assert!(has(f, "input") && has(f, "pen") && has(f, "gamepad"));
     assert!(!has(f, "clipboard") && !has(f, "files") && !has(f, "mic") && !has(f, "camera") && !has(f, "configure"));
     second.client.send(Event::PointerTo { x: 0.3, y: 0.3 });

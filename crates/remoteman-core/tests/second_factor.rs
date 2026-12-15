@@ -55,7 +55,7 @@ fn start(name: &str) -> Rig {
     let _ = std::fs::remove_dir_all(&dir);
     let connected = Arc::new(AtomicU32::new(0));
     let features = ["video", "input"].iter().map(|f| f.to_string()).collect();
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None }, Desk(connected.clone())).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, input_mode: Default::default(), test_drop_one_in: None, wan_relay: None }, Desk(connected.clone())).unwrap();
     Rig { dir, host, connected }
 }
 
@@ -67,6 +67,7 @@ fn options(rig: &Rig) -> Options {
         pair: true,
         display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
         decoders: vec![MODE],
+        input_mode: Default::default(),
         test_drop_one_in: None,
         test_delay_lost_ms: None,
         cursor: false,

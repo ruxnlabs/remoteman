@@ -4,8 +4,8 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use remoteman_core::host::{Accept, ClickSample, ClientInfo, Host, HostHandler, HostOptions, Link};
-use remoteman_core::{Button, Chroma, Client, Codec, Display, Event, Frame, Handler, Message, Mode, Options, StreamInfo};
+use remoteman_core::host::{Accept, ClientInfo, Host, HostHandler, HostOptions, Link};
+use remoteman_core::{Button, Chroma, Client, Codec, Display, Event, Frame, Handler, InputMode, Message, Mode, Options, StreamInfo};
 
 const MODE: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
 
@@ -42,7 +42,7 @@ impl HostHandler for Desk {
             Event::PointerBy { dx, .. } => {
                 assert_eq!(link.cursor_motion(), None, "unstable sample acknowledged");
                 link.cursor_at_motion(0., 0., true, None);
-                // A synthetic two-speed desktop for the Swift replay.
+                // A synthetic two-speed desktop for the loopback.
                 self.position += if dx.abs() >= 10. { 2. * dx } else { dx };
             }
             Event::Button { button, down } => {
@@ -53,20 +53,15 @@ impl HostHandler for Desk {
             _ => {}
         }
     }
-    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
-        // Simulate a distinct pre-injection position, and a failed sample
-        // on the other button. Neither may affect the injected event.
-        let before = probe.then(|| match button {
-            Button::Right => [f32::NAN, 0.5],
-            _ => [(self.position - 1.) / 640., 0.25],
-        });
+    fn click(&mut self, button: Button) -> Option<[f32; 2]> {
         self.input(Event::Button { button, down: true });
-        Some(ClickSample { before, after: [self.position / 640., 0.5] })
+        Some([self.position / 640., 0.5])
     }
     fn pointer_moved(&mut self) {
         let link = self.motion.as_ref().unwrap();
-        let id = link.cursor_motion().expect("sampler woken before publication");
-        link.cursor_at_motion(self.position / 640., 0.5, true, Some(id));
+        if let Some(id) = link.cursor_motion() {
+            link.cursor_at_motion(self.position / 640., 0.5, true, Some(id));
+        }
     }
     fn left(&mut self) {}
 }
@@ -85,7 +80,7 @@ struct Screen(mpsc::Sender<Seen>, mpsc::Sender<Message>);
 
 impl Handler for Screen {
     fn message(&mut self, message: &Message) {
-        if matches!(message, Message::CursorClick { .. }) {
+        if matches!(message, Message::CursorClick { .. } | Message::Features { .. }) {
             let _ = self.1.send(message.clone());
         }
     }
@@ -126,17 +121,21 @@ struct Pair {
 }
 
 fn pair(name: &str, drop_one_in: Option<u32>) -> Pair {
+    pair_with(name, drop_one_in, InputMode::Legacy, InputMode::Legacy)
+}
+
+fn pair_with(name: &str, drop_one_in: Option<u32>, host_mode: InputMode, input_mode: InputMode) -> Pair {
     let dir = std::env::temp_dir().join(format!("remoteman-still-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (links, link) = mpsc::channel();
     let (asked_tx, asked) = mpsc::channel();
     let (click_tx, clicked) = mpsc::channel();
     let (receipt_tx, receipts) = mpsc::channel();
-    let predict = matches!(name, "prediction" | "clicks" | "same-motion");
+    let predict = host_mode != InputMode::Legacy || input_mode != InputMode::Legacy;
     let features = if predict { vec!["video".into(), "input".into(), "cursor".into()] } else { vec!["video".into()] };
     let host = Host::start(HostOptions {
         listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(),
-        os: if predict { "windows" } else { "test" }.into(), features, pair: true, test_drop_one_in: drop_one_in, wan_relay: None,
+        os: if predict { "windows" } else { "test" }.into(), features, pair: true, input_mode: host_mode, test_drop_one_in: drop_one_in, wan_relay: None,
     }, Desk { links, asked: asked_tx, motion: None, position: 320., clicked: click_tx }).unwrap();
     let (tx, seen) = mpsc::channel();
     let client = Client::connect(
@@ -147,6 +146,7 @@ fn pair(name: &str, drop_one_in: Option<u32>) -> Pair {
             pair: true,
             display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
             decoders: vec![MODE],
+            input_mode,
             test_drop_one_in: None,
             test_delay_lost_ms: None,
             cursor: name == "cursor" || predict,
@@ -170,9 +170,8 @@ impl Pair {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "run with RM_CURSOR_PREDICT=1")]
 fn cursor_motion_reconciles_at_the_click() {
-    let p = pair("prediction", None);
+    let p = pair_with("prediction", None, InputMode::Clicks, InputMode::Clicks);
     let timeout = Duration::from_secs(2);
     assert!(matches!(p.seen.recv_timeout(timeout), Ok(Seen::Stream(_))));
     assert!(p.client.host_features.iter().any(|f| f == "cursor_motion_v1"));
@@ -193,17 +192,12 @@ fn cursor_motion_reconciles_at_the_click() {
         assert_eq!(p.seen.recv_timeout(timeout).unwrap(), Seen::Motion(expected, id));
     }
     assert!(p.clicked.recv_timeout(Duration::from_millis(25)).is_err());
-    if std::env::var("RM_CURSOR_CLICK").as_deref() == Ok("0") {
-        assert!(!p.client.host_features.iter().any(|f| f == "cursor_click_v1"));
-        assert!(p.receipts.try_recv().is_err());
-    }
     p.end();
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "run with RM_CURSOR_PREDICT=1")]
 fn cursor_click_receipts() {
-    let p = pair("clicks", None);
+    let p = pair_with("clicks", None, InputMode::Clicks, InputMode::Clicks);
     let timeout = Duration::from_secs(2);
     let Seen::Stream(epoch) = p.seen.recv_timeout(timeout).unwrap() else { panic!("missing stream") };
     for feature in ["cursor_motion_v1", "cursor_click_v1"] {
@@ -212,7 +206,7 @@ fn cursor_click_receipts() {
 
     // Queue invalid messages on the same reliable stream before the valid ones.
     for (sample, click, motion, x) in [(epoch.wrapping_sub(1), 3, 2, 0.3), (epoch, 2, 2, 0.4), (epoch, 3, 2, 1.)] {
-        p.link.send_message(Message::CursorClick { epoch: sample, click, motion, x, y: 0.5, before: Some([0.1, 0.2]) });
+        p.link.send_message(Message::CursorClick { epoch: sample, click, motion, x, y: 0.5 });
     }
     // Reverse before the release, without waiting for any cursor samples or receipts.
     p.client.send(Event::Key { usage: 4, down: true });
@@ -237,11 +231,9 @@ fn cursor_click_receipts() {
     ] {
         assert_eq!(p.clicked.recv_timeout(timeout).unwrap(), expected);
     }
-    let probe = std::env::var("RM_CURSOR_PROBE").as_deref() == Ok("1");
     for (click, motion, x) in [(3, 2, 340.), (7, 4, 320.), (9, 4, 320.)] {
-        let before = (probe && click != 7).then_some([(x - 1.) / 640., 0.25]);
         assert_eq!(p.receipts.recv_timeout(timeout).unwrap(), Message::CursorClick {
-            epoch, click, motion, x: x / 640., y: 0.5, before,
+            epoch, click, motion, x: x / 640., y: 0.5,
         });
     }
     assert_eq!(p.receipts.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
@@ -250,9 +242,8 @@ fn cursor_click_receipts() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "macos"), ignore = "run with RM_CURSOR_PREDICT=1")]
 fn cursor_same_motion_only_reports_a_changed_position_after_down() {
-    let p = pair("same-motion", None);
+    let p = pair_with("same-motion", None, InputMode::Clicks, InputMode::Clicks);
     let timeout = Duration::from_secs(2);
     assert!(matches!(p.seen.recv_timeout(timeout), Ok(Seen::Stream(_))));
     assert_eq!(p.client.pointer_by_tracked(8., 0.), 1);
@@ -272,28 +263,46 @@ fn cursor_same_motion_only_reports_a_changed_position_after_down() {
 }
 
 #[test]
-#[ignore = "set RM_CURSOR_SWIFT_TEST to the Mac cursor-feedback test executable"]
-fn cursor_swift_loopback() {
-    let dir = tempfile::tempdir().unwrap();
-    let (links, link) = mpsc::channel();
-    let (clicked, clicks) = mpsc::channel();
-    let host = Host::start(HostOptions {
-        listen: "127.0.0.1:0".parse().unwrap(), state: dir.path().join("host"), name: "test".into(),
-        os: "windows".into(), features: vec!["video".into(), "input".into(), "cursor".into()],
-        pair: true, test_drop_one_in: None, wan_relay: None,
-    }, Desk { links, asked: mpsc::channel().0, motion: None, position: 320., clicked }).unwrap();
-    let mut viewer = std::process::Command::new(std::env::var_os("RM_CURSOR_SWIFT_TEST").unwrap())
-        .arg(host.address.to_string()).arg(dir.path().join("viewer")).spawn().unwrap();
-    let timeout = Duration::from_secs(5);
-    let link = link.recv_timeout(timeout).unwrap();
-    link.cursor_at_motion(0.5, 0.5, true, link.cursor_motion());
-    assert!(viewer.wait().unwrap().success());
-    assert_eq!(clicks.recv_timeout(timeout).unwrap(), (Button::Left, true, 328., Some(2)));
-    assert_eq!(clicks.recv_timeout(timeout).unwrap(), (Button::Left, false, 320., Some(5)));
-    assert_eq!(clicks.recv_timeout(timeout).unwrap(), (Button::Left, true, 340., Some(15)));
-    assert_eq!(clicks.recv_timeout(timeout).unwrap(), (Button::Left, false, 320., Some(17)));
-    assert!(clicks.try_recv().is_err());
-    host.stop();
+fn cursor_extensions_require_both_endpoints() {
+    use InputMode::*;
+    let timeout = Duration::from_secs(2);
+    for (name, host, client, agreed) in [
+        ("old-host", Legacy, Clicks, Legacy),
+        ("old-client", Clicks, Legacy, Legacy),
+        ("ordered", Clicks, Ordered, Ordered),
+        ("motion", Motion, Clicks, Motion),
+    ] {
+        let p = pair_with(name, None, host, client);
+        let has = |name| p.client.host_features.iter().any(|f| f == name);
+        assert_eq!(has("input_preview_v1"), agreed >= Ordered);
+        assert_eq!(has("cursor_motion_v1"), agreed >= Motion);
+        assert!(!has("cursor_click_v1"));
+        assert_eq!(p.client.pointer_by_tracked(1., 0.), u64::from(agreed >= Motion));
+        assert_eq!(p.client.button_tracked(Button::Left), 0);
+        let (button, down, _, motion) = p.clicked.recv_timeout(timeout).unwrap();
+        assert_eq!((button, down, motion), (Button::Left, true, (agreed >= Motion).then_some(1)));
+        assert!(p.receipts.try_recv().is_err());
+        p.end();
+    }
+}
+
+#[test]
+fn feedback_survives_feature_changes_and_click_follows_restart() {
+    let p = pair_with("restart-click", None, InputMode::Clicks, InputMode::Clicks);
+    let timeout = Duration::from_secs(3);
+    let Seen::Stream(first) = p.seen.recv_timeout(timeout).unwrap() else { panic!("no stream") };
+    p.host.set_features(vec!["input".into(), "cursor".into(), "video".into()]);
+    let Message::Features { features } = p.receipts.recv_timeout(timeout).unwrap() else { panic!("no update") };
+    for name in ["input_preview_v1", "cursor_motion_v1", "cursor_click_v1"] {
+        assert_eq!(features.iter().filter(|f| *f == name).count(), 1);
+    }
+    assert!(p.link.restart(accept()));
+    let click = p.client.button_tracked(Button::Left);
+    let next = first.wrapping_add(1);
+    assert_eq!(p.seen.recv_timeout(timeout).unwrap(), Seen::Stream(next));
+    assert_eq!(p.receipts.recv_timeout(timeout).unwrap(),
+        Message::CursorClick { epoch: next, click, motion: 0, x: 0.5, y: 0.5 });
+    p.end();
 }
 
 #[test]
