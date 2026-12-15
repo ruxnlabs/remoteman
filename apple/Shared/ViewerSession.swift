@@ -452,6 +452,13 @@ final class ViewerSession: ObservableObject {
     /// since ("from the next connection"), and following it mid-session would show two pointers.
     private(set) var pointerHere = true
     private(set) var hostCursorAt: (x: Float, y: Float, visible: Bool)?
+    #if os(macOS)
+    private(set) var cursorMotion: UInt64?
+    private(set) var cursorStreamSize: CGSize?
+    private(set) var canPredictCursor = false
+    var resetCursorPrediction: (() -> Void)?
+    var cursorClicked: ((CursorClick) -> Void)?
+    #endif
     var cursorShapeChanged: (() -> Void)?
     var cursorMoved: ((Float, Float, Bool) -> Void)?
     /// The view saying it has taken or let go of the pointer (a captured pointer on the Mac).
@@ -921,6 +928,14 @@ final class ViewerSession: ObservableObject {
     /// One of the host's feature messages (core thread).
     private func message(_ m: [String: Any], sharing: Sharing, generation gen: Int) {
         switch m["t"] as? String {
+        #if os(macOS)
+        case "cursor_click":
+            guard let click = CursorClick(m) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.cursorClicked?(click)
+            }
+        #endif
         case "output_volume_state":
             guard let id = (m["id"] as? NSNumber)?.uint32Value else { return }
             let level = (m["level"] as? NSNumber)?.intValue
@@ -1218,7 +1233,14 @@ final class ViewerSession: ObservableObject {
                     c.onBlob = { what, id, kind, header, data, complete in
                         sharing.blob(what: what, id: id, kind: kind, header: header, data: data, complete: complete)
                     }
+                    #if os(macOS)
+                    // Core callbacks are serialized. Capture each inbox by value when draining.
+                    var cursorInbox = CursorInbox()
+                    #endif
                     c.onStream = { [weak self] info in
+                        #if os(macOS)
+                        cursorInbox = CursorInbox()
+                        #endif
                         self?.streamStarted(info, generation: gen)
                         DispatchQueue.main.async { if let self, self.generation == gen { self.letIn?() } }
                     }
@@ -1256,8 +1278,20 @@ final class ViewerSession: ObservableObject {
                     }
                     }
                     c.onCursorAt = { [weak self] x, y, visible in
+                        #if os(macOS)
+                        // The core exposes the motion number only for this callback.
+                        let id = rm_current_cursor_motion()
+                        let inbox = cursorInbox
+                        guard inbox.offer((x, y, visible, id == UInt64.max ? nil : id)) else { return }
+                        #endif
                         DispatchQueue.main.async {
                             guard let self, self.generation == gen else { return }
+                            #if os(macOS)
+                            guard let update = inbox.take() else { return }
+                            if update.reset { self.resetCursorPrediction?() }
+                            let (x, y, visible, motion) = update.position
+                            self.cursorMotion = motion
+                            #endif
                             let changedDisplay = self.hostCursorAt?.visible != visible
                             self.hostCursorAt = (x, y, visible)
                             if changedDisplay, self.client?.host.os == "macos" { self.cursorShapeChanged?() }
@@ -1283,6 +1317,10 @@ final class ViewerSession: ObservableObject {
                         return
                     }
                     self.client = client
+                    #if os(macOS)
+                    self.canPredictCursor = self.pointerHere && features.contains("cursor_motion_v1")
+                        && client.host.os == "windows"
+                    #endif
                     self.features = features
                     if let reason = self.earlyClose {
                         self.earlyClose = nil
@@ -1503,6 +1541,12 @@ final class ViewerSession: ObservableObject {
         #endif
         hostCursor = nil
         hostCursorAt = nil
+        #if os(macOS)
+        cursorMotion = nil
+        cursorStreamSize = nil
+        canPredictCursor = false
+        resetCursorPrediction?()
+        #endif
         cursorShapeChanged?()
     }
 
@@ -1511,6 +1555,11 @@ final class ViewerSession: ObservableObject {
     private func streamStarted(_ info: StreamInfo, generation gen: Int) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.generation == gen, self.isActive else { return }
+            #if os(macOS)
+            self.cursorMotion = nil
+            self.cursorStreamSize = CGSize(width: info.width, height: info.height)
+            self.resetCursorPrediction?()
+            #endif
             self.renderer?.headroom = { [weak self] in self?.currentHeadroomNow() ?? ViewerSession.headroomNow }
             self.renderer?.setHDR(info.hdr)
             self.streamHDR = info.hdr

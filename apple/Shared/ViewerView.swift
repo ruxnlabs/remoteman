@@ -111,22 +111,31 @@ final class RefreshMeter {
         private var on = false
         private var captureID: UUID?
 
-        /// Main thread. `client` again whenever it may have changed (a session started anew).
-        func start(_ client: CoreClient?) {
-            aim(client)
+        private var prediction = CursorPrediction()
+        private weak var output: VideoRenderer?
+        private var size = CGSize.zero
+        private var sequence: UInt64 = 0
+        private var redraw: (() -> Void)?
+        private var redrawPending = false
+
+        /// Only a primary display with negotiated cursor feedback supplies an output.
+        func start(_ client: CoreClient?, output: VideoRenderer?, redraw: @escaping () -> Void) {
             guard !on else { return }
             on = true
-            lock.withLock { captureID = UUID() }
+            lock.withLock {
+                captureID = UUID()
+                self.client = client
+                self.output = output
+                self.redraw = redraw
+            }
             GCMouse.mice().forEach(attach)
             connected = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] n in
                 if let m = n.object as? GCMouse, self?.on == true { self?.attach(m) }
             }
         }
 
-        func aim(_ client: CoreClient?) {
-            lock.lock()
-            self.client = client
-            lock.unlock()
+        func targets(_ client: CoreClient) -> Bool {
+            lock.withLock { self.client === client }
         }
 
         func stop() {
@@ -138,9 +147,14 @@ final class RefreshMeter {
             lock.withLock {
                 captureID = nil
                 client = nil
+                output = nil
+                redraw = nil
+                redrawPending = false
+                prediction.reset()
+                sentNs = 0
                 lastNs = 0
                 sum = (0, 0)
-                due = false
+                dueNs = nil
             }
         }
 
@@ -155,7 +169,7 @@ final class RefreshMeter {
         /// Movement not sent yet, when the last went, and whether a send is already due.
         private var sum: (Float, Float) = (0, 0)
         private var sentNs: UInt64 = 0
-        private var due = false
+        private var dueNs: UInt64?
         /// What the mice said and what was sent, since last asked (the figures log, each second).
         private static let countLock = NSLock()
         private static var counts = (said: 0, sent: 0)
@@ -184,32 +198,122 @@ final class RefreshMeter {
                 self.sum.1 -= dy
                 // One a millisecond at most, the movement between added up: a mouse may speak
                 // 8000 times a second, and messages sent that fast wait in line for seconds.
-                let wait = self.sentNs &+ 1_000_000 > now ? self.sentNs &+ 1_000_000 - now : 0
-                let schedule = wait > 0 && !self.due
-                if schedule { self.due = true }
+                let deadline = self.sentNs &+ 1_000_000
+                let schedule = deadline > now && self.dueNs == nil
+                if schedule { self.dueNs = deadline }
                 self.lock.unlock()
-                if wait == 0 {
+                if deadline <= now {
                     self.flush(captureID: captureID)
                 } else if schedule {
-                    self.queue.asyncAfter(deadline: .now() + .nanoseconds(Int(wait))) { [weak self] in self?.flush(captureID: captureID) }
+                    self.queue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: deadline)) { [weak self] in
+                        self?.flush(captureID: captureID, deadline: deadline)
+                    }
                 }
             }
         }
 
-        /// Send what has added up. Also before a click or a key, so that it lands after the move.
-        func flush(captureID expected: UUID? = nil) {
-            lock.lock()
-            defer { lock.unlock() }
-            guard let captureID, expected == nil || captureID == expected else { return }
+        func flush(captureID expected: UUID? = nil, deadline: UInt64? = nil) {
+            lock.withLock {
+                guard let captureID, expected == nil || captureID == expected else { return }
+                // A click or key may have flushed this timer's batch already.
+                if let deadline, dueNs != deadline { return }
+                flushLocked()
+            }
+        }
+
+        private func flushLocked() {
             let (dx, dy) = sum
             sum = (0, 0)
-            due = false
+            dueNs = nil
             guard dx != 0 || dy != 0 else { return }
             sentNs = DispatchTime.now().uptimeNanoseconds
             Self.countLock.lock()
             Self.counts.sent += 1
             Self.countLock.unlock()
-            client?.pointerBy(dx: dx, dy: dy)
+            send(dx: dx, dy: dy, source: .raw, now: sentNs)
+        }
+
+        func fallback(dx: Float, dy: Float) {
+            lock.withLock { send(dx: dx, dy: dy, source: .appKit, now: DispatchTime.now().uptimeNanoseconds) }
+        }
+
+        // Send each relative move exactly once. Only the overlay sees the estimate.
+        private func send(dx: Float, dy: Float, source: CursorPrediction.Source, now: UInt64) {
+            guard let client else { return }
+            guard let captureID, let output, prediction.anchored else {
+                client.pointerBy(dx: dx, dy: dy)
+                return
+            }
+            let motion = client.trackedPointerBy(dx: dx, dy: dy)
+            if motion == 0 {
+                prediction.reset()
+            } else {
+                prediction.move(dx: dx, dy: dy, motion: motion, now: now, source: source)
+                if let point = prediction.position(now: now), let stamp = stamp(),
+                   output.moveCapturedCursor(x: point.x, y: point.y, stamp: stamp) { return }
+            }
+            guard !redrawPending, let redraw else { return }
+            redrawPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let active = self.lock.withLock {
+                    guard self.captureID == captureID else { return false }
+                    self.redrawPending = false
+                    return true
+                }
+                if active { redraw() }
+            }
+        }
+
+        // Keep a raw movement from slipping between the flush and button down.
+        func button(_ button: UInt8, down: Bool, to target: CoreClient) {
+            lock.withLock {
+                if client === target {
+                    flushLocked()
+                    if down, prediction.anchored {
+                        let id = target.trackedButton(button)
+                        if id == 0 { prediction.markClick() }
+                        else { prediction.markClick(id: id) }
+                        return
+                    }
+                }
+                target.button(button, down: down)
+            }
+        }
+
+        func confirmClick(_ click: CursorClick) {
+            lock.withLock {
+                prediction.confirmClick(id: click.id, motion: click.motion, x: click.x, y: click.y,
+                                        now: DispatchTime.now().uptimeNanoseconds)
+            }
+        }
+
+        func resetPrediction() {
+            lock.withLock { prediction.reset() }
+        }
+
+        private func stamp() -> VideoRenderer.CursorStamp? {
+            guard let captureID, prediction.anchored else { return nil }
+            sequence &+= 1
+            return .init(capture: captureID, sequence: sequence, size: size)
+        }
+
+        func cursor(x: Float, y: Float, motion: UInt64?, size: CGSize,
+                    confirm: Bool) -> (x: Float, y: Float, stamp: VideoRenderer.CursorStamp?) {
+            lock.withLock {
+                guard output != nil, let motion else {
+                    if prediction.anchored { prediction.reset() }
+                    return (x, y, nil)
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if confirm || self.size != size {
+                    self.size = size
+                    prediction.confirm(x: x, y: y, visible: true, motion: motion,
+                                       width: Int(size.width), height: Int(size.height), now: now)
+                }
+                let p = prediction.position(now: now)
+                return (p?.x ?? x, p?.y ?? y, stamp())
+            }
         }
     }
 
@@ -250,14 +354,19 @@ final class RefreshMeter {
             session.cursorShapeChanged = { [weak self] in
                 guard let self else { return }
                 self.updateCursor()
-                if self.capturing { self.placeCapturedCursor() }
+                if self.capturing { self.placeCapturedCursor(confirm: true) }
+            }
+            session.resetCursorPrediction = { [weak self] in self?.rawMouse.resetPrediction() }
+            session.cursorClicked = { [weak self] click in
+                guard let self, self.capturing else { return }
+                self.rawMouse.confirmClick(click)
             }
             session.cursorMoved = { [weak self] _, _, _ in
                 guard let self, self.capturing else { return }
                 #if REMOTEMAN_METAL_STATS
                     self.statistics?.hostMoved()
                 #endif
-                self.placeCapturedCursor()
+                self.placeCapturedCursor(confirm: true)
             }
         }
 
@@ -369,14 +478,19 @@ final class RefreshMeter {
             renderer?.tick()
             // The cursor's size follows the picture's, which is known once a frame is in.
             let v = renderer?.videoSize
-            if v != cursorVideoSize {
+            let resized = v != cursorVideoSize
+            if resized {
                 cursorVideoSize = v
                 updateCursor()
             }
             if capturing {
-                guard session.input != nil else { capture(false); return }
-                placeCapturedCursor()
-                rawMouse.aim(session.input)
+                #if REMOTEMAN_METAL_STATS
+                    let local = rawMouseLocal
+                #else
+                    let local = false
+                #endif
+                guard let client = session.input, local || rawMouse.targets(client) else { capture(false); return }
+                placeCapturedCursor(confirm: resized)
             }
         }
 
@@ -387,6 +501,17 @@ final class RefreshMeter {
         /// losing the keyboard or the session ending lets go.
         private(set) var capturing = false
         private let rawMouse = RawMouse()
+        #if REMOTEMAN_METAL_STATS
+            private var rawMouseLocal = false
+        #endif
+
+        private func startRawMouse() {
+            let predict = index == 0 && session.canPredictCursor
+            rawMouse.start(session.input, output: predict ? renderer : nil) { [weak self] in
+                guard let self, self.capturing else { return }
+                self.placeCapturedCursor()
+            }
+        }
 
         private func capture(_ on: Bool) {
             guard on != capturing else { return }
@@ -398,8 +523,12 @@ final class RefreshMeter {
             NSEvent.isMouseCoalescingEnabled = !on
             if on {
                 session.aim(index)
-                rawMouse.start(session.input)
+                startRawMouse()
+                placeCapturedCursor(confirm: true)
             } else {
+                #if REMOTEMAN_METAL_STATS
+                    rawMouseLocal = false
+                #endif
                 rawMouse.stop()
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
             }
@@ -441,32 +570,38 @@ final class RefreshMeter {
             modifiersDown.removeAll()
         }
 
-        /// The computer's cursor where the computer says it is: this Mac's own is hidden.
+        /// Draw the host position plus any unacknowledged movement in the video pass.
         /// Drawn in Metal inside `VideoRenderer` so fullscreen direct-to-display scanout stays
         /// intact and no `NSImage` is allocated per tick.
-        func placeCapturedCursor() {
-            guard let known = session.hostCursor, let c = known, let at = session.hostCursorAt, at.2, let r = renderer,
-                let v = r.videoSize, v.width > 0
-            else {
+        func placeCapturedCursor(confirm: Bool = false) {
+            guard index == 0, let known = session.hostCursor, let c = known,
+                  let at = session.hostCursorAt, at.visible, let r = renderer,
+                  let v = r.videoSize, v.width > 0, v.height > 0 else {
                 #if REMOTEMAN_METAL_STATS
                     statistics?.cursorHidden()
                 #endif
+                rawMouse.resetPrediction()
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
                 return
             }
-            var x = at.0, y = at.1
+            let motion = session.cursorStreamSize == v ? session.cursorMotion : nil
+            let point = rawMouse.cursor(x: at.x, y: at.y, motion: motion, size: v, confirm: confirm)
+            var x = point.x, y = point.y
+            var stamp = point.stamp
             #if REMOTEMAN_METAL_STATS
                 if !statisticsRect.isEmpty, let statistics {
                     let rect = r.videoRect(in: bounds.size)
-                    let host = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
-                    if let point = statistics.capturedPoint(host, remoteDrag: !pressedButtons.isEmpty || swallowedDown),
+                    let drawn = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
+                    if let local = statistics.capturedPoint(drawn, remoteDrag: !pressedButtons.isEmpty || swallowedDown),
                        rect.width > 0, rect.height > 0 {
-                        x = Float((point.x - rect.minX) / rect.width)
-                        y = Float((point.y - rect.minY) / rect.height)
+                        x = Float((local.x - rect.minX) / rect.width)
+                        y = Float((local.y - rect.minY) / rect.height)
+                        stamp = nil
                     }
                 }
             #endif
-            r.setCapturedCursor(image: c.image, hotX: c.hotX, hotY: c.hotY, x: x, y: y, visible: true)
+            r.setCapturedCursor(image: c.image, hotX: c.hotX, hotY: c.hotY, x: x, y: y,
+                                visible: true, stamp: stamp)
         }
 
         #if REMOTEMAN_METAL_STATS
@@ -474,7 +609,8 @@ final class RefreshMeter {
             // AppKit deltas alone move the local cursor until it leaves the card.
             func routeRawMouseLocally(_ local: Bool) {
                 guard capturing else { return }
-                if local { rawMouse.stop() } else { rawMouse.start(session.input) }
+                rawMouseLocal = local
+                if local { rawMouse.stop() } else { startRawMouse() }
             }
         #endif
 
@@ -506,7 +642,7 @@ final class RefreshMeter {
                 if rawMouse.speaking { return }
                 // Points moved here, as the computer's pixels.
                 let k = (r.videoSize?.width ?? rect.width) / rect.width
-                if e.deltaX != 0 || e.deltaY != 0 { session.input?.pointerBy(dx: Float(e.deltaX * k), dy: Float(e.deltaY * k)) }
+                if e.deltaX != 0 || e.deltaY != 0 { rawMouse.fallback(dx: Float(e.deltaX * k), dy: Float(e.deltaY * k)) }
                 return
             }
             let x = min(max((p.x - rect.minX) / rect.width, 0), 1)
@@ -519,13 +655,18 @@ final class RefreshMeter {
         private var pressedButtons: Set<UInt8> = []
 
         private func button(_ e: NSEvent, _ b: UInt8, down: Bool) {
-            guard session.input != nil else { return }
+            guard let client = session.input else { return }
             if down { pressedButtons.insert(b) }
             else if pressedButtons.remove(b) == nil { return }
             moved(e)
-            flushPointer()
-            session.aim(index)
-            session.input?.button(b, down: down)
+            if capturing {
+                session.aim(index)
+                rawMouse.button(b, down: down, to: client)
+            } else {
+                flushPointer()
+                session.aim(index)
+                client.button(b, down: down)
+            }
         }
 
         override func mouseMoved(with e: NSEvent) { moved(e) }
