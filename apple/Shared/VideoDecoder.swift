@@ -58,10 +58,17 @@ struct DecodedFrame {
     let ageUs: Int64
     let receivedNs: UInt64
     let hostTiming: HostFrameTiming
+    #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+    let decoderID: UUID
+    #endif
 }
 
 final class VideoDecoder {
     let info: StreamInfo
+    #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+    // Decoder callbacks can overlap the main thread switching the renderer to a new stream.
+    private let decoderID = UUID()
+    #endif
     private let onFrame: (DecodedFrame) -> Void
     private let onError: (String) -> Void
     private var session: VTDecompressionSession?
@@ -169,6 +176,9 @@ final class VideoDecoder {
         let started = DispatchTime.now().uptimeNanoseconds
         let onFrame = self.onFrame
         let onError = self.onError
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            let decoderID = self.decoderID
+        #endif
         st = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
         ) { status, _, image, _, _ in
@@ -180,10 +190,14 @@ final class VideoDecoder {
             #if MAC_GPUI_REPLAY
                 ReplayTrace.shared.add("decoded", number, decoded, receivedNs)
             #endif
-            onFrame(
-                DecodedFrame(
-                    pixelBuffer: image, number: number, captureUs: captureUs, decodeStartNs: started,
-                    decodedNs: decoded, ageUs: ageUs, receivedNs: receivedNs, hostTiming: hostTiming))
+            #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+                onFrame(DecodedFrame(pixelBuffer: image, number: number, captureUs: captureUs, decodeStartNs: started,
+                                     decodedNs: decoded, ageUs: ageUs, receivedNs: receivedNs, hostTiming: hostTiming,
+                                     decoderID: decoderID))
+            #else
+                onFrame(DecodedFrame(pixelBuffer: image, number: number, captureUs: captureUs, decodeStartNs: started,
+                                     decodedNs: decoded, ageUs: ageUs, receivedNs: receivedNs, hostTiming: hostTiming))
+            #endif
         }
         guard st == 0 else { throw BitstreamError("VTDecompressionSessionDecodeFrame(\(number)): \(st)") }
     }

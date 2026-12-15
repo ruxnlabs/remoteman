@@ -18,6 +18,8 @@
 
 - With a streaming session in the foreground and the window toolbar set to slide in, run `python3 tools/check-viewer-hover.py PID`. The check reveals and dismisses all four menus in windowed and fullscreen mode, verifies native menu items via Accessibility, and restores the original window mode. It needs Accessibility and Screen Recording access for the test tools. Temporary images are deleted when it exits.
 
+- Run `tools/test-macos-stats.sh` after building the Mac core with full Xcode selected. It checks presentation timing, the live Metal card and its SwiftUI fallback without a host. Add `--present` to verify actual drawable presentations in a short, nonactivating test panel. Add `--measure` to time 50 warm card refreshes per view including texture upload, with synthetic data and no window.
+
 ## First decoded picture on macOS
 
 From the repository root, build the client core and the probe with the macOS SDK from Xcode.

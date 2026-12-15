@@ -287,7 +287,12 @@ final class ConnectionCard: NSView {
     private var vertical: NSLayoutConstraint!
     private var dragStart = NSPoint.zero
 
-    init(session: ViewerSession, in clip: NSView) {
+    private(set) var metal: MetalStats?
+    private var latest = ViewerSession.Snapshot()
+    private var streaming = false
+    private var requested = false
+
+    init(session: ViewerSession, in clip: NSView, picture: ViewerView) {
         self.session = session
         session.renderer?.enableClickMeasurement()
         super.init(frame: .zero)
@@ -305,20 +310,35 @@ final class ConnectionCard: NSView {
             bottomAnchor.constraint(lessThanOrEqualTo: clip.bottomAnchor, constant: -8),
         ])
         addGestureRecognizer(NSPanGestureRecognizer(target: self, action: #selector(drag(_:))))
+        isHidden = true
+        if let renderer = session.renderer, !UserDefaults.standard.bool(forKey: "disableMetalStats") {
+            metal = MetalStats(session: session, renderer: renderer, view: picture) { [weak self] in
+                guard let self else { return }
+                self.metal = nil
+                self.show(self.requested)
+            }
+        }
         session.$state.sink { [weak self] state in
-            if case .streaming = state { return }
-            self?.history = ConnectionHistory()
+            guard let self else { return }
+            if case .streaming = state {
+                streaming = true
+            } else {
+                streaming = false
+                latest = ViewerSession.Snapshot()
+                history = ConnectionHistory()
+            }
+            show(self.session.showStats)
         }.store(in: &readings)
         session.$stats.dropFirst().sink { [weak self] stats in
-            guard let self else { return }
+            guard let self, streaming else { return }
+            latest = stats
             history.append(.init(time: ProcessInfo.processInfo.systemUptime, fps: stats.shownFps,
                                  bitrate: stats.megabitsPerSecond, rtt: stats.latestRoundTripMs, lost: stats.lost))
+            metal?.update(stats, history: history)
             if !isHidden { update(stats) }
         }.store(in: &readings)
         session.$showStats.sink { [weak self] visible in
-            guard let self else { return }
-            isHidden = !visible
-            if visible { update(self.session.stats) }
+            self?.show(visible)
         }.store(in: &readings)
         NotificationCenter.default.addObserver(self, selector: #selector(languageChanged),
                                                name: .viewerLanguageDidChange, object: nil)
@@ -328,8 +348,23 @@ final class ConnectionCard: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
 
+    private func show(_ requested: Bool) {
+        // Combine publishes before assignment. A synchronous upload failure
+        // must honor the new value even while session.showStats is still old.
+        self.requested = requested
+        let visible = requested && streaming
+        if let metal {
+            if visible { metal.show(latest, history: history) }
+            else { metal.hide() }
+        } else {
+            isHidden = !visible
+            if visible { update(latest) }
+        }
+    }
+
     @objc private func languageChanged() {
-        if !isHidden { update(session.stats) }
+        metal?.languageChanged()
+        if !isHidden { update(latest) }
     }
 
     private func update(_ stats: ViewerSession.Snapshot) {
@@ -338,7 +373,7 @@ final class ConnectionCard: NSView {
                                      resetClicks: { [weak self] in
                                          guard let self else { return }
                                          self.session.renderer?.resetClickSummary()
-                                         self.update(self.session.stats)
+                                         self.update(self.latest)
                                      }) { [weak session] in
             session?.showStats = false
         }

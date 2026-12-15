@@ -58,6 +58,9 @@ final class SessionFileQueue {
 
 // The video and floating session controls share a file-drop destination.
 final class VideoClip: NSView {
+    // The local statistics controls can take focus without a second visible surface.
+    override var acceptsFirstResponder: Bool { true }
+
     weak var files: SessionFileQueue?
     private var validDrag = false
 

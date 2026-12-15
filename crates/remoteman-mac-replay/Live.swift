@@ -423,6 +423,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     var profile: MacPictureProfile
     var profileRevision: UInt64
     let clip = VideoClip()
+    private var statistics: ConnectionCard?
     let frameRate = CapsuleFrameRate()
     let transferLabel = FiguresLabel(labelWithString: "")
     private lazy var fileQueue = SessionFileQueue(session)
@@ -500,7 +501,8 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         transferLabel.font = .systemFont(ofSize: 13, weight: .medium)
         clip.addSubview(transferLabel, positioned: .above, relativeTo: picture)
         session.showStats = UserDefaults.standard.bool(forKey: "showFiguresAtStart")
-        _ = ConnectionCard(session: session, in: clip)
+        renderer.adaptivePresentation = UserDefaults.standard.bool(forKey: "adaptivePresentation")
+        statistics = ConnectionCard(session: session, in: clip, picture: picture)
         capsule.safeAreaRegions = []
         capsule.translatesAutoresizingMaskIntoConstraints = false
         capsule.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -538,9 +540,10 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         }
         let events: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp,
             .rightMouseDown, .rightMouseDragged, .rightMouseUp, .otherMouseDown, .otherMouseDragged, .otherMouseUp,
-            .scrollWheel, .keyDown, .keyUp]
+            .scrollWheel, .magnify, .keyDown, .keyUp]
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
-            guard let self else { return event }; return self.route(event)
+            guard let self else { return event }
+            return MainActor.assumeIsolated { self.route(event) != nil } ? event : nil
         }
         if !computer.screen.isEmpty, !window.styleMask.contains(.fullScreen),
            let screen = NSScreen.screens.first(where: { $0.localizedName == computer.screen }), screen != window.screen {
@@ -1128,13 +1131,14 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             }
         }
         let overControls = capsule.containsControl(at: point)
+        if window.firstResponder === clip { return }
         if overControls != controlsFocused {
             controlsFocused = overControls
             window.makeFirstResponder(overControls ? hostView : picture)
         }
     }
 
-    func route(_ e: NSEvent) -> NSEvent? {
+    @MainActor private func route(_ e: NSEvent) -> NSEvent? {
         if e.type == .keyDown, e.keyCode == 53, let popover = volumePopover,
            e.window === picture.window || e.window === popover.contentViewController?.view.window {
             localShortcutCodes.insert(e.keyCode)
@@ -1144,8 +1148,14 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         guard session.interactionActive, let window = picture.window, let source = e.window, source.isKeyWindow,
               (source === window && !clip.isHidden) || source === secondDisplay?.window, !ended,
               source.attachedSheet == nil, activeMenu == nil, volumePopover == nil else { return e }
+        if e.type == .keyDown && !keyboard.allowsLocalShortcutRouting { return e }
+        if source === window, let stats = statistics?.metal, stats.visible,
+           (e.type != .leftMouseDown || !capsule.containsControl(at: e.locationInWindow)),
+           stats.route(e) {
+            if e.type == .keyDown { localShortcutCodes.insert(e.keyCode) }
+            return nil
+        }
         if e.type == .keyDown || e.type == .keyUp {
-            guard keyboard.allowsLocalShortcutRouting else { return e }
             if e.type == .keyUp, localShortcutCodes.remove(e.keyCode) != nil {
                 return nil
             }
@@ -1332,6 +1342,13 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 let label = bits == 0 ? viewerText("Automatic", "Automatisch") : String(format: "%g Mbit/s", Double(bits) / 1_000_000)
                 rates.addItem(SessionMenuItem(label,
                                               checked: bits == session.bitrateLimit) { [self] in session.setBitrateLimit(bits) })
+            }
+            if let renderer = session.renderer {
+                item(viewerText("Prefer newest frame when delayed (experimental)", "Bei Rückstau neuestes Bild bevorzugen (experimentell)"),
+                     checked: renderer.adaptivePresentation) {
+                    renderer.adaptivePresentation.toggle()
+                    UserDefaults.standard.set(renderer.adaptivePresentation, forKey: "adaptivePresentation")
+                }
             }
             item(viewerText("Connection statistics", "Verbindungsstatistik"), checked: session.showStats) { [self] in session.showStats.toggle() }
         case 2:

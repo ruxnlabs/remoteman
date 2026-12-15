@@ -273,10 +273,34 @@ final class RefreshMeter {
             window?.invalidateCursorRects(for: self)
         }
 
+        #if REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+        var statisticsRect = CGRect.zero {
+            didSet { if oldValue != statisticsRect { window?.invalidateCursorRects(for: self) } }
+        }
+        #endif
+
         override func resetCursorRects() {
             // With the pointer drawn by the computer (in the picture) there is none of this Mac's.
             if index != 0 { return addCursorRect(bounds, cursor: Self.noCursor) }
-            addCursorRect(bounds, cursor: hostCursor ?? (session.pointerHere || session.input == nil ? .arrow : Self.noCursor))
+            let cursor = hostCursor ?? (session.pointerHere || session.input == nil ? .arrow : Self.noCursor)
+            #if REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            // Keep local controls usable even when the host hides its pointer.
+            let card = bounds.intersection(statisticsRect)
+            if !card.isEmpty {
+                addCursorRect(card, cursor: .arrow)
+                var rest = bounds
+                for (edge, amount) in [(CGRectEdge.minYEdge, card.minY - bounds.minY),
+                                       (.maxYEdge, bounds.maxY - card.maxY),
+                                       (.minXEdge, card.minX - bounds.minX),
+                                       (.maxXEdge, bounds.maxX - card.maxX)] where amount > 0 {
+                    let split = rest.divided(atDistance: amount, from: edge)
+                    addCursorRect(split.slice, cursor: cursor)
+                    rest = split.remainder
+                }
+                return
+            }
+            #endif
+            addCursorRect(bounds, cursor: cursor)
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -287,7 +311,14 @@ final class RefreshMeter {
         // to the remote desktop. The session capsule has its own window drag handle.
         override var mouseDownCanMoveWindow: Bool { false }
         override var acceptsFirstResponder: Bool { true }
-        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            #if REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            if !capturing, let event, statisticsRect.contains(convert(event.locationInWindow, from: nil)) {
+                return false
+            }
+            #endif
+            return true
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

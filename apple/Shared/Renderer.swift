@@ -261,6 +261,17 @@ final class VideoRenderer {
     private var current: DecodedFrame?
     private var needsRedraw = false
 
+    #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+    let presentationDiagnostics = PresentationDiagnostics()
+    private var statsOverlay = StatsOverlay()
+    private var pendingStream: UInt64 = 0
+    private var adaptive = false
+    var adaptivePresentation: Bool {
+        get { lock.withLock { adaptive } }
+        set { lock.withLock { adaptive = newValue } }
+    }
+    #endif
+
     // Metal-drawn captured host cursor (macOS captured pointer mode): keeps the view tree free
     // of AppKit subviews above CAMetalLayer so direct-to-display scanout works while captured.
     private struct CursorOverlay {
@@ -424,7 +435,7 @@ final class VideoRenderer {
         let frame = pending ?? current
         let redraw = needsRedraw
         lock.unlock()
-        let size = frame == nil ? CGSize(width: 16, height: 16) : drawableSize
+        let size = drawingSize(hasVideo: frame != nil)
         if size.width >= 1, size.height >= 1, layer.drawableSize != size {
             layer.drawableSize = size
             setNeedsRedraw()
@@ -488,6 +499,10 @@ final class VideoRenderer {
         lock.lock()
         if pending != nil { superseded += 1 }
         pending = f
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            // setHDR advances this even when a stream restarts in the same format.
+            pendingStream = click.generation
+        #endif
         lock.unlock()
         // One draw waiting at a time: frames that come while it waits only replace what it will
         // draw, so that a burst never queues up drawables (newest wins, as at the tick).
@@ -518,6 +533,10 @@ final class VideoRenderer {
         pending = nil
         current = nil
         cursorOverlay.visible = false
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            statsOverlay = StatsOverlay()
+            presentationDiagnostics.reset()
+        #endif
         onScreenRecent.removeAll(keepingCapacity: true)
         needsRedraw = true
         lock.unlock()
@@ -587,6 +606,7 @@ final class VideoRenderer {
 
     private func encode(
         _ pb: CVPixelBuffer?, into target: MTLTexture, format: MTLPixelFormat, commandBuffer: MTLCommandBuffer, zoomed: Bool = true,
+        drawable: CAMetalDrawable? = nil,
         room: Float? = nil
     ) -> [Any] {
         // An HDR picture into a float target keeps its light; into any other (a screenshot) it is
@@ -625,8 +645,14 @@ final class VideoRenderer {
             // Draw captured host cursor inside Metal (live view only, not probe/snapshot).
             if zoomed {
                 lock.lock()
+                #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+                    let stats = statsOverlay
+                #endif
                 let cur = cursorOverlay
                 lock.unlock()
+                #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+                    if let drawable { encodeStats(stats, into: drawable, encoder: enc) }
+                #endif
                 if cur.visible, let curTex = cur.texture, vw > 0, vh > 0,
                     let cp = cursorPipeline(format, hdr: float && hdr)
                 {
@@ -647,17 +673,53 @@ final class VideoRenderer {
                 }
             }
         }
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            // The card can open before the first decoded picture arrives.
+            if keep.isEmpty, let drawable {
+                encodeStats(lock.withLock { statsOverlay }, into: drawable, encoder: enc)
+            }
+        #endif
         enc.endEncoding()
         return keep
+    }
+
+    private func drawingSize(hasVideo: Bool) -> CGSize {
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            if !hasVideo, lock.withLock({ statsOverlay.texture != nil }) { return drawableSize }
+        #endif
+        return hasVideo ? drawableSize : CGSize(width: 16, height: 16)
+    }
+
+    private func reportNoDrawable() {
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+            // Retry an unconfirmed overlay change on the next tick, including a hide.
+            lock.withLock {
+                if statsOverlay.revision > statsOverlay.displayed { needsRedraw = true }
+            }
+        #endif
+        guard !reportedNoDrawable else { return }
+        reportedNoDrawable = true
+        print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))")
     }
 
     /// Draw the newest frame if there is one that hasn't been shown. Call at each display refresh.
     func draw(sized: Bool = true) {
         lock.lock()
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+        var fresh = pending
+        let stream = pendingStream
+        let canReplace = adaptive && fresh != nil && !needsRedraw
+        let generation = presentationDiagnostics.generation
+        #else
         let fresh = pending
+        #endif
         pending = nil
         if let fresh { current = fresh }
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+        var frame = current
+        #else
         let frame = current
+        #endif
         let redraw = needsRedraw
         #if os(macOS)
             let clickGeneration = trackClicks ? click.generation : nil
@@ -665,19 +727,36 @@ final class VideoRenderer {
         needsRedraw = false
         lock.unlock()
         guard fresh != nil || redraw else { return }
-        // With no picture the layer is black whatever its size: a few pixels then, so that the
-        // full-size buffers behind the view go back until there is a picture again.
+        // Release the full-size buffers while the layer is entirely black.
         if sized {
-            let size = frame == nil ? CGSize(width: 16, height: 16) : drawableSize
+            let size = drawingSize(hasVideo: frame != nil)
             if size.width >= 1, size.height >= 1, layer.drawableSize != size { layer.drawableSize = size }
         }
         #if MAC_GPUI_REPLAY
             let waiting = DispatchTime.now().uptimeNanoseconds
         #endif
-        guard let drawable = layer.nextDrawable(), let cb = queue.makeCommandBuffer() else {
-            if !reportedNoDrawable { reportedNoDrawable = true; print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))") }
+        #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+        let waitStart = canReplace ? DispatchTime.now().uptimeNanoseconds : 0
+        let output = layer.nextDrawable()
+        let ready = canReplace ? DispatchTime.now().uptimeNanoseconds : 0
+        guard let drawable = output, let cb = queue.makeCommandBuffer() else {
+            reportNoDrawable()
             return
         }
+        if canReplace, ready - waitStart > 2_000_000, let old = fresh,
+           let next = replacement(for: old, stream: stream, ready: ready) {
+            frame = next
+            fresh = next
+        }
+        let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: drawable.texture.pixelFormat,
+                          commandBuffer: cb, drawable: drawable)
+        let ticket = fresh != nil && !keep.isEmpty ? presentationDiagnostics.beginFrame(generation: generation) : nil
+        #else
+        guard let drawable = layer.nextDrawable(), let cb = queue.makeCommandBuffer() else {
+            reportNoDrawable()
+            return
+        }
+        #endif
         #if !targetEnvironment(simulator)  // the simulator's drawables have no presented handler
         if let fresh {
             // When the screen really showed it, against when it came.
@@ -690,6 +769,9 @@ final class VideoRenderer {
             let age = fresh.ageUs, start = fresh.decodeStartNs, decoded = fresh.decodedNs, host = fresh.hostTiming
             drawable.addPresentedHandler { [weak self] d in
                 guard d.presentedTime > 0, let self else { return }
+                #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+                    if let ticket { self.presentationDiagnostics.presented(ticket, at: d.presentedTime) }
+                #endif
                 #if MAC_GPUI_REPLAY
                     ReplayTrace.shared.add("display", number, UInt64(d.presentedTime * 1e9), 0)
                 #endif
@@ -702,7 +784,9 @@ final class VideoRenderer {
             }
         }
         #endif
+        #if !os(macOS) || !REMOTEMAN_GPUI || MAC_GPUI_REPLAY
         let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
+        #endif
         #if os(macOS)
         if let clickGeneration, let frame, !keep.isEmpty {
             let buffer = frame.pixelBuffer, received = Double(frame.receivedNs) / 1e9
@@ -722,6 +806,9 @@ final class VideoRenderer {
         cb.addCompletedHandler { [weak self] done in
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
+            #if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+                if let ticket { self?.presentationDiagnostics.gpuEnded(ticket, at: done.gpuEndTime) }
+            #endif
             // When the GPU had finished drawing it, against when it came.
             if let came, let self, done.gpuEndTime > 0 {
                 #if MAC_GPUI_REPLAY
@@ -778,6 +865,130 @@ final class VideoRenderer {
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }
+
+#if os(macOS) && REMOTEMAN_GPUI && !MAC_GPUI_REPLAY
+extension VideoRenderer {
+    // Called only for a fresh frame after a long nextDrawable wait. Leave a
+    // redraw, stream change or format transition to its own queued draw.
+    private func replacement(for old: DecodedFrame, stream: UInt64, ready: UInt64) -> DecodedFrame? {
+        lock.withLock {
+            guard adaptive, !needsRedraw, stream == click.generation, pendingStream == stream,
+                  let next = pending, next.decoderID == old.decoderID, next.number > old.number,
+                  next.decodedNs > old.decodedNs, next.decodedNs <= ready,
+                  CVPixelBufferGetWidth(next.pixelBuffer) == CVPixelBufferGetWidth(old.pixelBuffer),
+                  CVPixelBufferGetHeight(next.pixelBuffer) == CVPixelBufferGetHeight(old.pixelBuffer),
+                  CVPixelBufferGetPixelFormatType(next.pixelBuffer) == CVPixelBufferGetPixelFormatType(old.pixelBuffer)
+            else { return nil }
+            pending = nil
+            current = next
+            superseded += 1
+            return next
+        }
+    }
+
+    private struct StatsOverlay {
+        let generation = UUID()
+        var texture: MTLTexture?
+        var shaderFailure: (@MainActor () -> Void)?
+        var origin = CGPoint.zero
+        var revision = 0
+        var displayed = 0
+        var displayedVisible = false
+    }
+
+    var statsRevisions: (uploaded: Int, displayed: Int, visible: Bool) {
+        lock.withLock { (statsOverlay.revision, statsOverlay.displayed, statsOverlay.displayedVisible) }
+    }
+
+    /// Accept premultiplied RGBA in the layer's primaries. Positions are in drawable pixels.
+    func uploadStats(_ image: CGImage, at origin: CGPoint, shaderFailure: @escaping @MainActor () -> Void) -> Bool {
+        let w = image.width, h = image.height
+        guard (1...16384).contains(w), (1...16384).contains(h),
+              image.bitsPerComponent == 8, image.bitsPerPixel == 32, image.bytesPerRow >= w * 4,
+              image.alphaInfo == .premultipliedLast,
+              image.bitmapInfo.intersection(.byteOrderMask) == .byteOrder32Big,
+              let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
+              CFDataGetLength(data) / h >= image.bytesPerRow else { return false }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h,
+                                                           mipmapped: false)
+        desc.usage = .shaderRead
+        guard let texture = device.makeTexture(descriptor: desc) else { return false }
+        withExtendedLifetime(data) {
+            texture.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                            withBytes: bytes, bytesPerRow: image.bytesPerRow)
+        }
+        // In-flight command buffers retain the previous texture. Show the first
+        // upload even on an idle stream and let periodic updates ride the video.
+        lock.withLock {
+            if statsOverlay.texture == nil { needsRedraw = true }
+            statsOverlay.texture = texture
+            statsOverlay.shaderFailure = shaderFailure
+            statsOverlay.origin = origin
+            statsOverlay.revision += 1
+        }
+        return true
+    }
+
+    func moveStats(to origin: CGPoint) {
+        lock.withLock {
+            statsOverlay.origin = origin
+            statsOverlay.revision += 1
+            needsRedraw = true
+        }
+    }
+
+    func hideStats() {
+        lock.withLock {
+            statsOverlay.texture = nil
+            statsOverlay.shaderFailure = nil
+            statsOverlay.revision += 1
+            needsRedraw = true
+        }
+    }
+
+    private func encodeStats(_ stats: StatsOverlay, into drawable: CAMetalDrawable, encoder: MTLRenderCommandEncoder) {
+        let generation = stats.generation, revision = stats.revision
+        if let texture = stats.texture {
+            let target = drawable.texture
+            let width = Double(target.width), height = Double(target.height)
+            // A queued draw can still get the tiny black drawable from the idle layer.
+            guard width > 16 || height > 16 else { return }
+            let format = target.pixelFormat
+            guard let pipeline = cursorPipeline(format, hdr: format == .rgba16Float) else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let callback = self.lock.withLock {
+                        self.statsOverlay.generation == generation && self.statsOverlay.revision == revision
+                            ? self.statsOverlay.shaderFailure : nil
+                    }
+                    callback?()
+                }
+                return
+            }
+            let w = Double(texture.width), h = Double(texture.height)
+            let x = Double(stats.origin.x), y = Double(stats.origin.y)
+            var rect = SIMD4<Float>(Float(w / width), Float(h / height),
+                                    Float((2 * x + w) / width - 1), Float(1 - (2 * y + h) / height))
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBytes(&rect, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+            encoder.setFragmentTexture(texture, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+
+        // Confirm both draws and hides only once a drawable reaches the screen.
+        guard revision > stats.displayed else { return }
+        let visible = stats.texture != nil
+        drawable.addPresentedHandler { [weak self] d in
+            guard let self, d.presentedTime > 0 else { return }
+            self.lock.withLock {
+                guard self.statsOverlay.generation == generation, revision > self.statsOverlay.displayed else { return }
+                self.statsOverlay.displayed = revision
+                self.statsOverlay.displayedVisible = visible
+            }
+        }
+    }
+}
+#endif
 
 #if os(macOS)
 extension VideoRenderer {
