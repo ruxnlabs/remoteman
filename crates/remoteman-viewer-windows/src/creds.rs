@@ -16,7 +16,11 @@ pub fn find(computer: &str) -> Option<String> {
     unsafe {
         CredReadW(&target(computer), CRED_TYPE_GENERIC, None, &mut found).ok()?;
         let c = &*found;
-        let password = String::from_utf8(std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()).ok();
+        let password = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            None
+        } else {
+            String::from_utf8(std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()).ok()
+        };
         CredFree(found as *const _);
         password.filter(|p| !p.is_empty())
     }

@@ -31,7 +31,7 @@ pub fn drag_to_move(area: Div) -> Div {
 /// compositor draws the frame.
 pub fn corner_radius(window: &Window) -> Pixels {
     match window.window_decorations() {
-        Decorations::Client { tiling } if !tiling.is_tiled() && !window.is_maximized() => px(RADIUS),
+        Decorations::Client { tiling } if !tiling.is_tiled() && !window.is_maximized() && !window.is_fullscreen() => px(RADIUS),
         _ => px(0.0),
     }
 }
@@ -54,6 +54,11 @@ pub fn framed_with(content: Div, p: &Palette, window: &mut Window, shadow: bool)
     let Decorations::Client { tiling } = window.window_decorations() else {
         return content;
     };
+    if window.is_fullscreen() || window.is_maximized() {
+        window.set_client_corner_radii(Corners::all(px(0.0)));
+        window.set_client_inset(px(0.0));
+        return content;
+    }
     let inset = px(INSET);
     window.set_client_corner_radii(Corners::all(corner_radius(window)));
     window.set_client_inset(inset);

@@ -73,12 +73,27 @@ pub fn ended(reason: &str, shown: bool) -> Problem {
     if let Some(words) = reason.strip_prefix("second_factor: ") {
         return Problem::Refused(words.to_owned());
     }
+    if !shown {
+        if let Some(words) = reason.strip_prefix("logging_in: ").or_else(|| reason.strip_prefix("logging in: ")) {
+            return Problem::LoggingIn(words.to_owned());
+        }
+        if let Some(words) = reason.strip_prefix("locked: ") {
+            return Problem::Locked(words.to_owned());
+        }
+    }
+    // CLOSE_REVOKED (code 3): this device's pairing was revoked on the host.
+    if reason.contains(" (code 3)") {
+        return Problem::NotPaired;
+    }
     // What the computer said as it closed: `closed by peer: WORDS (code N)`.
     let said = reason.split_once("closed by peer: ").map(|(_, m)| m.rsplit_once(" (code ").map_or(m, |(m, _)| m));
     match said {
         Some("bye") | Some("done") => Problem::Ended("The computer closed the connection.".into()),
         // It is getting its user's session ready: try again shortly.
-        Some(words) if !shown && words.starts_with("logging in: ") => Problem::LoggingIn(words["logging in: ".len()..].to_owned()),
+        Some(words) if !shown && (words.starts_with("logging in: ") || words.starts_with("logging_in: ")) => {
+            let msg = words.strip_prefix("logging in: ").or_else(|| words.strip_prefix("logging_in: ")).unwrap_or(words);
+            Problem::LoggingIn(msg.to_owned())
+        }
         // It is locked, and takes its user's password with the next try.
         Some(words) if !shown && words.starts_with("locked: ") => Problem::Locked(words["locked: ".len()..].to_owned()),
         // It let this PC in and then gave a reason for not going on.

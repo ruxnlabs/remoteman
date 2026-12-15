@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use remoteman_core::{Button, Event};
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, ScreenToClient};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -134,12 +134,24 @@ pub fn wake(hwnd: isize) {
     }
 }
 
+static CLIPBOARD_OWNER: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn set_clipboard_owner(hwnd: isize) {
+    CLIPBOARD_OWNER.store(hwnd, Ordering::Relaxed);
+}
+
+fn clipboard_hwnd() -> Option<HWND> {
+    let hwnd = win().map(|w| w.hwnd.get()).filter(|&h| h != 0).unwrap_or_else(|| CLIPBOARD_OWNER.load(Ordering::Relaxed));
+    (hwnd != 0).then(|| HWND(hwnd as *mut _))
+}
+
 /// The text on this PC's clipboard, if it holds any.
 pub fn clipboard_get() -> Option<String> {
-    let hwnd = win().map(|w| w.hwnd.get()).unwrap_or(0);
+    let hwnd = clipboard_hwnd();
     // SAFETY: the clipboard is opened and closed here; the memory is read within its size.
     unsafe {
-        OpenClipboard(Some(HWND(hwnd as *mut _))).ok()?;
+        OpenClipboard(hwnd).ok()?;
         let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
             let global = HGLOBAL(handle.0);
             let at = GlobalLock(global) as *const u16;
@@ -158,36 +170,43 @@ pub fn clipboard_get() -> Option<String> {
 
 /// Put text on this PC's clipboard.
 pub fn clipboard_set(text: &str) {
-    let hwnd = win().map(|w| w.hwnd.get()).unwrap_or(0);
+    let hwnd = clipboard_hwnd();
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: the memory is allocated for the text and its end, filled, and handed to the
-    // clipboard, which owns it from then on.
+    // clipboard, which owns it from then on (or freed on failure).
     unsafe {
-        if OpenClipboard(Some(HWND(hwnd as *mut _))).is_err() {
+        if OpenClipboard(hwnd).is_err() {
             return;
         }
         let _ = EmptyClipboard();
         if let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
             let at = GlobalLock(global) as *mut u16;
-            if !at.is_null() {
+            if at.is_null() {
+                let _ = GlobalFree(Some(global));
+            } else {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), at, wide.len());
                 let _ = GlobalUnlock(global);
-                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0)));
+                if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(global.0))).is_err() {
+                    let _ = GlobalFree(Some(global));
+                }
             }
         }
         let _ = CloseClipboard();
     }
 }
 
+const MAX_CLIPBOARD_IMAGE_DIM: usize = 16384;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// The picture on this PC's clipboard as a PNG, if it holds one: as a program put it there
 /// under the name "PNG", or made from the plain bitmap every program gives.
 pub fn clipboard_get_picture() -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
     const CF_DIB: u32 = 8;
-    let hwnd = win().map(|w| w.hwnd.get()).unwrap_or(0);
+    let hwnd = clipboard_hwnd();
     // SAFETY: the clipboard is opened and closed here; each block is read within its size.
     unsafe {
-        OpenClipboard(Some(HWND(hwnd as *mut _))).ok()?;
+        OpenClipboard(hwnd).ok()?;
         let read = |format: u32| -> Option<Vec<u8>> {
             let global = HGLOBAL(GetClipboardData(format).ok()?.0);
             let at = GlobalLock(global) as *const u8;
@@ -210,17 +229,25 @@ pub fn clipboard_get_picture() -> Option<Vec<u8>> {
             return None;
         }
         let head = std::ptr::read_unaligned(dib.as_ptr() as *const BITMAPINFOHEADER);
+        if head.biWidth <= 0 || head.biHeight == 0 {
+            return None;
+        }
         let (w, h, bits) = (head.biWidth as usize, head.biHeight.unsigned_abs() as usize, head.biBitCount as usize);
         // Plain colours only (or the three masks some programs put after the header).
-        if w == 0 || h == 0 || !(bits == 24 || bits == 32) || !(head.biCompression == 0 || head.biCompression == 3) {
+        if w > MAX_CLIPBOARD_IMAGE_DIM || h > MAX_CLIPBOARD_IMAGE_DIM || !(bits == 24 || bits == 32) || !(head.biCompression == 0 || head.biCompression == 3) {
             return None;
         }
-        let start = head.biSize as usize + if head.biCompression == 3 && head.biSize == 40 { 12 } else { 0 };
-        let stride = (w * bits / 8).div_ceil(4) * 4;
-        if dib.len() < start + stride * h {
+        let rgb_bytes = w.checked_mul(h)?.checked_mul(3)?;
+        if rgb_bytes > MAX_CLIPBOARD_IMAGE_BYTES {
             return None;
         }
-        let mut rgb = Vec::with_capacity(w * h * 3);
+        let start = (head.biSize as usize).checked_add(if head.biCompression == 3 && head.biSize == 40 { 12 } else { 0 })?;
+        let stride = (w * (bits / 8)).div_ceil(4) * 4;
+        let total = start.checked_add(stride.checked_mul(h)?)?;
+        if dib.len() < total {
+            return None;
+        }
+        let mut rgb = Vec::with_capacity(rgb_bytes);
         for y in 0..h {
             let row = if head.biHeight > 0 { h - 1 - y } else { y };
             let line = &dib[start + row * stride..];
@@ -243,42 +270,73 @@ pub fn clipboard_get_picture() -> Option<Vec<u8>> {
 pub fn clipboard_set_picture(data: &[u8]) -> bool {
     use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
     const CF_DIB: u32 = 8;
-    let hwnd = win().map(|w| w.hwnd.get()).unwrap_or(0);
-    let decoder = png::Decoder::new(std::io::Cursor::new(data));
+    let hwnd = clipboard_hwnd();
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let Ok(mut reader) = decoder.read_info() else { return false };
-    let mut pixels = vec![0u8; reader.output_buffer_size().unwrap_or(0)];
+    let (w, h) = (reader.info().width as usize, reader.info().height as usize);
+    let Some(dib_pixels) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else { return false };
+    if w == 0 || h == 0 || w > MAX_CLIPBOARD_IMAGE_DIM || h > MAX_CLIPBOARD_IMAGE_DIM || dib_pixels > MAX_CLIPBOARD_IMAGE_BYTES {
+        return false;
+    }
+    let Some(out_size) = reader.output_buffer_size() else { return false };
+    if out_size == 0 || out_size > MAX_CLIPBOARD_IMAGE_BYTES {
+        return false;
+    }
+    let mut pixels = vec![0u8; out_size];
     let Ok(info) = reader.next_frame(&mut pixels) else { return false };
-    let (w, h) = (info.width as usize, info.height as usize);
-    let step = match (info.color_type, info.bit_depth) {
-        (png::ColorType::Rgba, png::BitDepth::Eight) => 4,
-        (png::ColorType::Rgb, png::BitDepth::Eight) => 3,
-        _ => return false,
-    };
-    let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: h as i32, biPlanes: 1, biBitCount: 32, biSizeImage: (w * h * 4) as u32, ..Default::default() };
-    let mut dib = vec![0u8; size_of::<BITMAPINFOHEADER>() + w * h * 4];
+    let head = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w as i32, biHeight: h as i32, biPlanes: 1, biBitCount: 32, biSizeImage: dib_pixels as u32, ..Default::default() };
+    let mut dib = vec![0u8; size_of::<BITMAPINFOHEADER>() + dib_pixels];
     // SAFETY: the header is written into room made for it.
     unsafe { std::ptr::write_unaligned(dib.as_mut_ptr() as *mut BITMAPINFOHEADER, head) };
     for y in 0..h {
         let from = &pixels[(h - 1 - y) * info.line_size..];
         let to = &mut dib[size_of::<BITMAPINFOHEADER>() + y * w * 4..];
-        for x in 0..w {
-            let p = &from[x * step..];
-            to[x * 4..x * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], if step == 4 { p[3] } else { 255 }]);
+        match (info.color_type, info.bit_depth) {
+            (png::ColorType::Rgba, png::BitDepth::Eight) => {
+                for x in 0..w {
+                    let p = &from[x * 4..];
+                    to[x * 4..x * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], p[3]]);
+                }
+            }
+            (png::ColorType::Rgb, png::BitDepth::Eight) => {
+                for x in 0..w {
+                    let p = &from[x * 3..];
+                    to[x * 4..x * 4 + 4].copy_from_slice(&[p[2], p[1], p[0], 255]);
+                }
+            }
+            (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+                for x in 0..w {
+                    let p = &from[x * 2..];
+                    to[x * 4..x * 4 + 4].copy_from_slice(&[p[0], p[0], p[0], p[1]]);
+                }
+            }
+            (png::ColorType::Grayscale, png::BitDepth::Eight) => {
+                for x in 0..w {
+                    let g = from[x];
+                    to[x * 4..x * 4 + 4].copy_from_slice(&[g, g, g, 255]);
+                }
+            }
+            _ => return false,
         }
     }
-    // SAFETY: each block is allocated for its bytes, filled, and handed to the clipboard.
+    // SAFETY: each block is allocated for its bytes, filled, and handed to the clipboard (or freed on failure).
     unsafe {
-        if OpenClipboard(Some(HWND(hwnd as *mut _))).is_err() {
+        if OpenClipboard(hwnd).is_err() {
             return false;
         }
         let _ = EmptyClipboard();
         for (format, bytes) in [(RegisterClipboardFormatW(w!("PNG")), data), (CF_DIB, &dib[..])] {
             if let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
                 let at = GlobalLock(global) as *mut u8;
-                if !at.is_null() {
+                if at.is_null() {
+                    let _ = GlobalFree(Some(global));
+                } else {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
                     let _ = GlobalUnlock(global);
-                    let _ = SetClipboardData(format, Some(HANDLE(global.0)));
+                    if SetClipboardData(format, Some(HANDLE(global.0))).is_err() {
+                        let _ = GlobalFree(Some(global));
+                    }
                 }
             }
         }

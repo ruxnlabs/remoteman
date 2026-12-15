@@ -65,7 +65,7 @@ pub struct TextInput {
     focus_handle: FocusHandle,
     content: SharedString,
     placeholder: SharedString,
-    /// Hide typed characters behind bullets (for password fields).
+    /// True for password fields: render bullets, block clipboard copy/cut, redact drive dumps.
     masked: bool,
     /// At most this many characters, if set (a code's six digits).
     max_chars: Option<usize>,
@@ -392,10 +392,23 @@ impl EntityInputHandler for TextInput {
             .unwrap_or(self.selected_range.clone());
         self.content = (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..]).into();
         self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        let utf16_in = |text: &str, utf16_offset: usize| -> usize {
+            let mut u16_pos = 0usize;
+            for (byte_idx, ch) in text.char_indices() {
+                if u16_pos >= utf16_offset {
+                    return byte_idx;
+                }
+                u16_pos += ch.len_utf16();
+            }
+            text.len()
+        };
         self.selected_range = new_selected_range_utf16
             .as_ref()
-            .map(|r| self.range_from_utf16(r))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.start)
+            .map(|r| {
+                let s = range.start + utf16_in(new_text, r.start);
+                let e = range.start + utf16_in(new_text, r.end);
+                s.min(self.content.len())..e.min(self.content.len())
+            })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         cx.notify();
     }
@@ -412,7 +425,8 @@ impl EntityInputHandler for TextInput {
     }
 
     fn character_index_for_point(&mut self, point: Point<Pixels>, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let line_point = self.last_bounds?.localize(&point)?;
+        let bounds = self.last_bounds?;
+        let line_point = bounds.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
         let display_index = last_layout.index_for_x(line_point.x)?;
         let utf8_index = self.content_offset_for_display_index(display_index);
@@ -610,7 +624,7 @@ impl Focusable for TextInput {
 pub fn field(input: &Entity<TextInput>, label: &str, p: &Palette, cx: &mut App) -> Entity<TextInput> {
     let text = input.update(cx, |i, _| {
         i.palette = Some(*p);
-        i.content.to_string()
+        if i.masked { "•".repeat(i.content.chars().count()) } else { i.content.to_string() }
     });
     let entity = input.clone();
     crate::drive::field(label, &text, move |value, _, app| {

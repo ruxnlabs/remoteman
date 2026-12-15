@@ -163,6 +163,8 @@ pub struct Shared {
     pub second: Option<Arc<Shared>>,
     /// The computer took the second display away, or couldn't make it; with why.
     pub second_gone: Mutex<Option<String>>,
+    /// Pending gamepad rumble commands from the host, keyed by pad index (0..=3).
+    pub rumbles: Mutex<std::collections::BTreeMap<u8, (u8, u8)>>,
     /// Number the clipboard blobs and the files sent.
     pub copy_seq: AtomicU32,
     pub file_seq: AtomicU32,
@@ -225,6 +227,7 @@ impl Shared {
             camera_told: AtomicBool::default(),
             camera_failed: Mutex::default(),
             stuck: AtomicBool::default(),
+            rumbles: Mutex::default(),
             copy_seq: AtomicU32::default(),
             file_seq: AtomicU32::default(),
             decoded: AtomicU32::default(),
@@ -270,8 +273,9 @@ pub struct Feed {
     /// To the second display's decoder.
     tx2: mpsc::SyncSender<Msg>,
     shared: Arc<Shared>,
-    /// Clipboard blobs on their way in: what kind, and what has come.
-    arriving: std::collections::HashMap<u32, (String, Vec<u8>)>,
+    /// Clipboard blobs on their way in: seq, kind, and what has come.
+    arriving: std::collections::HashMap<u32, (u32, String, Vec<u8>)>,
+    last_copy_seq: u32,
     files: remoteman_core::receive::Receiver,
 }
 
@@ -369,6 +373,11 @@ impl Handler for Feed {
         }
     }
 
+    fn rumble(&mut self, pad: u8, large: u8, small: u8) {
+        self.shared.rumbles.lock().unwrap().insert(pad, (large, small));
+        self.wake_window();
+    }
+
     fn blob(&mut self, event: &BlobEvent) {
         let folder = self.shared.folder.lock().unwrap().clone();
         if let Some(outcome) = self.files.blob(event, &folder) {
@@ -377,26 +386,34 @@ impl Handler for Feed {
         }
         match event {
             BlobEvent::Open { id, kind, header } if *kind == BLOB_CLIPBOARD => {
-                if let Ok(h) = serde_json::from_str::<ClipboardHeader>(header) {
-                    if h.size <= CLIPBOARD_LIMIT {
-                        self.arriving.insert(*id, (h.mime, Vec::with_capacity(h.size as usize)));
+                if self.arriving.len() < 8 {
+                    if let Ok(h) = serde_json::from_str::<ClipboardHeader>(header) {
+                        let fresh = h.seq == 0 || h.seq > self.last_copy_seq;
+                        if fresh && h.size <= CLIPBOARD_LIMIT {
+                            self.arriving.insert(*id, (h.seq, h.mime, Vec::with_capacity(h.size as usize)));
+                        }
                     }
                 }
             }
             BlobEvent::Open { .. } => {}
             BlobEvent::Data { id, bytes } => {
                 let over = self.arriving.get_mut(id).is_some_and(|copy| {
-                    copy.1.extend_from_slice(bytes);
-                    copy.1.len() as u64 > CLIPBOARD_LIMIT
+                    copy.2.extend_from_slice(bytes);
+                    copy.2.len() as u64 > CLIPBOARD_LIMIT
                 });
                 if over {
                     self.arriving.remove(id);
                 }
             }
             BlobEvent::Close { id, complete } => {
-                if let (Some(copy), true) = (self.arriving.remove(id), *complete) {
-                    self.shared.copies.lock().unwrap().push(copy);
-                    self.wake_window();
+                if let (Some((seq, mime, bytes)), true) = (self.arriving.remove(id), *complete) {
+                    if seq == 0 || seq > self.last_copy_seq {
+                        if seq != 0 {
+                            self.last_copy_seq = seq;
+                        }
+                        self.shared.copies.lock().unwrap().push((mime, bytes));
+                        self.wake_window();
+                    }
                 }
             }
         }
@@ -448,7 +465,7 @@ pub fn start(gpu: &Gpu, scene: &Arc<Scene>) -> Result<(Arc<Shared>, Feed)> {
             }
         })?;
     }
-    Ok((shared.clone(), Feed { tx, tx2, shared, arriving: Default::default(), files: Default::default() }))
+    Ok((shared.clone(), Feed { tx, tx2, shared, arriving: Default::default(), last_copy_seq: 0, files: Default::default() }))
 }
 
 fn decode_loop(s: &Shared, gpu: &Gpu, rx: mpsc::Receiver<Msg>) -> Result<()> {

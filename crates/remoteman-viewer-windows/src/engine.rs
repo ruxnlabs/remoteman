@@ -69,13 +69,22 @@ pub(crate) struct Engine {
     pub(crate) drawing: RefCell<Option<JoinHandle<()>>>,
     /// The engine's own full-screen window while there is one (`full.rs`).
     pub(crate) full: RefCell<Option<Rc<crate::full::Full>>>,
+    /// Saved host window style and placement before entering fullscreen.
+    pub(crate) before_full: RefCell<Option<(WINDOW_STYLE, WINDOWPLACEMENT)>>,
+    /// GPUI session overlay state: whether input goes to the remote computer (no menu/dialog open),
+    /// the floating pill's logical rect, whether anything of the overlay is visible (used to show
+    /// or hide the GPUI window over VRR fullscreen), and a counter incremented on top-edge hover.
+    pub(crate) overlay_forwarding: Cell<bool>,
+    pub(crate) overlay_bar: Cell<Option<(f32, f32, f32, f32)>>,
+    pub(crate) overlay_visible: Cell<bool>,
+    pub(crate) bar_edge_seq: Cell<u64>,
     deadline: Cell<Option<Instant>>,
     // Input, as the old window keeps it.
     held: RefCell<HashSet<u16>>,
     pub(crate) buttons: Cell<u8>,
     released: Cell<bool>,
     chord: Cell<bool>,
-    captured: Cell<bool>,
+    pub(crate) captured: Cell<bool>,
     pointer_on: Cell<u8>,
     own_copy: Cell<u32>,
     hook: Cell<isize>,
@@ -367,6 +376,29 @@ pub fn stop() -> i32 {
     app.code.unwrap_or(0)
 }
 
+/// Tell the engine what GPUI's session overlay is showing: whether input goes to the remote
+/// computer (`forwarding`, false while a menu or dialog is open), where the floating pill sits
+/// in logical pixels (`bar`), and whether any overlay chrome is visible (`visible`, used to hide
+/// the GPUI window during VRR full screen when idle).
+pub fn set_overlay(forwarding: bool, bar: Option<(f32, f32, f32, f32)>, visible: bool) {
+    let Some(e) = engine() else { return };
+    let was_fwd = e.overlay_forwarding.replace(forwarding);
+    e.overlay_bar.set(bar);
+    let was_vis = e.overlay_visible.replace(visible);
+    if was_fwd && !forwarding {
+        e.hold_pointer(false);
+        e.release_keys();
+    }
+    if was_vis != visible || was_fwd != forwarding {
+        crate::full::sync_vrr_overlay(&e);
+    }
+}
+
+/// Incremented whenever the pointer reaches the top edge of the VRR full-screen window.
+pub fn bar_edge_seq() -> u64 {
+    engine().map_or(0, |e| e.bar_edge_seq.get())
+}
+
 /// Whether Windows is set to dark apps.
 pub fn system_dark() -> bool {
     crate::window::system_dark()
@@ -421,11 +453,11 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
     let dark = args.dark.unwrap_or_else(crate::window::system_dark);
     let seconds = args.seconds;
     let mut app = App::new(args, gpu, scene.clone(), decoders, dark)?;
-    // The kit draws the session in the engine's own windows (the pane, full screen), its bar
-    // included, opaque.
-    app.panel = false;
+    // GPUI draws the session's floating pill, menus, figures, dialogs and toasts over the
+    // video surface; the video fills the whole client area (`panel = true`).
+    app.panel = true;
     app.mica = false;
-    app.native_bar = false;
+    app.native_bar = true;
     // SAFETY: Win32 calls with structures that live through each call.
     let hwnd = unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -437,6 +469,7 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
         hwnd
     };
     scene.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
+    crate::window::set_clipboard_owner(hwnd.0 as isize);
     let e = Rc::new(Engine {
         app: RefCell::new(app),
         hwnd: hwnd.0 as isize,
@@ -448,6 +481,11 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
         effects: RefCell::new(Vec::new()),
         drawing: RefCell::new(None),
         full: RefCell::new(None),
+        before_full: RefCell::new(None),
+        overlay_forwarding: Cell::new(true),
+        overlay_bar: Cell::new(None),
+        overlay_visible: Cell::new(false),
+        bar_edge_seq: Cell::new(0),
         deadline: Cell::new(seconds.map(|s| Instant::now() + Duration::from_secs(s))),
         held: RefCell::new(HashSet::new()),
         buttons: Cell::new(0),
@@ -521,12 +559,14 @@ impl Engine {
         front == self.host.get() || self.full.borrow().as_ref().is_some_and(|f| f.hwnd == front)
     }
 
-    /// A mouse button on the picture (0 left, 1 right, 2 middle), at this place in pixels when
+    /// A mouse button on the picture (0 left, 1 right, 2 middle, 3 back, 4 forward), at this place in pixels when
     /// the pointer isn't captured.
     pub(crate) fn button(&self, button: i32, down: bool, at: Option<(i32, i32)>) {
         let (button, bit) = match button {
             1 => (Button::Right, 2),
             2 => (Button::Middle, 4),
+            3 => (Button::Back, 8),
+            4 => (Button::Forward, 16),
             _ => (Button::Left, 1),
         };
         if !self.forwarding() && !(!down && self.buttons.get() & bit != 0) {
@@ -564,8 +604,8 @@ impl Engine {
             return false;
         }
         let held = |vk: i32| unsafe { GetKeyState(vk) } < 0;
-        if down && scancode == F11 && !extended {
-            // The window's own, as in the Linux viewer.
+        if down && scancode == F11 && !extended && !held(0x10) && !held(0x11) && !held(0x12) {
+            // The window's own, as in the Linux viewer (plain F11 only; modified F11 goes to host).
             if !repeat {
                 self.app.borrow_mut().update(Msg::ToggleFullscreen);
                 self.publish();
@@ -756,7 +796,29 @@ impl Engine {
     }
 
     pub(crate) fn forwarding(&self) -> bool {
-        self.app.try_borrow().map(|a| a.forwarding()).unwrap_or(false)
+        self.overlay_forwarding.get() && self.app.try_borrow().map(|a| a.forwarding()).unwrap_or(false)
+    }
+
+    pub(crate) fn notify_app(&self) {
+        (self.notify)();
+    }
+
+    /// Whether GPUI's session overlay (a menu, dialog, or the floating pill) owns the pointer at
+    /// client pixel `(x, y)` on `host`.
+    pub(crate) fn overlay_takes(&self, x: i32, y: i32) -> bool {
+        if !self.overlay_forwarding.get() {
+            return true;
+        }
+        let host = HWND(self.host.get() as *mut _);
+        // SAFETY: plain DPI query on our own window.
+        let scale = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(host).max(96) as f32 / 96.0 };
+        let (lx, ly) = (x as f32 / scale, y as f32 / scale);
+        if let Some((bx, by, bw, bh)) = self.overlay_bar.get() {
+            if lx >= bx && ly >= by && lx < bx + bw && ly < by + bh {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn send(&self, event: Event) {
@@ -832,7 +894,7 @@ impl Engine {
             self.send(Event::Key { usage, down: false });
         }
         let buttons = self.buttons.replace(0);
-        for (bit, button) in [(1, Button::Left), (2, Button::Right), (4, Button::Middle)] {
+        for (bit, button) in [(1, Button::Left), (2, Button::Right), (4, Button::Middle), (8, Button::Back), (16, Button::Forward)] {
             if buttons & bit != 0 {
                 self.send(Event::Button { button, down: false });
             }
@@ -898,7 +960,7 @@ impl Engine {
             ESCAPE => alt || ctrl,
             _ => false,
         };
-        if !system || !front || self.released.get() || !self.app.try_borrow().map(|a| a.forwarding() && a.store.settings.shortcuts).unwrap_or(false) {
+        if !system || !front || self.released.get() || !self.forwarding() || !self.app.try_borrow().map(|a| a.store.settings.shortcuts).unwrap_or(false) {
             return false;
         }
         self.key(key.scanCode as u16, extended, true);
@@ -922,12 +984,10 @@ impl Engine {
             let _ = RAWINPUTDEVICE_FLAGS(0);
             let _ = RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32);
             if hold {
-                // The panel in the app's window, or the picture in full screen's.
-                let full = self.full.borrow().as_ref().map(|f| f.hwnd);
-                let ((x, y, w, h), window) = match full {
-                    Some(hwnd) => (self.app.borrow().video_pixels().unwrap_or((0, 0, 1, 1)), hwnd),
-                    None => (self.panel.get(), self.host.get()),
-                };
+                // The video area in the foreground session window (VRR full screen or host).
+                let vrr = self.full.borrow().as_ref().filter(|f| !f.child).map(|f| f.hwnd);
+                let window = vrr.unwrap_or_else(|| self.host.get());
+                let (x, y, w, h) = self.app.borrow().video_pixels().unwrap_or((0, 0, 1, 1));
                 let mut at = POINT { x, y };
                 let _ = windows::Win32::Graphics::Gdi::ClientToScreen(HWND(window as *mut _), &mut at);
                 let _ = ClipCursor(Some(&RECT { left: at.x, top: at.y, right: at.x + w, bottom: at.y + h }));
@@ -1017,39 +1077,33 @@ impl Engine {
     }
 
     /// In the app's window: what the cursor should be if the pointer is over the computer's
-    /// picture right now. `None`: not ours to say (the app's own cursors apply); `Some(None)`:
-    /// no cursor (the host says it has none here).
-    fn windowed_cursor(&self) -> Option<Option<HCURSOR>> {
-        if self.full.borrow().is_some() {
+    /// picture right now. `None`: not ours to say (GPUI's own cursors apply); `Some(None)`:
+    /// no cursor (the host says it has none here, or it is drawn over the picture).
+    pub(crate) fn windowed_cursor(&self) -> Option<Option<HCURSOR>> {
+        if !self.forwarding() {
             return None;
         }
         let host = HWND(self.host.get() as *mut _);
-        let (px, py, ..) = self.panel.get();
-        let (sx, sy) = self.panel_scale.get();
         let mut at = POINT::default();
+        let mut client = RECT::default();
         // SAFETY: plain queries on our own window.
         unsafe {
             GetCursorPos(&mut at).ok()?;
             windows::Win32::Graphics::Gdi::ScreenToClient(host, &mut at).ok().ok()?;
+            GetClientRect(host, &mut client).ok()?;
+        }
+        if at.x < 0 || at.y < 0 || at.x >= client.right || at.y >= client.bottom {
+            return None;
+        }
+        if self.overlay_takes(at.x, at.y) {
+            return None;
         }
         let app = self.app.try_borrow().ok()?;
-        if !app.forwarding() {
-            return None;
-        }
-        let (_, _, pw, ph) = self.panel.get();
-        if at.x < px || at.y < py || at.x >= px + pw || at.y >= py + ph {
-            return None;
-        }
-        // A captured pointer (held in the panel): none of this PC's; the computer's is drawn
-        // over the picture by the draw thread.
+        // A captured pointer: none of this PC's; the computer's is drawn over the picture.
         if app.captured {
             return Some(None);
         }
         if !self.got_shape.get() {
-            return None;
-        }
-        let (x, y) = ((at.x - px) as f32 / sx.max(0.01), (at.y - py) as f32 / sy.max(0.01));
-        if !matches!(app.pointer(x, y), crate::app::Pointer::Theirs) {
             return None;
         }
         if app.session.as_ref().is_some_and(|s| s.shared.cursor_gone.load(Ordering::Relaxed)) {
@@ -1081,6 +1135,21 @@ impl Engine {
         }
     }
 
+    fn drain_rumbles(&self) {
+        let pending: Vec<(u8, (u8, u8))> = {
+            let Ok(app) = self.app.try_borrow() else { return };
+            let Some(sess) = app.session.as_ref() else { return };
+            let mut map = sess.shared.rumbles.lock().unwrap();
+            if map.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *map).into_iter().collect()
+        };
+        for (pad, (large, small)) in pending {
+            self.pads.rumble(pad, large, small);
+        }
+    }
+
     fn tick(&self) {
         {
             let mut app = self.app.borrow_mut();
@@ -1096,15 +1165,18 @@ impl Engine {
         // computer's, and Ctrl+Alt+Shift hasn't given it back.
         // SAFETY: a plain query.
         let front = self.front();
-        let want = front && !self.released.get() && self.app.borrow().forwarding() && self.app.borrow().store.settings.capture && self.panel.get().2 > 0;
+        let want = front && !self.released.get() && self.forwarding() && self.app.borrow().store.settings.capture && self.panel.get().2 > 0;
         self.hold_pointer(want);
         // Controllers: the computer's while its window is in front (full screen included).
         let pads_to = {
+            let fwd = self.forwarding();
             let app = self.app.borrow();
-            let takes = front && FEATURES.gamepad && app.forwarding() && app.store.settings.gamepad && app.session.as_ref().is_some_and(|s| s.offers("gamepad"));
+            let takes = front && FEATURES.gamepad && fwd && app.store.settings.gamepad && app.session.as_ref().is_some_and(|s| s.offers("gamepad"));
             app.client().cloned().filter(|_| takes)
         };
         self.pads.update(pads_to.as_ref());
+        self.drain_rumbles();
+        crate::full::sync_vrr_overlay(self);
         if self.deadline.get().is_some_and(|d| Instant::now() >= d) {
             self.deadline.set(None);
             self.app.borrow_mut().time_up();
@@ -1152,23 +1224,18 @@ impl Engine {
 
     /// `publish`'s work; whether the app was told.
     fn publish_now(&self) -> bool {
-        let full = self.full.borrow().is_some();
         let effects = {
             let Ok(mut app) = self.app.try_borrow_mut() else { return false };
             app.end_connect_run();
-            if full {
-                // In full screen the engine's own window shows the kit's bar, menus and news.
-                app.finish()
-            } else {
-                // Nothing is drawn by the kit here: what it would draw is the app's to show.
-                app.dirty = false;
-                std::mem::take(&mut app.effects)
-            }
+            // GPUI draws all UI (pages, dialogs, and the session overlay); no Direct2D frame is built.
+            app.dirty = false;
+            std::mem::take(&mut app.effects)
         };
         for effect in effects {
             self.apply(effect);
         }
         crate::full::show(self);
+        crate::full::sync_vrr_overlay(self);
         let changed = self.state_value().is_some_and(|v| *self.told.borrow() != v.to_string());
         let tell = changed || !self.effects.borrow().is_empty();
         if tell {
@@ -1366,6 +1433,14 @@ impl Engine {
                 Some(q) => Msg::Pick(q),
                 None => return false,
             },
+            "picture-size" => {
+                let Some(a) = app.session.as_ref().map(|s| s.target.address.clone()) else { return true };
+                let idx = n("n").min(crate::store::SIZES.len() - 1);
+                let most = crate::store::SIZES[idx].0;
+                app.store.update(&a, |c| c.max_height = most);
+                say!("picture size: {}", crate::store::SIZES[idx].1);
+                return true;
+            }
             "bitrate" => {
                 // A step of the slider, 0 to 11.
                 let steps = (crate::app::BITRATES.len() - 1) as f32;
@@ -1600,15 +1675,19 @@ fn state_of(app: &App) -> Value {
     });
     let session = app.session.as_ref().map(|s| {
         let f = &app.figures;
+        let size = app.store.find(&s.target.address).and_then(|c| crate::store::SIZES.iter().position(|x| x.0 == c.max_height)).unwrap_or(0);
+        let size_can = app.args.size.is_none() && s.display.placement != remoteman_core::Placement::Mirror && s.offers("configure");
         json!({
             "address": s.target.address, "name": s.target.name, "os": s.os, "features": s.features, "view_only": s.view_only(),
             "placement": placement_key(s.display.placement), "quality": s.quality.key(), "bitrate": s.bitrate,
+            "size": size, "size_can": size_can,
             "adapt": app.store.find(&s.target.address).is_none_or(|c| c.adapt), "adapt_can": s.offers("adapt"),
             "bitrate_step": crate::app::BITRATES.iter().position(|b| *b == s.bitrate).unwrap_or(crate::app::BITRATES.len() - 1),
             "sound": s.sound_on, "clipboard": s.clipboard_on, "second": s.second_on,
             "format": app.format().map(|(w, h, hz)| json!([w, h, hz])),
             "shown": s.shared.presented_total.load(Ordering::Relaxed) > 0,
-            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+            "hdr": s.shared.hdr.load(Ordering::Relaxed),
+            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder, "hdr": s.shared.hdr.load(Ordering::Relaxed), "refresh": app.monitor.2},
         })
     });
     // With this PC's microphone and camera as lent to the computer (`media.rs`): `mic`,
@@ -1714,6 +1793,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 app.poll();
             }
             e.cursor_changed();
+            e.drain_rumbles();
             e.publish();
         }
         WM_CLIPBOARDUPDATE => {
@@ -1802,6 +1882,16 @@ unsafe extern "system" fn second_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: L
             WM_RBUTTONUP => button(Button::Right, false),
             WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => button(Button::Middle, true),
             WM_MBUTTONUP => button(Button::Middle, false),
+            WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
+                let xbtn = ((w.0 >> 16) & 0xFFFF) as u16;
+                let down = msg != WM_XBUTTONUP;
+                if xbtn == 1 {
+                    button(Button::Back, down);
+                } else if xbtn == 2 {
+                    button(Button::Forward, down);
+                }
+                return LRESULT(1);
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let notches = ((w.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
                 let k = if e.app.borrow().store.settings.scroll_reversed { -NOTCH } else { NOTCH };

@@ -490,7 +490,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             .chain(s.get("picture_timing").map(|timing| {
                 setting("Picture timing", "With vsync off, a session in full screen shows each picture the moment it arrives, and may tear", Some(choice(v, cx, timing, "Picture timing", "picture-timing", None, true)), true, false, &p)
             }))
-            .chain(s.get("picture_timing").map(|_| {
+            .chain((f.b("variable_refresh") || s.get("variable_refresh").is_some()).then(|| {
                 setting("Variable refresh rate", "The display follows the computer's pictures, where it and this desktop can", Some(toggle(cx, "variable-refresh", "Variable refresh rate", s.b("variable_refresh"), f.b("variable_refresh"), &p, flag("variable-refresh"))), f.b("variable_refresh"), false, &p)
             }))
             .collect(),
