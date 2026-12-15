@@ -242,6 +242,8 @@ private struct LiveCapsule: View {
             menu(viewerText("Picture", "Bild"), "circle.lefthalf.filled", 1, compact: compact)
             menu(viewerText("Input", "Eingabe"), "keyboard", 2, compact: compact)
             if let session = owner?.session {
+                CapsuleGamingMode(session: session)
+                CapsuleStatistics(session: session)
                 CapsuleMicrophone(session: session)
                 CapsuleCamera(session: session)
                 CapsuleSoundButton(session: session) { [weak owner] anchor in owner?.showVolume(under: anchor) }
@@ -262,6 +264,41 @@ private struct LiveCapsule: View {
                 owner?.options(category, under: anchor)
             }
         }
+    }
+}
+
+// Drawn on only once the host sends 4:2:0 and encodes within the limit; the tooltip names what applies.
+private struct CapsuleGamingMode: View {
+    @ObservedObject var session: ViewerSession
+
+    private var on: Bool { session.gamingState == .on }
+    private var switching: Bool { session.gamingState == .turningOn || session.gamingState == .turningOff }
+
+    private func megabits(_ bits: Int) -> String { String(format: "%g Mbit/s", Double(bits) / 1_000_000) }
+
+    private var label: String {
+        // A limit chosen in the Picture menu while the mode is on replaces the mode's own.
+        let limit = on && session.bitrateLimit != GamingMode.ceiling
+            ? (session.bitrateLimit == 0 ? viewerText("automatic bitrate", "automatische Bitrate")
+                                         : viewerText("at most ", "höchstens ") + megabits(session.bitrateLimit))
+            : viewerText("at most ", "höchstens ") + megabits(GamingMode.ceiling)
+        var text = (on ? viewerText("Turn off gaming mode", "Gaming-Modus ausschalten")
+                       : viewerText("Turn on gaming mode", "Gaming-Modus einschalten")) + " · 4:2:0, " + limit
+        if on, session.hostBitrate > 0 {
+            text += viewerText(" · host encodes at ", " · Host codiert mit ") + megabits(session.hostBitrate)
+        } else if !on, let problem = session.gamingProblem {
+            text += " · " + problem.localized
+        }
+        return text
+    }
+
+    var body: some View {
+        let hint = switching ? viewerText("Gaming mode is switching…", "Gaming-Modus wird umgeschaltet …")
+                             : viewerText("Gaming mode: the host does not take picture changes during a session",
+                                          "Gaming-Modus: Der Host nimmt während der Sitzung keine Bildänderungen an")
+        ControlButton(symbol: on ? "gamecontroller.fill" : "gamecontroller", name: label, kind: .capsule,
+                      on: on, enabled: session.has("configure") && !switching, unavailableHint: hint) { _ in session.setGamingMode(!on) }
+            .accessibilityValue(on ? viewerText("On", "Ein") : switching ? viewerText("Switching", "Wird umgeschaltet") : viewerText("Off", "Aus"))
     }
 }
 
@@ -387,7 +424,6 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     var profileRevision: UInt64
     let clip = VideoClip()
     let frameRate = CapsuleFrameRate()
-    let figures = FiguresLabel(labelWithString: "")
     let transferLabel = FiguresLabel(labelWithString: "")
     private lazy var fileQueue = SessionFileQueue(session)
     private weak var filePanel: NSOpenPanel?
@@ -417,6 +453,10 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     private var pairedFingerprint: String?
     var secondDisplay: SecondDisplay?
     var appliedPictureSize = ViewerSession.PictureSize.window
+    // On leaving full screen, fit the existing desktop locally until the
+    // window is resized again. A smaller host mode can displace open windows.
+    private var fittedWindowSize: NSSize?
+    private var fittedVideoSize: CGSize?
     var pendingSize: ViewerSession.Display?
     var pendingSince = Date()
     var prompt: NSAlert?
@@ -450,19 +490,17 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         parent.addSubview(clip, positioned: .above, relativeTo: view)
         picture.translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(picture)
-        for label in [figures, transferLabel] {
-            label.translatesAutoresizingMaskIntoConstraints = false
-            label.textColor = .white
-            label.drawsBackground = true
-            label.backgroundColor = NSColor.black.withAlphaComponent(0.78)
-            label.lineBreakMode = .byTruncatingMiddle
-            label.maximumNumberOfLines = 1
-            label.isHidden = true
-            clip.addSubview(label, positioned: .above, relativeTo: picture)
-        }
-        figures.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        transferLabel.translatesAutoresizingMaskIntoConstraints = false
+        transferLabel.textColor = .white
+        transferLabel.drawsBackground = true
+        transferLabel.backgroundColor = NSColor.black.withAlphaComponent(0.78)
+        transferLabel.lineBreakMode = .byTruncatingMiddle
+        transferLabel.maximumNumberOfLines = 1
+        transferLabel.isHidden = true
         transferLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        clip.addSubview(transferLabel, positioned: .above, relativeTo: picture)
         session.showStats = UserDefaults.standard.bool(forKey: "showFiguresAtStart")
+        _ = ConnectionCard(session: session, in: clip)
         capsule.safeAreaRegions = []
         capsule.translatesAutoresizingMaskIntoConstraints = false
         capsule.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -480,9 +518,6 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             picture.bottomAnchor.constraint(equalTo: clip.bottomAnchor),
             picture.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
             picture.trailingAnchor.constraint(equalTo: clip.trailingAnchor),
-            figures.leadingAnchor.constraint(equalTo: clip.leadingAnchor, constant: 12),
-            figures.topAnchor.constraint(equalTo: clip.topAnchor, constant: 10),
-            figures.trailingAnchor.constraint(lessThanOrEqualTo: clip.trailingAnchor, constant: -12),
             transferLabel.centerXAnchor.constraint(equalTo: clip.centerXAnchor),
             transferLabel.bottomAnchor.constraint(equalTo: clip.bottomAnchor, constant: -12),
             transferLabel.widthAnchor.constraint(lessThanOrEqualTo: clip.widthAnchor, constant: -24),
@@ -495,7 +530,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(windowResigned(_:)),
                                                name: NSWindow.didResignKeyNotification, object: window)
         for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(fullScreenSettled), name: name, object: window)
+            NotificationCenter.default.addObserver(self, selector: #selector(fullScreenSettled(_:)), name: name, object: window)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(fullScreenResized), name: NSWindow.didResizeNotification, object: window)
         for name in [NSWindow.willExitFullScreenNotification, NSWindow.willCloseNotification] {
@@ -565,12 +600,19 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     }
 
     func updateDisplay(finalFullScreenSize: Bool = false) {
-        guard canSizeDisplay, finalFullScreenSize || picture.window?.inLiveResize == false, let last = session.display else { return }
+        guard canSizeDisplay, !leavingFullScreen, finalFullScreenSize || picture.window?.inLiveResize == false,
+              let last = session.display else { return }
+        if pictureSize != appliedPictureSize || picture.bounds.size != fittedWindowSize {
+            fittedWindowSize = nil
+        } else if fittedWindowSize != nil, session.renderer?.videoSize != fittedVideoSize {
+            // A new full-screen frame can arrive after the exit animation.
+            fitWindowToPicture()
+        }
         let d = display
         if d != pendingSize { pendingSize = d; pendingSince = Date() }
         if pictureSize != appliedPictureSize {
             applyDisplay(d)
-        } else if pictureSize == .window {
+        } else if pictureSize == .window && fittedWindowSize == nil {
             if d != last, finalFullScreenSize || Date().timeIntervalSince(pendingSince) >= 1 { applyDisplay(d) }
         } else if d.refresh != last.refresh {
             var fixed = last
@@ -683,6 +725,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
     }
 
     private func hidePrimaryPicture() {
+        fittedWindowSize = nil
         keyboard.suspend()
         activeMenu?.cancelTracking()
         volumePopover?.close()
@@ -886,15 +929,6 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             updateDisplay()
             let s = session.stats
             showLatestTransfer()
-            figures.isHidden = !session.showStats
-            if session.showStats {
-                var numbers = [String(format: "%.0f fps", s.shownFps)]
-                if s.roundTripMs.isFinite { numbers.append(String(format: "RTT %.1f ms", s.roundTripMs)) }
-                if s.decodeMedianMs.isFinite { numbers.append(String(format: "Decoder %.1f ms", s.decodeMedianMs)) }
-                if s.megabitsPerSecond.isFinite { numbers.append(String(format: "%.1f Mbit/s", s.megabitsPerSecond)) }
-                numbers.append(viewerText("Lost ", "Verluste ") + String(s.lost))
-                figures.stringValue = numbers.joined(separator: "  ·  ")
-            }
             var parts = [s.size, s.codec, s.chroma].filter { !$0.isEmpty }
             if session.streamHDR { parts.append("HDR") }
             let fps = Int(s.shownFps.rounded())
@@ -970,10 +1004,19 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         updateDisplay(finalFullScreenSize: true)
     }
 
-    @objc private func fullScreenSettled() {
+    @objc private func fullScreenSettled(_ event: Notification) {
         modeChanged()
         guard !clip.isHidden else { return }
         picture.window?.contentView?.layoutSubtreeIfNeeded()
+        fittedWindowSize = nil
+        if event.name == NSWindow.didExitFullScreenNotification, canSizeDisplay,
+           pictureSize == .window, let last = session.display {
+            let current = display
+            if current.width < last.width || current.height < last.height {
+                fittedWindowSize = picture.bounds.size
+                fitWindowToPicture()
+            }
+        }
         updateDisplay(finalFullScreenSize: true)
     }
 
@@ -1246,6 +1289,13 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             }
             menu.addItem(.separator())
             let sizes = menu.choices(viewerText("Resolution", "Auflösung"), enabled: canSizeDisplay)
+            if fittedWindowSize != nil {
+                sizes.addItem(SessionMenuItem(viewerText("Match window size now", "Jetzt an Fenstergröße anpassen")) { [self] in
+                    fittedWindowSize = nil
+                    updateDisplay(finalFullScreenSize: true)
+                })
+                sizes.addItem(.separator())
+            }
             let choices: [(ViewerSession.PictureSize, String)] = [
                 (.window, viewerText("Follow window size", "Fenstergröße laufend übernehmen")), (.own, viewerText("Use window size once", "Fenstergröße einmal übernehmen")),
                 (.lines1440, viewerText("Up to 1440 pixels (short edge)", "Bis zu 1440 Pixel (kurze Seite)")), (.lines1080, viewerText("Up to 1080 pixels (short edge)", "Bis zu 1080 Pixel (kurze Seite)")),
@@ -1253,6 +1303,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             for (size, label) in choices {
                 sizes.addItem(SessionMenuItem(label, checked: pictureSize == size) { [self] in
                     guard canSizeDisplay, applyPictureSetting(settingsComputerWrite(computer.id.uuidString, "size", String(size.rawValue))) else { return }
+                    fittedWindowSize = nil
                     applyDisplay(display)
                 })
             }
@@ -1264,7 +1315,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
                 refresh.addItem(SessionMenuItem(label, checked: useFull == (ViewerPrefs.fullRefresh || full <= 60)) { [self] in
                     guard canSizeDisplay, applyPictureSetting(settingsWrite(ViewerPrefs.fullRefreshKey, String(useFull))) else { return }
                     let current = display
-                    var d = pictureSize == .window ? current : (session.display ?? current)
+                    var d = pictureSize == .window && fittedWindowSize == nil ? current : (session.display ?? current)
                     d.refresh = current.refresh
                     applyDisplay(d)
                     secondDisplay?.requestSize()
@@ -1330,12 +1381,25 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
               let video = session.renderer?.videoSize, video.width > 0, video.height > 0 else { return }
         let frame = window.frame, available = screen.visibleFrame
         let margin = NSSize(width: frame.width - picture.bounds.width, height: frame.height - picture.bounds.height)
-        let width = min(picture.bounds.width, available.width - margin.width,
-                        (available.height - margin.height) * video.width / video.height)
+        // A wide desktop may need more width to satisfy the window's minimum
+        // height. Letting AppKit clamp only the height would leave black bars.
+        let aspect = video.width / video.height
+        let minimum = window.contentMinSize
+        let preferred = max(picture.bounds.width, minimum.width, minimum.height * aspect)
+        let width = min(preferred, available.width - margin.width, (available.height - margin.height) * aspect)
         guard width > 0 else { return }
-        let height = (width * video.height / video.width).rounded() + margin.height
-        let fitted = NSRect(x: frame.minX, y: frame.maxY - height, width: width.rounded() + margin.width, height: height)
-        window.setFrame(window.constrainFrameRect(fitted, to: screen), display: true)
+        let height = (width / aspect).rounded() + margin.height
+        let fittedWidth = width.rounded() + margin.width
+        let x = min(frame.minX, available.maxX - fittedWidth)
+        let fitted = NSRect(x: max(available.minX, x), y: frame.maxY - height, width: fittedWidth, height: height)
+        if fitted != frame {
+            window.setFrame(window.constrainFrameRect(fitted, to: screen), display: true)
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+        if fittedWindowSize != nil {
+            fittedWindowSize = picture.bounds.size
+            fittedVideoSize = video
+        }
     }
 
     @objc func file() {

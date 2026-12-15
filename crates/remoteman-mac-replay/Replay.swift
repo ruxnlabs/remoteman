@@ -92,8 +92,7 @@ private final class Replay {
         auditWindow()
         Thread.detachNewThread { [self] in
             let decoder = VideoDecoder(info: info, onFrame: { [renderer] f in
-                renderer.submit(.init(pixelBuffer: f.pixelBuffer, number: f.number,
-                                      ageUs: f.ageUs, receivedNs: f.receivedNs))
+                renderer.submit(f)
             }, onError: { error in
                 fputs("VideoToolbox: \(error)\n", stderr)
                 exit(2)

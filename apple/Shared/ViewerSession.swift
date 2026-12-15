@@ -287,8 +287,7 @@ final class ViewerSession: ObservableObject {
         let d = VideoDecoder(
             info: info,
             onFrame: { [weak self] f in
-                self?.renderer2?.submit(
-                    VideoRenderer.Frame(pixelBuffer: f.pixelBuffer, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs))
+                self?.renderer2?.submit(f)
             },
             // A picture that can't be decoded: ask for a whole one.
             onError: { [weak self] _ in self?.client?.send(["t": "display_keyframe", "index": 1]) })
@@ -780,6 +779,9 @@ final class ViewerSession: ObservableObject {
     func setBitrateLimit(_ bits: Int) {
         guard sendBitrateLimit(bits) else { return }
         manualBitrate = true
+        // Chosen while the gaming mode is on: it stays when the mode goes.
+        gamingBefore?.bitrateChosenSince = true
+        checkGamingMode()
     }
 
     @discardableResult private func sendBitrateLimit(_ bits: Int) -> Bool {
@@ -796,8 +798,8 @@ final class ViewerSession: ObservableObject {
         return client.send(["t": "configure", "adapt": on])
     }
 
-    private func applyPreferredBitrate(for d: Display) {
-        guard !manualBitrate, has("configure") else { return }
+    /// The ceiling the settings want for a picture this size and rate (0: the host chooses).
+    private func preferredBitrate(for d: Display) -> Int {
         let chosen = BitrateCap.saved(for: target) * 1_000_000
         var bits = chosen > 0 ? chosen : activeProfile.ceiling(width: d.width, height: d.height, refresh: d.refresh)
         #if os(iOS)
@@ -806,7 +808,237 @@ final class ViewerSession: ObservableObject {
                 notice = "On mobile data: the picture is kept to \(bits / 1_000_000) Mb/s."
             }
         #endif
+        return bits
+    }
+
+    private func applyPreferredBitrate(for d: Display) {
+        // The gaming mode holds its own ceiling until it is switched off.
+        guard !manualBitrate, gamingBefore == nil, has("configure") else { return }
+        let bits = preferredBitrate(for: d)
         if bits != bitrateLimit { sendBitrateLimit(bits) }
+    }
+
+    // MARK: Gaming mode
+
+    enum GamingState: Equatable {
+        case off
+        /// Asked for; the computer hasn't shown the picture yet.
+        case turningOn
+        case on
+        /// What was there before is asked for again; the computer hasn't shown it yet.
+        case turningOff
+    }
+    /// `.on` only once the picture that arrives is 4:2:0 and the computer encodes within the
+    /// ceiling, as far as it says.
+    @Published private(set) var gamingState: GamingState = .off
+    /// Why the last switch didn't take, until the next one.
+    @Published private(set) var gamingProblem: ViewerText?
+    /// The decoders the computer was last offered, in the hello or a `configure`.
+    private var offeredDecoders: [String] = []
+    /// The first picture as the computer last described it (main thread).
+    private var shownStream: StreamInfo?
+    private var gamingBefore: GamingMode.Before?
+    /// The chroma a switch under way waits for.
+    private var gamingWanted = 420
+    private var gamingTicket = 0
+    /// While a switch is under way: the computer said its rate since it was asked, and since
+    /// when the picture has been the one asked for (uptime).
+    private var gamingReported = false
+    private var gamingPictureSince: TimeInterval?
+    /// While on: the computer says it encodes above the ceiling, and has until its time is up.
+    private var gamingDoubt = false
+
+    private func gamingFailed(_ why: ViewerText) {
+        gamingProblem = why
+        showNotice(why)
+    }
+
+    private func gamingSettled(_ new: GamingState) {
+        gamingTicket += 1
+        if let old = gamingProblem, displayedNotice == old.localized { notice = nil }
+        gamingProblem = nil
+        gamingState = new
+    }
+
+    private func resetGamingMode() {
+        gamingTicket += 1
+        gamingBefore = nil
+        gamingProblem = nil
+        gamingDoubt = false
+        shownStream = nil
+        if gamingState != .off { gamingState = .off }
+    }
+
+    /// Switch the gaming mode: 4:2:0 for the first picture and a ceiling of 80 Mbit/s, with the
+    /// size and the refresh rate left alone; off puts back the decoders and the ceiling from
+    /// before. Asked with `configure`, so the session stays. `gamingState` follows what the
+    /// computer then sends, `gamingProblem` says why a switch didn't take.
+    func setGamingMode(_ on: Bool) {
+        guard case .streaming = state, client != nil else { return }
+        switch (gamingState, on) {
+        case (.off, true): startGamingMode()
+        case (.on, false): endGamingMode()
+        default: break  // a switch is under way, or there is nothing to do
+        }
+    }
+
+    private func startGamingMode() {
+        guard let client, has("configure") else {
+            return gamingFailed(ViewerText(
+                "The host does not take picture changes during a session.",
+                "Der Host nimmt während der Sitzung keine Bildänderungen an."))
+        }
+        guard let picture = shownStream else {
+            return gamingFailed(ViewerText(
+                "Gaming mode needs a running picture.", "Für den Gaming-Modus muss ein Bild laufen."))
+        }
+        var message: [String: Any] = ["t": "configure", "bitrate": GamingMode.ceiling]
+        var before = GamingMode.Before(
+            decoders: nil, chroma: picture.chroma, bitrateLimit: bitrateLimit, manualBitrate: manualBitrate)
+        var asked: [String]?
+        let plan = GamingMode.plan(offered: offeredDecoders, chroma: picture.chroma)
+        if case .ask(let list) = plan, let modes = GamingMode.modes(list) {
+            message["decoders"] = modes
+            before.decoders = offeredDecoders
+            asked = list
+        } else if plan != .keep {
+            return gamingFailed(ViewerText(
+                "This device has no hardware decoder for 4:2:0.", "Dieses Gerät hat keinen Hardwaredecoder für 4:2:0."))
+        }
+        guard client.send(message) else {
+            return gamingFailed(ViewerText(
+                "The gaming mode request could not be sent.", "Die Anfrage für den Gaming-Modus konnte nicht gesendet werden."))
+        }
+        if let asked { offeredDecoders = asked }
+        bitrateLimit = GamingMode.ceiling
+        gamingBefore = before
+        gamingWanted = 420
+        gamingTicket += 1
+        gamingReported = false
+        gamingPictureSince = nil
+        gamingDoubt = false
+        gamingState = .turningOn
+        checkGamingMode()
+        awaitGamingMode()
+    }
+
+    /// Ask for what was there before the mode. False if it couldn't be sent.
+    private func restoreBeforeGamingMode(_ before: GamingMode.Before) -> Bool {
+        guard let client, has("configure") else { return false }
+        var message: [String: Any] = ["t": "configure"]
+        if let list = before.decoders, let modes = GamingMode.modes(list) { message["decoders"] = modes }
+        var bits: Int?
+        if !before.bitrateChosenSince {
+            // A ceiling the settings gave follows the picture as it is now.
+            let limit = before.manualBitrate ? before.bitrateLimit : preferredBitrate(for: sentDisplay ?? display ?? Display(width: 0, height: 0, scale: 1, refresh: 60))
+            bits = limit
+            message["bitrate"] = limit
+        }
+        guard message.count == 1 || client.send(message) else { return false }
+        if let list = before.decoders { offeredDecoders = list }
+        if let bits {
+            bitrateLimit = bits
+            manualBitrate = before.manualBitrate
+        }
+        return true
+    }
+
+    private func endGamingMode() {
+        guard let before = gamingBefore else { return gamingSettled(.off) }
+        guard restoreBeforeGamingMode(before) else {
+            return gamingFailed(ViewerText(
+                "The previous settings could not be sent. Gaming mode stays on.",
+                "Die bisherigen Einstellungen konnten nicht gesendet werden. Der Gaming-Modus bleibt an."))
+        }
+        gamingBefore = nil
+        // Without other decoders there is no new picture to wait for.
+        guard before.decoders != nil, shownStream?.chroma != before.chroma else { return gamingSettled(.off) }
+        gamingWanted = before.chroma
+        gamingTicket += 1
+        gamingState = .turningOff
+        awaitGamingMode()
+    }
+
+    /// Look again when the computer's time is up, unless the mode has moved on by then.
+    private func awaitGamingMode(_ seconds: Double = GamingMode.patience, late: Bool = true) {
+        guard gamingState != .off else { return }
+        let ticket = gamingTicket
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, self.gamingTicket == ticket else { return }
+            self.checkGamingMode(late: late)
+        }
+    }
+
+    /// Compare what was asked for with what the computer shows: after each description of the
+    /// picture, each `status`, and once more when its time is up (main thread).
+    private func checkGamingMode(late: Bool = false) {
+        let picture = shownStream?.chroma ?? 0
+        switch gamingState {
+        case .off:
+            break
+        case .turningOn:
+            let now = ProcessInfo.processInfo.systemUptime
+            if picture == 420, gamingPictureSince == nil {
+                gamingPictureSince = now
+                awaitGamingMode(GamingMode.settle + 0.05, late: false)
+            }
+            let settled = gamingPictureSince.map { now - $0 >= GamingMode.settle } ?? false
+            switch GamingMode.verdict(
+                wanted: 420, picture: picture, hostBitrate: hostBitrate, ceiling: bitrateLimit, reported: gamingReported,
+                settled: settled, late: late)
+            {
+            case .waiting: break
+            case .done: gamingSettled(.on)
+            case .wrongChroma:
+                leaveGamingMode(ViewerText(
+                    "The host did not switch to 4:2:0 during the session. Gaming mode is off and the previous settings were requested again.",
+                    "Der Host hat in der Sitzung nicht auf 4:2:0 gewechselt. Der Gaming-Modus ist aus, die bisherigen Einstellungen wurden wieder angefordert."))
+            case .bitrateAbove:
+                leaveGamingMode(ViewerText(
+                    "The host encodes above the requested bitrate limit. Gaming mode is off and the previous settings were requested again.",
+                    "Der Host codiert oberhalb der angeforderten Bitratenobergrenze. Der Gaming-Modus ist aus, die bisherigen Einstellungen wurden wieder angefordert."))
+            }
+        case .on:
+            // A picture made afresh (another size, another placement) keeps the decoders. One
+            // that is no longer 4:2:0 is not this mode any more.
+            if picture != 420 {
+                leaveGamingMode(ViewerText(
+                    "The host changed the picture format. Gaming mode is off.",
+                    "Der Host hat das Bildformat geändert. Der Gaming-Modus ist aus."))
+            } else if bitrateLimit > 0, hostBitrate > bitrateLimit {
+                // It may be a report from before a ceiling chosen just now: it has its time.
+                if late {
+                    leaveGamingMode(ViewerText(
+                        "The host encodes above the bitrate limit. Gaming mode is off.",
+                        "Der Host codiert oberhalb der Bitratenobergrenze. Der Gaming-Modus ist aus."))
+                } else if !gamingDoubt {
+                    gamingDoubt = true
+                    awaitGamingMode()
+                }
+            } else if gamingDoubt {
+                gamingDoubt = false
+                gamingTicket += 1
+            }
+        case .turningOff:
+            if picture == gamingWanted {
+                gamingSettled(.off)
+            } else if late {
+                gamingTicket += 1
+                gamingState = .off
+                gamingFailed(ViewerText(
+                    "The host kept 4:2:0 after gaming mode was turned off. Reconnect to get the picture profile's format.",
+                    "Der Host ist nach dem Ausschalten des Gaming-Modus bei 4:2:0 geblieben. Verbinde neu, um das Format des Bildprofils zu erhalten."))
+            }
+        }
+    }
+
+    /// The mode didn't take, or the computer left it: ask for what was there before and say why.
+    private func leaveGamingMode(_ why: ViewerText) {
+        gamingTicket += 1
+        if let before = gamingBefore { _ = restoreBeforeGamingMode(before) }
+        gamingBefore = nil
+        gamingState = .off
+        gamingFailed(why)
     }
 
     /// Ask for another size, scale, refresh rate or placement without leaving. False if this
@@ -875,7 +1107,12 @@ final class ViewerSession: ObservableObject {
             }
         case "status":
             if let b = (m["bitrate"] as? NSNumber)?.intValue {
-                DispatchQueue.main.async { if self.generation == gen { self.hostBitrate = b } }
+                DispatchQueue.main.async {
+                    guard self.generation == gen else { return }
+                    self.hostBitrate = b
+                    self.gamingReported = true
+                    self.checkGamingMode()
+                }
             }
             if let h = (m["host_us"] as? NSNumber)?.intValue {
                 DispatchQueue.main.async { if self.generation == gen { self.hostUs = h } }
@@ -1082,6 +1319,8 @@ final class ViewerSession: ObservableObject {
         sentHeadroom = headroom
         // Unless given (a test), in the order this computer's picture profile wants them.
         let decoders = decoders ?? Self.decoderList(for: profile)
+        resetGamingMode()
+        offeredDecoders = decoders.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let config = CoreClient.Config(
             host: target, stateDir: Self.stateDir, name: name, pair: pair, width: display.width,
             height: display.height, scale: display.scale, refresh: display.refresh, decoders: decoders,
@@ -1140,15 +1379,21 @@ final class ViewerSession: ObservableObject {
                         self?.frame2(data, key: flags & 1 != 0, number: number, captureUs: captureUs, ageUs: ageUs, generation: gen)
                     }
                     c.onFrame = { [weak self] data, flags, number, captureUs, ageUs in
+                        let receivedNs = DispatchTime.now().uptimeNanoseconds
+                        var timing = HostFrameTiming()
+                        var start: UInt64 = 0, end: UInt64 = 0, sent: UInt64 = 0
+                        if rm_current_frame_timing(&start, &end, &sent, &timing.syncRTTUs) == 1 {
+                            timing.stages = .init(captureUs: captureUs, encodeStartUs: start, encodeEndUs: end, sendUs: sent)
+                        }
                         // The host's clock against this one, from a frame whose age the core knows.
                         if let self, ageUs >= 0 {
                             self.statsLock.lock()
-                            self.hostOffsetUs = Int64(captureUs) + ageUs - Int64(DispatchTime.now().uptimeNanoseconds / 1000)
+                            self.hostOffsetUs = Int64(captureUs) + ageUs - Int64(receivedNs / 1000)
                             self.statsLock.unlock()
                         }
                         self?.frame(
                             data, key: flags & 1 != 0, recovery: flags & 2 != 0, number: number, captureUs: captureUs,
-                            ageUs: ageUs, generation: gen)
+                            ageUs: ageUs, generation: gen, receivedNs: receivedNs, hostTiming: timing)
                     }
                     // Without this the host draws its cursor into the picture.
                     let here = InputSettings.localPointer
@@ -1402,6 +1647,7 @@ final class ViewerSession: ObservableObject {
         hostBitrate = 0
         hostUs = 0
         bitrateLimit = 0
+        resetGamingMode()
         hostCursor = nil
         hostCursorAt = nil
         cursorShapeChanged?()
@@ -1415,6 +1661,14 @@ final class ViewerSession: ObservableObject {
             self.renderer?.headroom = { ViewerSession.headroomNow }
             self.renderer?.setHDR(info.hdr)
             self.streamHDR = info.hdr
+            // Windows releases its second display when it restarts the primary
+            // encoder for a chroma change. Reuse the open window's request.
+            if let previous = self.shownStream, previous.chroma != info.chroma,
+               self.client?.host.os == "windows", self.secondOn, let second = self.secondDisplay {
+                self.setSecondDisplay(second)
+            }
+            self.shownStream = info
+            self.checkGamingMode()
         }
         let d = VideoDecoder(
             info: info,
@@ -1426,9 +1680,7 @@ final class ViewerSession: ObservableObject {
                     self.decodeLog.append((DispatchTime.now().uptimeNanoseconds, f.decodeSeconds))
                 }
                 self.statsLock.unlock()
-                self.renderer?.submit(
-                    VideoRenderer.Frame(
-                        pixelBuffer: f.pixelBuffer, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs))
+                self.renderer?.submit(f)
             },
             onError: { [weak self] e in self?.note(error: e) })
         pipeLock.lock()
@@ -1441,7 +1693,8 @@ final class ViewerSession: ObservableObject {
     }
 
     private func frame(
-        _ data: UnsafeRawBufferPointer, key: Bool, recovery: Bool = false, number: UInt32, captureUs: UInt64, ageUs: Int64, generation gen: Int
+        _ data: UnsafeRawBufferPointer, key: Bool, recovery: Bool = false, number: UInt32, captureUs: UInt64, ageUs: Int64,
+        generation gen: Int, receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds, hostTiming: HostFrameTiming = .init()
     ) {
         statsLock.lock()
         received += 1
@@ -1466,7 +1719,8 @@ final class ViewerSession: ObservableObject {
         defer { pipeLock.unlock() }
         guard primaryGeneration == gen, let decoder else { return }
         do {
-            try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs)
+            try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
+                               receivedNs: receivedNs, hostTiming: hostTiming)
         } catch {
             note(error: "\(error)")
         }
@@ -1607,6 +1861,12 @@ final class ViewerSession: ObservableObject {
                 if half { mouse = RawMouse.takeCounts() }
                 guard streaming, half, s.receivedFps > 0 || s.shownFps > 0 else { return }
                 func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "-" : String(format: "%.\(digits)f", x) }
+                let timing = s.frameLatency.map { summary in
+                    let frame = summary.median
+                    return " capture_to_display_est=\(f(frame.totalMs, 2))ms encode=\(f(frame.host.stages?.encodeMs ?? .nan, 2))ms"
+                        + " transport_est=\(f(frame.transportMs, 2))ms encoded_to_display_est=\(f(frame.encodedToDisplayMs, 2))ms"
+                        + " sync_rtt=\(f(Double(frame.host.syncRTTUs) / 1000, 2))ms"
+                } ?? ""
                 let line =
                     "\(stamp.string(from: Date())) \(s.size.replacingOccurrences(of: " × ", with: "x")) \(s.codec.replacingOccurrences(of: " ", with: "-")) \(s.chroma)"
                     + " received=\(f(s.receivedFps, 0))fps shown=\(f(s.shownFps, 0))fps mbit=\(f(s.megabitsPerSecond))"
@@ -1614,6 +1874,7 @@ final class ViewerSession: ObservableObject {
                     + " age_at_present=\(f(s.ageMs))ms arrival_age=\(f(s.arrivalMs))ms host=\(f(s.hostMs))ms network=\(f(s.networkMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
                     + " replaced_unseen=\(s.replaced) decode_errors=\(s.decodeErrors)"
                     + " arrival_to_screen_median=\(f(s.onScreenMedianMs))ms arrival_to_screen_p95=\(f(s.onScreenP95Ms))ms"
+                    + timing
                     + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
                 if handle == nil {
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
@@ -1638,6 +1899,7 @@ final class ViewerSession: ObservableObject {
         var lost: UInt32 = 0
         var keyframeRequests: UInt32 = 0
         var roundTripMs = Double.nan
+        var latestRoundTripMs = Double.nan
         var replaced = 0
         var decodeErrors = 0
         var lastError = ""
@@ -1646,11 +1908,14 @@ final class ViewerSession: ObservableObject {
         /// From a picture's coming here to the screen showing it (the window server says when).
         var onScreenMedianMs = Double.nan
         var onScreenP95Ms = Double.nan
+        var frameLatency: FrameLatency.Summary?
         /// "AV1 10-bit" and "4:2:0", once the stream is known.
         var codec = ""
         var chroma = ""
         /// The picture's size, "2752 × 2064", and what the host encodes it at (0: not told).
         var size = ""
+        /// Nominal rate reported with the stream, independent of delivered frames.
+        var refreshHz = 0
         var hostBitrate = 0
         /// Median age on arrival, and of that, the computer's share (it says) and the network's.
         var arrivalMs = Double.nan
@@ -1713,9 +1978,11 @@ final class ViewerSession: ObservableObject {
         }
         s.replaced = counters.1
         if counters.2 >= 0 { s.ageMs = Double(counters.2) / 1000 }
-        if let shown = renderer?.takeOnScreenRecent().sorted(), !shown.isEmpty {
+        if let frames = renderer?.takeOnScreenRecent(), !frames.isEmpty {
+            let shown = frames.map(\.localMs).sorted()
             s.onScreenMedianMs = shown[shown.count / 2]
             s.onScreenP95Ms = shown[min(shown.count - 1, shown.count * 95 / 100)]
+            s.frameLatency = FrameLatency.summary(frames)
         }
         pipeLock.lock()
         s.label = info?.label ?? "waiting for the stream"
@@ -1723,6 +1990,7 @@ final class ViewerSession: ObservableObject {
             s.codec = "\(info.codec == .av1 ? "AV1" : "HEVC") \(info.depth)-bit"
             s.chroma = info.chroma == 444 ? "4:4:4" : "4:2:0"
             s.size = "\(info.width) × \(info.height)"
+            s.refreshHz = info.refresh
         }
         pipeLock.unlock()
         if let c = client {
@@ -1730,6 +1998,7 @@ final class ViewerSession: ObservableObject {
             s.lost = cs.lost
             s.keyframeRequests = cs.keyframeRequests
             if cs.roundTripUs > 0 { s.roundTripMs = Double(cs.roundTripUs) / 1000 }
+            if cs.latestRoundTripUs > 0 { s.latestRoundTripMs = Double(cs.latestRoundTripUs) / 1000 }
         }
         s.hostBitrate = hostBitrate
         // Where a frame's time goes before it arrives: at the computer (it says), and the rest on the way.

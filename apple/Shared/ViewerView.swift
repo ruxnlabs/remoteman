@@ -283,6 +283,9 @@ final class RefreshMeter {
 
         override func makeBackingLayer() -> CALayer { renderer?.layer ?? CALayer() }
         override var isFlipped: Bool { true }
+        // The picture extends under the transparent title bar. Drags here belong
+        // to the remote desktop. The session capsule has its own window drag handle.
+        override var mouseDownCanMoveWindow: Bool { false }
         override var acceptsFirstResponder: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -468,6 +471,25 @@ final class RefreshMeter {
             flushPointer()
             session.aim(index)
             session.input?.button(b, down: down)
+            #if REMOTEMAN_GPUI
+            // Only presses forwarded to the primary desktop count. The first
+            // click to capture the mouse and clicks on local controls stay local.
+            if down, index == 0, let renderer {
+                if capturing {
+                    if let at = session.hostCursorAt, at.visible {
+                        renderer.measureClick(at: e.timestamp, x: Double(at.x), y: Double(at.y))
+                    } else {
+                        renderer.measureClick(at: e.timestamp, x: 0.5, y: 0.5)
+                    }
+                } else {
+                    let point = convert(e.locationInWindow, from: nil)
+                    let rect = renderer.videoRect(in: bounds.size)
+                    guard rect.contains(point), rect.width > 0, rect.height > 0 else { return }
+                    renderer.measureClick(at: e.timestamp, x: (point.x - rect.minX) / rect.width,
+                                          y: (point.y - rect.minY) / rect.height)
+                }
+            }
+            #endif
         }
 
         override func mouseMoved(with e: NSEvent) { moved(e) }

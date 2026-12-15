@@ -86,14 +86,58 @@ fragment float4 rm_fragment_cursor_hdr(VOut in [[stage_in]], texture2d<float> te
 }
 """
 
-final class VideoRenderer {
-    struct Frame {
-        let pixelBuffer: CVPixelBuffer
-        let number: UInt32
-        /// The frame's age when it was handed over by the core, and when that was (uptime ns).
-        let ageUs: Int64
-        let receivedNs: UInt64
+/// One actually presented frame. Only the network leg crosses clocks.
+struct FrameLatency {
+    let host: HostFrameTiming
+    let hostAndNetworkMs: Double
+    let preparationMs: Double
+    let decodeMs: Double
+    let displayMs: Double
+    var localMs: Double { preparationMs + decodeMs + displayMs }
+    var totalMs: Double { hostAndNetworkMs + localMs }
+    var transportMs: Double {
+        guard let stages = host.stages, hostAndNetworkMs >= stages.captureToSendMs else { return .nan }
+        return hostAndNetworkMs - stages.captureToSendMs
     }
+    var encodedToDisplayMs: Double {
+        guard let stages = host.stages else { return .nan }
+        return stages.afterEncodeMs + transportMs + localMs
+    }
+
+    init?(ageUs: Int64, receivedNs: UInt64, decodeStartNs: UInt64, decodedNs: UInt64, presentedTime: Double,
+          host: HostFrameTiming = .init()) {
+        let presentedNs = presentedTime * 1e9
+        guard receivedNs <= decodeStartNs, decodeStartNs <= decodedNs,
+              presentedNs.isFinite, presentedNs >= Double(decodedNs) else { return nil }
+        self.host = host
+        hostAndNetworkMs = ageUs >= 0 ? Double(ageUs) / 1000 : .nan
+        preparationMs = Double(decodeStartNs - receivedNs) / 1e6
+        decodeMs = Double(decodedNs - decodeStartNs) / 1e6
+        displayMs = (presentedNs - Double(decodedNs)) / 1e6
+    }
+
+    // Keep every leg of the median frame together. Independent medians need
+    // not add up to the latency of any frame the user saw.
+    struct Summary {
+        let median: FrameLatency
+        let p95Ms: Double
+        var fromEncoder: Bool { median.encodedToDisplayMs.isFinite }
+        var medianMs: Double { fromEncoder ? median.encodedToDisplayMs : median.totalMs }
+    }
+
+    static func summary(_ frames: [Self]) -> Summary? {
+        // Prefer pictures with the requested starting point. Occasional loss
+        // of a timing datagram must not change the meaning of the headline.
+        let encoded = frames.filter { $0.encodedToDisplayMs.isFinite }
+        let field: KeyPath<Self, Double> = encoded.isEmpty ? \.totalMs : \.encodedToDisplayMs
+        let timed = (encoded.isEmpty ? frames.filter { $0.totalMs.isFinite } : encoded)
+            .sorted { $0[keyPath: field] < $1[keyPath: field] }
+        guard !timed.isEmpty else { return nil }
+        return Summary(median: timed[timed.count / 2], p95Ms: timed[(timed.count * 95 - 1) / 100][keyPath: field])
+    }
+}
+
+final class VideoRenderer {
 
     let device: MTLDevice
     let layer: CAMetalLayer
@@ -109,8 +153,77 @@ final class VideoRenderer {
     var headroom: () -> Float = { 1 }
     private let sdrFormat: MTLPixelFormat
 
+    #if os(macOS)
+    struct ClickSummary {
+        var total = 0
+        var matched = 0
+        var meanMs: Double?
+        var lastMs: Double?
+
+        mutating func record(_ ms: Double) {
+            matched += 1
+            let previous = meanMs ?? 0
+            meanMs = previous + (ms - previous) / Double(matched)
+            lastMs = ms
+        }
+    }
+
+    // Only the primary live viewer needs a reference picture. The renderer lock
+    // protects the state and only the serial worker maps decoder surfaces.
+    private var trackClicks = false
+    private var click = ClickMeasurement()
+    private lazy var clickQueue = DispatchQueue(label: "remoteman.click", qos: .userInitiated)
+
+    var clickSummary: ClickSummary {
+        lock.lock()
+        defer { lock.unlock() }
+        return click.summary
+    }
+
+    func enableClickMeasurement() {
+        lock.lock()
+        trackClicks = true
+        needsRedraw = true
+        lock.unlock()
+    }
+
+    func resetClickSummary() {
+        lock.lock()
+        click.reset()
+        lock.unlock()
+    }
+
+    /// NSEvent uptime seconds, fractions from the top left of the remote image.
+    /// The result is milliseconds to a visible change. Motion can also trigger it.
+    func measureClick(at time: Double, x: Double, y: Double) {
+        lock.lock()
+        click.start(at: time, x: x, y: y, now: CACurrentMediaTime())
+        lock.unlock()
+    }
+
+    private func clickPresented(_ buffer: CVPixelBuffer, received: Double, at time: Double, generation: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let comparisons = click.presented(buffer, at: time, generation: generation, received: received)
+        guard !comparisons.isEmpty else { return }
+        clickQueue.async { [weak self] in
+            let results = comparisons.map { $0.changed() }
+            guard let self else { return }
+            self.lock.lock()
+            self.click.complete(comparisons, results: results)
+            self.lock.unlock()
+        }
+    }
+    #endif
+
     /// Main thread: follow the stream between SDR and HDR.
     func setHDR(_ on: Bool) {
+        #if os(macOS)
+            // Called for every new stream, including a restart in the same format.
+            lock.lock()
+            click.newStream()
+            lock.unlock()
+        #endif
         guard on != hdr else { return }
         hdr = on
         if #available(iOS 16.0, macOS 10.11, *) { layer.wantsExtendedDynamicRangeContent = on }
@@ -144,8 +257,8 @@ final class VideoRenderer {
     private let lock = NSLock()
     /// The size to draw at, in pixels: the view's. Set and used on the main thread.
     var drawableSize = CGSize.zero
-    private var pending: Frame?
-    private var current: Frame?
+    private var pending: DecodedFrame?
+    private var current: DecodedFrame?
     private var needsRedraw = false
 
     // Metal-drawn captured host cursor (macOS captured pointer mode): keeps the view tree free
@@ -282,10 +395,14 @@ final class VideoRenderer {
     private var layerSize = CGSize.zero
 
     /// The same, since last asked: for the figures kept each second.
-    private var onScreenRecent: [Double] = []
-    func takeOnScreenRecent() -> [Double] {
+    private var onScreenRecent: [FrameLatency] = []
+    func takeOnScreenRecent() -> [FrameLatency] {
         lock.lock()
         defer { lock.unlock() }
+        #if os(macOS)
+            // Release old references even when a stationary host stops sending video.
+            if trackClicks { click.expire(at: CACurrentMediaTime()) }
+        #endif
         let l = onScreenRecent
         onScreenRecent = []
         return l
@@ -367,7 +484,7 @@ final class VideoRenderer {
     }
 
     /// Hand over a decoded frame. Any thread. The newest frame wins.
-    func submit(_ f: Frame) {
+    func submit(_ f: DecodedFrame) {
         lock.lock()
         if pending != nil { superseded += 1 }
         pending = f
@@ -394,9 +511,14 @@ final class VideoRenderer {
 
     func clear() {
         lock.lock()
+        #if os(macOS)
+            click.newStream()
+            click.reset()
+        #endif
         pending = nil
         current = nil
         cursorOverlay.visible = false
+        onScreenRecent.removeAll(keepingCapacity: true)
         needsRedraw = true
         lock.unlock()
         // The next session starts with the whole picture in view.
@@ -537,6 +659,9 @@ final class VideoRenderer {
         if let fresh { current = fresh }
         let frame = current
         let redraw = needsRedraw
+        #if os(macOS)
+            let clickGeneration = trackClicks ? click.generation : nil
+        #endif
         needsRedraw = false
         lock.unlock()
         guard fresh != nil || redraw else { return }
@@ -561,20 +686,31 @@ final class VideoRenderer {
                 let number = fresh.number
                 ReplayTrace.shared.add("drawable", number, waiting, DispatchTime.now().uptimeNanoseconds)
             #endif
+            // Capture only timestamps so the handler never holds a decoder surface.
+            let age = fresh.ageUs, start = fresh.decodeStartNs, decoded = fresh.decodedNs, host = fresh.hostTiming
             drawable.addPresentedHandler { [weak self] d in
                 guard d.presentedTime > 0, let self else { return }
                 #if MAC_GPUI_REPLAY
                     ReplayTrace.shared.add("display", number, UInt64(d.presentedTime * 1e9), 0)
                 #endif
-                let ms = (d.presentedTime * 1e9 - Double(came)) / 1e6
+                guard let timing = FrameLatency(ageUs: age, receivedNs: came, decodeStartNs: start,
+                                                decodedNs: decoded, presentedTime: d.presentedTime, host: host) else { return }
                 self.lock.lock()
-                if self.onScreenLog.count < 200_000 { self.onScreenLog.append(ms) }
-                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(ms) }
+                if self.onScreenLog.count < 200_000 { self.onScreenLog.append(timing.localMs) }
+                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(timing) }
                 self.lock.unlock()
             }
         }
         #endif
         let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
+        #if os(macOS)
+        if let clickGeneration, let frame, !keep.isEmpty {
+            let buffer = frame.pixelBuffer, received = Double(frame.receivedNs) / 1e9
+            drawable.addPresentedHandler { [weak self] d in
+                self?.clickPresented(buffer, received: received, at: d.presentedTime, generation: clickGeneration)
+            }
+        }
+        #endif
         cb.present(drawable)
         // With no picture left to show, the decoded pictures the texture cache still holds go
         // back once this (black) frame is done.
@@ -642,3 +778,149 @@ final class VideoRenderer {
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }
+
+#if os(macOS)
+extension VideoRenderer {
+    struct ClickMeasurement {
+        private static let timeout = 1.5
+        private(set) var summary = ClickSummary()
+        private(set) var generation: UInt64 = 0
+        private var latest: (buffer: CVPixelBuffer, time: Double)?
+        private var pending: [Press] = []
+        private var outstanding = 0
+
+        private struct Press {
+            let id: Int
+            let time, x, y: Double
+            var baseline: CVPixelBuffer
+        }
+
+        // Keep the last confirmed picture for a reset on a stationary desktop.
+        mutating func reset() {
+            summary = ClickSummary()
+            invalidate()
+        }
+
+        mutating func newStream() {
+            latest = nil
+            invalidate()
+        }
+
+        private mutating func invalidate() {
+            generation &+= 1
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        mutating func start(at time: Double, x: Double, y: Double, now: Double) {
+            summary.total += 1
+            guard time > 0, time <= now, now - time < Self.timeout,
+                  (0...1).contains(x), (0...1).contains(y),
+                  let latest, latest.time <= time else { return }
+            // One change in overlapping sample regions should only count once.
+            // Independent targets can respond in either order. Bound retained surfaces.
+            let w = Double(CVPixelBufferGetWidth(latest.buffer))
+            let h = Double(CVPixelBufferGetHeight(latest.buffer))
+            pending.removeAll { time - $0.time > Self.timeout ||
+                (abs($0.x - x) * w <= 48 && abs($0.y - y) * h <= 48) }
+            if pending.count == 4 { pending.removeFirst() }
+            pending.append(Press(id: summary.total, time: time, x: x, y: y, baseline: latest.buffer))
+        }
+
+        mutating func expire(at time: Double) {
+            // Allow work already submitted before the deadline to finish.
+            if outstanding == 0 { pending.removeAll { time - $0.time > Self.timeout } }
+        }
+
+        mutating func presented(_ buffer: CVPixelBuffer, at time: Double, generation id: UInt64,
+                                received: Double) -> [Comparison] {
+            guard id == generation, time.isFinite, time > (latest?.time ?? 0) else { return [] }
+            latest = (buffer, time)
+            guard !pending.isEmpty else { return [] }
+            expire(at: time)
+            var batch: [Comparison] = []
+            for i in pending.indices {
+                let event = pending[i]
+                guard time - event.time <= Self.timeout else { continue }
+                // A frame already on the Mac at mouse-down cannot contain the response.
+                guard time > event.time, received > event.time else {
+                    pending[i].baseline = buffer
+                    continue
+                }
+                batch.append(Comparison(generation: id, press: event.id, ms: (time - event.time) * 1000,
+                                        x: event.x, y: event.y, before: event.baseline, after: buffer))
+            }
+            guard !batch.isEmpty else { return [] }
+            guard outstanding < 2 else {
+                invalidate()
+                return []
+            }
+            outstanding += 1
+            return batch
+        }
+
+        mutating func complete(_ batch: [Comparison], results: [Bool?]) {
+            outstanding -= 1
+            for (comparison, changed) in zip(batch, results) {
+                guard comparison.generation == generation, changed != false,
+                      let i = pending.firstIndex(where: { $0.id == comparison.press }) else { continue }
+                pending.remove(at: i)
+                if changed == true { summary.record(comparison.ms) }
+            }
+        }
+
+        struct Comparison {
+            let generation: UInt64
+            let press: Int
+            let ms: Double
+            let x, y: Double
+            let before, after: CVPixelBuffer
+
+            // Compare video alone, before the viewer overlays its pointer. Sample every
+            // other pixel within 24 source pixels. Require several changes well above
+            // small codec fluctuations, including colour changes at constant luma.
+            func changed() -> Bool? {
+                let w = CVPixelBufferGetWidth(before), h = CVPixelBufferGetHeight(before)
+                let format = CVPixelBufferGetPixelFormatType(before)
+                guard w == CVPixelBufferGetWidth(after), h == CVPixelBufferGetHeight(after),
+                      format == CVPixelBufferGetPixelFormatType(after) else { return nil }
+                let scale: Int
+                switch format {
+                case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: scale = 2
+                case kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange: scale = 1
+                default: return nil
+                }
+                if before === after { return false }
+                guard CVPixelBufferLockBaseAddress(before, .readOnly) == kCVReturnSuccess else { return nil }
+                defer { CVPixelBufferUnlockBaseAddress(before, .readOnly) }
+                guard CVPixelBufferLockBaseAddress(after, .readOnly) == kCVReturnSuccess else { return nil }
+                defer { CVPixelBufferUnlockBaseAddress(after, .readOnly) }
+
+                let cx = min(w - 1, Int(x * Double(w))), cy = min(h - 1, Int(y * Double(h)))
+                for plane in 0...1 {
+                    guard let a = CVPixelBufferGetBaseAddressOfPlane(before, plane),
+                          let b = CVPixelBufferGetBaseAddressOfPlane(after, plane) else { return nil }
+                    let rowA = CVPixelBufferGetBytesPerRowOfPlane(before, plane)
+                    let rowB = CVPixelBufferGetBytesPerRowOfPlane(after, plane)
+                    let divisor = plane == 0 ? 1 : scale
+                    let channels = plane + 1
+                    var count = 0
+                    for j in stride(from: max(0, cy - 24), through: min(h - 1, cy + 24), by: 2) {
+                        let p = (a + j / divisor * rowA).assumingMemoryBound(to: UInt16.self)
+                        let q = (b + j / divisor * rowB).assumingMemoryBound(to: UInt16.self)
+                        for i in stride(from: max(0, cx - 24), through: min(w - 1, cx + 24), by: 2) {
+                            let k = i / divisor * channels
+                            // 48 code values in the high ten bits of each 16-bit channel.
+                            if abs(Int(p[k]) - Int(q[k])) >= 48 << 6 ||
+                                (plane == 1 && abs(Int(p[k + 1]) - Int(q[k + 1])) >= 48 << 6) {
+                                count += 1
+                                if count >= 8 { return true }
+                            }
+                        }
+                    }
+                }
+                return false
+            }
+        }
+    }
+}
+#endif
