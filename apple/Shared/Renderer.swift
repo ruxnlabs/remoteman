@@ -628,13 +628,6 @@ final class VideoRenderer {
             let waiting = DispatchTime.now().uptimeNanoseconds
         #endif
         let drawable = layer.nextDrawable()
-        #if REMOTEMAN_METAL_STATS
-            if let ticket {
-                drawable?.addPresentedHandler { [weak self] d in
-                    self?.presentationDiagnostics.presented(ticket, at: d.presentedTime)
-                }
-            }
-        #endif
         guard let drawable, let cb = queue.makeCommandBuffer() else {
             #if REMOTEMAN_METAL_STATS
                 if redraw { setNeedsRedraw() }
@@ -643,6 +636,13 @@ final class VideoRenderer {
             return
         }
         let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
+        #if REMOTEMAN_METAL_STATS
+            if let ticket, !keep.isEmpty {
+                drawable.addPresentedHandler { [weak self] d in
+                    self?.presentationDiagnostics.presented(ticket, at: d.presentedTime)
+                }
+            }
+        #endif
         #if !targetEnvironment(simulator)  // the simulator's drawables have no presented handler
         if let fresh, !keep.isEmpty {
             // When the screen really showed it, against when it came.
