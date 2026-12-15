@@ -1510,8 +1510,9 @@ final class ViewerSession: ObservableObject {
             self.renderer?.setHDR(info.hdr)
             self.streamHDR = info.hdr
             #if os(macOS)
-                // Windows tears down the second display on a primary format restart.
-                if let old = self.primaryChroma, old != info.chroma, self.client?.host.os == "windows",
+                // Windows and Linux hosts tear down the second display on a primary format restart.
+                if let old = self.primaryChroma, old != info.chroma,
+                   self.client?.host.os == "windows" || self.client?.host.os == "linux",
                    self.secondOn, let second = self.secondDisplay {
                     self.setSecondDisplay(second)
                 }

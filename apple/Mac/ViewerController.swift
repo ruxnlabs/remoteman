@@ -728,6 +728,7 @@ final class ViewerController {
         case .connecting:
             gaming = GamingMode()
             windowFit = nil
+            leavingFullScreen = false
             resizeCount += 1
             notifyChanged()
         case .streaming:
@@ -814,6 +815,7 @@ final class ViewerController {
         requested = nil
         gaming = GamingMode()
         windowFit = nil
+        leavingFullScreen = false
         resizeCount += 1
         pictureTimer?.invalidate()
         pictureTimer = nil
