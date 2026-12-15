@@ -1,8 +1,8 @@
 [Unit]
 Description=remoteman host: paired devices reach this computer's desktop sessions
 Documentation=https://github.com/ruxnlabs/remoteman
-After=network-online.target gdm.service
-Wants=network-online.target
+After=network-online.target gdm.service plasmalogin.service greetd.service avahi-daemon.service
+Wants=network-online.target avahi-daemon.service
 
 [Service]
 ExecStart=/usr/lib/remoteman/remotemand
@@ -24,7 +24,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes

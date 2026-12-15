@@ -244,6 +244,7 @@ pub struct Exporter {
     convert: Convert,
     physical: vk::PhysicalDevice,
     family: u32,
+    export_queue_family: u32,
     drm: ash::ext::image_drm_format_modifier::Device,
     /// The tiling RGB pictures are made in, for each RGB format asked for (`None`: none both
     /// sides take, so pictures come in memory).
@@ -253,6 +254,9 @@ pub struct Exporter {
     shape: Option<Shape>,
     staging: Option<Staging>,
     slots: Vec<Slot>,
+    /// Slots from a previous shape that were still held by the compositor when `clear()` ran;
+    /// reaped once the compositor releases them.
+    retired: Vec<Slot>,
     next: usize,
 }
 
@@ -281,8 +285,9 @@ impl Convert {
             let pipeline = d
                 .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
                 .map_err(|(_, e)| e)?[0];
-            let sizes = [vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE].map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: SLOTS_AT_MOST as u32 });
-            let descriptors = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(SLOTS_AT_MOST as u32).pool_sizes(&sizes), None)?;
+            let max_sets = (SLOTS_AT_MOST * 4) as u32;
+            let sizes = [vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorType::STORAGE_IMAGE].map(|ty| vk::DescriptorPoolSize { ty, descriptor_count: max_sets });
+            let descriptors = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET).max_sets(max_sets).pool_sizes(&sizes), None)?;
             Ok(Self { shader, sets, layout, pipeline, descriptors })
         }
     }
@@ -348,10 +353,19 @@ impl Exporter {
                 .iter()
                 .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
                 .ok_or_else(|| anyhow!("no Vulkan queue computes"))? as u32;
-            let extensions = [ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr(), ash::ext::image_drm_format_modifier::NAME.as_ptr()];
+            let mut extensions = vec![ash::khr::external_memory_fd::NAME.as_ptr(), ash::ext::external_memory_dma_buf::NAME.as_ptr(), ash::ext::image_drm_format_modifier::NAME.as_ptr()];
+            let has_foreign = unsafe { instance.enumerate_device_extension_properties(physical) }
+                .map(|props| props.iter().any(|p| p.extension_name_as_c_str().ok() == Some(ash::ext::queue_family_foreign::NAME)))
+                .unwrap_or(false);
+            let export_queue_family = if has_foreign {
+                extensions.push(ash::ext::queue_family_foreign::NAME.as_ptr());
+                vk::QUEUE_FAMILY_FOREIGN_EXT
+            } else {
+                vk::QUEUE_FAMILY_EXTERNAL
+            };
             let priority = [1.0];
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priority)];
-            // SAFETY: a device on that GPU with the two extensions; destroyed in Drop.
+            // SAFETY: a device on that GPU with the required extensions; destroyed in Drop.
             let device = unsafe { instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions), None) }.context("vkCreateDevice")?;
             // SAFETY: as above.
             let memory_types = unsafe { instance.get_physical_device_memory_properties(physical) };
@@ -366,9 +380,9 @@ impl Exporter {
                     }
                 }
             };
-            Ok((device, memory_types, queue, pool, physical, family))
+            Ok((device, memory_types, queue, pool, physical, family, export_queue_family))
         })();
-        let (device, memory_types, queue, pool, physical, family) = match made {
+        let (device, memory_types, queue, pool, physical, family, export_queue_family) = match made {
             Ok(m) => m,
             Err(e) => {
                 // SAFETY: nothing else was made from it.
@@ -390,7 +404,7 @@ impl Exporter {
         };
         let memory_fd = ash::khr::external_memory_fd::Device::new(&instance, &device);
         let drm = ash::ext::image_drm_format_modifier::Device::new(&instance, &device);
-        Ok(Self { cuda, _entry: entry, instance, device, memory_fd, memory_types, queue, pool, convert, physical, family, drm, tilings: Default::default(), context, shape: None, staging: None, slots: Vec::new(), next: 0 })
+        Ok(Self { cuda, _entry: entry, instance, device, memory_fd, memory_types, queue, pool, convert, physical, family, export_queue_family, drm, tilings: Default::default(), context, shape: None, staging: None, slots: Vec::new(), retired: Vec::new(), next: 0 })
     }
 
     /// A buffer of `size` bytes in the GPU's own memory, made to be exported as `kind`, and the
@@ -452,13 +466,14 @@ impl Exporter {
                 let buf = BufferDesc { offset: 0, size: shape.size(), flags: 0, reserved: [0; 16] };
                 check("cuExternalMemoryGetMappedBuffer", (c.cuExternalMemoryGetMappedBuffer)(&mut pointer, external, &buf))
             });
+            if imported.is_err() && external != 0 {
+                (c.cuDestroyExternalMemory)(external);
+            }
             let mut popped = 0;
             (c.cuCtxPopCurrent)(&mut popped);
             if let Err(e) = imported {
                 if external == 0 {
                     libc::close(opaque);
-                } else {
-                    (c.cuDestroyExternalMemory)(external);
                 }
                 undo();
                 return Err(e);
@@ -649,7 +664,7 @@ impl Exporter {
                     .old_layout(vk::ImageLayout::GENERAL)
                     .new_layout(vk::ImageLayout::GENERAL)
                     .src_queue_family_index(self.family)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+                    .dst_queue_family_index(self.export_queue_family)
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .image(image)
                     .subresource_range(range);
@@ -706,12 +721,26 @@ impl Exporter {
         }
     }
 
+    /// Free any previously retired slots that the compositor has since released.
+    fn reap_retired(&mut self) {
+        let mut still_busy = Vec::new();
+        for slot in std::mem::take(&mut self.retired) {
+            if slot.busy.load(Ordering::Acquire) {
+                still_busy.push(slot);
+            } else {
+                self.free_slot(slot);
+            }
+        }
+        self.retired = still_busy;
+    }
+
     /// Let go of the pool and the staging buffer (a new size, or the end). Slots still on the
-    /// display are left to the compositor rather than pulled from under it.
+    /// display are parked in `retired` and freed as soon as the compositor releases them.
     fn clear(&mut self) {
+        self.reap_retired();
         for slot in std::mem::take(&mut self.slots) {
             if slot.busy.load(Ordering::Acquire) {
-                std::mem::forget(slot);
+                self.retired.push(slot);
             } else {
                 self.free_slot(slot);
             }
@@ -781,6 +810,7 @@ impl Exporter {
         let place = place.filter(|_| bt2020);
         crate::present::FITTED.store(place.is_some(), Ordering::Relaxed);
         let shape = Shape { width, height, sample, rgb, modifier, bt2020, place };
+        self.reap_retired();
         if self.shape != Some(shape) {
             self.clear();
             self.staging = Some(self.staging(shape)?);
@@ -860,6 +890,11 @@ impl Drop for Exporter {
             let _ = self.device.queue_wait_idle(self.queue);
         }
         self.clear();
+        // The compositor holds its own kernel reference to any live DMA-BUF fds; free our
+        // Vulkan handles and close our fds before destroying the device.
+        for slot in std::mem::take(&mut self.retired) {
+            self.free_slot(slot);
+        }
         self.convert.destroy(&self.device);
         // SAFETY: everything made from them is gone (or left to the compositor above).
         unsafe {

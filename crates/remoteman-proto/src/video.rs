@@ -345,6 +345,12 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+/// Safety bounds on the video/camera reassembler so malformed or malicious datagrams cannot
+/// exhaust memory.
+const MAX_PARTIAL_FRAMES: usize = 16;
+const MAX_FRAGMENTS_PER_FRAME: usize = 4096;
+const MAX_BUFFERED_BYTES: usize = 16 << 20;
+
 struct Group {
     first: usize,
     n: usize,
@@ -356,54 +362,72 @@ struct Partial {
     key: bool,
     recovery: bool,
     capture_us: u64,
-    parts: Vec<Option<Vec<u8>>>,
-    have: usize,
+    count: usize,
+    parts: BTreeMap<usize, Vec<u8>>,
+    bytes: usize,
     /// The parity that has come for this frame, one per group.
     parity: Vec<Group>,
 }
 
 impl Partial {
     fn new(key: bool, recovery: bool, capture_us: u64, count: usize) -> Self {
-        Self { key, recovery, capture_us, parts: vec![None; count], have: 0, parity: Vec::new() }
+        Self { key, recovery, capture_us, count, parts: BTreeMap::new(), bytes: 0, parity: Vec::new() }
     }
 
     /// Rebuild every fragment that is the only one missing from a group whose parity is in.
-    /// Returns how many were rebuilt.
-    fn repair(&mut self) -> u64 {
-        let count = self.parts.len();
+    /// Returns `(rebuilt_count, bytes_delta)`.
+    fn repair(&mut self) -> (u64, isize) {
+        let count = self.count;
         let mut rebuilt = 0;
+        let mut delta: isize = 0;
         let mut i = 0;
         while i < self.parity.len() {
             let g = &self.parity[i];
-            let missing: Vec<usize> = (g.first..g.first + g.n).filter(|&k| self.parts[k].is_none()).collect();
-            if missing.is_empty() {
+            let mut missing_idx = None;
+            let mut missing_count = 0usize;
+            for k in g.first..g.first + g.n {
+                if !self.parts.contains_key(&k) {
+                    missing_idx = Some(k);
+                    missing_count += 1;
+                    if missing_count > 1 {
+                        break;
+                    }
+                }
+            }
+            if missing_count == 0 {
                 // Nothing more to be had from it.
-                self.parity.swap_remove(i);
+                let removed = self.parity.swap_remove(i);
+                self.bytes = self.bytes.saturating_sub(removed.data.len());
+                delta -= removed.data.len() as isize;
                 continue;
             }
-            if missing.len() == 1 {
-                let m = missing[0];
+            if missing_count == 1 {
+                let m = missing_idx.unwrap();
                 let len = if m == count - 1 { g.last_len } else { g.data.len() };
                 let mut x = g.data.clone();
                 // A group that doesn't add up (a longer fragment than its parity) is not trusted.
-                let fits = len <= x.len() && (g.first..g.first + g.n).filter(|&k| k != m).all(|k| self.parts[k].as_ref().is_some_and(|p| p.len() <= x.len()));
+                let fits = len <= x.len() && (g.first..g.first + g.n).filter(|&k| k != m).all(|k| self.parts.get(&k).is_some_and(|p| p.len() <= x.len()));
                 if fits {
                     for k in (g.first..g.first + g.n).filter(|&k| k != m) {
-                        for (a, b) in x.iter_mut().zip(self.parts[k].as_ref().unwrap()) {
+                        for (a, b) in x.iter_mut().zip(self.parts.get(&k).unwrap()) {
                             *a ^= b;
                         }
                     }
                     x.truncate(len);
-                    self.parts[m] = Some(x);
-                    self.have += 1;
+                    let added = x.len();
+                    self.parts.insert(m, x);
+                    self.bytes += added;
+                    delta += added as isize;
                     rebuilt += 1;
                 }
-                self.parity.swap_remove(i);
+                let removed = self.parity.swap_remove(i);
+                self.bytes = self.bytes.saturating_sub(removed.data.len());
+                delta -= removed.data.len() as isize;
                 continue;
             }
             i += 1;
         }
-        rebuilt
+        (rebuilt, delta)
     }
 }
 
@@ -413,6 +437,7 @@ pub struct Reassembler {
     kind: u8,
     epoch: u16,
     partial: BTreeMap<u32, Partial>,
+    buffered_bytes: usize,
     /// The number after the last frame delivered or given up.
     next: u32,
     /// Frames given up since the last call to [`Self::take_lost`]: the first and last.
@@ -438,7 +463,7 @@ impl Reassembler {
 
     /// For another stream in the picture's layout (the device's camera).
     pub fn of(kind: u8) -> Self {
-        Self { kind, epoch: 0, partial: BTreeMap::new(), next: 0, lost: None, begun: false, repaired: 0 }
+        Self { kind, epoch: 0, partial: BTreeMap::new(), buffered_bytes: 0, next: 0, lost: None, begun: false, repaired: 0 }
     }
 
     /// The epoch being put together.
@@ -450,7 +475,9 @@ impl Reassembler {
     pub fn reset(&mut self, epoch: u16) {
         self.epoch = epoch;
         self.partial.clear();
+        self.buffered_bytes = 0;
         self.next = 0;
+        self.lost = None;
         self.begun = false;
     }
 
@@ -464,6 +491,18 @@ impl Reassembler {
         self.repaired
     }
 
+    fn evict_oldest(&mut self) {
+        if let Some((&oldest_frame, _)) = self.partial.first_key_value() {
+            if let Some(removed) = self.partial.remove(&oldest_frame) {
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(removed.bytes);
+            }
+            if oldest_frame >= self.next {
+                self.lost = Some((self.lost.map_or(self.next, |(first, _)| first), oldest_frame));
+                self.next = oldest_frame.saturating_add(1);
+            }
+        }
+    }
+
     /// Take in one datagram; returns a frame if this completed one. A parity datagram (kind
     /// [`KIND_PARITY`], for the picture's reassembler only) that is malformed or doesn't fit
     /// the frame it names is ignored.
@@ -472,6 +511,9 @@ impl Reassembler {
             return Ok(Parity::parse(datagram).ok().and_then(|(p, data)| self.parity(&p, data)));
         }
         let (f, payload) = Fragment::parse_as(self.kind, datagram)?;
+        if f.count as usize > MAX_FRAGMENTS_PER_FRAME {
+            return Err(Error::Truncated("fragment count exceeds limit"));
+        }
         if f.epoch == self.epoch && !self.begun {
             self.begun = true;
             self.next = f.frame;
@@ -479,19 +521,37 @@ impl Reassembler {
         if f.epoch != self.epoch || f.frame < self.next {
             return Ok(None);
         }
+        if !self.partial.contains_key(&f.frame) {
+            while self.partial.len() >= MAX_PARTIAL_FRAMES {
+                self.evict_oldest();
+            }
+        }
+        while self.buffered_bytes.saturating_add(payload.len()) > MAX_BUFFERED_BYTES && !self.partial.is_empty() {
+            if self.partial.len() == 1 && self.partial.contains_key(&f.frame) {
+                return Ok(None);
+            }
+            self.evict_oldest();
+        }
+        if self.buffered_bytes.saturating_add(payload.len()) > MAX_BUFFERED_BYTES {
+            return Ok(None);
+        }
         let p = self.partial.entry(f.frame).or_insert_with(|| Partial::new(f.key, f.recovery, f.capture_us, f.count as usize));
-        if p.parts.len() != f.count as usize {
+        if p.count != f.count as usize {
             return Err(Error::Truncated("fragment count changed within a frame"));
         }
-        let slot = &mut p.parts[f.index as usize];
-        if slot.is_none() {
-            *slot = Some(payload.to_vec());
-            p.have += 1;
+        let idx = f.index as usize;
+        if let std::collections::btree_map::Entry::Vacant(e) = p.parts.entry(idx) {
+            e.insert(payload.to_vec());
+            p.bytes += payload.len();
+            self.buffered_bytes += payload.len();
         }
         Ok(self.complete(f.frame))
     }
 
     fn parity(&mut self, p: &Parity, data: &[u8]) -> Option<Frame> {
+        if p.count as usize > MAX_FRAGMENTS_PER_FRAME {
+            return None;
+        }
         if p.epoch == self.epoch && !self.begun {
             self.begun = true;
             self.next = p.frame;
@@ -499,29 +559,69 @@ impl Reassembler {
         if p.epoch != self.epoch || p.frame < self.next {
             return None;
         }
+        if !self.partial.contains_key(&p.frame) {
+            while self.partial.len() >= MAX_PARTIAL_FRAMES {
+                self.evict_oldest();
+            }
+        }
+        while self.buffered_bytes.saturating_add(data.len()) > MAX_BUFFERED_BYTES && !self.partial.is_empty() {
+            if self.partial.len() == 1 && self.partial.contains_key(&p.frame) {
+                return None;
+            }
+            self.evict_oldest();
+        }
+        if self.buffered_bytes.saturating_add(data.len()) > MAX_BUFFERED_BYTES {
+            return None;
+        }
         let part = self.partial.entry(p.frame).or_insert_with(|| Partial::new(p.key, p.recovery, p.capture_us, p.count as usize));
-        if part.parts.len() != p.count as usize || part.parity.iter().any(|g| g.first == p.first as usize) {
+        if part.count != p.count as usize
+            || part.parity.len() >= part.count
+            || part.parity.iter().any(|g| g.first == p.first as usize)
+        {
             return None;
         }
         part.parity.push(Group { first: p.first as usize, n: p.n as usize, last_len: p.last_len as usize, data: data.to_vec() });
+        part.bytes += data.len();
+        self.buffered_bytes += data.len();
         self.complete(p.frame)
     }
 
     /// Mend what parity allows of `frame`, and hand it on if it is whole.
     fn complete(&mut self, frame: u32) -> Option<Frame> {
         let p = self.partial.get_mut(&frame)?;
-        self.repaired += p.repair();
-        if p.have < p.parts.len() {
+        let (rebuilt, delta) = p.repair();
+        self.repaired += rebuilt;
+        if delta >= 0 {
+            self.buffered_bytes = self.buffered_bytes.saturating_add(delta as usize);
+        } else {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(delta.unsigned_abs());
+        }
+        if p.parts.len() < p.count {
             return None;
         }
-        let p = self.partial.remove(&frame).unwrap();
+        let mut p = self.partial.remove(&frame).unwrap();
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(p.bytes);
         // Anything older that is still incomplete is given up: later frames don't wait.
-        self.partial.retain(|&n, _| n > frame);
+        let mut dropped_bytes = 0usize;
+        self.partial.retain(|&n, part| {
+            if n > frame {
+                true
+            } else {
+                dropped_bytes += part.bytes;
+                false
+            }
+        });
+        self.buffered_bytes = self.buffered_bytes.saturating_sub(dropped_bytes);
         if frame > self.next {
             self.lost = Some((self.lost.map_or(self.next, |(first, _)| first), frame - 1));
         }
-        self.next = frame + 1;
-        let data = p.parts.into_iter().flat_map(|part| part.unwrap()).collect();
+        self.next = frame.saturating_add(1);
+        let mut data = Vec::new();
+        for i in 0..p.count {
+            if let Some(part) = p.parts.remove(&i) {
+                data.extend_from_slice(&part);
+            }
+        }
         Some(Frame { key: p.key, recovery: p.recovery, epoch: self.epoch, number: frame, capture_us: p.capture_us, data })
     }
 }
@@ -843,5 +943,43 @@ mod tests {
         // Its parity turns up late: ignored, nothing comes out.
         assert!(r.push(a.last().unwrap()).unwrap().is_none());
         assert!(r.partial.is_empty());
+    }
+
+    #[test]
+    fn reassembler_bounds_memory_and_clears_lost_on_reset() {
+        let mut r = Reassembler::new();
+        // Reject absurd fragment counts before allocating anything.
+        let mut giant = Vec::new();
+        Fragment { key: true, recovery: false, epoch: 0, frame: 0, index: 0, count: 65_535, capture_us: 0 }.write(&mut giant);
+        assert!(r.push(&giant).is_err());
+        assert!(r.partial.is_empty());
+
+        // Partial frames are capped to MAX_PARTIAL_FRAMES and oldest are evicted cleanly.
+        for frame in 0..40u32 {
+            let mut d = Vec::new();
+            Fragment { key: false, recovery: false, epoch: 0, frame, index: 0, count: 2, capture_us: 0 }.write(&mut d);
+            d.extend_from_slice(&[1, 2, 3]);
+            assert!(r.push(&d).unwrap().is_none());
+        }
+        assert!(r.partial.len() <= MAX_PARTIAL_FRAMES);
+        assert!(r.take_lost().is_some());
+
+        // Reset clears stale lost range from the old epoch.
+        let mut d0 = Vec::new();
+        Fragment { key: false, recovery: false, epoch: 0, frame: 100, index: 0, count: 2, capture_us: 0 }.write(&mut d0);
+        let mut d1 = Vec::new();
+        Fragment { key: false, recovery: false, epoch: 0, frame: 101, index: 0, count: 1, capture_us: 0 }.write(&mut d1);
+        r.push(&d0).unwrap();
+        r.push(&d1).unwrap();
+        r.reset(1);
+        assert_eq!(r.take_lost(), None);
+
+        // u32::MAX frame completes without overflowing.
+        let mut max_d = Vec::new();
+        Fragment { key: true, recovery: false, epoch: 1, frame: u32::MAX, index: 0, count: 1, capture_us: 0 }.write(&mut max_d);
+        max_d.extend_from_slice(&[9, 8]);
+        let out = r.push(&max_d).unwrap().unwrap();
+        assert_eq!(out.number, u32::MAX);
+        assert_eq!(out.data, [9, 8]);
     }
 }

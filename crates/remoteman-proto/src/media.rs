@@ -233,15 +233,41 @@ pub struct FileHeader {
     pub size: u64,
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 /// A file name that is safe to create in a folder of the receiver's choosing: no path, no
-/// leading dots, no control characters, not empty, and not absurdly long.
+/// leading dots, no trailing dots/spaces, no control/BiDi/Windows-illegal characters, no Windows
+/// reserved device names, not empty, and not absurdly long.
 pub fn safe_file_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = last.chars().filter(|c| !c.is_control() && *c != ':').collect();
-    let cleaned = cleaned.trim().trim_start_matches('.').trim();
+    let cleaned: String = last
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c) && !matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*'))
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).trim();
     let mut out: String = cleaned.chars().take(200).collect();
+    let trimmed = out.trim_end_matches(['.', ' ']);
+    if trimmed.len() != out.len() {
+        out = trimmed.to_owned();
+    }
     if out.is_empty() {
-        out = "file".into();
+        return "file".into();
+    }
+    if is_windows_reserved(&out) {
+        out.insert(0, '_');
     }
     out
 }
@@ -318,5 +344,10 @@ mod tests {
         assert_eq!(safe_file_name("///"), "file");
         assert_eq!(safe_file_name(""), "file");
         assert_eq!(safe_file_name(&"x".repeat(500)).len(), 200);
+        assert_eq!(safe_file_name("CON"), "_CON");
+        assert_eq!(safe_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(safe_file_name("com1.log"), "_com1.log");
+        assert_eq!(safe_file_name("a<b:c>d\"e|f?g*h.txt."), "abcdefgh.txt");
+        assert_eq!(safe_file_name("inv\u{202E}gpj.exe"), "invgpj.exe");
     }
 }

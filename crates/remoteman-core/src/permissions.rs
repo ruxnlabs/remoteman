@@ -29,12 +29,12 @@ impl Default for Permissions {
 }
 
 impl Permissions {
-    /// The host's features minus what this device may not have. `input` takes `pen` with it.
+    /// The host's features minus what this device may not have. `input` takes `pen` and `gamepad` with it.
     pub fn filter(&self, features: &[String]) -> Vec<String> {
         features
             .iter()
             .filter(|f| match f.as_str() {
-                "input" | "pen" | "input_datagram" | crate::input_preview::FEATURE => self.input,
+                "input" | "pen" | "gamepad" | "input_datagram" | crate::input_preview::FEATURE => self.input,
                 "clipboard" => self.clipboard,
                 "files" => self.files,
                 "output_volume" => self.input && self.sound,
@@ -53,19 +53,39 @@ impl Permissions {
 pub struct PermissionStore {
     path: Option<PathBuf>,
     map: Mutex<BTreeMap<String, Permissions>>,
+    /// If an existing permissions file could not be read or parsed, fail closed (deny all
+    /// restricted permissions) rather than silently granting full control.
+    corrupt: bool,
 }
 
 impl PermissionStore {
     pub fn in_memory() -> Self {
-        Self { path: None, map: Mutex::default() }
+        Self { path: None, map: Mutex::default(), corrupt: false }
     }
 
     pub fn load(path: &Path) -> Self {
-        let map = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { path: Some(path.to_owned()), map: Mutex::new(map) }
+        match std::fs::read_to_string(path) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(map) => Self { path: Some(path.to_owned()), map: Mutex::new(map), corrupt: false },
+                Err(e) => {
+                    eprintln!("remoteman: permissions file {} is corrupt ({e}); failing closed", path.display());
+                    Self { path: Some(path.to_owned()), map: Mutex::default(), corrupt: true }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self { path: Some(path.to_owned()), map: Mutex::default(), corrupt: false }
+            }
+            Err(e) => {
+                eprintln!("remoteman: permissions file {} unreadable ({e}); failing closed", path.display());
+                Self { path: Some(path.to_owned()), map: Mutex::default(), corrupt: true }
+            }
+        }
     }
 
     pub fn get(&self, fingerprint: &str) -> Permissions {
+        if self.corrupt {
+            return Permissions { input: false, clipboard: false, files: false, sound: false, mic: false, camera: false };
+        }
         self.map.lock().unwrap().get(fingerprint).copied().unwrap_or_default()
     }
 

@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -40,19 +41,29 @@ pub fn totp(secret: &[u8], unix: u64) -> u32 {
 }
 
 /// Whether `code` is the right one now, give or take a step (a clock a little off, a code typed
-/// slowly).
-pub fn verify(secret: &[u8], code: &str, unix: u64) -> bool {
+/// slowly), returning the matched TOTP time step on success.
+fn verify_step(secret: &[u8], code: &str, unix: u64) -> Option<u64> {
     let code = code.trim();
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let step = unix / STEP;
-    let mut ok = false;
-    // (All three are always computed, whatever the first said.)
+    let mut matched: Option<u64> = None;
+    // (All three are always computed and compared in constant time.)
     for s in [step.saturating_sub(1), step, step + 1] {
-        ok |= format!("{:06}", hotp(secret, s) % 1_000_000) == code;
+        let expected = format!("{:06}", hotp(secret, s) % 1_000_000);
+        let diff = expected.as_bytes().iter().zip(code.as_bytes()).fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
+        if std::hint::black_box(diff) == 0 {
+            matched = Some(s);
+        }
     }
-    ok
+    matched
+}
+
+/// Whether `code` is the right one now, give or take a step (a clock a little off, a code typed
+/// slowly).
+pub fn verify(secret: &[u8], code: &str, unix: u64) -> bool {
+    verify_step(secret, code, unix).is_some()
 }
 
 const B32: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -112,6 +123,10 @@ struct Data {
     secret: String,
     #[serde(default)]
     enabled: bool,
+    /// Last accepted TOTP time step per device fingerprint, preventing code replay within the
+    /// 90s acceptance window without locking out other devices owned by the same user.
+    #[serde(default)]
+    last_used_step: BTreeMap<String, u64>,
     /// Fingerprint to the time (unix seconds) the device need not be asked until.
     #[serde(default)]
     remembered: BTreeMap<String, u64>,
@@ -141,21 +156,39 @@ pub struct SecondFactorStore {
     path: Option<PathBuf>,
     data: Mutex<Data>,
     tries: Mutex<Tries>,
+    /// If an existing `second_factor.json` could not be read or parsed, fail closed (require and
+    /// refuse codes) rather than silently disabling 2FA.
+    corrupt: bool,
 }
 
 impl SecondFactorStore {
     pub fn in_memory() -> Self {
-        Self { path: None, data: Mutex::default(), tries: Mutex::default() }
+        Self { path: None, data: Mutex::default(), tries: Mutex::default(), corrupt: false }
     }
 
-    /// A missing or unreadable file means the second factor is off.
+    /// A missing file means the second factor is off; an unreadable or corrupt existing file fails
+    /// closed so 2FA is never silently bypassed.
     pub fn load(path: &Path) -> Self {
-        let data = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        Self { path: Some(path.to_owned()), data: Mutex::new(data), tries: Mutex::default() }
+        match std::fs::read_to_string(path) {
+            Ok(t) => match serde_json::from_str(&t) {
+                Ok(data) => Self { path: Some(path.to_owned()), data: Mutex::new(data), tries: Mutex::default(), corrupt: false },
+                Err(e) => {
+                    eprintln!("remoteman: {} is corrupt ({e}); failing closed", path.display());
+                    Self { path: Some(path.to_owned()), data: Mutex::default(), tries: Mutex::default(), corrupt: true }
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self { path: Some(path.to_owned()), data: Mutex::default(), tries: Mutex::default(), corrupt: false }
+            }
+            Err(e) => {
+                eprintln!("remoteman: {} unreadable ({e}); failing closed", path.display());
+                Self { path: Some(path.to_owned()), data: Mutex::default(), tries: Mutex::default(), corrupt: true }
+            }
+        }
     }
 
     pub fn enabled(&self) -> bool {
-        self.data.lock().unwrap().enabled
+        self.corrupt || self.data.lock().unwrap().enabled
     }
 
     /// How many devices are remembered (not yet expired at `now`).
@@ -165,12 +198,18 @@ impl SecondFactorStore {
 
     /// Whether this device must give a code to be let in at `now`.
     pub fn required_for(&self, fingerprint: &str, now: u64) -> bool {
+        if self.corrupt {
+            return true;
+        }
         let d = self.data.lock().unwrap();
         d.enabled && d.remembered.get(fingerprint).is_none_or(|&t| t <= now)
     }
 
     /// Whether this device is refused at the moment (too many wrong codes).
     pub fn is_refused(&self, fingerprint: &str, now: u64) -> bool {
+        if self.corrupt {
+            return true;
+        }
         let t = self.tries.lock().unwrap();
         t.all_refused > now || t.refused.get(fingerprint).is_some_and(|&u| u > now)
     }
@@ -186,6 +225,7 @@ impl SecondFactorStore {
         let mut raw = [0u8; 20];
         ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut raw).map_err(|_| anyhow::anyhow!("no random numbers"))?;
         d.secret = base32(&raw);
+        d.last_used_step.clear();
         d.remembered.clear();
         self.save(&d)?;
         Ok(d.secret.clone())
@@ -195,7 +235,7 @@ impl SecondFactorStore {
     pub fn confirm(&self, code: &str, now: u64) -> Result<bool> {
         let mut d = self.data.lock().unwrap();
         let Some(secret) = unbase32(&d.secret).filter(|s| !s.is_empty()) else { return Ok(false) };
-        if d.enabled || !verify(&secret, code, now) {
+        if d.enabled || verify_step(&secret, code, now).is_none() {
             return Ok(false);
         }
         d.enabled = true;
@@ -227,25 +267,33 @@ impl SecondFactorStore {
     /// Check one code from a device at `now`, counting it if it's wrong. With `remember`, a right
     /// code lets the device in without one for [`REMEMBER_FOR`].
     pub fn check(&self, fingerprint: &str, code: &str, remember: bool, now: u64) -> Check {
-        if self.is_refused(fingerprint, now) {
+        if self.corrupt {
             return Check::Refused;
         }
-        let right = {
-            let d = self.data.lock().unwrap();
-            d.enabled && unbase32(&d.secret).is_some_and(|s| verify(&s, code, now))
-        };
+        // Hold `tries` across the refusal check and counter update so concurrent connections
+        // cannot race past TRIES_PER_DEVICE / TRIES_OVERALL.
         let mut t = self.tries.lock().unwrap();
-        if right {
+        if t.all_refused > now || t.refused.get(fingerprint).is_some_and(|&u| u > now) {
+            return Check::Refused;
+        }
+        let mut d = self.data.lock().unwrap();
+        let last = d.last_used_step.get(fingerprint).copied().unwrap_or(0);
+        let matched = if d.enabled {
+            unbase32(&d.secret).and_then(|s| verify_step(&s, code, now)).filter(|&step| step > last)
+        } else {
+            None
+        };
+        if let Some(step) = matched {
+            d.last_used_step.insert(fingerprint.to_owned(), step);
             t.wrong.remove(fingerprint);
-            drop(t);
             if remember {
-                let mut d = self.data.lock().unwrap();
                 d.remembered.retain(|_, &mut u| u > now);
                 d.remembered.insert(fingerprint.to_owned(), now + REMEMBER_FOR);
-                let _ = self.save(&d);
             }
+            let _ = self.save(&d);
             return Check::Right;
         }
+        drop(d);
         t.all.retain(|&w| w + WINDOW > now);
         t.all.push(now);
         let mine = t.wrong.entry(fingerprint.to_owned()).or_default();
@@ -271,7 +319,14 @@ impl SecondFactorStore {
                 std::fs::create_dir_all(dir)?;
             }
             let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, serde_json::to_string_pretty(data)?).with_context(|| format!("write {}", tmp.display()))?;
+            let json = serde_json::to_string_pretty(data)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            opts.open(&tmp)
+                .and_then(|mut f| f.write_all(json.as_bytes()))
+                .with_context(|| format!("write {}", tmp.display()))?;
             std::fs::rename(&tmp, path).with_context(|| format!("write {}", path.display()))?;
         }
         Ok(())

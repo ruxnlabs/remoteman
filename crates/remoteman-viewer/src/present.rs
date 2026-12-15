@@ -480,16 +480,17 @@ impl Presenter {
     /// middle, the backdrop under all of the area.
     fn lay_out(&mut self) {
         let p = self.place;
-        let whole = |v: f32| v.round().max(1.0) as i32;
-        self.backdrop_sub.set_position(whole(p.x), whole(p.y));
-        self.backdrop_view.set_destination(whole(p.width), whole(p.height));
+        let pos = |v: f32| v.round() as i32;
+        let dim = |v: f32| v.round().max(1.0) as i32;
+        self.backdrop_sub.set_position(pos(p.x), pos(p.y));
+        self.backdrop_view.set_destination(dim(p.width), dim(p.height));
         let (pw, ph) = (self.picture.0.max(1) as f32, self.picture.1.max(1) as f32);
         let fit = (p.width / pw).min(p.height / ph);
         let (w, h) = (pw * fit, ph * fit);
         let (x, y) = (p.x + (p.width - w) / 2.0, p.y + (p.height - h) / 2.0);
-        self.subsurface.set_position(whole(x), whole(y));
-        self.viewport.set_destination(whole(w), whole(h));
-        crate::input::STATE.lock().unwrap().picture = crate::input::Rect { x: whole(x) as f32, y: whole(y) as f32, width: whole(w) as f32, height: whole(h) as f32 };
+        self.subsurface.set_position(pos(x), pos(y));
+        self.viewport.set_destination(dim(w), dim(h));
+        crate::input::STATE.lock().unwrap().picture = crate::input::Rect { x: pos(x) as f32, y: pos(y) as f32, width: dim(w) as f32, height: dim(h) as f32 };
     }
 
     /// Say how the picture's YUV is to be read (BT.709, limited range, as every host encodes it),

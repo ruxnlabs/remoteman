@@ -504,6 +504,10 @@ impl Engine {
             return;
         }
         let target = self.target_of(address);
+        if SCREEN.lock().unwrap().is_none() {
+            self.trouble(target, Problem::Refused("A Wayland session (with subsurfaces and viewporter) is required to show remote screens.".into()));
+            return;
+        }
         self.retry_at = None;
         self.screen = Screen::Connecting;
         self.start_attempt(target, Purpose::Connect);
@@ -603,6 +607,11 @@ impl Engine {
 
     /// A session has started: show it.
     fn enter(&mut self, session: Session, target: &Target) {
+        if SCREEN.lock().unwrap().is_none() {
+            drop(session);
+            self.trouble(target.clone(), Problem::Refused("A Wayland session (with subsurfaces and viewporter) is required to show remote screens.".into()));
+            return;
+        }
         let (placement, quality) = self.choices(&target.address);
         self.store.used(&target.address, &session.client.host_name, &session.client.host_os);
         self.store.update(&target.address, |c| (c.placement, c.quality) = (placement, quality));
@@ -1247,7 +1256,7 @@ impl Engine {
             let quality = l.quality.key();
             json!({
                 "address": l.target.address, "name": l.target.name, "os": l.session.client.host_os, "features": *l.session.shared.features.lock().unwrap(),
-                "view_only": false, "draws_pointer": self.store.settings.input.draw_pointer,
+                "view_only": !l.offers("input"), "draws_pointer": self.store.settings.input.draw_pointer,
                 "captured": crate::input::CAPTURED.load(Ordering::Relaxed), "released": crate::input::RELEASED.load(Ordering::Relaxed),
                 "placement": placement_key(l.placement), "quality": quality, "bitrate": l.bitrate,
                 "size": self.store.find(&l.target.address).and_then(|c| SIZES.iter().position(|s| s.0 == c.max_height)).unwrap_or(0),
@@ -1718,11 +1727,11 @@ impl Engine {
         if let Some(address) = self.first.take() {
             self.connect(&address);
         }
-        // Input: nothing goes to a computer outside its session; settings changed in the window
-        // apply at once; F11 is full screen.
+        // Input: nothing goes to a computer outside its session (or while view-only); settings
+        // changed in the window apply at once; F11 is full screen.
         {
             let mut input = STATE_INPUT.lock().unwrap();
-            let session = self.screen == Screen::Session && self.dialog.is_none();
+            let session = self.screen == Screen::Session && self.dialog.is_none() && self.live.as_ref().is_some_and(|l| l.offers("input"));
             if !session && input.forwarding {
                 input.forwarding = false;
                 drop(input);

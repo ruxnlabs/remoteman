@@ -149,28 +149,45 @@ impl Users {
     }
 }
 
+fn passwd_of(uid: u32) -> Option<(String, String)> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut result = std::ptr::null_mut();
+        // SAFETY: thread-safe reentrant getpwuid_r with caller-owned buffer.
+        let rc = unsafe { libc::getpwuid_r(uid, pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result) };
+        if rc == libc::ERANGE && buf.len() < 65536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let entry = unsafe { pwd.assume_init() };
+        let name = if entry.pw_name.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }.to_string_lossy().into_owned()
+        };
+        let shell = if entry.pw_shell.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(entry.pw_shell) }.to_string_lossy().into_owned()
+        };
+        return Some((name, shell));
+    }
+}
+
 /// A user's name, from the system's user database.
 pub fn name_of(uid: u32) -> Option<String> {
-    // SAFETY: the entry is read at once, before any other such call, and its name is a valid
-    // C string for as long.
-    unsafe {
-        let entry = libc::getpwuid(uid);
-        if entry.is_null() { None } else { Some(std::ffi::CStr::from_ptr((*entry).pw_name).to_string_lossy().into_owned()) }
-    }
+    passwd_of(uid).map(|(name, _)| name).filter(|n| !n.is_empty())
 }
 
 /// Is `uid` somebody who logs in here, as far as the user database says: an account with a
 /// shell that isn't one of the two that turn everybody away (the accounts of services, and of
 /// GDM's login screen, have those).
 pub fn is_person(uid: u32) -> bool {
-    // SAFETY: as in `name_of`.
-    let shell = unsafe {
-        let entry = libc::getpwuid(uid);
-        if entry.is_null() || (*entry).pw_shell.is_null() {
-            return false;
-        }
-        std::ffi::CStr::from_ptr((*entry).pw_shell).to_string_lossy().into_owned()
-    };
+    let Some((_, shell)) = passwd_of(uid) else { return false };
     !shell.is_empty() && !shell.ends_with("/nologin") && !shell.ends_with("/false")
 }
 

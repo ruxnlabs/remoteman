@@ -96,6 +96,7 @@ pub struct MagicSocket {
     tls_out: DropOldestQueue,
     tls_in: TlsInboundQueue,
     active_tls: Arc<AtomicBool>,
+    scratch: Mutex<Vec<u8>>,
 }
 
 impl MagicSocket {
@@ -129,7 +130,10 @@ impl MagicSocket {
 
             tokio::spawn(run_punch_loop(
                 io.clone(),
+                is_v4_socket,
                 our_fp,
+                cert_der.clone(),
+                key_der.clone(),
                 target,
                 peers.clone(),
                 punch_rx,
@@ -171,6 +175,7 @@ impl MagicSocket {
             tls_out,
             tls_in,
             active_tls,
+            scratch: Mutex::new(vec![0u8; 65536]),
         }))
     }
 
@@ -268,7 +273,7 @@ impl AsyncUdpSocket for MagicSocket {
                 }
             };
             if let Some(direct_addr) = direct {
-                let dest = maybe_unmap_v4(direct_addr, self.is_v4_socket);
+                let dest = match_socket_family(direct_addr, self.is_v4_socket);
                 return self.io.try_send_to(transmit.contents, dest).map(|_| ());
             }
             let Some(relay) = &self.relay else {
@@ -282,9 +287,10 @@ impl AsyncUdpSocket for MagicSocket {
                 self.tls_out.push(pkt[..len].to_vec());
                 return Ok(());
             }
-            return self.io.try_send_to(&pkt[..len], relay.addr).map(|_| ());
+            let dest = match_socket_family(relay.addr, self.is_v4_socket);
+            return self.io.try_send_to(&pkt[..len], dest).map(|_| ());
         }
-        let dest = maybe_unmap_v4(transmit.destination, self.is_v4_socket);
+        let dest = match_socket_family(transmit.destination, self.is_v4_socket);
         self.io.try_send_to(transmit.contents, dest).map(|_| ())
     }
 
@@ -308,7 +314,7 @@ impl AsyncUdpSocket for MagicSocket {
                 count += 1;
             }
         }
-        let mut scratch = [0u8; 2048];
+        let mut scratch = self.scratch.lock().unwrap();
         while count < max_batch {
             match self.io.try_recv_from(&mut scratch) {
                 Ok((n, from)) => {
@@ -322,13 +328,21 @@ impl AsyncUdpSocket for MagicSocket {
                         return Poll::Ready(Ok(count));
                     }
                     self.tls_in.register_waker(cx.waker());
-                    if let Some(raw) = self.tls_in.try_pop()
-                        && let Some(recv) = self.unwrap_rmr_data(&raw, &mut bufs[count])
-                    {
-                        meta[count] = recv;
-                        return Poll::Ready(Ok(1));
+                    while let Some(raw) = self.tls_in.try_pop() {
+                        if let Some(recv) = self.unwrap_rmr_data(&raw, &mut bufs[count]) {
+                            meta[count] = recv;
+                            return Poll::Ready(Ok(1));
+                        }
                     }
                     ready!(self.io.poll_recv_ready(cx))?;
+                }
+                // Transient per-datagram UDP errors (ICMP Port Unreachable -> WSAECONNRESET 10054,
+                // or oversized datagram -> WSAEMSGSIZE 10040) must not kill the Quinn endpoint.
+                Err(e)
+                    if e.kind() == io::ErrorKind::ConnectionReset
+                        || e.raw_os_error() == Some(10040) =>
+                {
+                    continue;
                 }
                 Err(e) => {
                     if count > 0 {
@@ -464,10 +478,15 @@ fn addrs_match(a: SocketAddr, b: SocketAddr) -> bool {
     normalize_addr(a) == normalize_addr(b)
 }
 
-fn maybe_unmap_v4(addr: SocketAddr, is_v4_socket: bool) -> SocketAddr {
+pub(crate) fn match_socket_family(addr: SocketAddr, is_v4_socket: bool) -> SocketAddr {
     if is_v4_socket {
         normalize_addr(addr)
     } else {
-        addr
+        match addr {
+            SocketAddr::V4(v4) => {
+                SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+            }
+            SocketAddr::V6(_) => addr,
+        }
     }
 }

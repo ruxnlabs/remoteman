@@ -239,7 +239,16 @@ pub async fn connect_tls_relay(
     cfg.alpn_protocols = vec![RELAY_ALPN.to_vec()];
 
     let sni_host = server_name
-        .and_then(|s| s.split(':').next())
+        .and_then(|s| {
+            let s = s.trim();
+            if let Some(rest) = s.strip_prefix('[') {
+                rest.split(']').next()
+            } else if s.matches(':').count() == 1 {
+                s.split(':').next()
+            } else {
+                Some(s)
+            }
+        })
         .filter(|s| !s.is_empty())
         .unwrap_or("remoteman-relay");
     let server_name = ServerName::try_from(sni_host.to_owned())
@@ -345,11 +354,12 @@ pub async fn run_tls_session(
                     break Ok(());
                 }
             }
-            pkt = outbound.pop() => {
-                let Some(pkt) = pkt else { break Ok(()) };
-                if let Err(e) = write_tls_frame(&mut writer, &pkt).await {
-                    break Err(e);
-                }
+            res = &mut reader_task => {
+                break match res {
+                    Ok(r) => r,
+                    Err(e) if e.is_cancelled() => Ok(()),
+                    Err(e) => Err(e.into()),
+                };
             }
             _ = ka_tick.tick() => {
                 if let Err(e) = write_tls_frame(&mut writer, &encode_keepalive()).await {
@@ -359,12 +369,11 @@ pub async fn run_tls_session(
                     break Ok(());
                 }
             }
-            res = &mut reader_task => {
-                break match res {
-                    Ok(r) => r,
-                    Err(e) if e.is_cancelled() => Ok(()),
-                    Err(e) => Err(e.into()),
-                };
+            pkt = outbound.pop() => {
+                let Some(pkt) = pkt else { break Ok(()) };
+                if let Err(e) = write_tls_frame(&mut writer, &pkt).await {
+                    break Err(e);
+                }
             }
         }
     };

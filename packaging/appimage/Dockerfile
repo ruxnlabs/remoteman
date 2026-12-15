@@ -1,9 +1,10 @@
-# Where the AppImages' programs are built: Ubuntu 25.10. Both are GPUI's (xkbcommon and XCB
-# linked, Wayland's client, Vulkan's loader and fontconfig opened when they run), so what is
-# built here runs there and on anything newer (glibc 2.42).
+# Where the AppImages' programs are built: Ubuntu 24.04 LTS (glibc 2.39) so the AppImages run on
+# Ubuntu 24.04 LTS, Debian 13, Fedora 40+, Arch, Mint 22, SteamOS 3, and newer distributions.
+# Both are GPUI's (xkbcommon and XCB linked, Wayland's client, Vulkan's loader and fontconfig
+# opened when they run).
 # FFmpeg is built here too, with only what remoteman uses and nothing under the GPL, so it can
 # go inside the AppImages. Used by packaging/appimage/build.sh, from the repository's root.
-FROM ubuntu:25.10
+FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential pkg-config nasm clang libclang-dev ca-certificates curl xz-utils file patchelf squashfs-tools desktop-file-utils \

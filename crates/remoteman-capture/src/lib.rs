@@ -49,21 +49,6 @@ pub struct CursorShape {
     pub rgba: Vec<u8>,
 }
 
-#[repr(transparent)]
-struct CursorMeta(spa::sys::spa_meta_cursor);
-
-impl spa::buffer::meta::Metadata for CursorMeta {
-    const META_TYPE: u32 = spa::sys::SPA_META_Cursor;
-}
-
-/// Explicit sync's points for a buffer (see [`syncobj`]).
-#[repr(transparent)]
-struct SyncMeta(spa::sys::spa_meta_sync_timeline);
-
-impl spa::buffer::meta::Metadata for SyncMeta {
-    const META_TYPE: u32 = spa::sys::SPA_META_SyncTimeline;
-}
-
 /// The largest cursor image asked for, as Mutter offers it.
 const CURSOR_MAX: usize = 384;
 /// The cursor image KWin offers, and takes nothing else (6.8.3).
@@ -77,29 +62,48 @@ fn cursor_meta_size() -> usize {
     cursor_meta_size_for(CURSOR_MAX)
 }
 
-/// Read the cursor metadata of a buffer, if it carries any.
-fn read_cursor(meta: &CursorMeta) -> Cursor {
-    let m = &meta.0;
+/// Read the cursor metadata of a buffer using its actual negotiated `meta_size` bytes.
+/// SAFETY: `base` must point to at least `meta_size` readable bytes of `SPA_META_Cursor`.
+unsafe fn read_cursor(base: *const u8, meta_size: usize) -> Cursor {
+    if base.is_null() || meta_size < std::mem::size_of::<spa::sys::spa_meta_cursor>() {
+        return Cursor { on_screen: false, x: 0, y: 0, shape: None };
+    }
+    let m = unsafe { std::ptr::read_unaligned(base as *const spa::sys::spa_meta_cursor) };
     if m.id == 0 {
         return Cursor { on_screen: false, x: 0, y: 0, shape: None };
     }
     let mut shape = None;
-    if m.bitmap_offset as usize >= std::mem::size_of::<spa::sys::spa_meta_cursor>() {
-        // SAFETY: the metadata area is as large as was agreed: `cursor_meta_size()` bytes with
-        // Mutter, less with KWin, which writes no bitmap past its own smaller area. The bitmap
-        // header sits at `bitmap_offset` and its pixels at its own `offset`, both inside it
-        // (checked against the larger size below before reading).
-        unsafe {
-            let base = meta as *const CursorMeta as *const u8;
-            let bitmap = &*(base.add(m.bitmap_offset as usize) as *const spa::sys::spa_meta_bitmap);
-            let (w, h, stride) = (bitmap.size.width as usize, bitmap.size.height as usize, bitmap.stride as usize);
-            let start = m.bitmap_offset as usize + bitmap.offset as usize;
-            if w == 0 || h == 0 {
-                shape = Some(CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() });
-            } else if w <= CURSOR_MAX && h <= CURSOR_MAX && stride >= w * 4 && start + stride * (h - 1) + w * 4 <= cursor_meta_size() {
+    let bmp_off = m.bitmap_offset as usize;
+    let bmp_hdr = std::mem::size_of::<spa::sys::spa_meta_bitmap>();
+    if bmp_off >= std::mem::size_of::<spa::sys::spa_meta_cursor>()
+        && bmp_off.checked_add(bmp_hdr).is_some_and(|end| end <= meta_size)
+    {
+        let bitmap = unsafe { std::ptr::read_unaligned(base.add(bmp_off) as *const spa::sys::spa_meta_bitmap) };
+        let (w, h) = (bitmap.size.width as usize, bitmap.size.height as usize);
+        if w == 0 || h == 0 {
+            shape = Some(CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() });
+        } else if w <= CURSOR_MAX && h <= CURSOR_MAX && bitmap.stride > 0 {
+            let stride = bitmap.stride as usize;
+            let row_bytes = w.saturating_mul(4);
+            let start = bmp_off.checked_add(bitmap.offset as usize);
+            let end = start
+                .and_then(|s| stride.checked_mul(h - 1).and_then(|o| s.checked_add(o)))
+                .and_then(|last| last.checked_add(row_bytes));
+            if stride >= row_bytes && end.is_some_and(|e| e <= meta_size) {
+                let start = start.unwrap();
                 let mut rgba = Vec::with_capacity(w * h * 4);
+                let is_bgra = bitmap.format == spa::sys::SPA_VIDEO_FORMAT_BGRA
+                    || bitmap.format == spa::sys::SPA_VIDEO_FORMAT_BGRx;
                 for row in 0..h {
-                    rgba.extend_from_slice(std::slice::from_raw_parts(base.add(start + row * stride), w * 4));
+                    let src = unsafe { std::slice::from_raw_parts(base.add(start + row * stride), row_bytes) };
+                    if is_bgra {
+                        for px in src.chunks_exact(4) {
+                            let a = if bitmap.format == spa::sys::SPA_VIDEO_FORMAT_BGRx { 255 } else { px[3] };
+                            rgba.extend_from_slice(&[px[2], px[1], px[0], a]);
+                        }
+                    } else {
+                        rgba.extend_from_slice(src);
+                    }
                 }
                 shape = Some(CursorShape { width: w as u32, height: h as u32, hot_x: m.hotspot.x, hot_y: m.hotspot.y, rgba });
             }
@@ -188,8 +192,16 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
             *pw::keys::MEDIA_ROLE => "Screen",
         },
     )?;
+    let ml_err = mainloop.clone();
     let _listener = stream
         .add_local_listener_with_user_data(State { cursor, sync: syncobj::Syncobjs::open().inspect_err(|e| eprintln!("explicit sync: {e:#}")).ok(), format: Default::default(), on_event })
+        .state_changed(move |_, _, old, new| {
+            if matches!(new, pw::stream::StreamState::Error(_))
+                || (old == pw::stream::StreamState::Streaming && new == pw::stream::StreamState::Unconnected)
+            {
+                ml_err.quit();
+            }
+        })
         .param_changed(|stream, st, id, param| {
             let Some(param) = param else { return };
             if id == spa::sys::SPA_PARAM_Tag {
@@ -227,23 +239,63 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
             update_params(stream, &params);
         })
         .process(|stream, st| {
-            let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            struct QueueGuard<'a>(&'a pw::stream::Stream, *mut pw::sys::pw_buffer);
+            impl Drop for QueueGuard<'_> {
+                fn drop(&mut self) {
+                    // SAFETY: `self.1` was dequeued from `self.0` and is queued back exactly once.
+                    unsafe { self.0.queue_raw_buffer(self.1) };
+                }
+            }
+            // SAFETY: PipeWire owns the dequeued buffer until `QueueGuard::drop` returns it.
+            let raw_pw = unsafe { stream.dequeue_raw_buffer() };
+            if raw_pw.is_null() {
+                return;
+            }
+            let _guard = QueueGuard(stream, raw_pw);
+            // SAFETY: `raw_pw` is non-null for the duration of `_guard`.
+            let spa_buf: *mut spa::sys::spa_buffer = unsafe { (*raw_pw).buffer };
+            if spa_buf.is_null() {
+                return;
+            }
             if st.cursor {
-                if let Some(meta) = buffer.find_meta::<CursorMeta>() {
-                    let cursor = read_cursor(meta);
-                    (st.on_event)(Event::Cursor(cursor));
+                // SAFETY: `spa_buf` points to the dequeued `spa_buffer` for the duration of
+                // this callback; `spa_buffer_find_meta` returns the exact metadata pointer & size.
+                unsafe {
+                    let meta = spa::sys::spa_buffer_find_meta(spa_buf, spa::sys::SPA_META_Cursor);
+                    if !meta.is_null() && !(*meta).data.is_null() {
+                        let cursor = read_cursor((*meta).data.cast::<u8>(), (*meta).size as usize);
+                        (st.on_event)(Event::Cursor(cursor));
+                    }
                 }
             }
             let size = st.format.size();
             let modifier = st.format.modifier();
             // With explicit sync: the picture's syncobjs are the second and third data.
-            let sync = buffer.find_meta::<SyncMeta>().map(|m| m as *const SyncMeta as *mut SyncMeta);
-            let datas = buffer.datas_mut();
+            let sync = unsafe {
+                let ptr = spa::sys::spa_buffer_find_meta_data(
+                    spa_buf,
+                    spa::sys::SPA_META_SyncTimeline,
+                    std::mem::size_of::<spa::sys::spa_meta_sync_timeline>(),
+                ) as *mut spa::sys::spa_meta_sync_timeline;
+                (!ptr.is_null()).then_some(ptr)
+            };
+            // SAFETY: `spa_buf` is uniquely borrowed in this callback; `spa::buffer::Data` is
+            // `#[repr(transparent)]` over `spa_sys::spa_data` (same as `Buffer::datas_mut`).
+            let datas: &mut [spa::buffer::Data] = unsafe {
+                if (*spa_buf).n_datas > 0 && !(*spa_buf).datas.is_null() {
+                    std::slice::from_raw_parts_mut(
+                        (*spa_buf).datas as *mut spa::buffer::Data,
+                        (*spa_buf).n_datas as usize,
+                    )
+                } else {
+                    &mut []
+                }
+            };
             let points = match (sync, &st.sync) {
                 (Some(m), Some(_)) if datas.len() >= 3 && datas[1].type_().as_raw() == spa::sys::SPA_DATA_SyncObj && datas[2].type_().as_raw() == spa::sys::SPA_DATA_SyncObj => {
                     // SAFETY: the meta is this buffer's, shared with the compositor for exactly
                     // this: we say we will signal the release point ourselves.
-                    let m = unsafe { &mut (*m).0 };
+                    let m = unsafe { &mut *m };
                     m.flags &= !SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE;
                     Some((datas[1].fd(), m.acquire_point, datas[2].fd(), m.release_point))
                 }

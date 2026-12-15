@@ -21,7 +21,8 @@ pub const MSG_KEEPALIVE: u8 = 0x12;
 
 pub const RMD_PUNCH_PING: u8 = 0x01;
 pub const RMD_PUNCH_PONG: u8 = 0x02;
-pub const RMD_PACKET_LEN: usize = 85;
+pub const RMD_HEADER_LEN: usize = 85;
+pub const RMD_MAX_PACKET_LEN: usize = MAX_RMR_PACKET;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemuxKind {
@@ -77,34 +78,56 @@ pub enum RmrPacket<'a> {
     Keepalive,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RmdPacket {
     Ping {
         src_fp: [u8; 32],
         dst_fp: [u8; 32],
         tx_id: [u8; 16],
+        scheme: u16,
+        cert_der: Vec<u8>,
+        sig: Vec<u8>,
     },
     Pong {
         src_fp: [u8; 32],
         dst_fp: [u8; 32],
         tx_id: [u8; 16],
+        scheme: u16,
+        cert_der: Vec<u8>,
+        sig: Vec<u8>,
     },
+}
+
+pub fn rmd_transcript(kind: u8, src_fp: &[u8; 32], dst_fp: &[u8; 32], tx_id: &[u8; 16]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(14 + 1 + 32 + 32 + 16);
+    msg.extend_from_slice(b"remoteman-rmd0");
+    msg.push(kind);
+    msg.extend_from_slice(src_fp);
+    msg.extend_from_slice(dst_fp);
+    msg.extend_from_slice(tx_id);
+    msg
 }
 
 pub fn encode_rmd_ping(
     src_fp: &[u8; 32],
     dst_fp: &[u8; 32],
     tx_id: &[u8; 16],
-) -> [u8; RMD_PACKET_LEN] {
-    encode_rmd(RMD_PUNCH_PING, src_fp, dst_fp, tx_id)
+    scheme: u16,
+    cert_der: &[u8],
+    sig: &[u8],
+) -> Result<Vec<u8>> {
+    encode_rmd(RMD_PUNCH_PING, src_fp, dst_fp, tx_id, scheme, cert_der, sig)
 }
 
 pub fn encode_rmd_pong(
     src_fp: &[u8; 32],
     dst_fp: &[u8; 32],
     tx_id: &[u8; 16],
-) -> [u8; RMD_PACKET_LEN] {
-    encode_rmd(RMD_PUNCH_PONG, src_fp, dst_fp, tx_id)
+    scheme: u16,
+    cert_der: &[u8],
+    sig: &[u8],
+) -> Result<Vec<u8>> {
+    encode_rmd(RMD_PUNCH_PONG, src_fp, dst_fp, tx_id, scheme, cert_der, sig)
 }
 
 fn encode_rmd(
@@ -112,19 +135,31 @@ fn encode_rmd(
     src_fp: &[u8; 32],
     dst_fp: &[u8; 32],
     tx_id: &[u8; 16],
-) -> [u8; RMD_PACKET_LEN] {
-    let mut out = [0u8; RMD_PACKET_LEN];
-    out[..4].copy_from_slice(&RMD_MAGIC);
-    out[4] = kind;
-    out[5..37].copy_from_slice(src_fp);
-    out[37..69].copy_from_slice(dst_fp);
-    out[69..85].copy_from_slice(tx_id);
-    out
+    scheme: u16,
+    cert_der: &[u8],
+    sig: &[u8],
+) -> Result<Vec<u8>> {
+    let total = RMD_HEADER_LEN + 2 + 2 + cert_der.len() + 2 + sig.len();
+    ensure!(total <= RMD_MAX_PACKET_LEN, "RMD0 packet exceeds {RMD_MAX_PACKET_LEN} bytes");
+    let cert_len = u16::try_from(cert_der.len()).map_err(|_| anyhow::anyhow!("cert too large"))?;
+    let sig_len = u16::try_from(sig.len()).map_err(|_| anyhow::anyhow!("sig too large"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&RMD_MAGIC);
+    out.push(kind);
+    out.extend_from_slice(src_fp);
+    out.extend_from_slice(dst_fp);
+    out.extend_from_slice(tx_id);
+    out.extend_from_slice(&scheme.to_le_bytes());
+    out.extend_from_slice(&cert_len.to_le_bytes());
+    out.extend_from_slice(cert_der);
+    out.extend_from_slice(&sig_len.to_le_bytes());
+    out.extend_from_slice(sig);
+    Ok(out)
 }
 
 pub fn parse_rmd(buf: &[u8]) -> Result<RmdPacket> {
     ensure!(
-        buf.len() == RMD_PACKET_LEN,
+        buf.len() >= RMD_HEADER_LEN + 6 && buf.len() <= RMD_MAX_PACKET_LEN,
         "invalid RMD0 packet length {}",
         buf.len()
     );
@@ -135,16 +170,28 @@ pub fn parse_rmd(buf: &[u8]) -> Result<RmdPacket> {
     src_fp.copy_from_slice(&buf[5..37]);
     dst_fp.copy_from_slice(&buf[37..69]);
     tx_id.copy_from_slice(&buf[69..85]);
+    let (scheme_bytes, rest) = take_array::<2>(&buf[85..])?;
+    let scheme = u16::from_le_bytes(scheme_bytes);
+    let (cert_der, rest) = take_u16_slice(rest)?;
+    let (sig, rest) = take_u16_slice(rest)?;
+    ensure!(rest.is_empty(), "trailing bytes in RMD0 packet");
+    ensure!(!cert_der.is_empty() && !sig.is_empty(), "unsigned RMD0 packet");
     match buf[4] {
         RMD_PUNCH_PING => Ok(RmdPacket::Ping {
             src_fp,
             dst_fp,
             tx_id,
+            scheme,
+            cert_der: cert_der.to_vec(),
+            sig: sig.to_vec(),
         }),
         RMD_PUNCH_PONG => Ok(RmdPacket::Pong {
             src_fp,
             dst_fp,
             tx_id,
+            scheme,
+            cert_der: cert_der.to_vec(),
+            sig: sig.to_vec(),
         }),
         other => bail!("unknown RMD0 type {other:#04x}"),
     }
@@ -370,23 +417,31 @@ mod tests {
         let src = [0x11u8; 32];
         let dst = [0x22u8; 32];
         let tx = [0x33u8; 16];
-        let ping = encode_rmd_ping(&src, &dst, &tx);
+        let cert = vec![0xAA; 12];
+        let sig = vec![0xBB; 16];
+        let ping = encode_rmd_ping(&src, &dst, &tx, 0x0807, &cert, &sig).unwrap();
         assert_eq!(classify_datagram(&ping), DemuxKind::RmdProbe);
         assert_eq!(
             parse_rmd(&ping).unwrap(),
             RmdPacket::Ping {
                 src_fp: src,
                 dst_fp: dst,
-                tx_id: tx
+                tx_id: tx,
+                scheme: 0x0807,
+                cert_der: cert.clone(),
+                sig: sig.clone(),
             }
         );
-        let pong = encode_rmd_pong(&dst, &src, &tx);
+        let pong = encode_rmd_pong(&dst, &src, &tx, 0x0807, &cert, &sig).unwrap();
         assert_eq!(
             parse_rmd(&pong).unwrap(),
             RmdPacket::Pong {
                 src_fp: dst,
                 dst_fp: src,
-                tx_id: tx
+                tx_id: tx,
+                scheme: 0x0807,
+                cert_der: cert,
+                sig,
             }
         );
         assert_eq!(

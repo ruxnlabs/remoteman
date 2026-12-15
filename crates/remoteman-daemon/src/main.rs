@@ -190,7 +190,7 @@ fn main() -> Result<()> {
     let shared = broker::Shared::new(owner, login, Some(&state), people);
     // What the agents can do. (Each agent says what it has when it attaches; until the daemon
     // tells clients per session, it lists what an agent allowed everything would have.)
-    let features = ["video", "input", "cursor", "placement", "mirror", "displays", "way_in", "configure", "sound", "output_volume", "mic", "camera", "files", "clipboard"].map(String::from).to_vec();
+    let features = ["video", "input", "cursor", "placement", "mirror", "displays", "way_in", "configure", "sound", "output_volume", "mic", "camera", "files", "clipboard", "gamepad"].map(String::from).to_vec();
     let said_name = name.clone();
     let options = HostOptions { listen, state: state.clone(), name, os: "linux".into(), features, pair, input_mode: Default::default(), test_drop_one_in: drop_one_in, wan_relay: None };
     let host = std::sync::Arc::new(Host::start(options, broker::Broker(shared.clone()))?);
@@ -244,12 +244,19 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// A user's number, from the system's user database.
+/// A user's number, from the system's user database (thread-safe `getpwnam_r`).
 fn uid_of(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
-    // SAFETY: a valid C string; the result is read at once, before any other such call.
-    let entry = unsafe { libc::getpwnam(name.as_ptr()) };
-    if entry.is_null() { None } else { Some(unsafe { (*entry).pw_uid }) }
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result = std::ptr::null_mut();
+    // SAFETY: valid C string, uninit passwd filled by getpwnam_r, owned buffer.
+    let rc = unsafe { libc::getpwnam_r(name.as_ptr(), pwd.as_mut_ptr(), buf.as_mut_ptr().cast(), buf.len(), &mut result) };
+    if rc == 0 && !result.is_null() {
+        Some(unsafe { pwd.assume_init().pw_uid })
+    } else {
+        None
+    }
 }
 
 fn state_dir() -> PathBuf {

@@ -114,14 +114,26 @@ where
         let _ = stream.stop(2u32.into());
         return;
     };
+    let max_bytes = if kind == remoteman_proto::media::BLOB_CLIPBOARD {
+        Some(remoteman_proto::media::CLIPBOARD_LIMIT)
+    } else {
+        None
+    };
     if !sink(BlobEvent::Open { id, kind, header }).await {
         let _ = stream.stop(3u32.into());
         return;
     }
+    let mut received: u64 = 0;
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         match stream.read(&mut chunk).await {
             Ok(Some(n)) => {
+                received = received.saturating_add(n as u64);
+                if max_bytes.is_some_and(|limit| received > limit) {
+                    let _ = stream.stop(2u32.into());
+                    sink(BlobEvent::Close { id, complete: false }).await;
+                    return;
+                }
                 if !sink(BlobEvent::Data { id, bytes: chunk[..n].to_vec() }).await {
                     let _ = stream.stop(3u32.into());
                     return;

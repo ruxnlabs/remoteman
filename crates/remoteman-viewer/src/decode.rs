@@ -211,17 +211,23 @@ impl Decoder {
     pub fn new(codec: Codec) -> Result<Self> {
         init();
         // FFmpeg's own AV1 decoder is the one that decodes on the GPU; `find` may hand back a
-        // software one first.
-        let found = match codec {
+        // software one first. When no hardware device is available for AV1, fall back to
+        // libdav1d because FFmpeg's native `av1` decoder has no software path.
+        let mut found = match codec {
             Codec::Av1 => ff::decoder::find_by_name("av1").or_else(|| ff::decoder::find(codec::Id::AV1)),
             Codec::Hevc => ff::decoder::find(codec::Id::HEVC),
         }
         .with_context(|| format!("FFmpeg has no {codec:?} decoder"))?;
+        let hw = open_hw(&found);
+        if hw.is_none() && codec == Codec::Av1 {
+            if let Some(dav1d) = ff::decoder::find_by_name("libdav1d") {
+                found = dav1d;
+            }
+        }
         let mut ctx = codec::Context::new_with_codec(found);
         // Slice threads add no delay; frame threads would hold every picture back.
         ctx.set_threading(threading::Config { kind: threading::Type::Slice, count: 0 });
         ctx.set_flags(codec::Flags::LOW_DELAY);
-        let hw = open_hw(&found);
         let name = match &hw {
             Some((dev, kind)) => {
                 // SAFETY: the context takes its own reference to the device.
@@ -232,6 +238,12 @@ impl Decoder {
         };
         let decoder = ctx.decoder().video().context("open decoder")?;
         Ok(Self { decoder, _hw: hw.map(|(d, _)| d), frame: Video::empty(), next: Video::empty(), download: Video::empty(), exporter: None, export: std::env::var("REMOTEMAN_DMABUF").as_deref() != Ok("0"), gpu: std::env::var("REMOTEMAN_GL").as_deref() != Ok("0"), name })
+    }
+
+    /// Reset internal decoder buffers after a corrupted frame / stream glitch.
+    pub fn flush(&mut self) {
+        // SAFETY: `self.decoder` owns a valid open AVCodecContext.
+        unsafe { ffi::avcodec_flush_buffers(self.decoder.as_mut_ptr()) };
     }
 
     /// Stop handing out GPU pictures (the window couldn't take one) and copy them down from now on.
@@ -379,6 +391,78 @@ impl Decoder {
                 anyhow::ensure!(err >= 0, "copy the picture from the GPU: {}", ff::Error::from(err));
             }
             frame = &self.download;
+        }
+        let (w, h) = (frame.width() as usize, frame.height() as usize);
+        match frame.format() {
+            Pixel::YUV420P => {
+                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                let y_stride = frame.stride(0);
+                let uv_stride = cw * 2;
+                let mut data = Vec::with_capacity(y_stride * h + uv_stride * ch);
+                let mut planes = Vec::with_capacity(2);
+                planes.push((0, y_stride));
+                data.extend_from_slice(&frame.data(0)[..y_stride * h]);
+                planes.push((data.len(), uv_stride));
+                let (u_data, u_stride) = (frame.data(1), frame.stride(1));
+                let (v_data, v_stride) = (frame.data(2), frame.stride(2));
+                for row in 0..ch {
+                    let u_row = &u_data[row * u_stride..];
+                    let v_row = &v_data[row * v_stride..];
+                    for x in 0..cw {
+                        data.push(u_row[x]);
+                        data.push(v_row[x]);
+                    }
+                }
+                return Ok(Some(Picture { width: frame.width(), height: frame.height(), pixels: Pixels::Memory { layout: Layout::Nv12, data, planes } }));
+            }
+            Pixel::YUV420P10LE => {
+                let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+                let y_out_stride = w * 2;
+                let uv_out_stride = cw * 4;
+                let mut data = Vec::with_capacity(y_out_stride * h + uv_out_stride * ch);
+                let mut planes = Vec::with_capacity(2);
+                planes.push((0, y_out_stride));
+                let (y_data, y_stride) = (frame.data(0), frame.stride(0));
+                for row in 0..h {
+                    let y_row = &y_data[row * y_stride..];
+                    for x in 0..w {
+                        let s = u16::from_le_bytes([y_row[x * 2], y_row[x * 2 + 1]]) << 6;
+                        data.extend_from_slice(&s.to_le_bytes());
+                    }
+                }
+                planes.push((data.len(), uv_out_stride));
+                let (u_data, u_stride) = (frame.data(1), frame.stride(1));
+                let (v_data, v_stride) = (frame.data(2), frame.stride(2));
+                for row in 0..ch {
+                    let u_row = &u_data[row * u_stride..];
+                    let v_row = &v_data[row * v_stride..];
+                    for x in 0..cw {
+                        let u = u16::from_le_bytes([u_row[x * 2], u_row[x * 2 + 1]]) << 6;
+                        let v = u16::from_le_bytes([v_row[x * 2], v_row[x * 2 + 1]]) << 6;
+                        data.extend_from_slice(&u.to_le_bytes());
+                        data.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                return Ok(Some(Picture { width: frame.width(), height: frame.height(), pixels: Pixels::Memory { layout: Layout::P010, data, planes } }));
+            }
+            Pixel::YUV444P => {
+                let out_stride = w * 2;
+                let mut data = Vec::with_capacity(out_stride * h * 3);
+                let mut planes = Vec::with_capacity(3);
+                for p in 0..3 {
+                    planes.push((data.len(), out_stride));
+                    let (src, stride) = (frame.data(p), frame.stride(p));
+                    for row in 0..h {
+                        let r = &src[row * stride..];
+                        for x in 0..w {
+                            let s = (r[x] as u16) << 8;
+                            data.extend_from_slice(&s.to_le_bytes());
+                        }
+                    }
+                }
+                return Ok(Some(Picture { width: frame.width(), height: frame.height(), pixels: Pixels::Memory { layout: Layout::Yuv444High16, data, planes } }));
+            }
+            _ => {}
         }
         let (layout, plane_count, chroma_rows) = match frame.format() {
             Pixel::NV12 => (Layout::Nv12, 2, frame.height().div_ceil(2)),

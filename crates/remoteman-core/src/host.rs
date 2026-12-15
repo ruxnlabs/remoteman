@@ -173,6 +173,12 @@ pub trait HostHandler: Send + 'static {
     /// was `refused` (see [`Host::connections`]). Called on the handler's thread, in turn with
     /// everything else, so the core never waits for it; keep it short anyway.
     fn notice(&mut self, _event: &ConnectionEvent) {}
+    /// Whether `joining_fingerprint` may join an active session owned by `lead_fingerprint`
+    /// when `second_device` is `watch` or `control`. Single-user hosts allow all trusted devices;
+    /// multi-user daemons override this to prevent cross-user session peeking or control.
+    fn may_join(&mut self, _lead_fingerprint: &str, _joining_fingerprint: &str) -> bool {
+        true
+    }
 }
 
 /// One encoded frame on its way to the client.
@@ -220,17 +226,16 @@ pub struct LinkEnd {
 /// A viewer waits for the readback before sending another edit. Never queue a drag's history.
 #[derive(Default)]
 pub struct OutputMixer {
-    requests: Option<mpsc::SyncSender<(u32, Option<u16>, Option<bool>)>>,
+    requests: Option<mpsc::SyncSender<(Link, u32, Option<u16>, Option<bool>)>>,
 }
 
 impl OutputMixer {
     pub fn request(&mut self, link: &Link, id: u32, level: Option<u16>, muted: Option<bool>,
                    mix: fn(Option<u16>, Option<bool>) -> Result<(u16, bool)>) {
         if self.requests.is_none() {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let client = link.clone();
+            let (tx, rx) = mpsc::sync_channel::<(Link, u32, Option<u16>, Option<bool>)>(1);
             if std::thread::Builder::new().name("output-mixer".into()).spawn(move || {
-                while let Ok((id, level, muted)) = rx.recv() {
+                while let Ok((client, id, level, muted)) = rx.recv() {
                     let state = mix(level, muted).ok();
                     client.send_message(Message::OutputVolumeState {
                         id, level: state.map(|s| s.0), muted: state.is_some_and(|s| s.1),
@@ -240,7 +245,7 @@ impl OutputMixer {
                 self.requests = Some(tx);
             }
         }
-        if !self.requests.as_ref().is_some_and(|tx| tx.try_send((id, level, muted)).is_ok()) {
+        if !self.requests.as_ref().is_some_and(|tx| tx.try_send((link.clone(), id, level, muted)).is_ok()) {
             link.send_message(Message::OutputVolumeState { id, level: None, muted: false });
         }
     }
@@ -420,6 +425,7 @@ pub(crate) enum Call {
     Blob(BlobEvent, Option<tokio::sync::OwnedSemaphorePermit>),
     Left,
     Notice(ConnectionEvent),
+    MayJoin(String, String, tokio::sync::oneshot::Sender<bool>),
 }
 
 /// The permissions and the log, shared by the host's tasks. A [`Gate`] asks them about one
@@ -698,6 +704,9 @@ impl Host {
                         follow = Follow::default();
                         step = None;
                     }
+                    Call::MayJoin(lead_fp, join_fp, reply) => {
+                        let _ = reply.send(handler.may_join(&lead_fp, &join_fp));
+                    }
                 }
                 follow.apply(step, &mut *handler, &hook, &link);
             }
@@ -765,14 +774,18 @@ impl Host {
         self.send_features();
     }
 
-    /// Tell the connected client what it may use now: the host's features less what its
-    /// permissions take away.
+    /// Tell the connected client (and any joined devices) what they may use now: the host's
+    /// features less what their permissions take away.
     fn send_features(&self) {
+        let host_features = self.features.lock().unwrap().clone();
         let fingerprint = self.who.lock().unwrap().as_ref().map(|(fp, _)| fp.clone());
         if let (Some(link), Some(fp)) = (self.link(), fingerprint) {
-            let mut features = self.state.perms.get(&fp).filter(&self.features.lock().unwrap());
+            let mut features = self.state.perms.get(&fp).filter(&host_features);
             link.input_mode.advertise(&mut features);
             link.send_message(Message::Features { features });
+        }
+        if let Some(lead) = self.lead.lock().unwrap().as_ref() {
+            lead.update_features(&host_features, &self.state.perms, None);
         }
     }
 
@@ -803,6 +816,9 @@ impl Host {
             if before.clipboard && !permissions.clipboard {
                 self.tell_handler(Message::Clipboard { on: false });
             }
+        } else if let Some(lead) = self.lead.lock().unwrap().as_ref() {
+            let host_features = self.features.lock().unwrap().clone();
+            lead.update_features(&host_features, &self.state.perms, Some(fingerprint));
         }
         Ok(())
     }
@@ -975,122 +991,243 @@ impl Drop for Host {
 pub const CLOSE_DROPPED: u32 = 2;
 pub const CLOSE_REVOKED: u32 = 3;
 
+/// A client that has passed pairing confirmation, protocol version check, and second-factor
+/// verification and is ready to take over or start its session.
+struct Admitted {
+    conn: Connection,
+    fingerprint: String,
+    send: remoteman_transport::SendStream,
+    recv: RecvStream,
+    name: String,
+    display: remoteman_proto::control::Display,
+    decoders: Vec<remoteman_proto::control::Mode>,
+    cursor: bool,
+    unlock: Option<String>,
+    way_in: Option<String>,
+    parity: bool,
+    frame_timing: bool,
+    input_mode: InputMode,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn admit(
+    conn: &Connection,
+    fingerprint: &str,
+    options: &HostOptions,
+    calls: &mpsc::Sender<Call>,
+    trust: &Trust,
+    state: &Arc<State>,
+    offered: Vec<String>,
+    held: Option<Arc<Confirm>>,
+    fresh: bool,
+    join_control: Option<bool>,
+) -> Result<Admitted> {
+    let address = conn.remote_address().to_string();
+    let record = |event: ConnectionEvent| {
+        state.log.append(&event);
+        if event.event != "left" {
+            let _ = calls.send(Call::Notice(event));
+        }
+    };
+    let (mut send, mut recv, hello) = greet(conn).await?;
+    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, frame_timing, input_preview, cursor_motion, cursor_click } = hello else {
+        bail!("the first message wasn't client_hello");
+    };
+    if let Some(confirm) = held {
+        confirm_held(conn, &confirm, fingerprint, name.trim(), &mut send, trust, &record).await?;
+    }
+    if fresh {
+        record(ConnectionEvent::new("paired", name.trim(), fingerprint, &address));
+    }
+    let factor = state.factor.required_for(fingerprint, second_factor::now());
+    if factor && state.factor.is_refused(fingerprint, second_factor::now()) {
+        let message = "Too many wrong codes. Try again in 10 minutes.";
+        let mut event = ConnectionEvent::new("refused", name.trim(), fingerprint, &address);
+        event.reason = message.into();
+        record(event);
+        let _ = write_message(&mut send, &Message::Error { code: "second_factor".into(), message: message.into() }).await;
+        let _ = send.finish();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        bail!("the device is refused for wrong second-factor codes");
+    }
+    let mut features = state.perms.get(fingerprint).filter(&offered);
+    if let Some(control) = join_control {
+        features = join::features(features, control);
+    }
+    let parity = parity && features.iter().any(|f| f == "parity");
+    let input_mode = if join_control.is_some() {
+        InputMode::Legacy
+    } else {
+        options.input_mode.negotiate(&features, input_preview, cursor && cursor_motion, cursor && cursor_click)
+    };
+    input_mode.advertise(&mut features);
+    write_message(&mut send, &Message::HostHello { proto: remoteman_proto::PROTO, name: options.name.clone(), os: options.os.clone(), features, second_factor: factor.then(|| "totp".to_owned()) }).await?;
+    if !name.trim().is_empty() {
+        let _ = trust.rename(fingerprint, name.trim());
+    }
+    if proto != remoteman_proto::PROTO {
+        let message = format!("this host speaks protocol {}", remoteman_proto::PROTO);
+        let _ = write_message(&mut send, &Message::Error { code: "unsupported".into(), message }).await;
+        bail!("the client speaks protocol {proto}");
+    }
+    if factor {
+        ask_second_factor(&mut send, &mut recv, state, fingerprint, name.trim(), &address, &record).await?;
+    }
+    Ok(Admitted { conn: conn.clone(), fingerprint: fingerprint.to_owned(), send, recv, name, display, decoders, cursor, unlock, way_in, parity, frame_timing, input_mode })
+}
+
 async fn accept_loop(endpoint: remoteman_transport::Endpoint, trust: Arc<Trust>, options: HostOptions, calls: mpsc::Sender<Call>, current_link: Arc<Mutex<Option<Link>>>, who: Who, features: Arc<Mutex<Vec<String>>>, confirm: Arc<Confirm>, state: Arc<State>, lead_slot: LeadSlot) {
     let options = Arc::new(options);
     let mut current: Option<(tokio::task::JoinHandle<()>, Connection)> = None;
-    // Devices that were held for the owner's word and got a yes: they come back here to take
-    // over, with the hello they have already said.
-    let (confirmed_tx, mut confirmed) = tokio::sync::mpsc::unbounded_channel::<(Connection, String, Greeted)>();
+    // Bound concurrent unauthenticated handshakes so slow/stalled peers cannot DoS accept_loop.
+    let handshake_slots = Arc::new(tokio::sync::Semaphore::new(32));
+    // Devices that have finished handshake + pairing confirmation + 2FA and are ready to take over.
+    let (admitted_tx, mut admitted_rx) = tokio::sync::mpsc::unbounded_channel::<Admitted>();
     loop {
-        let (conn, fingerprint, mut held, fresh, greeted) = tokio::select! {
+        tokio::select! {
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break };
-                // A stranger is refused inside the handshake; this only fails for them.
-                let Ok(conn) = incoming.await else { continue };
-                let Some(fingerprint) = peer_fingerprint(&conn) else { continue };
-                // Only reachable while pairing: a device nobody knows. It is trusted here and now,
-                // or held until the host's owner has confirmed it (once it has said its name).
-                let mut held = None;
-                let mut fresh = false;
-                if !trust.contains(&fingerprint) {
-                    trust.set_pairing(false);
-                    if confirm.wanted.load(std::sync::atomic::Ordering::Relaxed) {
-                        held = Some(confirm.clone());
+                let Ok(permit) = handshake_slots.clone().try_acquire_owned() else {
+                    drop(incoming);
+                    continue;
+                };
+                let (trust, options, calls, features, confirm, state, lead_slot, admitted_tx) = (
+                    trust.clone(),
+                    options.clone(),
+                    calls.clone(),
+                    features.clone(),
+                    confirm.clone(),
+                    state.clone(),
+                    lead_slot.clone(),
+                    admitted_tx.clone(),
+                );
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    // A stranger is refused inside the handshake; this only fails for them.
+                    let Ok(conn) = incoming.await else { return };
+                    let Some(fingerprint) = peer_fingerprint(&conn) else { return };
+                    // Only reachable while pairing: a device nobody knows. Atomically consume
+                    // pairing mode so only the first unknown device is admitted.
+                    let mut held = None;
+                    let mut fresh = false;
+                    if !trust.contains(&fingerprint) {
+                        if !trust.take_pairing() {
+                            conn.close(CLOSE_REVOKED.into(), b"pairing is no longer open");
+                            return;
+                        }
+                        if confirm.wanted.load(std::sync::atomic::Ordering::Relaxed) {
+                            held = Some(confirm.clone());
+                        } else {
+                            let _ = trust.add(&fingerprint, &conn.remote_address().ip().to_string());
+                            fresh = true;
+                        }
+                    }
+                    let second = state.second_device();
+                    let lead = if second == SecondDevice::TakeOver {
+                        None
                     } else {
-                        let _ = trust.add(&fingerprint, &conn.remote_address().ip().to_string());
-                        fresh = true;
+                        lead_slot.lock().unwrap().clone().filter(|l| l.is_open() && l.fingerprint != fingerprint)
+                    };
+                    if let Some(lead) = lead {
+                        // Ask the handler whether this device is allowed to join the lead's
+                        // session (enforces multi-user isolation in system daemons).
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        let allowed = calls.send(Call::MayJoin(lead.fingerprint.clone(), fingerprint.clone(), tx)).is_ok()
+                            && rx.await.unwrap_or(false);
+                        if !allowed {
+                            conn.close(1u32.into(), b"this device cannot join another user's session");
+                            return;
+                        }
+                        let offered = features.lock().unwrap().clone();
+                        let control = second == SecondDevice::Control;
+                        match admit(&conn, &fingerprint, &options, &calls, &trust, &state, offered, held, fresh, Some(control)).await {
+                            Ok(adm) => {
+                                let gate = Arc::new(Gate {
+                                    state: state.clone(),
+                                    fingerprint: adm.fingerprint.clone(),
+                                    conn: conn.clone(),
+                                    lead: Some(lead.gate.clone()),
+                                    ended: AtomicBool::new(false),
+                                });
+                                let _end_input = input::EndDevice(&gate);
+                                let address = conn.remote_address().to_string();
+                                let record = |event: ConnectionEvent| {
+                                    state.log.append(&event);
+                                    if event.event != "left" {
+                                        let _ = calls.send(Call::Notice(event));
+                                    }
+                                };
+                                if let Err((_, e)) = join::serve(&conn, adm.send, adm.recv, &lead, control, adm.name.trim().to_owned(), &adm.decoders, adm.parity, &calls, gate.clone(), address, &record).await {
+                                    if conn.close_reason().is_none() {
+                                        conn.close(1u32.into(), format!("{e:#}").as_bytes());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if conn.close_reason().is_none() {
+                                    conn.close(1u32.into(), format!("{e:#}").as_bytes());
+                                }
+                            }
+                        }
+                        return;
                     }
-                }
-                (conn, fingerprint, held, fresh, None)
+                    // Complete greeting, pairing confirmation, protocol check, and 2FA *before*
+                    // displacing the active session so an unauthenticated or locked-out device
+                    // can never terminate the active owner's session.
+                    let offered = features.lock().unwrap().clone();
+                    match admit(&conn, &fingerprint, &options, &calls, &trust, &state, offered, held, fresh, None).await {
+                        Ok(adm) => {
+                            let _ = admitted_tx.send(adm);
+                        }
+                        Err(e) => {
+                            if conn.close_reason().is_none() {
+                                conn.close(1u32.into(), format!("{e:#}").as_bytes());
+                            }
+                        }
+                    }
+                });
             }
-            Some((conn, fingerprint, greeted)) = confirmed.recv() => (conn, fingerprint, None, false, Some(greeted)),
-        };
-        // With the host set to `watch` or `control`, a device that isn't the lead's own joins
-        // the lead's session instead of ending it (docs/PROTOCOL.md, "More than one device").
-        let second = state.second_device();
-        let lead = if second == SecondDevice::TakeOver { None } else { lead_slot.lock().unwrap().clone().filter(|l| l.is_open() && l.fingerprint != fingerprint) };
-        if let Some(lead) = lead {
-            let (options, calls, trust, state) = (options.clone(), calls.clone(), trust.clone(), state.clone());
-            let offered = features.lock().unwrap().clone();
-            let (lead_slot, current_link) = (lead_slot.clone(), current_link.clone());
-            tokio::spawn(async move {
-                let started = serve(&conn, fingerprint, &options, &calls, &current_link, &lead_slot, &trust, &state, offered, held, fresh, Some((lead, second == SecondDevice::Control)), greeted).await;
-                if let Err((_, e)) = started {
-                    if conn.close_reason().is_none() {
-                        conn.close(1u32.into(), format!("{e:#}").as_bytes());
-                    }
+            Some(adm) = admitted_rx.recv() => {
+                // Revoked while authenticating: do not displace the active session.
+                if !trust.contains(&adm.fingerprint) {
+                    adm.conn.close(CLOSE_REVOKED.into(), b"this device is no longer trusted here");
+                    continue;
                 }
-            });
-            continue;
-        }
-        // A device still held for the owner's word takes nothing over yet: the session in use
-        // goes on until the yes (a device nobody has confirmed must not be able to end it, and
-        // the device it would have ended, coming back, must not end the wait). It waits by
-        // itself and comes back through `confirmed`.
-        if let Some(confirm) = held.take() {
-            let (trust, state, calls, confirmed_tx) = (trust.clone(), state.clone(), calls.clone(), confirmed_tx.clone());
-            tokio::spawn(async move {
-                let record = |event: ConnectionEvent| {
-                    state.log.append(&event);
-                    let _ = calls.send(Call::Notice(event));
-                };
-                let waited = async {
-                    let (mut send, recv, hello) = greet(&conn).await?;
-                    let Message::ClientHello { name, .. } = &hello else { bail!("the first message wasn't client_hello") };
-                    let name = name.trim().to_owned();
-                    confirm_held(&conn, &confirm, &fingerprint, &name, &mut send, &trust, &record).await?;
-                    Ok((send, recv, hello))
-                };
-                match waited.await {
-                    Ok(greeted) => {
-                        let _ = confirmed_tx.send((conn, fingerprint, greeted));
+                // The newest authenticated client takes over. The old session is closed and left
+                // to finish by itself, so the handler hears `left` for it exactly once, and
+                // before the new `connected`.
+                if let Some((old, old_conn)) = current.take() {
+                    old_conn.close(0u32.into(), b"another device took over");
+                    let _ = old.await;
+                }
+                let (options, calls, current_link, lead_slot, who, state) = (options.clone(), calls.clone(), current_link.clone(), lead_slot.clone(), who.clone(), state.clone());
+                let session_conn = adm.conn.clone();
+                *who.lock().unwrap() = Some((adm.fingerprint.clone(), adm.conn.clone()));
+                current = Some((tokio::spawn(async move {
+                    let conn = adm.conn.clone();
+                    let started = serve_admitted(adm, &options, &calls, &current_link, &lead_slot, &state).await;
+                    {
+                        let mut who = who.lock().unwrap();
+                        if who.as_ref().is_some_and(|(_, c)| c.stable_id() == conn.stable_id()) {
+                            who.take();
+                        }
                     }
-                    Err(e) => {
+                    match started {
+                        // The handler was told about this client, so it is told when it goes.
+                        Ok(true) | Err((true, _)) => {
+                            let _ = calls.send(Call::Left);
+                            current_link.lock().unwrap().take();
+                        }
+                        _ => {}
+                    }
+                    if let Err((_, e)) = started {
                         if conn.close_reason().is_none() {
                             conn.close(1u32.into(), format!("{e:#}").as_bytes());
                         }
                     }
-                }
-            });
-            continue;
-        }
-        // The newest client takes over. The old session is closed and left to finish by
-        // itself, so the handler hears `left` for it exactly once, and before the new `connected`.
-        if let Some((old, old_conn)) = current.take() {
-            old_conn.close(0u32.into(), b"another device took over");
-            let _ = old.await;
-        }
-        let (options, calls, current_link, lead_slot) = (options.clone(), calls.clone(), current_link.clone(), lead_slot.clone());
-        let session_conn = conn.clone();
-        *who.lock().unwrap() = Some((fingerprint.clone(), conn.clone()));
-        // Revoked between its handshake and here: it doesn't get a session.
-        if !trust.contains(&fingerprint) {
-            conn.close(CLOSE_REVOKED.into(), b"this device is no longer trusted here");
-        }
-        let (who, trust, state) = (who.clone(), trust.clone(), state.clone());
-        let offered = features.lock().unwrap().clone();
-        current = Some((tokio::spawn(async move {
-            let started = serve(&conn, fingerprint, &options, &calls, &current_link, &lead_slot, &trust, &state, offered, None, fresh, None, greeted).await;
-            {
-                let mut who = who.lock().unwrap();
-                if who.as_ref().is_some_and(|(_, c)| c.stable_id() == conn.stable_id()) {
-                    who.take();
-                }
+                }), session_conn));
             }
-            match started {
-                // The handler was told about this client, so it is told when it goes.
-                Ok(true) | Err((true, _)) => {
-                    let _ = calls.send(Call::Left);
-                    current_link.lock().unwrap().take();
-                }
-                _ => {}
-            }
-            if let Err((_, e)) = started {
-                if conn.close_reason().is_none() {
-                    conn.close(1u32.into(), format!("{e:#}").as_bytes());
-                }
-            }
-        }), session_conn));
+        }
     }
 }
 
@@ -1273,11 +1410,13 @@ async fn confirm_held(conn: &Connection, confirm: &Confirm, fingerprint: &str, n
     bail!("a new device was not confirmed")
 }
 
-async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, calls: &mpsc::Sender<Call>, current_link: &Mutex<Option<Link>>, lead_slot: &LeadSlot, trust: &Trust, state: &Arc<State>, features: Vec<String>, held: Option<Arc<Confirm>>, fresh: bool, join: Option<(Arc<Lead>, bool)>, greeted: Option<Greeted>) -> Result<bool, (bool, anyhow::Error)> {
+async fn serve_admitted(adm: Admitted, options: &HostOptions, calls: &mpsc::Sender<Call>, current_link: &Mutex<Option<Link>>, lead_slot: &LeadSlot, state: &Arc<State>) -> Result<bool, (bool, anyhow::Error)> {
+    let Admitted { conn, fingerprint, mut send, mut recv, name, display, decoders, cursor, unlock, way_in, parity, frame_timing, input_mode } = adm;
+    let conn = &conn;
     let no = |e: anyhow::Error| (false, e);
     let gate = Arc::new(Gate {
         state: state.clone(), fingerprint: fingerprint.clone(), conn: conn.clone(),
-        lead: join.as_ref().map(|(lead, _)| lead.gate.clone()),
+        lead: None,
         ended: AtomicBool::new(false),
     });
     let address = conn.remote_address().to_string();
@@ -1289,73 +1428,11 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         }
     };
     let clock = Instant::now();
-    // A device that was held and confirmed has said its hello already ([`greet`]).
-    let (mut send, mut recv, hello) = match greeted {
-        Some(g) => g,
-        None => greet(conn).await.map_err(no)?,
-    };
-    let Message::ClientHello { proto, name, display, decoders, cursor, unlock, way_in, parity, frame_timing, input_preview, cursor_motion, cursor_click } = hello else {
-        return Err(no(anyhow::anyhow!("the first message wasn't client_hello")));
-    };
-    // A new device, held for the owner's word: it is told to wait (and can show the code),
-    // and gets its hello only after a yes.
-    if let Some(confirm) = held {
-        confirm_held(conn, &confirm, &fingerprint, name.trim(), &mut send, trust, &record).await.map_err(no)?;
-    }
-    if fresh {
-        record(ConnectionEvent::new("paired", name.trim(), &fingerprint, &address));
-    }
-    // What this device may do: its features are the host's less what it isn't allowed.
-    // A paired device must also give a code from an authenticator app, when that is on and the
-    // device was not told "don't ask again" (docs/PROTOCOL.md, "Second factor").
-    let factor = state.factor.required_for(&fingerprint, second_factor::now());
-    if factor && state.factor.is_refused(&fingerprint, second_factor::now()) {
-        let message = "Too many wrong codes. Try again in 10 minutes.";
-        let mut event = ConnectionEvent::new("refused", name.trim(), &fingerprint, &address);
-        event.reason = message.into();
-        record(event);
-        let _ = write_message(&mut send, &Message::Error { code: "second_factor".into(), message: message.into() }).await;
-        let _ = send.finish();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        return Err(no(anyhow::anyhow!("the device is refused for wrong second-factor codes")));
-    }
-    let mut features = gate.get().filter(&features);
-    if let Some((_, control)) = &join {
-        features = join::features(features, *control);
-    }
-    // Parity only where both sides said so.
-    let parity = parity && features.iter().any(|f| f == "parity");
-    let input_mode = if join.is_some() {
-        InputMode::Legacy
-    } else {
-        options.input_mode.negotiate(&features, input_preview, cursor && cursor_motion, cursor && cursor_click)
-    };
-    input_mode.advertise(&mut features);
-    let motion = (input_mode >= InputMode::Motion).then(|| Arc::new(AtomicU64::new(0)));
-    let click_feedback = input_mode == InputMode::Clicks;
-    write_message(&mut send, &Message::HostHello { proto: remoteman_proto::PROTO, name: options.name.clone(), os: options.os.clone(), features, second_factor: factor.then(|| "totp".to_owned()) }).await.map_err(no)?;
-    // The list of trusted devices shows the name the device gives itself.
-    if !name.trim().is_empty() {
-        let _ = trust.rename(&fingerprint, name.trim());
-    }
-    if proto != remoteman_proto::PROTO {
-        let message = format!("this host speaks protocol {}", remoteman_proto::PROTO);
-        let _ = write_message(&mut send, &Message::Error { code: "unsupported".into(), message }).await;
-        return Err(no(anyhow::anyhow!("the client speaks protocol {proto}")));
-    }
-
-    // Nothing more is sent, and the handler hears nothing, until the code is right.
-    if factor {
-        ask_second_factor(&mut send, &mut recv, state, &gate.fingerprint, name.trim(), &address, &record).await.map_err(no)?;
-    }
-
     // A completed or cancelled serve may still have a stream reader in a
     // synchronous parse, even when QUIC hasn't signalled closure yet.
     let _end_input = input::EndDevice(&gate);
-    // A device that joins another's session has no handler session of its own.
-    if let Some((lead, control)) = join {
-        return join::serve(conn, send, recv, &lead, control, name.trim().to_owned(), &decoders, parity, calls, gate.clone(), address, &record).await;
-    }
+    let motion = (input_mode >= InputMode::Motion).then(|| Arc::new(AtomicU64::new(0)));
+    let click_feedback = input_mode == InputMode::Clicks;
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<Out>(4);
     let (cursor_tx, mut cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
@@ -1418,7 +1495,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
     let first_stream = Message::Stream { epoch: now(), mode: accept.mode, width: accept.width, height: accept.height, refresh: accept.refresh, colour: accept.colour, index: 0, sdr_white: accept.sdr_white, peak: accept.peak };
     write_message(&mut send, &first_stream).await.map_err(yes)?;
     // From here devices may join this session; it ends for them when it ends.
-    let lead = Arc::new(Lead::new(gate.clone(), first_stream));
+    let lead = Arc::new(Lead::new(gate.clone(), first_stream, clock));
     *lead_slot.lock().unwrap() = Some(lead.clone());
     let _lead_end = LeadEnd { lead: lead.clone(), slot: lead_slot.clone() };
     // Three things write to the control stream: answers to the client, cursor shapes, and a
@@ -1661,6 +1738,7 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
         let room = Arc::new(tokio::sync::Semaphore::new(32));
         let mut blob_id = 0u32;
         loop {
+            while readers.try_join_next().is_some() {}
             let mut stream = conn.accept_uni().await?;
             blob_id = blob_id.wrapping_add(1);
             let (calls, room, id, gate) = (calls.clone(), room.clone(), blob_id, gate.clone());
@@ -1674,9 +1752,14 @@ async fn serve(conn: &Connection, fingerprint: String, options: &HostOptions, ca
                     return;
                 }
                 if first[0] >= media::BLOB_FIRST {
-                    // A clipboard or a file the device isn't allowed to send is turned away.
+                    // Only known blob kinds (clipboard, file) are allowed, and only when permitted.
                     let p = gate.get();
-                    if (first[0] == media::BLOB_CLIPBOARD && !p.clipboard) || (first[0] == media::BLOB_FILE && !p.files) {
+                    let allowed = match first[0] {
+                        media::BLOB_CLIPBOARD => p.clipboard,
+                        media::BLOB_FILE => p.files,
+                        _ => false,
+                    };
+                    if !allowed {
                         let _ = stream.stop(2u32.into());
                         return;
                     }

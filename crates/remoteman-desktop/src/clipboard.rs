@@ -443,9 +443,12 @@ async fn listen(session: Bus, shared: Arc<Shared>, changed: watch::Sender<Vec<St
 /// Every paste gets an answer, a "no" included, or the app pasting would wait out Mutter's
 /// 15 seconds.
 async fn answer(session: Bus, offer: Option<Arc<Offer>>, mime: String, serial: u32) {
+    // Always acquire the paste pipe from the backend even when we have no data for `mime`, so
+    // Wayland's `wl_clipboard` removes and closes the write FD immediately instead of leaking it
+    // and hanging the pasting app indefinitely.
     let sent = async {
-        let data = offer.as_deref().and_then(|o| o.get(&mime))?;
         let fd: zvariant::OwnedFd = session.write(serial).await.ok()?;
+        let data = offer.as_deref().and_then(|o| o.get(&mime))?;
         let mut to = pipe::Sender::from_owned_fd(OwnedFd::from(fd)).ok()?;
         tokio::time::timeout(PATIENCE, to.write_all(data)).await.ok()?.ok()
         // The pipe closes here, which is how the app knows it has everything.

@@ -41,7 +41,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1;
-use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::ZwpLockedPointerV1;
+use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_locked_pointer_v1::{self, ZwpLockedPointerV1};
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::{self, ZwpPointerConstraintsV1};
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1;
 use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::{self, ZwpRelativePointerV1};
@@ -194,8 +194,11 @@ struct Thread {
     worn: Option<(Wear, Instant)>,
     /// Usages the computer was told are down.
     held: HashSet<u16>,
-    /// The chord that gives things back: Ctrl and Alt held, and whether anything else happened.
-    chord: (bool, bool, bool),
+    /// Mouse buttons the computer was told are down.
+    held_buttons: HashSet<Button>,
+    /// The escape chord: Ctrl, Alt, and Shift held (checked on raw pre-mapped HID usages),
+    /// and whether any other key or pointer action spoiled it.
+    chord: (bool, bool, bool, bool),
     /// Scrolling in this frame: in notches (wheel, 120ths) or in pixels (touchpad).
     notches: (i32, i32),
     pixels: (f64, f64),
@@ -252,7 +255,8 @@ pub fn start(window: &gpui::Window) {
             at: (0.0, 0.0),
             pointer_serial: 0,
             held: HashSet::new(),
-            chord: (false, false, false),
+            held_buttons: HashSet::new(),
+            chord: (false, false, false, false),
             notches: (0, 0),
             pixels: (0.0, 0.0),
             was_session: false,
@@ -278,11 +282,12 @@ impl Thread {
         }
     }
 
-    /// A key's usage on the other computer, as this keyboard's settings map it.
-    fn usage(&self, code: u32) -> Option<u16> {
+    /// A key's raw HID usage and its mapped usage on the other computer.
+    fn usages(&self, code: u32) -> Option<(u16, u16)> {
         let own = remoteman_core::keys::linux_to_hid(code as u16)?;
         let state = STATE.lock().unwrap();
-        Some(state.target.as_ref().map_or(own, |t| t.input.map(own, &t.os)))
+        let mapped = state.target.as_ref().map_or(own, |t| t.input.map(own, &t.os));
+        Some((own, mapped))
     }
 
     /// Whether input goes to the computer now, and whether a point is over the picture (not
@@ -301,13 +306,16 @@ impl Thread {
         Some((((x as f32 - p.x) / p.width).clamp(0.0, 1.0), ((y as f32 - p.y) / p.height).clamp(0.0, 1.0)))
     }
 
-    /// Let go of every key the computer was told is down (the window lost the keyboard, or the
-    /// session went).
+    /// Let go of every key and mouse button the computer was told is down (the window lost the
+    /// keyboard, or the session went).
     fn let_go(&mut self) {
         for usage in std::mem::take(&mut self.held) {
             self.send(Event::Key { usage, down: false });
         }
-        self.chord = (false, false, false);
+        for button in std::mem::take(&mut self.held_buttons) {
+            self.send(Event::Button { button, down: false });
+        }
+        self.chord = (false, false, false, false);
     }
 
     /// Hold or free the pointer, and keep or give back the desktop's shortcuts, as the session
@@ -437,29 +445,31 @@ impl Thread {
         pointer.set_cursor(self.enter_serial, Some(surface), hot_x, hot_y);
     }
 
-    /// Ctrl+Alt with nothing else: give the pointer and the shortcuts back, or take them again.
-    fn chord(&mut self, usage: u16, down: bool) {
-        let (ctrl, alt) = (matches!(usage, 0xE0 | 0xE4), matches!(usage, 0xE2 | 0xE6));
-        let (mut had_ctrl, mut had_alt, mut spoiled) = self.chord;
+    /// Ctrl+Alt+Shift with nothing else (checked on raw pre-remapped HID usages): give the
+    /// pointer and the shortcuts back, or take them again.
+    fn chord(&mut self, own: u16, down: bool) {
+        let (ctrl, shift, alt) = (matches!(own, 0xE0 | 0xE4), matches!(own, 0xE1 | 0xE5), matches!(own, 0xE2 | 0xE6));
+        let (mut had_ctrl, mut had_alt, mut had_shift, mut spoiled) = self.chord;
         if down {
             had_ctrl |= ctrl;
             had_alt |= alt;
-            spoiled |= !ctrl && !alt;
-            self.chord = (had_ctrl, had_alt, spoiled);
+            had_shift |= shift;
+            spoiled |= !ctrl && !alt && !shift;
+            self.chord = (had_ctrl, had_alt, had_shift, spoiled);
             return;
         }
         if !self.held.is_empty() {
             return;
         }
-        self.chord = (false, false, false);
-        if had_ctrl && had_alt && !spoiled {
+        self.chord = (false, false, false, false);
+        if had_ctrl && had_alt && had_shift && !spoiled {
             RELEASED.fetch_xor(true, Ordering::Relaxed);
         }
     }
 
     fn spoil_chord(&mut self) {
-        if self.chord.0 || self.chord.1 {
-            self.chord.2 = true;
+        if self.chord.0 || self.chord.1 || self.chord.2 {
+            self.chord.3 = true;
         }
     }
 }
@@ -471,11 +481,32 @@ impl Dispatch<WlRegistry, GlobalListContents> for Thread {
 impl Dispatch<WlSeat, ()> for Thread {
     fn event(me: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event {
-            if caps.contains(wl_seat::Capability::Keyboard) && me.keyboard.is_none() {
-                me.keyboard = Some(seat.get_keyboard(qh, ()));
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if me.keyboard.is_none() {
+                    me.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(kb) = me.keyboard.take() {
+                if kb.version() >= 3 {
+                    kb.release();
+                }
+                me.focused = false;
+                me.let_go();
             }
-            if caps.contains(wl_seat::Capability::Pointer) && me.pointer.is_none() {
-                me.pointer = Some(seat.get_pointer(qh, ()));
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if me.pointer.is_none() {
+                    me.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(ptr) = me.pointer.take() {
+                if let Some((lock, rel)) = me.locked.take() {
+                    lock.destroy();
+                    rel.destroy();
+                }
+                CAPTURED.store(false, Ordering::Relaxed);
+                if ptr.version() >= 3 {
+                    ptr.release();
+                }
+                me.over = false;
+                me.worn = None;
             }
         }
     }
@@ -491,24 +522,24 @@ impl Dispatch<WlKeyboard, ()> for Thread {
             }
             wl_keyboard::Event::Key { key, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_keyboard::KeyState::Pressed));
-                if key == KEY_F11 {
+                if key == KEY_F11 && !me.held.iter().any(|u| (0xE0..=0xE7).contains(u)) {
                     if down && me.forwarding() {
                         FULLSCREEN_ASKED.store(true, Ordering::Relaxed);
                     }
                     return;
                 }
-                let Some(usage) = me.usage(key) else { return };
+                let Some((own, usage)) = me.usages(key) else { return };
                 if down {
                     if !me.focused || !me.forwarding() {
                         return;
                     }
                     me.held.insert(usage);
                     me.send(Event::Key { usage, down: true });
-                    me.chord(usage, true);
+                    me.chord(own, true);
                 } else if me.held.remove(&usage) {
                     // Only what the computer was told is down.
                     me.send(Event::Key { usage, down: false });
-                    me.chord(usage, false);
+                    me.chord(own, false);
                 }
             }
             _ => {}
@@ -545,9 +576,6 @@ impl Dispatch<WlPointer, ()> for Thread {
                 let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 let held = me.locked.is_some();
                 let place = me.on_picture(me.at.0, me.at.1);
-                if !held && place.is_none() {
-                    return;
-                }
                 let button = match button {
                     BTN_LEFT => Button::Left,
                     BTN_RIGHT => Button::Right,
@@ -556,11 +584,19 @@ impl Dispatch<WlPointer, ()> for Thread {
                     BTN_EXTRA => Button::Forward,
                     _ => return,
                 };
+                if !held && place.is_none() && !(!down && me.held_buttons.contains(&button)) {
+                    return;
+                }
                 me.spoil_chord();
                 if let (false, Some((x, y))) = (held, place) {
                     me.send(Event::PointerTo { x, y });
                 }
-                me.send(Event::Button { button, down });
+                if down {
+                    me.held_buttons.insert(button);
+                    me.send(Event::Button { button, down: true });
+                } else if me.held_buttons.remove(&button) {
+                    me.send(Event::Button { button, down: false });
+                }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => match axis {
                 WEnum::Value(wl_pointer::Axis::VerticalScroll) => me.notches.1 += value120,
@@ -595,10 +631,28 @@ impl Dispatch<WlPointer, ()> for Thread {
 
 impl Dispatch<ZwpRelativePointerV1, ()> for Thread {
     fn event(me: &mut Self, _: &ZwpRelativePointerV1, event: zwp_relative_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx_unaccel, dy_unaccel, .. } = event
             && me.forwarding()
         {
-            me.send(Event::PointerBy { dx: dx as f32, dy: dy as f32 });
+            me.send(Event::PointerBy { dx: dx_unaccel as f32, dy: dy_unaccel as f32 });
+        }
+    }
+}
+
+impl Dispatch<ZwpLockedPointerV1, ()> for Thread {
+    fn event(me: &mut Self, _: &ZwpLockedPointerV1, event: zwp_locked_pointer_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        match event {
+            zwp_locked_pointer_v1::Event::Locked => {
+                CAPTURED.store(true, Ordering::Relaxed);
+            }
+            zwp_locked_pointer_v1::Event::Unlocked => {
+                if let Some((lock, relative)) = me.locked.take() {
+                    lock.destroy();
+                    relative.destroy();
+                }
+                CAPTURED.store(false, Ordering::Relaxed);
+            }
+            _ => {}
         }
     }
 }
@@ -615,7 +669,6 @@ delegate_noop!(Thread: ignore WlBuffer);
 delegate_noop!(Thread: ignore WlSurface);
 delegate_noop!(Thread: ignore WpViewporter);
 delegate_noop!(Thread: ignore WpViewport);
-delegate_noop!(Thread: ignore ZwpLockedPointerV1);
 delegate_noop!(Thread: ignore ZwpRelativePointerManagerV1);
 delegate_noop!(Thread: ignore ZwpKeyboardShortcutsInhibitManagerV1);
 delegate_noop!(Thread: ignore ZwpKeyboardShortcutsInhibitorV1);

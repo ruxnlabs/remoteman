@@ -107,6 +107,45 @@ fn udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
     if addr.is_ipv4() {
         let _ = socket.set_tos_v4(0x88);
     }
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawSocket;
+        // Disable SIO_UDP_CONNRESET so ICMP Port Unreachable responses from hole-punch probes or
+        // closed peers do not cause WSAECONNRESET (10054) on the next recv_from and tear down
+        // Quinn's endpoint driver.
+        const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                dw_io_control_code: u32,
+                lpv_in_buffer: *const c_void,
+                cb_in_buffer: u32,
+                lpv_out_buffer: *mut c_void,
+                cb_out_buffer: u32,
+                lpcb_bytes_returned: *mut u32,
+                lp_overlapped: *mut c_void,
+                lp_completion_routine: *mut c_void,
+            ) -> i32;
+        }
+        let mut enable: i32 = 0;
+        let mut bytes: u32 = 0;
+        // SAFETY: valid UDP socket handle and stack-allocated i32/u32 buffers.
+        unsafe {
+            let _ = WSAIoctl(
+                socket.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                (&mut enable as *mut i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+    }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         use std::ffi::{c_int, c_void};

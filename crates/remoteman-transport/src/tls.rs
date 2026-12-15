@@ -61,7 +61,7 @@ struct Host {
 impl ServerCertVerifier for Host {
     fn verify_server_cert(&self, cert: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> Result<ServerCertVerified, rustls::Error> {
         match &self.expect {
-            Some(fp) if *fp != fingerprint(cert) => Err(rustls::Error::General("this isn't the host that was paired".into())),
+            Some(fp) if fp.trim().to_ascii_lowercase() != fingerprint(cert) => Err(rustls::Error::General("this isn't the host that was paired".into())),
             _ => Ok(ServerCertVerified::assertion()),
         }
     }
