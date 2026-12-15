@@ -23,6 +23,8 @@
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
+mod session_view;
+#[cfg(windows)]
 mod system;
 
 #[cfg(not(windows))]
@@ -90,7 +92,7 @@ fn main() {
         engine: options.engine.clone(),
         state: options.state.clone(),
         app_id: None,
-        session: None,
+        session: Some(session_view::render),
     };
     let std::panic::AssertUnwindSafe(run) = std::panic::AssertUnwindSafe(|| remoteman_viewer_app::run(view, engine));
     if let Err(e) = std::panic::catch_unwind(run) {

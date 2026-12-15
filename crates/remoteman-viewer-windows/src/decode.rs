@@ -11,7 +11,7 @@
 
 use std::ffi::CStr;
 use std::ptr;
-use std::sync::Once;
+use std::sync::{Arc, Once};
 
 use anyhow::{Context, Result, bail};
 use ffmpeg_sys_next as ffi;
@@ -28,7 +28,8 @@ const AGAIN: i32 = -11;
 /// Pictures the viewer holds on to while the decoder goes on: the one waiting to be drawn, the
 /// one on screen (kept for redrawing), and one changing hands. The decoder's pool is a texture
 /// array of fixed size, so it must be told.
-const HELD: i32 = 4;
+const HELD: i32 = 6;
+const MAX_HELD: usize = 8;
 
 fn message(err: i32) -> String {
     let mut buf = [0 as std::ffi::c_char; 128];
@@ -128,6 +129,7 @@ pub fn mode_in_software(mode: remoteman_core::Mode) -> bool {
 struct Upload {
     gpu: Gpu,
     sets: Vec<[ID3D11Texture2D; 3]>,
+    leases: Vec<Arc<()>>,
     size: (u32, u32),
     chroma_size: (u32, u32),
     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -135,6 +137,7 @@ struct Upload {
     /// For `REMOTEMAN_Y410=1` (a test): 4:4:4 10-bit packed as the card's decoder would give
     /// it, in Y410 textures, so that the drawing of them can be tried with no card decoder.
     packed: Vec<ID3D11Texture2D>,
+    packed_leases: Vec<Arc<()>>,
     scratch: Vec<u32>,
     /// For a decoder on NVDEC: CUDA, and the sets' textures as registered with it.
     cuda: Option<crate::cuda::Cuda>,
@@ -173,16 +176,27 @@ impl Upload {
         texture.context("no texture")
     }
 
+    /// Find a free slot (`Arc::strong_count == 1`) starting at `self.next`.
+    fn free_slot(leases: &[Arc<()>], next: usize) -> Option<usize> {
+        let len = leases.len();
+        if len == 0 {
+            return None;
+        }
+        (0..len).map(|i| (next + i) % len).find(|&i| Arc::strong_count(&leases[i]) == 1)
+    }
+
     /// Pack a yuv444p10 frame into Y410 (U in bits 0-9, Y in 10-19, V in 20-29, A 30-31) in the
     /// next of a few textures of that format.
     ///
     /// SAFETY: `f` is a decoded yuv444p10le frame, its planes valid for its size.
-    unsafe fn put_y410(&mut self, f: &ffi::AVFrame) -> Result<ID3D11Texture2D> {
+    unsafe fn put_y410(&mut self, f: &ffi::AVFrame) -> Result<(ID3D11Texture2D, Arc<()>)> {
         let (w, h) = (f.width as usize, f.height as usize);
         if self.size != (w as u32, h as u32) || self.format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_Y410 || self.packed.is_empty() {
             self.packed.clear();
+            self.packed_leases.clear();
             for _ in 0..HELD {
                 self.packed.push(self.texture(w as u32, h as u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_Y410)?);
+                self.packed_leases.push(Arc::new(()));
             }
             self.size = (w as u32, h as u32);
             self.format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_Y410;
@@ -198,11 +212,21 @@ impl Upload {
                 }
             }
         }
-        let texture = self.packed[self.next % self.packed.len()].clone();
-        self.next += 1;
+        let n = match Self::free_slot(&self.packed_leases, self.next) {
+            Some(i) => i,
+            None if self.packed.len() < MAX_HELD => {
+                self.packed.push(self.texture(w as u32, h as u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_Y410)?);
+                self.packed_leases.push(Arc::new(()));
+                self.packed.len() - 1
+            }
+            None => self.next % self.packed.len(),
+        };
+        self.next = n + 1;
+        let texture = self.packed[n].clone();
+        let lease = self.packed_leases[n].clone();
         // SAFETY: the scratch is w*h*4 bytes.
         unsafe { self.gpu.context.UpdateSubresource(&texture, 0, None, self.scratch.as_ptr() as *const _, (w * 4) as u32, 0) };
-        Ok(texture)
+        Ok((texture, lease))
     }
 
     /// Put a 4:4:4 picture NVDEC decoded (FFmpeg's CUDA frame, planes in the card's memory) into
@@ -210,10 +234,11 @@ impl Upload {
     /// Returns the textures and whether the samples are that way (true) or 8-bit (false).
     ///
     /// SAFETY: `f` is a decoded CUDA frame with its hardware frames context.
-    unsafe fn put_cuda(&mut self, f: &ffi::AVFrame) -> Result<([ID3D11Texture2D; 3], bool, bool)> {
+    unsafe fn put_cuda(&mut self, f: &ffi::AVFrame) -> Result<([ID3D11Texture2D; 3], bool, bool, Arc<()>)> {
         use ffi::AVPixelFormat::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16_UNORM};
-        // SAFETY: a CUDA frame has its frames context.
+        anyhow::ensure!(!f.hw_frames_ctx.is_null(), "CUDA frame has no hardware frames context");
+        // SAFETY: checked non-null above.
         let sw = unsafe { (*((*f.hw_frames_ctx).data as *const ffi::AVHWFramesContext)).sw_format };
         // The luma's format, its bytes a sample, whether the 10 bits are at the top, whether
         // Cb and Cr are interleaved.
@@ -221,47 +246,67 @@ impl Upload {
             AV_PIX_FMT_YUV444P16LE | AV_PIX_FMT_YUV444P10MSBLE => (DXGI_FORMAT_R16_UNORM, 2, true, false),
             AV_PIX_FMT_P416LE => (DXGI_FORMAT_R16_UNORM, 2, true, true),
             AV_PIX_FMT_YUV444P => (DXGI_FORMAT_R8_UNORM, 1, false, false),
-            other => bail!("NVDEC gave a picture format ({}, {}) that isn't copied", other as i32, CStr::from_ptr(ffi::av_get_pix_fmt_name(other)).to_string_lossy()),
+            other => {
+                let raw = unsafe { ffi::av_get_pix_fmt_name(other) };
+                let name = if raw.is_null() { std::borrow::Cow::Borrowed("unknown") } else { unsafe { CStr::from_ptr(raw) }.to_string_lossy() };
+                bail!("NVDEC gave a picture format ({}, {name}) that isn't copied", other as i32);
+            }
         };
         let (w, h) = (f.width as u32, f.height as u32);
         let cuda = self.cuda.context("no CUDA")?;
+        let alloc_cuda_set = |this: &Self| -> Result<([ID3D11Texture2D; 3], Vec<crate::cuda::Resource>)> {
+            let y = this.texture(w, h, format)?;
+            let set = if semi {
+                let uv = this.texture(w, h, DXGI_FORMAT_R16G16_UNORM)?;
+                [y, uv.clone(), uv]
+            } else {
+                [y, this.texture(w, h, format)?, this.texture(w, h, format)?]
+            };
+            let mut regs = Vec::new();
+            for t in set.iter().take(if semi { 2 } else { 3 }) {
+                match cuda.register(t) {
+                    Ok(r) => regs.push(r),
+                    Err(e) => {
+                        cuda.unregister(&regs);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok((set, regs))
+        };
         if (self.size, self.chroma_size, self.format, self.semi) != ((w, h), (w, h), format, semi) || self.sets.is_empty() {
             for r in self.regs.drain(..) {
                 cuda.unregister(&r);
             }
             self.sets.clear();
+            self.leases.clear();
             for _ in 0..HELD {
-                let y = self.texture(w, h, format)?;
-                let set = if semi {
-                    let uv = self.texture(w, h, DXGI_FORMAT_R16G16_UNORM)?;
-                    [y, uv.clone(), uv]
-                } else {
-                    [y, self.texture(w, h, format)?, self.texture(w, h, format)?]
-                };
-                let mut regs = Vec::new();
-                for t in set.iter().take(if semi { 2 } else { 3 }) {
-                    match cuda.register(t) {
-                        Ok(r) => regs.push(r),
-                        Err(e) => {
-                            cuda.unregister(&regs);
-                            return Err(e);
-                        }
-                    }
-                }
+                let (set, regs) = alloc_cuda_set(self)?;
                 self.regs.push(regs);
                 self.sets.push(set);
+                self.leases.push(Arc::new(()));
             }
             (self.size, self.chroma_size, self.format, self.semi) = ((w, h), (w, h), format, semi);
         }
-        let n = self.next % self.sets.len();
-        self.next += 1;
+        let n = match Self::free_slot(&self.leases, self.next) {
+            Some(i) => i,
+            None if self.sets.len() < MAX_HELD => {
+                let (set, regs) = alloc_cuda_set(self)?;
+                self.regs.push(regs);
+                self.sets.push(set);
+                self.leases.push(Arc::new(()));
+                self.sets.len() - 1
+            }
+            None => self.next % self.sets.len(),
+        };
+        self.next = n + 1;
         let plane = |i: usize, bytes: usize| crate::cuda::Plane { ptr: f.data[i] as usize as u64, pitch: f.linesize[i] as usize, width: w as usize * bytes, height: h as usize };
         if semi {
             cuda.copy(&self.regs[n], &[plane(0, bytes), plane(1, 4)])?;
         } else {
             cuda.copy(&self.regs[n], &[plane(0, bytes), plane(1, bytes), plane(2, bytes)])?;
         }
-        Ok((self.sets[n].clone(), msb, semi))
+        Ok((self.sets[n].clone(), msb, semi, self.leases[n].clone()))
     }
 
     /// Put a 4:2:0 or 4:4:4 frame of 8 or 10 bits into the next three textures, each plane as
@@ -271,7 +316,7 @@ impl Upload {
     ///
     /// SAFETY: `f` is a decoded software frame in a planar format, its planes valid for its
     /// size.
-    unsafe fn put(&mut self, f: &ffi::AVFrame) -> Result<[ID3D11Texture2D; 3]> {
+    unsafe fn put(&mut self, f: &ffi::AVFrame) -> Result<([ID3D11Texture2D; 3], Arc<()>)> {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_UNORM};
         let (w, h) = (f.width as u32, f.height as u32);
         use ffi::AVPixelFormat::*;
@@ -280,22 +325,34 @@ impl Upload {
         let ten = [AV_PIX_FMT_YUV420P10LE as i32, AV_PIX_FMT_YUV444P10LE as i32].contains(&f.format);
         anyhow::ensure!(ten || [AV_PIX_FMT_YUV420P as i32, AV_PIX_FMT_YUV444P as i32].contains(&f.format), "the software decoder gave a picture format ({}) that isn't drawn", f.format);
         let format = if ten { DXGI_FORMAT_R16_UNORM } else { DXGI_FORMAT_R8_UNORM };
-        if (self.size, self.chroma_size, self.format) != ((w, h), (cw, ch), format) {
+        if (self.size, self.chroma_size, self.format) != ((w, h), (cw, ch), format) || self.sets.is_empty() {
             self.sets.clear();
+            self.leases.clear();
             for _ in 0..HELD {
                 self.sets.push([self.texture(w, h, format)?, self.texture(cw, ch, format)?, self.texture(cw, ch, format)?]);
+                self.leases.push(Arc::new(()));
             }
             (self.size, self.chroma_size, self.format) = ((w, h), (cw, ch), format);
         }
-        let set = self.sets[self.next % self.sets.len()].clone();
-        self.next += 1;
+        let n = match Self::free_slot(&self.leases, self.next) {
+            Some(i) => i,
+            None if self.sets.len() < MAX_HELD => {
+                self.sets.push([self.texture(w, h, format)?, self.texture(cw, ch, format)?, self.texture(cw, ch, format)?]);
+                self.leases.push(Arc::new(()));
+                self.sets.len() - 1
+            }
+            None => self.next % self.sets.len(),
+        };
+        self.next = n + 1;
+        let set = self.sets[n].clone();
+        let lease = self.leases[n].clone();
         // SAFETY: each plane is read for its rows at its own pitch, within its size.
         unsafe {
             for (i, texture) in set.iter().enumerate() {
                 self.gpu.context.UpdateSubresource(texture, 0, None, f.data[i] as *const _, f.linesize[i] as u32, 0);
             }
         }
-        Ok(set)
+        Ok((set, lease))
     }
 }
 
@@ -303,6 +360,8 @@ impl Upload {
 pub struct Picture {
     /// Keeps the slice from being decoded into again; freed when the picture is dropped.
     hold: *mut ffi::AVFrame,
+    /// Keeps an uploaded CPU/CUDA texture slot leased until the draw thread drops this picture.
+    _lease: Option<Arc<()>>,
     pub texture: ID3D11Texture2D,
     /// For a picture decoded on the CPU: its Cb and Cr, in textures of their own (`texture` is
     /// then the luma alone), each sample as the decoder gave it (10 bits in the low bits).
@@ -489,7 +548,7 @@ impl Decoder {
             this.frame = ffi::av_frame_alloc();
             anyhow::ensure!(!this.packet.is_null() && !this.frame.is_null(), "out of memory");
             this.name = format!("{} (nvdec, cuda)", CStr::from_ptr((*found).name).to_string_lossy());
-            this.upload = Some(Upload { gpu: gpu.clone(), sets: Vec::new(), size: (0, 0), chroma_size: (0, 0), format: Default::default(), next: 0, packed: Vec::new(), scratch: Vec::new(), cuda: Some(cuda), regs: Vec::new(), semi: false });
+            this.upload = Some(Upload { gpu: gpu.clone(), sets: Vec::new(), leases: Vec::new(), size: (0, 0), chroma_size: (0, 0), format: Default::default(), next: 0, packed: Vec::new(), packed_leases: Vec::new(), scratch: Vec::new(), cuda: Some(cuda), regs: Vec::new(), semi: false });
             Ok(this)
         }
     }
@@ -513,7 +572,7 @@ impl Decoder {
             this.frame = ffi::av_frame_alloc();
             anyhow::ensure!(!this.packet.is_null() && !this.frame.is_null(), "out of memory");
             this.name = format!("{} (on the CPU)", CStr::from_ptr((*found).name).to_string_lossy());
-            this.upload = Some(Upload { gpu: gpu.clone(), sets: Vec::new(), size: (0, 0), chroma_size: (0, 0), format: Default::default(), next: 0, packed: Vec::new(), scratch: Vec::new(), cuda: None, regs: Vec::new(), semi: false });
+            this.upload = Some(Upload { gpu: gpu.clone(), sets: Vec::new(), leases: Vec::new(), size: (0, 0), chroma_size: (0, 0), format: Default::default(), next: 0, packed: Vec::new(), packed_leases: Vec::new(), scratch: Vec::new(), cuda: None, regs: Vec::new(), semi: false });
             Ok(this)
         }
     }
@@ -545,12 +604,35 @@ impl Decoder {
             let err = ffi::av_new_packet(self.packet, data.len() as i32);
             anyhow::ensure!(err >= 0, "out of memory");
             ptr::copy_nonoverlapping(data.as_ptr(), (*self.packet).data, data.len());
-            let err = ffi::avcodec_send_packet(self.ctx, self.packet);
+            let mut err = ffi::avcodec_send_packet(self.ctx, self.packet);
+            let mut drained = false;
+            if err == AGAIN {
+                // Output queue is full: drain a pending frame so the decoder can take the new packet.
+                if ffi::avcodec_receive_frame(self.ctx, self.frame) >= 0 {
+                    drained = true;
+                }
+                err = ffi::avcodec_send_packet(self.ctx, self.packet);
+            }
             ffi::av_packet_unref(self.packet);
             if err < 0 && err != AGAIN {
+                if drained {
+                    ffi::av_frame_unref(self.frame);
+                }
                 bail!("decode: {}", message(err));
             }
-            let err = ffi::avcodec_receive_frame(self.ctx, self.frame);
+            let err = if drained {
+                let mut extra = ffi::av_frame_alloc();
+                if !extra.is_null() {
+                    if ffi::avcodec_receive_frame(self.ctx, extra) >= 0 {
+                        ffi::av_frame_unref(self.frame);
+                        ffi::av_frame_move_ref(self.frame, extra);
+                    }
+                    ffi::av_frame_free(&mut extra);
+                }
+                0
+            } else {
+                ffi::avcodec_receive_frame(self.ctx, self.frame)
+            };
             if err == AGAIN {
                 return Ok(None);
             }
@@ -561,27 +643,28 @@ impl Decoder {
                     let put = upload.put_cuda(f);
                     let (width, height) = (f.width as u32, f.height as u32);
                     ffi::av_frame_unref(self.frame);
-                    let ([texture, cb, cr], msb, semi) = put?;
-                    return Ok(Some(Picture { hold: ptr::null_mut(), texture, chroma: Some((cb, cr)), msb, semi, slice: 0, width, height, age_us, decoded: std::time::Instant::now(), arrived: None }));
+                    let ([texture, cb, cr], msb, semi, lease) = put?;
+                    return Ok(Some(Picture { hold: ptr::null_mut(), _lease: Some(lease), texture, chroma: Some((cb, cr)), msb, semi, slice: 0, width, height, age_us, decoded: std::time::Instant::now(), arrived: None }));
                 }
                 if f.format == ffi::AVPixelFormat::AV_PIX_FMT_YUV444P10LE as i32 && std::env::var("REMOTEMAN_Y410").as_deref() == Ok("1") {
-                let put = upload.put_y410(f);
+                    let put = upload.put_y410(f);
+                    let (width, height) = (f.width as u32, f.height as u32);
+                    ffi::av_frame_unref(self.frame);
+                    let (texture, lease) = put?;
+                    return Ok(Some(Picture { hold: ptr::null_mut(), _lease: Some(lease), texture, chroma: None, msb: false, semi: false, slice: 0, width, height, age_us, decoded: std::time::Instant::now(), arrived: None }));
+                }
+                let put = upload.put(f);
                 let (width, height) = (f.width as u32, f.height as u32);
                 ffi::av_frame_unref(self.frame);
-                return Ok(Some(Picture { hold: ptr::null_mut(), texture: put?, chroma: None, msb: false, semi: false, slice: 0, width, height, age_us, decoded: std::time::Instant::now(), arrived: None }));
-            }
-            let put = upload.put(f);
-                let (width, height) = (f.width as u32, f.height as u32);
-                ffi::av_frame_unref(self.frame);
-                let [texture, cb, cr] = put?;
-                return Ok(Some(Picture { hold: ptr::null_mut(), texture, chroma: Some((cb, cr)), msb: false, semi: false, slice: 0, width, height, age_us, decoded: std::time::Instant::now(), arrived: None }));
+                let ([texture, cb, cr], lease) = put?;
+                return Ok(Some(Picture { hold: ptr::null_mut(), _lease: Some(lease), texture, chroma: Some((cb, cr)), msb: false, semi: false, slice: 0, width, height, age_us, decoded: std::time::Instant::now(), arrived: None }));
             }
             anyhow::ensure!(f.format == ffi::AVPixelFormat::AV_PIX_FMT_D3D11 as i32, "the decoder gave a picture that isn't on the card");
             let raw = f.data[0] as *mut std::ffi::c_void;
             let texture = ID3D11Texture2D::from_raw_borrowed(&raw).context("a picture with no texture")?.clone();
             let hold = ffi::av_frame_clone(self.frame);
             anyhow::ensure!(!hold.is_null(), "out of memory");
-            let picture = Picture { hold, texture, chroma: None, msb: false, semi: false, slice: f.data[1] as usize as u32, width: f.width as u32, height: f.height as u32, age_us, decoded: std::time::Instant::now(), arrived: None };
+            let picture = Picture { hold, _lease: None, texture, chroma: None, msb: false, semi: false, slice: f.data[1] as usize as u32, width: f.width as u32, height: f.height as u32, age_us, decoded: std::time::Instant::now(), arrived: None };
             ffi::av_frame_unref(self.frame);
             Ok(Some(picture))
         }

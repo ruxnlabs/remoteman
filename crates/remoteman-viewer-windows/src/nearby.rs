@@ -428,14 +428,14 @@ fn run(inner: &'static Inner, rx: mpsc::Receiver<Job>) {
         pQueryContext: inner as *const Inner as *mut c_void,
     };
     let mut cancel: Option<DNS_SERVICE_CANCEL> = None;
-    let mut round = Instant::now() - ROUND;
+    let mut round: Option<Instant> = None;
     let changed = || {
         inner.serial.fetch_add(1, Ordering::Relaxed);
         inner.scene.wake_window();
     };
     loop {
-        if round.elapsed() >= ROUND {
-            round = Instant::now();
+        if round.is_none_or(|r| r.elapsed() >= ROUND) {
+            round = Some(Instant::now());
             if let Some(cancel) = cancel.take() {
                 // SAFETY: the browse this handle is for.
                 unsafe { DnsServiceBrowseCancel(&cancel) };

@@ -82,4 +82,6 @@ mod window;
 
 // The interface the app calls (ngine.rs).
 #[cfg(windows)]
-pub use engine::{Notify, attach, button, command, focus, key, panel, pointer, say, start, state, stop, system_dark, touch, wheel};
+pub use engine::{Notify, attach, bar_edge_seq, button, command, focus, key, panel, pointer, say, set_overlay, start, state, stop, system_dark, touch, wheel};
+#[cfg(windows)]
+pub use store::SIZES;

@@ -213,7 +213,7 @@ pub struct Viewer {
     /// For the session's layer (Linux): whatever it keeps between frames.
     pub session_data: Option<Box<dyn std::any::Any>>,
     /// Whether the window is currently set to transparent for a live session surface.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     session_transparent: bool,
     #[cfg(target_os = "linux")]
     buttons: Option<remoteman_ui::window_buttons::ButtonLayout>,
@@ -407,7 +407,7 @@ impl Viewer {
             closing: false,
             session_view: options.session,
             session_data: None,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             session_transparent: false,
             #[cfg(target_os = "linux")]
             buttons: None,
@@ -421,7 +421,6 @@ impl Viewer {
             Err(e) if self.failed.is_none() => self.failed = Some(e),
             _ => {}
         }
-        #[cfg(target_os = "macos")]
         self.focus.focus(window, cx);
         self.tell_dark(window, cx);
         self.refresh(window, cx);
@@ -492,7 +491,7 @@ impl Viewer {
         self.take_look(&state, window, cx);
         let screen = state.o("screen");
         let kind = screen.s("kind").to_owned();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             let want_transparent = kind == "session" && self.session_view.is_some();
             if want_transparent != self.session_transparent {
@@ -509,15 +508,15 @@ impl Viewer {
         if kind != self.state.o("screen").s("kind") || (kind == "problem" && problem_kind != prev_problem_kind) {
             self.platform.say(&format!("screen: {kind}"));
             // What was being typed belongs to the page that was.
+            let is_locked = kind == "problem" && problem_kind == "locked";
             self.password_input.update(cx, |i, cx| {
                 i.set_text("", cx);
-                if kind == "problem" && problem_kind == "locked" {
-                    i.set_masked(true, cx);
+                i.set_masked(is_locked, cx);
+                if is_locked {
                     i.set_placeholder(label("Password", "Passwort"), cx);
                 }
             });
-            #[cfg(target_os = "macos")]
-            if kind == "problem" && problem_kind == "locked" {
+            if is_locked {
                 self.password_input.read(cx).focus_handle(cx).focus(window, cx);
             }
             self.remember = None;
@@ -546,15 +545,21 @@ impl Viewer {
                 if now == "pair" { self.pair_name_input.update(cx, |i, cx| i.set_text("", cx)); }
                 let short = address.strip_suffix(":7791").unwrap_or(&address).to_owned();
                 self.address_input.update(cx, |i, cx| i.set_text(&short, cx));
-                #[cfg(target_os = "macos")]
                 match now.as_str() {
                     "pair" => self.pair_input.read(cx).focus_handle(cx).focus(window, cx),
                     "address" => self.address_input.read(cx).focus_handle(cx).focus(window, cx),
-                    "second-factor" => self.password_input.read(cx).focus_handle(cx).focus(window, cx),
+                    "second-factor" => {
+                        self.password_input.update(cx, |i, cx| {
+                            i.set_masked(false, cx);
+                            i.set_placeholder("123456", cx);
+                        });
+                        self.password_input.read(cx).focus_handle(cx).focus(window, cx);
+                    }
                     _ => self.focus.focus(window, cx),
                 }
             }
-            // A code that was wrong, or a dialog that is over: the field starts empty.
+            // A code that was wrong, or a dialog that is over: clear the field; only reset
+            // `remember` when entering/leaving the dialog, not on a wrong code retry.
             if now == "second-factor" || was == "second-factor" {
                 self.password_input.update(cx, |i, cx| {
                     i.set_text("", cx);
@@ -563,7 +568,9 @@ impl Viewer {
                         i.set_placeholder("123456", cx);
                     }
                 });
-                self.remember = None;
+                if now != was {
+                    self.remember = None;
+                }
             }
             self.dialog_key = key;
             self.open_menu = None;
@@ -809,6 +816,25 @@ impl Viewer {
     #[cfg(windows)]
     fn titlebar(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
         remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &self.palette)
+    }
+
+    /// Windows caption buttons for the floating session pill (hidden in full screen), wired to
+    /// Windows' hit-test areas so Snap Layouts and native minimize/maximize/close work.
+    #[cfg(windows)]
+    pub fn window_buttons(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> Option<gpui::Div> {
+        use gpui::WindowControlArea;
+        use remoteman_ui::window_buttons::{WindowButton, window_buttons};
+        if self.state.b("fullscreen") || window.is_fullscreen() {
+            return None;
+        }
+        let hook = |button: WindowButton, el: gpui::Stateful<gpui::Div>| {
+            el.window_control_area(match button {
+                WindowButton::Minimize => WindowControlArea::Min,
+                WindowButton::Maximize => WindowControlArea::Max,
+                WindowButton::Close => WindowControlArea::Close,
+            })
+        };
+        Some(window_buttons(&[WindowButton::Minimize, WindowButton::Maximize, WindowButton::Close], window.is_maximized(), &self.palette, &hook))
     }
 
     #[cfg(target_os = "linux")]

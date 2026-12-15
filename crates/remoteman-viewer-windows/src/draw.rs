@@ -30,7 +30,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, HANDLE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, DXGI_STATUS_OCCLUDED, HANDLE, HWND, S_OK, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2DARRAY, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -308,13 +308,17 @@ impl PointerPass {
 /// draws everything else itself.
 pub enum Surface {
     Window(HWND),
+    /// A video-only DirectComposition window (the GPUI app draws all session chrome above it).
+    #[allow(dead_code)]
+    Video(HWND),
     #[allow(dead_code)]
     Panel(IDXGISwapChain1),
     /// The engine's full-screen window (`full.rs`): the picture in an HWND flip swap chain
-    /// that may tear, so a monitor that varies its refresh can follow the frames, and the
-    /// interface in a layer over it only while there is something of it to show.
+    /// that may tear, so a monitor that varies its refresh can follow the frames. When `with_ui`
+    /// is true, a Direct2D interface layer is hung over it; when false, the GPUI app draws the
+    /// session overlay above it.
     #[allow(dead_code)]
-    Full(HWND),
+    Full(HWND, bool),
 }
 
 /// Full screen's presenting: the window's swap chain is on a device of its own, which does
@@ -329,6 +333,37 @@ struct Presenter {
     stage_lock: IDXGIKeyedMutex,
     shared: ID3D11Texture2D,
     shared_lock: IDXGIKeyedMutex,
+}
+
+struct KeyedMutexGuard<'a> {
+    lock: &'a IDXGIKeyedMutex,
+    release_key: u64,
+}
+
+impl<'a> KeyedMutexGuard<'a> {
+    unsafe fn acquire(lock: &'a IDXGIKeyedMutex, key: u64, timeout_ms: u32, label: &str) -> Result<Self> {
+        let hr = unsafe { (lock.vtable().AcquireSync)(lock.as_raw(), key, timeout_ms) };
+        anyhow::ensure!(hr == S_OK, "{label}: AcquireSync({key}) returned {hr:?}");
+        Ok(Self { lock, release_key: key })
+    }
+
+    fn release_as(mut self, key: u64) -> Result<()> {
+        self.release_key = key;
+        let lock = self.lock;
+        std::mem::forget(self);
+        // SAFETY: we own the keyed mutex acquired above.
+        unsafe { lock.ReleaseSync(key)? };
+        Ok(())
+    }
+}
+
+impl Drop for KeyedMutexGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: release back with the original key on early return/unwind.
+        unsafe {
+            let _ = self.lock.ReleaseSync(self.release_key);
+        }
+    }
 }
 
 impl Presenter {
@@ -363,12 +398,13 @@ impl Presenter {
 
     /// Copy the stage into the swap chain's back buffer, on the presenting device.
     fn copy(&self, swap: &IDXGISwapChain1) -> Result<()> {
-        // SAFETY: calls on interfaces held here; the keyed mutex is taken and given back.
+        // SAFETY: calls on interfaces held here; the keyed mutex is acquired strictly (S_OK) and
+        // released even if `GetBuffer` fails.
         unsafe {
-            self.shared_lock.AcquireSync(1, 1000).context("the stage's turn")?;
+            let guard = KeyedMutexGuard::acquire(&self.shared_lock, 1, 1000, "the stage's turn")?;
             let back: ID3D11Texture2D = swap.GetBuffer(0)?;
             self.gpu.context.CopyResource(&back, &self.shared);
-            self.shared_lock.ReleaseSync(0)?;
+            guard.release_as(0)?;
         }
         Ok(())
     }
@@ -392,6 +428,14 @@ struct Layers {
     ui_on: bool,
 }
 
+/// DirectComposition host for a video-only underlay window (`Surface::Video`).
+struct VideoComp {
+    dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    _root: IDCompositionVisual,
+    video_visual: IDCompositionVisual,
+}
+
 struct Drawer {
     gpu: Gpu,
     swap: IDXGISwapChain1,
@@ -413,6 +457,7 @@ struct Drawer {
     /// The picture on screen, kept for drawing again when the window or the interface changes.
     shown: Option<Picture>,
     layers: Option<Layers>,
+    video_comp: Option<VideoComp>,
     /// The part of the window the picture's layer is cut to (`None`: not shown at all).
     clip: Option<Option<(i32, i32, i32, i32)>>,
     /// A panel's scale (pixels to one of the app's units) the swap chain is set to undo.
@@ -431,6 +476,17 @@ struct Drawer {
     presenter: Option<Presenter>,
     /// The computer's cursor's pass over the picture.
     pointer: PointerPass,
+}
+
+impl Drop for Drawer {
+    fn drop(&mut self) {
+        if !self.room.is_invalid() && !self.room.0.is_null() {
+            // SAFETY: owned waitable handle returned by GetFrameLatencyWaitableObject.
+            unsafe {
+                let _ = CloseHandle(self.room);
+            }
+        }
+    }
 }
 
 /// Whether DXGI lets this device's swap chains present with tearing allowed, which variable
@@ -754,8 +810,25 @@ impl Drawer {
         // through each call.
         unsafe {
             let mut full = None::<Presenter>;
+            let mut video_comp = None::<VideoComp>;
             let (swap, layers) = match surface {
                 Surface::Panel(swap) => (swap, None),
+                Surface::Video(hwnd) => {
+                    let mut client = windows::Win32::Foundation::RECT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client);
+                    let (width, height) = (client.right.max(8) as u32, client.bottom.max(8) as u32);
+                    let swap = picture_chain(&gpu, width, height)?;
+                    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&gpu.device.cast::<IDXGIDevice>()?).context("no DirectComposition")?;
+                    let target = dcomp.CreateTargetForHwnd(hwnd, true).context("a composition target for the video underlay")?;
+                    let (root, video_visual) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?);
+                    video_visual.SetContent(&swap)?;
+                    root.AddVisual(&video_visual, false, None)?;
+                    target.SetRoot(&root)?;
+                    dcomp.Commit()?;
+                    video_comp = Some(VideoComp { dcomp, _target: target, _root: root, video_visual });
+                    say!("video: DirectComposition picture layer under the GPUI window");
+                    (swap, None)
+                }
                 Surface::Window(hwnd) => {
                     let factory: IDXGIFactory2 = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
                     let mut client = windows::Win32::Foundation::RECT::default();
@@ -790,7 +863,7 @@ impl Drawer {
                     say!("interface: Direct2D on the same device, in a layer of its own over the picture's; text in {}", painter.family());
                     (swap, Some(Layers { painter, ui_swap, ui_target: None, dcomp, _target: target, video_visual: Some(video_visual), root, ui_visual, ui_on: true }))
                 }
-                Surface::Full(hwnd) => {
+                Surface::Full(hwnd, with_ui) => {
                     let presenting = Gpu::presenter()?;
                     let factory: IDXGIFactory2 = presenting.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
                     let mut client = windows::Win32::Foundation::RECT::default();
@@ -825,31 +898,36 @@ impl Drawer {
                     // Alt+Enter is no business of DXGI's here.
                     let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
                     full = Some(Presenter::stage(&gpu, presenting, width, height, desc.Format)?);
-                    let factory: IDXGIFactory2 = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
-                    let ui_desc = DXGI_SWAP_CHAIN_DESC1 {
-                        Width: width,
-                        Height: height,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                        BufferCount: 2,
-                        Scaling: DXGI_SCALING_STRETCH,
-                        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                        Flags: 0,
-                        ..Default::default()
-                    };
-                    let ui_swap = factory.CreateSwapChainForComposition(&gpu.device, &ui_desc, None).context("create the interface's swap chain")?;
-                    let dcomp: IDCompositionDevice = DCompositionCreateDevice(&gpu.device.cast::<IDXGIDevice>()?).context("no DirectComposition")?;
-                    let target = dcomp.CreateTargetForHwnd(hwnd, true).context("a composition target for the window")?;
-                    let (root, ui_visual) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?);
-                    ui_visual.SetContent(&ui_swap)?;
-                    // The interface's layer is hung on once there is something to show.
-                    target.SetRoot(&root)?;
-                    dcomp.Commit()?;
-                    let painter = Painter::new(&gpu.device)?;
-                    say!("full screen: the picture in the window's own swap chain (HWND, flip model{}), the interface in a layer over it only while it shows something", if tears { ", tearing allowed" } else { ", DXGI doesn't allow tearing" });
-                    (swap, Some(Layers { painter, ui_swap, ui_target: None, dcomp, _target: target, video_visual: None, root, ui_visual, ui_on: false }))
+                    if with_ui {
+                        let factory: IDXGIFactory2 = gpu.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
+                        let ui_desc = DXGI_SWAP_CHAIN_DESC1 {
+                            Width: width,
+                            Height: height,
+                            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                            BufferCount: 2,
+                            Scaling: DXGI_SCALING_STRETCH,
+                            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                            Flags: 0,
+                            ..Default::default()
+                        };
+                        let ui_swap = factory.CreateSwapChainForComposition(&gpu.device, &ui_desc, None).context("create the interface's swap chain")?;
+                        let dcomp: IDCompositionDevice = DCompositionCreateDevice(&gpu.device.cast::<IDXGIDevice>()?).context("no DirectComposition")?;
+                        let target = dcomp.CreateTargetForHwnd(hwnd, true).context("a composition target for the window")?;
+                        let (root, ui_visual) = (dcomp.CreateVisual()?, dcomp.CreateVisual()?);
+                        ui_visual.SetContent(&ui_swap)?;
+                        // The interface's layer is hung on once there is something to show.
+                        target.SetRoot(&root)?;
+                        dcomp.Commit()?;
+                        let painter = Painter::new(&gpu.device)?;
+                        say!("full screen: the picture in the window's own swap chain (HWND, flip model{}), the interface in a layer over it only while it shows something", if tears { ", tearing allowed" } else { ", DXGI doesn't allow tearing" });
+                        (swap, Some(Layers { painter, ui_swap, ui_target: None, dcomp, _target: target, video_visual: None, root, ui_visual, ui_on: false }))
+                    } else {
+                        say!("full screen: the picture in the window's own swap chain (HWND, flip model{}), GPUI overlay on demand", if tears { ", tearing allowed" } else { ", DXGI doesn't allow tearing" });
+                        (swap, None)
+                    }
                 }
             };
             let now = swap.GetDesc1()?;
@@ -907,6 +985,7 @@ impl Drawer {
                 own: None,
                 shown: None,
                 layers,
+                video_comp,
                 clip: None,
                 scale: (1.0, 1.0),
                 pq: false,
@@ -1048,7 +1127,7 @@ impl Drawer {
 
     /// A panel's swap chain is in the app's units: undo its scale, so a pixel is a pixel.
     fn set_scale(&mut self, scale: (f32, f32)) -> Result<()> {
-        if self.layers.is_some() || scale == self.scale || scale.0 <= 0.0 || scale.1 <= 0.0 {
+        if self.layers.is_some() || self.video_comp.is_some() || self.presenter.is_some() || scale == self.scale || scale.0 <= 0.0 || scale.1 <= 0.0 {
             return Ok(());
         }
         self.scale = scale;
@@ -1100,16 +1179,20 @@ impl Drawer {
     fn place_video(&mut self, area: Option<(i32, i32, i32, i32)>) -> Result<()> {
         if self.clip != Some(area) {
             self.clip = Some(area);
-            // A panel is the picture's place, all of it; in full screen the picture is drawn
-            // where it goes, in the window's own swap chain.
-            let Some(layers) = &self.layers else { return Ok(()) };
-            let Some(video_visual) = &layers.video_visual else { return Ok(()) };
+            let (dcomp, video_visual) = match (&self.layers, &self.video_comp) {
+                (Some(layers), _) => match &layers.video_visual {
+                    Some(v) => (&layers.dcomp, v),
+                    None => return Ok(()),
+                },
+                (None, Some(vc)) => (&vc.dcomp, &vc.video_visual),
+                (None, None) => return Ok(()),
+            };
             let (x, y, w, h) = area.unwrap_or((0, 0, 0, 0));
             let r = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: x as f32, top: y as f32, right: (x + w) as f32, bottom: (y + h) as f32 };
             // SAFETY: calls on interfaces held here; the rectangle lives through the call.
             unsafe {
                 video_visual.SetClip2(&r)?;
-                layers.dcomp.Commit()?;
+                dcomp.Commit()?;
             }
         }
         Ok(())
@@ -1156,9 +1239,10 @@ impl Drawer {
                 self.gpu.device.CreateRenderTargetView(&back, None, Some(&mut target))?;
                 self.target = target;
             }
-            if let Some(p) = &self.presenter {
-                p.stage_lock.AcquireSync(0, 1000).context("the stage's turn to be drawn")?;
-            }
+            let stage_guard = match &self.presenter {
+                Some(p) => Some(KeyedMutexGuard::acquire(&p.stage_lock, 0, 1000, "the stage's turn to be drawn")?),
+                None => None,
+            };
             let target = self.target.clone().context("no render target")?;
             let ctx = &self.gpu.context;
             // Everything is set each time: the flip model unbinds the back buffer at every
@@ -1213,8 +1297,8 @@ impl Drawer {
             }
             // Direct2D draws with the same context: leave nothing of ours bound to it.
             ctx.OMSetRenderTargets(None, None);
-            if let Some(p) = &self.presenter {
-                p.stage_lock.ReleaseSync(1)?;
+            if let Some(guard) = stage_guard {
+                guard.release_as(1)?;
             }
         }
         Ok(())
@@ -1267,11 +1351,9 @@ impl Drawer {
     fn read_picture(&self) -> Result<(usize, usize, DXGI_FORMAT, Vec<u8>)> {
         match &self.presenter {
             Some(p) => {
-                // SAFETY: the keyed mutex is taken and given back with the key it had.
-                unsafe { p.stage_lock.AcquireSync(1, 1000)? };
-                let read = self.read_texture(&p.stage);
-                unsafe { p.stage_lock.ReleaseSync(1)? };
-                read
+                // SAFETY: the keyed mutex is acquired strictly (S_OK) and always released with key 1.
+                let _guard = unsafe { KeyedMutexGuard::acquire(&p.stage_lock, 1, 1000, "read the stage")? };
+                self.read_texture(&p.stage)
             }
             None => self.read(&self.swap),
         }
