@@ -15,6 +15,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # linked: the driver's libraries are loaded when the program runs).
 COPY vendor/nv-codec-headers /usr/local/include/ffnvcodec
 RUN printf 'prefix=/usr/local\nincludedir=${prefix}/include\n\nName: ffnvcodec\nDescription: FFmpeg version of Nvidia Codec SDK headers\nVersion: 13.0.19.0\nCflags: -I${includedir}\n' > /usr/lib/x86_64-linux-gnu/pkgconfig/ffnvcodec.pc
+# Ubuntu 24.04 ships Vulkan headers 1.3.275, while FFmpeg 9.0.2 requires >= 1.3.277 for Vulkan video
+# decode. Install Khronos Vulkan-Headers (headers only; libvulkan.so.1 stays the user's own).
+ARG VULKAN_HEADERS=1.4.313
+RUN curl -fsSL "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VULKAN_HEADERS}.tar.gz" -o /tmp/vk.tar.gz \
+    && mkdir /tmp/vk && tar -xzf /tmp/vk.tar.gz -C /tmp/vk --strip-components=1 \
+    && rm -rf /usr/include/vulkan /usr/include/vk_video \
+    && cp -r /tmp/vk/include/vulkan /tmp/vk/include/vk_video /usr/include/ \
+    && sed -i "s/^Version:.*/Version: ${VULKAN_HEADERS}/" /usr/lib/x86_64-linux-gnu/pkgconfig/vulkan.pc \
+    && rm -rf /tmp/vk /tmp/vk.tar.gz
 # Its licence's text and which build it is (the release, its source's sha256, the configure
 # line) are kept in /opt/ffmpeg/share/licenses/ffmpeg before the source is deleted:
 # assemble.sh puts them in the AppImages.

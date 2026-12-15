@@ -10,13 +10,24 @@ use pw::spa;
 mod syncobj;
 pub mod wayland;
 
-// PipeWire 1.6 explicit-sync SPA constants, written out so builds against older libpipewire
-// headers (such as the Ubuntu 25.10 AppImage container) still compile and speak explicit sync
-// when run against PipeWire 1.6+ / Mutter 51.2.
+// PipeWire 1.2 / 1.6 explicit-sync SPA constants and struct, written out so builds against older
+// libpipewire headers (such as the Ubuntu 24.04 LTS AppImage container, PipeWire 1.0.5) still
+// compile and speak explicit sync when run against PipeWire 1.2+ / 1.6+ / Mutter 51.2.
+const SPA_META_SYNC_TIMELINE: u32 = 9;
+const SPA_DATA_SYNCOBJ: u32 = 5;
+const SPA_PARAM_BUFFERS_META_TYPE: u32 = 7;
 const SPA_POD_PROP_FLAG_DROP: u32 = 1 << 5;
 const SPA_PARAM_META_FEATURES: u32 = 3;
 const SPA_META_FEATURE_SYNC_TIMELINE_RELEASE: u32 = 1;
 const SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE: u32 = 1;
+
+#[repr(C)]
+struct SpaMetaSyncTimeline {
+    flags: u32,
+    padding: u32,
+    acquire_point: u64,
+    release_point: u64,
+}
 
 
 /// One frame as the compositor made it.
@@ -274,9 +285,9 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
             let sync = unsafe {
                 let ptr = spa::sys::spa_buffer_find_meta_data(
                     spa_buf,
-                    spa::sys::SPA_META_SyncTimeline,
-                    std::mem::size_of::<spa::sys::spa_meta_sync_timeline>(),
-                ) as *mut spa::sys::spa_meta_sync_timeline;
+                    SPA_META_SYNC_TIMELINE,
+                    std::mem::size_of::<SpaMetaSyncTimeline>(),
+                ) as *mut SpaMetaSyncTimeline;
                 (!ptr.is_null()).then_some(ptr)
             };
             // SAFETY: `spa_buf` is uniquely borrowed in this callback; `spa::buffer::Data` is
@@ -292,7 +303,7 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
                 }
             };
             let points = match (sync, &st.sync) {
-                (Some(m), Some(_)) if datas.len() >= 3 && datas[1].type_().as_raw() == spa::sys::SPA_DATA_SyncObj && datas[2].type_().as_raw() == spa::sys::SPA_DATA_SyncObj => {
+                (Some(m), Some(_)) if datas.len() >= 3 && datas[1].type_().as_raw() == SPA_DATA_SYNCOBJ && datas[2].type_().as_raw() == SPA_DATA_SYNCOBJ => {
                     // SAFETY: the meta is this buffer's, shared with the compositor for exactly
                     // this: we say we will signal the release point ourselves.
                     let m = unsafe { &mut *m };
@@ -431,8 +442,8 @@ fn buffers_param_synced() -> Result<Vec<u8>> {
         type_: spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
         id: spa::param::ParamType::Buffers.as_raw(),
         properties: vec![
-            Property { key: spa::sys::SPA_PARAM_BUFFERS_dataType, flags: PropertyFlags::empty(), value: Value::Int((1 << spa::sys::SPA_DATA_DmaBuf) | (1 << spa::sys::SPA_DATA_SyncObj)) },
-            Property { key: spa::sys::SPA_PARAM_BUFFERS_metaType, flags: PropertyFlags::MANDATORY, value: Value::Int(1 << spa::sys::SPA_META_SyncTimeline) },
+            Property { key: spa::sys::SPA_PARAM_BUFFERS_dataType, flags: PropertyFlags::empty(), value: Value::Int((1 << spa::sys::SPA_DATA_DmaBuf) | (1 << SPA_DATA_SYNCOBJ)) },
+            Property { key: SPA_PARAM_BUFFERS_META_TYPE, flags: PropertyFlags::MANDATORY, value: Value::Int(1 << SPA_META_SYNC_TIMELINE) },
         ],
     })
 }
@@ -444,8 +455,8 @@ fn sync_meta_param() -> Result<Vec<u8>> {
         type_: spa::sys::SPA_TYPE_OBJECT_ParamMeta,
         id: spa::param::ParamType::Meta.as_raw(),
         properties: vec![
-            Property { key: spa::sys::SPA_PARAM_META_type, flags: PropertyFlags::empty(), value: Value::Id(spa::utils::Id(spa::sys::SPA_META_SyncTimeline)) },
-            Property { key: spa::sys::SPA_PARAM_META_size, flags: PropertyFlags::empty(), value: Value::Int(std::mem::size_of::<spa::sys::spa_meta_sync_timeline>() as i32) },
+            Property { key: spa::sys::SPA_PARAM_META_type, flags: PropertyFlags::empty(), value: Value::Id(spa::utils::Id(SPA_META_SYNC_TIMELINE)) },
+            Property { key: spa::sys::SPA_PARAM_META_size, flags: PropertyFlags::empty(), value: Value::Int(std::mem::size_of::<SpaMetaSyncTimeline>() as i32) },
             // Dropped if the compositor doesn't have it.
             Property { key: SPA_PARAM_META_FEATURES, flags: PropertyFlags::from_bits_retain(SPA_POD_PROP_FLAG_DROP), value: Value::Int(SPA_META_FEATURE_SYNC_TIMELINE_RELEASE as i32) },
         ],
