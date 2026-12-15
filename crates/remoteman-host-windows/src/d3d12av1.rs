@@ -1035,6 +1035,9 @@ impl Encoder {
             self.gpu_context.CopyResource(&self.shared11, &self.input11);
             self.shared_value += 1;
             self.gpu_context.Signal(&self.fence11, self.shared_value)?;
+            // Flush immediately so D3D12's cross-device queue.Wait cannot deadlock waiting on a
+            // signal still buffered in the D3D11 user-mode command buffer.
+            self.gpu_context.Flush();
         }
 
         // What the driver is told of the slots: each slot's picture as a place in the list of

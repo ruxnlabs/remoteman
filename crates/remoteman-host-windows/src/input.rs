@@ -119,7 +119,7 @@ fn key(usage: u16) -> Option<Key> {
         0x50 => e(0x4B), // Left
         0x51 => e(0x50), // Down
         0x52 => e(0x48), // Up
-        0x53 => s(0x45), // Num Lock
+        0x53 => e(0x45), // Num Lock (extended 0x45; non-extended 0x45 is Pause)
         0x54 => e(0x35), // Keypad /
         0x55 => s(0x37), // Keypad *
         0x56 => s(0x4A), // Keypad -

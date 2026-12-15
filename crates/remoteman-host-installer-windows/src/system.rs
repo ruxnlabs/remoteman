@@ -193,11 +193,11 @@ pub fn private_dir(elevated: bool) -> io::Result<PathBuf> {
     Err(io::Error::other("no new folder could be made in Temp"))
 }
 
-/// Ends with Windows: one setup at a time.
+/// Ends with Windows: one setup at a time across all sessions (Session 0 updater + user UI).
 pub fn single_instance() -> bool {
     // SAFETY: the handle is kept for the life of the process on purpose.
     unsafe {
-        match CreateMutexW(None, true, &HSTRING::from(format!("Local\\{}", product().setup_name()))) {
+        match CreateMutexW(None, true, &HSTRING::from(format!("Global\\{}", product().setup_name()))) {
             Ok(_) => windows::Win32::Foundation::GetLastError() != windows::Win32::Foundation::ERROR_ALREADY_EXISTS,
             Err(_) => true,
         }
@@ -644,10 +644,20 @@ pub fn delete_at_restart(path: &Path) -> io::Result<()> {
 }
 
 /// After this process has ended, `dir` is deleted (by a hidden cmd.exe that waits a moment), and
-/// failing that when Windows restarts.
+/// failing that when Windows restarts. Passes `dir` through an environment variable with delayed
+/// expansion off so shell metacharacters in `%TEMP%` cannot inject commands.
 pub fn delete_after_exit(dir: &Path) {
-    let line = format!("/d /c \"ping -n 4 127.0.0.1 >nul & rd /s /q \"{}\"\"", dir.display());
-    let _ = std::process::Command::new(windows_dir().join(r"System32\cmd.exe")).raw_arg(line).current_dir(windows_dir()).creation_flags(CREATE_NO_WINDOW.0).spawn();
+    let dir_str = dir.as_os_str().to_string_lossy();
+    let safe_for_cmd = !dir_str.is_empty()
+        && !dir_str.chars().any(|c| matches!(c, '"' | '\r' | '\n' | '\0' | '%' | '&' | '|' | '<' | '>' | '^' | '!'));
+    if safe_for_cmd {
+        let _ = std::process::Command::new(windows_dir().join(r"System32\cmd.exe"))
+            .raw_arg("/d /v:off /c \"ping -n 4 127.0.0.1 >nul & rd /s /q \"%REMOTEMAN_CLEANUP_DIR%\"\"")
+            .env("REMOTEMAN_CLEANUP_DIR", dir.as_os_str())
+            .current_dir(windows_dir())
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .spawn();
+    }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let _ = delete_at_restart(&entry.path());

@@ -183,7 +183,7 @@ impl Archive {
                         }
                     }
                     Some(paths) => {
-                        let first = dest.join(&paths[0].path);
+                        let first = safe_join(dest, &paths[0].path)?;
                         each(&paths[0].path);
                         let (size, sha) = write_checked(&mut part, &first)?;
                         if size != blob.size || sha != blob.sha256 {
@@ -192,7 +192,7 @@ impl Archive {
                         }
                         done.push(Unpacked { path: first.clone(), size, sha256: sha.clone() });
                         for other in &paths[1..] {
-                            let to = dest.join(&other.path);
+                            let to = safe_join(dest, &other.path)?;
                             each(&other.path);
                             if let Some(parent) = to.parent() {
                                 std::fs::create_dir_all(parent)?;
@@ -209,6 +209,34 @@ impl Archive {
         }
         Ok(done)
     }
+}
+
+/// Joins a relative archive entry path onto `dest`, rejecting absolute paths, drive prefixes,
+/// and parent-directory (`..`) traversal components (Zip-Slip).
+fn safe_join(dest: &Path, entry: &str) -> io::Result<PathBuf> {
+    use std::path::Component;
+    if entry.is_empty() || entry.contains('\0') {
+        return Err(damaged("empty or invalid archive entry path"));
+    }
+    let rel = Path::new(entry);
+    let mut out = dest.to_path_buf();
+    let mut has_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                has_normal = true;
+                out.push(part);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(damaged(format!("unsafe archive path: {entry}")));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(damaged(format!("unsafe archive path: {entry}")));
+    }
+    Ok(out)
 }
 
 /// Writes `from` to `path` (making its folder), returning its size and SHA-256.

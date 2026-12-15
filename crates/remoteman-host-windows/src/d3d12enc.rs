@@ -1094,6 +1094,9 @@ impl Encoder {
             }
             self.shared_value += 1;
             self.gpu_context.Signal(&self.fence11, self.shared_value)?;
+            // Flush immediately so D3D12's cross-device queue.Wait cannot deadlock waiting on a
+            // signal still buffered in the D3D11 user-mode command buffer.
+            self.gpu_context.Flush();
         }
 
         // Newest first, so that each reference's distance grows along the list: the short-term

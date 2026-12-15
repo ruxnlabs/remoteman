@@ -75,6 +75,7 @@ bool UpdateXmlElementText(const wchar_t *targetElement, const wchar_t *replaceme
 	const wchar_t *pwszLocalName = nullptr;
 	const wchar_t *pwszValue = nullptr;
 	bool targetElementFound = false;
+	bool wroteReplacement = false;
 
 	while (S_OK == pReader->Read(&nodeType))
 	{
@@ -85,13 +86,50 @@ bool UpdateXmlElementText(const wchar_t *targetElement, const wchar_t *replaceme
 			{
 				return false;
 			}
-			pWriter->WriteStartElement(nullptr, pwszLocalName, nullptr);
-			targetElementFound = (wcscmp(pwszLocalName, targetElement) == 0);
+			{
+				const bool isEmpty = pReader->IsEmptyElement() != FALSE;
+				pWriter->WriteStartElement(nullptr, pwszLocalName, nullptr);
+				if (S_OK == pReader->MoveToFirstAttribute())
+				{
+					do
+					{
+						const wchar_t *attrName = nullptr;
+						const wchar_t *attrVal = nullptr;
+						if (SUCCEEDED(pReader->GetLocalName(&attrName, nullptr)) && attrName &&
+						    SUCCEEDED(pReader->GetValue(&attrVal, nullptr)) && attrVal)
+						{
+							pWriter->WriteAttributeString(nullptr, attrName, nullptr, attrVal);
+						}
+					} while (S_OK == pReader->MoveToNextAttribute());
+					pReader->MoveToElement();
+				}
+				const bool matched = (wcscmp(pwszLocalName, targetElement) == 0);
+				if (isEmpty)
+				{
+					if (matched)
+					{
+						pWriter->WriteString(replacementText);
+					}
+					pWriter->WriteEndElement();
+					targetElementFound = false;
+					wroteReplacement = false;
+				}
+				else
+				{
+					targetElementFound = matched;
+					wroteReplacement = false;
+				}
+			}
 			break;
 
 		case XmlNodeType_EndElement:
+			if (targetElementFound && !wroteReplacement)
+			{
+				pWriter->WriteString(replacementText);
+			}
 			pWriter->WriteEndElement();
 			targetElementFound = false;
+			wroteReplacement = false;
 			break;
 
 		case XmlNodeType_Text:
@@ -102,6 +140,7 @@ bool UpdateXmlElementText(const wchar_t *targetElement, const wchar_t *replaceme
 			if (targetElementFound)
 			{
 				pWriter->WriteString(replacementText);
+				wroteReplacement = true;
 				targetElementFound = false;
 			}
 			else
@@ -133,6 +172,11 @@ bool UpdateXmlElementText(const wchar_t *targetElement, const wchar_t *replaceme
 	{
 		return false;
 	}
+	hr = pWriter->Flush();
+	if (FAILED(hr))
+	{
+		return false;
+	}
 
 	pFileStream.Reset();
 	pOutFileStream.Reset();
@@ -155,7 +199,9 @@ bool UpdateXmlToggleSetting(bool toggle, const wchar_t *variable)
 
 bool UpdateXmlGpuSetting(const wchar_t *gpuName)
 {
-	return UpdateXmlElementText(L"gpu", gpuName);
+	// vdd_settings.xml nests the adapter name under <gpu><friendlyname>...</friendlyname></gpu>
+	// (matching DriverSettings.cpp).
+	return UpdateXmlElementText(L"friendlyname", gpuName);
 }
 
 bool UpdateXmlDisplayCountSetting(int displayCount)

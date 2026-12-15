@@ -68,7 +68,7 @@ fn nearest(scale: f32) -> usize {
 /// do (no scale asked, or it is the one already set). The recommended step sits `-min` steps up
 /// the table, as the lowest step is always the table's first.
 pub fn plan(scale: f32, r: Range) -> Option<i32> {
-    if !scale.is_finite() || (scale - 1.0).abs() < 0.005 || r.min > 0 || r.max < r.min {
+    if !scale.is_finite() || scale <= 0.0 || r.min > 0 || r.max < r.min {
         return None;
     }
     let recommended = -r.min;
@@ -84,7 +84,7 @@ fn percent(rel: i32, r: Range) -> u32 {
 /// Give the device's monitor (an output, `\\.\DISPLAY5`) the scale the device asked for. Best
 /// effort; only a monitor of the driver's is ever changed. Not in mirror mode (the caller's).
 pub fn apply(device: &str, scale: f32) {
-    if !scale.is_finite() || (scale - 1.0).abs() < 0.005 {
+    if !scale.is_finite() || scale <= 0.0 {
         return;
     }
     let sources = match crate::ccd::sources() {
@@ -154,7 +154,10 @@ mod tests {
 
     #[test]
     fn no_scale_leaves_it() {
-        assert_eq!(plan(1.0, r(-2, 1, 9)), None);
+        // An explicit 1.0 resets a previously scaled monitor back to 100%.
+        assert_eq!(plan(1.0, r(-2, 1, 9)), Some(-2));
+        assert_eq!(plan(1.0, r(-2, -2, 9)), None);
+        assert_eq!(plan(0.0, r(-2, 1, 9)), None);
         assert_eq!(plan(f32::NAN, r(-2, 1, 9)), None);
     }
 

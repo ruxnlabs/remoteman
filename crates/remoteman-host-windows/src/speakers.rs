@@ -295,11 +295,22 @@ fn unmute(saved: &MuteSaved, why: &str) {
         unsafe { endpoint_volume(&device)?.SetMute(false, std::ptr::null()) }.context("unmuting the sound output")
     });
     match result {
-        Ok(()) => tracing::info!(why, "the PC's speakers are unmuted again"),
-        Err(e) => tracing::warn!("the PC's speakers couldn't be unmuted: {e:#}"),
-    }
-    if let Some(f) = mute_file() {
-        let _ = std::fs::remove_file(f);
+        Ok(()) => {
+            tracing::info!(why, "the PC's speakers are unmuted again");
+            if let Some(f) = mute_file() {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        Err(e) => {
+            tracing::warn!("the PC's speakers couldn't be unmuted: {e:#}");
+            // Keep the recovery file when running as SYSTEM before any user has signed in, so
+            // the speakers can still be unmuted once the console user logs in.
+            if !crate::desk::is_system() || crate::desk::console_user().is_some() {
+                if let Some(f) = mute_file() {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
     }
 }
 
@@ -324,11 +335,20 @@ fn put_back(saved: &Saved, why: &str) {
         Ok(back)
     });
     match result {
-        Ok(back) => tracing::info!(roles = ?back, why, "the PC's speakers are the default output again"),
-        Err(e) => tracing::warn!("the PC's speakers couldn't be put back: {e:#}"),
-    }
-    if let Some(f) = file() {
-        let _ = std::fs::remove_file(f);
+        Ok(back) => {
+            tracing::info!(roles = ?back, why, "the PC's speakers are the default output again");
+            if let Some(f) = file() {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        Err(e) => {
+            tracing::warn!("the PC's speakers couldn't be put back: {e:#}");
+            if !crate::desk::is_system() || crate::desk::console_user().is_some() {
+                if let Some(f) = file() {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
     }
     *crate::sound::RECORD_FROM.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }

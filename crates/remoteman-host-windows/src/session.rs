@@ -55,8 +55,10 @@ struct Live {
     files: Files,
     /// The clipboard shared with the client, while it is.
     clipboard: Option<Clipboard>,
-    /// What the client copied, on its way in: its type and the content so far.
-    copied: BTreeMap<u32, (String, Vec<u8>)>,
+    /// Highest clipboard sequence number accepted from the client (drops stale out-of-order blobs).
+    clipboard_seq: Option<u32>,
+    /// What the client copied, on its way in: its seq, type and the content so far.
+    copied: BTreeMap<u32, (u32, String, Vec<u8>)>,
     /// What the picture is encoded as: a second display's picture is the same.
     mode: Mode,
     /// The client's second display, while it has one: its picture, and its pointer's way in.
@@ -348,7 +350,7 @@ impl Host {
         let wanted_refresh = if own.is_some() { given.refresh } else { want.refresh };
         let refresh = started.fps;
         let resize_refresh = (!started.desktop_copy && got.refresh == wanted_refresh).then_some(got.refresh);
-        self.live = Some(Live { mixer: Default::default(), pipeline, cursor, injector, monitor, resize_refresh, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
+        self.live = Some(Live { mixer: Default::default(), pipeline, cursor, injector, monitor, resize_refresh, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, clipboard_seq: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
         // A new picture shares the clipboard anew.
         self.share_clipboard(self.clipboard_wanted);
         {
@@ -495,24 +497,34 @@ impl Host {
     /// desktop pastes: text, or a picture as a PNG.
     fn copied(&mut self, event: &BlobEvent) {
         let Some(l) = self.live.as_mut() else { return };
+        if crate::desk::locked() {
+            l.copied.clear();
+            return;
+        }
         match event {
             BlobEvent::Open { id, header, .. } => {
                 let Ok(h) = serde_json::from_str::<ClipboardHeader>(header) else { return };
-                if l.clipboard.is_some() && h.size <= CLIPBOARD_LIMIT {
-                    l.copied.insert(*id, (h.mime, Vec::with_capacity(h.size as usize)));
+                if l.clipboard_seq.is_some_and(|last| h.seq < last) {
+                    return;
+                }
+                if l.clipboard.is_some() && h.size <= CLIPBOARD_LIMIT && l.copied.len() < 8 {
+                    l.copied.insert(*id, (h.seq, h.mime, Vec::with_capacity(h.size as usize)));
                 }
             }
             BlobEvent::Data { id, bytes } => {
                 let over = l.copied.get_mut(id).is_some_and(|c| {
-                    c.1.extend_from_slice(bytes);
-                    c.1.len() as u64 > CLIPBOARD_LIMIT
+                    c.2.extend_from_slice(bytes);
+                    c.2.len() as u64 > CLIPBOARD_LIMIT
                 });
                 if over {
                     l.copied.remove(id);
                 }
             }
             BlobEvent::Close { id, complete } => {
-                let (Some((mime, bytes)), Some(clipboard), true) = (l.copied.remove(id), l.clipboard.as_ref(), *complete) else { return };
+                let (Some((seq, mime, bytes)), Some(clipboard), true) = (l.copied.remove(id), l.clipboard.as_ref(), *complete) else { return };
+                if l.clipboard_seq.is_some_and(|last| seq < last) {
+                    return;
+                }
                 let mime = if mime.starts_with("text/plain") {
                     crate::clipboard::TEXT
                 } else if mime == crate::clipboard::PNG {
@@ -520,6 +532,7 @@ impl Host {
                 } else {
                     return tracing::info!(kind = mime, "the device copied something this host doesn't take (text and PNG only)");
                 };
+                l.clipboard_seq = Some(seq);
                 clipboard.offer(crate::clipboard::Copied { mime, bytes });
             }
         }
@@ -535,10 +548,15 @@ impl Host {
         if self.allowed.speakers_follow.load(Ordering::Relaxed) {
             self.switched = crate::speakers::Switched::engage();
         }
-        l.link.send_message(Message::SoundFormat { codec: "opus".into(), rate: sound::SAMPLE_RATE, channels: 2, frame_us: sound::FRAME_US as u32 });
         match Speaker::start(l.link.clone()) {
-            Ok(speaker) => self.sound = Some(speaker),
-            Err(e) => tracing::warn!("couldn't send the desktop's sound: {e:#}"),
+            Ok(speaker) => {
+                l.link.send_message(Message::SoundFormat { codec: "opus".into(), rate: sound::SAMPLE_RATE, channels: 2, frame_us: sound::FRAME_US as u32 });
+                self.sound = Some(speaker);
+            }
+            Err(e) => {
+                self.switched = None;
+                tracing::warn!("couldn't send the desktop's sound: {e:#}");
+            }
         }
     }
 

@@ -29,6 +29,7 @@ namespace Microsoft
 
 			void InitAdapter();
 			void FinishInit();
+			IDDCX_ADAPTER GetAdapter() const { return m_Adapter; }
 
 			void CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
 			bool DestroyMonitor(unsigned int index);

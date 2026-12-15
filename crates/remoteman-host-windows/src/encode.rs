@@ -46,13 +46,15 @@ pub struct Settings {
     pub light: Option<remoteman_encode::HdrLight>,
 }
 
-/// Whether the encoder this GPU gets can say BT.2020 PQ in its stream: NVENC's can; Media
-/// Foundation's encoders are not told (not built), so their pictures stay SDR.
+/// Whether the encoder this GPU gets can say BT.2020 PQ in its stream: NVENC and Direct3D 12
+/// encoders (AMD/Intel/NVIDIA) can; Media Foundation's encoders are not told (not built), so
+/// their pictures stay SDR.
 pub fn can_hdr(gpu: &Gpu) -> bool {
+    const INTEL: u32 = 0x8086;
     match WHICH.load(std::sync::atomic::Ordering::Relaxed) {
         NVENC | D3D12 => true,
         ANY_MAKERS => false,
-        _ => gpu.vendor == NVIDIA,
+        _ => gpu.vendor == NVIDIA || gpu.vendor == AMD || gpu.vendor == INTEL,
     }
 }
 

@@ -21,7 +21,7 @@
 //!   record can't show: see [`Channel::same_as`].
 
 use std::ffi::c_void;
-use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail, ensure};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -277,8 +277,10 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        // SAFETY: ours, and not used again.
-        let _ = unsafe { CloseHandle(self.handle) };
+        if !self.handle.is_invalid() && !self.handle.0.is_null() {
+            // SAFETY: ours, and not used again.
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
     }
 }
 
@@ -307,10 +309,10 @@ impl Channel {
             // from another process, hence the volatile reads and the check around them.
             let before = unsafe { sequence.read_volatile() };
             if before & 1 == 0 {
-                compiler_fence(Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::Acquire);
                 // SAFETY: as above.
                 let record = unsafe { self.view.read_volatile() };
-                compiler_fence(Ordering::SeqCst);
+                std::sync::atomic::fence(Ordering::Acquire);
                 // SAFETY: as above.
                 if unsafe { sequence.read_volatile() } == before {
                     let whole = record.magic == MAGIC && record.version == 1 && (record.slot as usize) < self.slots.len();

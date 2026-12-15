@@ -336,7 +336,16 @@ impl VigemTarget {
                 ptr,
                 size_of::<XusbRequestNotification>() as u32,
             );
-            if res.is_err() || stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Err(err) = res {
+                // Another VigemTarget dropping calls CancelIoEx on the shared bus handle, which
+                // cancels this pad's pending notification with ERROR_OPERATION_ABORTED (995).
+                // Re-arm instead of killing rumble on surviving controllers.
+                if err.code() == windows::Win32::Foundation::ERROR_OPERATION_ABORTED.to_hresult() {
+                    continue;
+                }
                 break;
             }
             let now = (req.large_motor, req.small_motor);

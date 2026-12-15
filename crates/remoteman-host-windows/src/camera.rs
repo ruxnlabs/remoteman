@@ -126,7 +126,7 @@ enum Need {
 }
 
 struct Decoder {
-    mft: IMFTransform,
+    mft: Option<IMFTransform>,
     need: Need,
     /// What the output is, as the decoder last said.
     out: OutputFormat,
@@ -141,17 +141,35 @@ struct OutputFormat {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // Release the MF COM interface *before* shutting down Media Foundation.
+        self.mft = None;
         unsafe {
             let _ = MFShutdown();
         }
     }
 }
 
+struct MfGuard(bool);
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
+}
+
 impl Decoder {
+    fn mft(&self) -> &IMFTransform {
+        self.mft.as_ref().expect("decoder MFT alive until Drop")
+    }
+
     fn new() -> Result<Decoder> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, 0)?;
+            let mut mf_guard = MfGuard(true);
             let mft: IMFTransform = CoCreateInstance(&CLSID_MSH264DecoderMFT, None, CLSCTX_INPROC_SERVER).context("Windows' H.264 decoder")?;
             if let Ok(attributes) = mft.GetAttributes() {
                 // One frame in, its picture out.
@@ -163,10 +181,11 @@ impl Decoder {
             input.SetUINT64(&MF_MT_FRAME_SIZE, (WIDTH as u64) << 32 | HEIGHT as u64)?;
             input.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
             mft.SetInputType(0, &input, 0).context("the decoder's input type")?;
-            let mut decoder = Decoder { mft, need: Need::First, out: OutputFormat { height: HEIGHT as usize, stride: WIDTH as usize, crop: (0, 0, WIDTH as usize, HEIGHT as usize) } };
+            let mut decoder = Decoder { mft: Some(mft), need: Need::First, out: OutputFormat { height: HEIGHT as usize, stride: WIDTH as usize, crop: (0, 0, WIDTH as usize, HEIGHT as usize) } };
             decoder.choose_output()?;
-            decoder.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            decoder.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            decoder.mft().ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            decoder.mft().ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+            mf_guard.0 = false;
             Ok(decoder)
         }
     }
@@ -176,20 +195,20 @@ impl Decoder {
         unsafe {
             let mut index = 0;
             let ty = loop {
-                let ty = self.mft.GetOutputAvailableType(0, index).context("no NV12 output on the decoder")?;
+                let ty = self.mft().GetOutputAvailableType(0, index).context("no NV12 output on the decoder")?;
                 if ty.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 {
                     break ty;
                 }
                 index += 1;
             };
-            self.mft.SetOutputType(0, &ty, 0).context("the decoder's output type")?;
+            self.mft().SetOutputType(0, &ty, 0).context("the decoder's output type")?;
             self.read_output_type()
         }
     }
 
     fn read_output_type(&mut self) -> Result<()> {
         unsafe {
-            let ty = self.mft.GetOutputCurrentType(0)?;
+            let ty = self.mft().GetOutputCurrentType(0)?;
             let size = ty.GetUINT64(&MF_MT_FRAME_SIZE)?;
             let (width, height) = ((size >> 32) as usize, (size & 0xFFFF_FFFF) as usize);
             let stride = ty.GetUINT32(&MF_MT_DEFAULT_STRIDE).map(|s| s as i32).ok().filter(|s| *s > 0).map_or(width, |s| s as usize);
@@ -220,7 +239,7 @@ impl Decoder {
         if self.need == Need::Keyframe {
             // Forget the damaged sequence.
             unsafe {
-                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self.mft().ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             }
         }
         match self.feed(data, capture_us, canvas) {
@@ -253,7 +272,7 @@ impl Decoder {
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime((capture_us as i64).saturating_mul(10))?;
-            self.mft.ProcessInput(0, &sample, 0)?;
+            self.mft().ProcessInput(0, &sample, 0)?;
             // The decoder may have more than one picture for what it was given (it has been fed
             // whole frames, but be ready); the last one is what is shown.
             let mut shown = false;
@@ -271,7 +290,7 @@ impl Decoder {
     /// Ask for one picture. `Ok(false)`: the decoder wants more input.
     fn output(&mut self, canvas: &mut [u8]) -> Result<bool> {
         unsafe {
-            let info = self.mft.GetOutputStreamInfo(0)?;
+            let info = self.mft().GetOutputStreamInfo(0)?;
             let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
             let mut ours = None;
             if !provides {
@@ -283,7 +302,7 @@ impl Decoder {
             }
             let mut buffers = [MFT_OUTPUT_DATA_BUFFER { dwStreamID: 0, pSample: std::mem::ManuallyDrop::new(ours), dwStatus: 0, pEvents: std::mem::ManuallyDrop::new(None) }];
             let mut status = 0u32;
-            let result = self.mft.ProcessOutput(0, &mut buffers, &mut status);
+            let result = self.mft().ProcessOutput(0, &mut buffers, &mut status);
             let sample = std::mem::ManuallyDrop::take(&mut buffers[0].pSample);
             let _events = std::mem::ManuallyDrop::take(&mut buffers[0].pEvents);
             match result {
@@ -338,20 +357,27 @@ struct Tally {
 #[derive(Default)]
 pub struct Feed {
     tx: Option<mpsc::SyncSender<Frame>>,
+    thread: Option<std::thread::JoinHandle<()>>,
     /// Frames that came before the message saying the camera is on (they travel apart, so the
     /// first can overtake it), with when each came.
     early: Vec<(Instant, Frame)>,
 }
 
 impl Feed {
+    fn stop_thread(&mut self) {
+        self.tx = None;
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// The device switched its camera on or off. `name` is the device's name.
     pub fn take(&mut self, on: bool, codec: &str, name: &str, link: Link) {
-        // The frames that overtook this message are kept for the camera it switches on.
-        self.tx = None;
+        // Always wait for any previous camera thread to finish tearing down the shared ring
+        // before spawning a new one (prevents old Drop clearing `active` on the new ring).
+        self.stop_thread();
         if !on {
             self.early.clear();
-        }
-        if !on {
             return;
         }
         if !codec.is_empty() && codec != "h264" {
@@ -372,13 +398,14 @@ impl Feed {
             }
         });
         match started {
-            Ok(_) => {
+            Ok(handle) => {
                 for (came, frame) in self.early.drain(..) {
                     if came.elapsed() < Duration::from_millis(500) {
                         let _ = tx.try_send(frame);
                     }
                 }
                 self.tx = Some(tx);
+                self.thread = Some(handle);
             }
             Err(e) => tracing::warn!("couldn't start the camera's thread: {e}"),
         }
@@ -403,8 +430,14 @@ impl Feed {
 
     /// The device is gone: the camera leaves (its thread ends when the channel closes).
     pub fn clear(&mut self) {
-        self.tx = None;
+        self.stop_thread();
         self.early.clear();
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        self.stop_thread();
     }
 }
 

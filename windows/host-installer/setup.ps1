@@ -295,7 +295,10 @@ function Install {
   $added = (& pnputil.exe /add-driver $inf) -join "`n"
   $new = @(Driver-Packages | Where-Object { $before -notcontains $_ })
   if ($new.Count -eq 0 -and $added -notmatch 'Published Name') { throw "pnputil did not take the driver: $added" }
-  $made.driverInfs = @($new)
+  if ($new.Count -gt 0) {
+    $existing = @($made.driverInfs | Where-Object { $_ })
+    $made.driverInfs = @($existing + $new | Select-Object -Unique)
+  }
   Save-Record $made
   Say "driver packages added: $($new -join ', ') (pnputil: $(($added -split "`n" | Select-String 'Published Name') -join ''))"
   Add-Type $source
@@ -309,11 +312,15 @@ function Install {
   Say "display device: $result"
   if ($result -notlike 'ok*') { throw "the display device: $result" }
 
-  # Other computers reach the host on its port; nobody has to answer Windows' question.
+  # Other computers reach the host on its port and discover it via mDNS; nobody has to answer Windows' question.
   Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  Get-NetFirewallRule -DisplayName "$name (mDNS)" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  Get-NetFirewallRule -DisplayName "$name (mDNS)" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   New-NetFirewallRule -DisplayName $name -Description 'remoteman: devices connecting to this computer' -Direction Inbound `
     -Action Allow -Protocol UDP -LocalPort $port -Program $exe -Profile Any | Out-Null
-  Say "firewall rule for UDP $port"
+  New-NetFirewallRule -DisplayName "$name (mDNS)" -Description 'remoteman: LAN discovery over mDNS' -Direction Inbound `
+    -Action Allow -Protocol UDP -LocalPort 5353 -Program $exe -Profile Private,Domain | Out-Null
+  Say "firewall rules for UDP $port and mDNS UDP 5353"
 
   # Earlier installs started the host at each logon from a scheduled task: gone, or two hosts
   # would fight over the port.
@@ -519,6 +526,7 @@ function Uninstall {
   Get-Process -Name remoteman-host -ErrorAction SilentlyContinue | Where-Object Path -eq $exe |
     ForEach-Object { Stop-Process -Id $_.Id -Force }
   Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+  Get-NetFirewallRule -DisplayName "$name (mDNS)" -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   Unregister-Camera $made
 
   if ($made -and $made.deviceMade) {
@@ -540,6 +548,7 @@ function Uninstall {
   if ($made -and $made.settingsMade) { Remove-Item -Recurse -Force $settingsFolder -ErrorAction SilentlyContinue }
   Remove-Item -Recurse -Force $state -ErrorAction SilentlyContinue
   $parent = Split-Path $state
+  Remove-Item -Recurse -Force (Join-Path $parent 'updates') -ErrorAction SilentlyContinue
   if ((Test-Path $parent) -and -not (Get-ChildItem $parent)) { Remove-Item $parent }
   Remove-Item $record -ErrorAction SilentlyContinue
   Say "uninstalled"

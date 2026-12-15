@@ -144,6 +144,14 @@ _Use_decl_annotations_
 	{
 		VDD_LOG_DEBUG("Device cleanup callback triggered");
 
+		// Synchronize teardown with g_Mutex and clear g_GlobalDevice *before* deleting the
+		// IndirectDeviceContext so concurrent control IOCTLs and EvtDriverUnload cannot UAF.
+		lock_guard<mutex> lock(g_Mutex);
+		if (g_GlobalDevice == Object)
+		{
+			g_GlobalDevice = nullptr;
+		}
+
 		// Automatically cleanup the context when the WDF object is about to be deleted
 		auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(Object);
 		if (pContext && pContext->pContext)
@@ -253,7 +261,10 @@ _Use_decl_annotations_
 	}
 
 	// Save global reference after successful device creation
-	g_GlobalDevice = Device;
+	{
+		lock_guard<mutex> lock(g_Mutex);
+		g_GlobalDevice = Device;
+	}
 
 	return Status;
 }
@@ -267,31 +278,22 @@ _Use_decl_annotations_
 	                     << "\n  Device Handle: " << static_cast<void *>(Device)
 	                     << "\n  Previous State: " << PreviousState);
 
-	// This function is called by WDF to start the device in the fully-on power state.
-	// For IDDCX 1.10 power management: when recovering from low-power state (D3),
-	// we need to ensure the adapter is initialized so the system can re-assign SwapChain.
-
 	auto *pContext = WdfObjectGet_IndirectDeviceContextWrapper(Device);
 	if (pContext && pContext->pContext)
 	{
-		// Check if we're recovering from a low-power state
-		if (PreviousState == WdfPowerDeviceD3 || PreviousState == WdfPowerDeviceD3Final)
+		// IddCxAdapterInitAsync may only be called once per WDFDEVICE (a second call after D3->D0
+		// wake returns STATUS_ALREADY_REGISTERED). Only initialize when the adapter is not yet
+		// registered.
+		if (pContext->pContext->GetAdapter() == nullptr)
 		{
-			VDD_LOG_INFO("Recovering from low-power state (D3), reinitializing adapter...");
+			VDD_LOG_DEBUG("Initializing adapter...");
+			pContext->pContext->InitAdapter();
+			VDD_LOG_DEBUG("InitAdapter called successfully.");
 		}
 		else
 		{
-			VDD_LOG_DEBUG("Initializing adapter...");
+			VDD_LOG_INFO("Returning to D0 with existing IddCx adapter; skipping duplicate InitAdapter");
 		}
-
-		// Initialize adapter (safe to call multiple times)
-		pContext->pContext->InitAdapter();
-
-		VDD_LOG_DEBUG("InitAdapter called successfully.");
-
-		// Only IddCx can provide the swap-chain handle, render adapter and frame
-		// event required to create a processor. If the active display needs a new
-		// swap chain after D3, IddCx supplies it through AssignSwapChain.
 	}
 	else
 	{

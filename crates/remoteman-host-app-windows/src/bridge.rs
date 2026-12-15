@@ -106,8 +106,12 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wparam: WPARAM, lp
             if data.dwData != OPEN {
                 return LRESULT(0);
             }
-            // SAFETY: as above; cbData bytes at lpData.
-            let bytes = unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) };
+            // SAFETY: as above; cbData bytes at lpData (guard null for zero-length messages).
+            let bytes = if data.cbData == 0 || data.lpData.is_null() {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) }
+            };
             let page = Page::from_tag(&String::from_utf8_lossy(bytes));
             crate::log::say(&format!("another start asked for the window ({})", page.map(Page::tag).unwrap_or("as it was")));
             to_app(Event::Open(page));

@@ -117,14 +117,16 @@ fn default_output() -> Option<String> {
     if let Some(id) = record_from() {
         return Some(id);
     }
-    // SAFETY: COM calls on this thread's own objects; the id is read and freed.
-    unsafe {
+    // Under the SYSTEM service, impersonate the signed-in console user when querying the default
+    // render endpoint so we record the same output (e.g. headset) that speakers.rs mutes.
+    let read = || unsafe {
         let device = enumerator().ok()?.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let id = device.GetId().ok()?;
         let text = id.to_string().ok();
         CoTaskMemFree(Some(id.0 as *const _));
         text
-    }
+    };
+    crate::desk::as_console_user(read).flatten().or_else(read)
 }
 
 /// The default output, recorded back: its client, its recording side, its name and its id.
@@ -134,7 +136,13 @@ fn open_loopback() -> Result<(IAudioClient, IAudioCaptureClient, String, String)
     unsafe {
         let device = match record_from() {
             Some(id) => enumerator()?.GetDevice(&windows::core::HSTRING::from(id)).context("the sound output to record has gone")?,
-            None => enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole).context("this computer has no sound output to record from")?,
+            None => {
+                let console_dev = crate::desk::as_console_user(|| enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole).map_err(anyhow::Error::from));
+                match console_dev {
+                    Some(Ok(d)) => d,
+                    _ => enumerator()?.GetDefaultAudioEndpoint(eRender, eConsole).context("this computer has no sound output to record from")?,
+                }
+            }
         };
         let name = name_of(&device);
         let id = device.GetId().ok().and_then(|i| {
