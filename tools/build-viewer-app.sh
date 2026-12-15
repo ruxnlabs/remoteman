@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: tools/build-viewer-app.sh [--dmg] [--developer-id IDENTITY] [--notarize KEYCHAIN_PROFILE] [--update-feed HTTPS_URL]
+# Usage: [RM_VIEWER_OUTPUT=DIR] tools/build-viewer-app.sh [--dmg] [--developer-id IDENTITY] [--notarize KEYCHAIN_PROFILE] [--update-feed HTTPS_URL]
 # Builds the local arm64 Viewer app with the selected Xcode.
 set -eu
 cd "$(dirname "$0")/.."
@@ -42,7 +42,7 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         --help|-h)
-            printf '%s\n' 'Usage: tools/build-viewer-app.sh [--dmg] [--developer-id IDENTITY] [--notarize KEYCHAIN_PROFILE] [--update-feed HTTPS_URL]'
+            printf '%s\n' 'Usage: [RM_VIEWER_OUTPUT=DIR] tools/build-viewer-app.sh [--dmg] [--developer-id IDENTITY] [--notarize KEYCHAIN_PROFILE] [--update-feed HTTPS_URL]'
             exit 0
             ;;
         *) fail "Unknown option: $1" ;;
@@ -60,7 +60,7 @@ developer_dir=${DEVELOPER_DIR:-$(xcode-select -p)}
 [ -x "$developer_dir/usr/bin/xcodebuild" ] || fail 'Set DEVELOPER_DIR to a full Xcode developer directory.'
 
 app_name='Remoteman Viewer.app'
-output="$PWD/../viewer"
+output="${RM_VIEWER_OUTPUT:-$PWD/../viewer}"
 app="$output/$app_name"
 mkdir -p "$output"
 stage=$(mktemp -d "$output/.build-viewer.XXXXXX")

@@ -1,8 +1,12 @@
-// swiftc tools/live-check.swift -o ../live-check; live-check window|key CODE [cmd]|run-dialog|move X Y|click X Y|ocr PNG|menu-item TITLE [press]
+// swiftc tools/live-check.swift -o ../live-check; live-check mark|window|key CODE [cmd|shift]|run-dialog|move X Y|click X Y|ocr PNG|menu-item TITLE [press]
 import AppKit
 import Vision
 
 let args = Array(CommandLine.arguments.dropFirst())
+if args == ["mark"] {
+    print(String(format: "remoteman: cursor mark t_s=%.6f", Double(DispatchTime.now().uptimeNanoseconds) / 1e9))
+    exit(0)
+}
 let computer = ProcessInfo.processInfo.environment["RM_TEST_COMPUTER"]
 let viewer = ProcessInfo.processInfo.environment["RM_TEST_VIEWER"] == "viewer"
 if args.first == "ocr", args.count == 2 {
@@ -96,9 +100,12 @@ if args == ["run-dialog"] {
 } else if args == ["select-line"] {
     let shift: CGEventFlags = [.maskShift, CGEventFlags(rawValue: 2)]
     key(56, true, shift); key(115, true, shift); key(115, false, shift); key(56, false)
-} else if (args.count == 2 || (args.count == 3 && args[2] == "cmd")), args[0] == "key", let code = UInt16(args[1]) {
-    let flags: CGEventFlags = args.count == 3 ? .maskCommand : []
+} else if (args.count == 2 || (args.count == 3 && ["cmd", "shift"].contains(args[2]))), args[0] == "key", let code = UInt16(args[1]) {
+    let shift = args.last == "shift"
+    let flags: CGEventFlags = shift ? [.maskShift, CGEventFlags(rawValue: 2)] : args.count == 3 ? .maskCommand : []
+    if shift { key(56, true, flags) }
     key(code, true, flags); key(code, false, flags)
+    if shift { key(56, false) }
 } else if args.count == 3, ["click", "move", "timed-click"].contains(args[0]),
           let x = Double(args[1]), let y = Double(args[2]), (0...1).contains(x), (0...1).contains(y) {
     let p = CGPoint(x:bounds.minX+x*bounds.width, y:bounds.minY+y*bounds.height)
