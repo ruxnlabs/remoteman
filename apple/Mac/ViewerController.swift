@@ -173,6 +173,7 @@ final class ViewerController {
         overlay.onToggleFullScreen = { [weak self] in
             self?.toggleFullScreen()
         }
+        overlay.onStatsChanged = { [weak self] in self?.notifyChanged() }
         overlay.onFilesDropped = { [weak self] urls in
             self?.sendFiles(urls) ?? false
         }
@@ -1444,6 +1445,7 @@ final class ViewerController {
             "clipboard": session.clipboardOn,
             "has_files": Features.fileTransfer && session.has("files"),
             "show_stats": session.showStats,
+            "metal_stats": overlay.metalStatsVisible,
             "figures_line": figuresLine,
             "transfer": transferText,
             "transfer_moving": transferMoving,

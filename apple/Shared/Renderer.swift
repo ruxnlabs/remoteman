@@ -131,7 +131,7 @@ final class VideoRenderer {
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d) else { return nil }
-        let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000)
+        let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000, overlays: false)
         cb.commit()
         cb.waitUntilCompleted()
         _ = keep
@@ -147,6 +147,10 @@ final class VideoRenderer {
     private var pending: Frame?
     private var current: Frame?
     private var needsRedraw = false
+    #if REMOTEMAN_METAL_STATS
+        let statsTexture = StatsTexture()
+        let presentationDiagnostics = PresentationDiagnostics()
+    #endif
 
     // Metal-drawn captured host cursor (macOS captured pointer mode): keeps the view tree free
     // of AppKit subviews above CAMetalLayer so direct-to-display scanout works while captured.
@@ -396,6 +400,10 @@ final class VideoRenderer {
         lock.lock()
         pending = nil
         current = nil
+        #if REMOTEMAN_METAL_STATS
+            presentationDiagnostics.reset()
+            statsTexture.hide()
+        #endif
         cursorOverlay.visible = false
         needsRedraw = true
         lock.unlock()
@@ -463,9 +471,11 @@ final class VideoRenderer {
         return (ty, tc, y, c, eightBit)
     }
 
-    private func encode(
+    /// One pass for video and optional live controls. Probes and saved images
+    /// request the video alone, independently of zoom.
+    func encode(
         _ pb: CVPixelBuffer?, into target: MTLTexture, format: MTLPixelFormat, commandBuffer: MTLCommandBuffer, zoomed: Bool = true,
-        room: Float? = nil
+        room: Float? = nil, overlays: Bool = true
     ) -> [Any] {
         // An HDR picture into a float target keeps its light; into any other (a screenshot) it is
         // eased down to SDR white.
@@ -500,8 +510,13 @@ final class VideoRenderer {
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             keep = [ky, kc, pb]
 
-            // Draw captured host cursor inside Metal (live view only, not probe/snapshot).
-            if zoomed {
+            if overlays {
+                #if REMOTEMAN_METAL_STATS
+                    statsTexture.encode(into: target, encoder: enc, commandBuffer: commandBuffer) {
+                        cursorPipeline(format, hdr: float)
+                    }
+                #endif
+                // Keep the captured host cursor above the card.
                 lock.lock()
                 let cur = cursorOverlay
                 lock.unlock()
@@ -532,6 +547,9 @@ final class VideoRenderer {
     /// Draw the newest frame if there is one that hasn't been shown. Call at each display refresh.
     func draw(sized: Bool = true) {
         lock.lock()
+        #if REMOTEMAN_METAL_STATS
+            let ticket = pending.map { _ in presentationDiagnostics.beginFrame() }
+        #endif
         let fresh = pending
         pending = nil
         if let fresh { current = fresh }
@@ -549,7 +567,18 @@ final class VideoRenderer {
         #if MAC_GPUI_REPLAY
             let waiting = DispatchTime.now().uptimeNanoseconds
         #endif
-        guard let drawable = layer.nextDrawable(), let cb = queue.makeCommandBuffer() else {
+        let drawable = layer.nextDrawable()
+        #if REMOTEMAN_METAL_STATS
+            if let ticket {
+                drawable?.addPresentedHandler { [weak self] d in
+                    self?.presentationDiagnostics.presented(ticket, at: d.presentedTime)
+                }
+            }
+        #endif
+        guard let drawable, let cb = queue.makeCommandBuffer() else {
+            #if REMOTEMAN_METAL_STATS
+                if redraw { setNeedsRedraw() }
+            #endif
             if !reportedNoDrawable { reportedNoDrawable = true; print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))") }
             return
         }
@@ -587,6 +616,11 @@ final class VideoRenderer {
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
             // When the GPU had finished drawing it, against when it came.
+            #if REMOTEMAN_METAL_STATS
+                if let ticket, !keep.isEmpty, done.status == .completed {
+                    self?.presentationDiagnostics.gpuEnded(ticket, at: done.gpuEndTime)
+                }
+            #endif
             if let came, let self, done.gpuEndTime > 0 {
                 #if MAC_GPUI_REPLAY
                     if let n = gpuFrame { ReplayTrace.shared.add("gpu", n, UInt64(done.gpuEndTime * 1e9), 0) }
@@ -625,7 +659,7 @@ final class VideoRenderer {
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d), let cb = queue.makeCommandBuffer() else { return nil }
-        let keep = encode(pb, into: target, format: .bgra8Unorm, commandBuffer: cb, zoomed: false)
+        let keep = encode(pb, into: target, format: .bgra8Unorm, commandBuffer: cb, zoomed: false, overlays: false)
         guard !keep.isEmpty else { return nil }
         withExtendedLifetime(keep) {
             cb.commit()
