@@ -52,3 +52,7 @@ python3 tools/read-live-text.py text.csv START_NS
 The offline crop is 380 × 122 pixels. For live capture, specify its rectangle on the Mac main display in points. On a display at 1× use 380 × 122 points. Check registration against a stationary target. ScreenCaptureKit requests 240 samples per second and writes a timestamp and five errors for each complete display sample. An idle display can supply fewer samples.
 
 Capture the previous scene first. Record the Mac host-clock time in nanoseconds immediately before triggering the switch and hold the target through the final sample. The analyzer uses the first sample at or beyond the default 1000 ms endpoint as its final check and reports missing coverage. The provisional limits are a mean absolute error of 32 for the marker and 5 for each glyph group. Output includes the first observed marker, the onset of a pass sustained through the final sample, its preceding failing sample or trigger, and the largest sampling gap. Options `--duration-ms`, `--marker-limit` and `--glyph-limit` adjust these criteria.
+
+## Mac viewer
+
+- `tools/test-macos-gaming.sh` checks live Gaming Mode transitions, decoder restoration and fullscreen exit fitting without starting the app or connecting to a host.

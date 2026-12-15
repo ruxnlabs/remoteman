@@ -80,6 +80,11 @@ typedef struct rm_callbacks {
     void (*on_frame2)(void *ctx, const uint8_t *data, size_t len, uint8_t key, uint32_t number, uint64_t capture_us, int64_t age_us);
 } rm_callbacks;
 
+// Call on the same thread during on_frame. Returns 1 for matching timestamps on the host's
+// capture_us clock, otherwise 0. sync_rtt_us is the round trip of the clock sample used for
+// age_us, even without host timestamps. Missing values are zero. Any output may be NULL.
+int32_t rm_current_frame_timing(uint64_t *encode_start_us, uint64_t *encode_end_us, uint64_t *send_us, uint64_t *sync_rtt_us);
+
 // Forget a host this device paired with (`host` as given to rm_client_connect): its key is
 // thrown away, so connecting again needs pairing again. 1 forgotten, 0 it wasn't known, -1 it
 // couldn't be removed. The host still trusts this device until it is revoked there.
@@ -168,6 +173,8 @@ int32_t rm_client_close_code(const rm_client *client);
 
 // Frames lost, keyframes asked for, and the shortest round trip in microseconds.
 void rm_client_stats(const rm_client *client, uint32_t *lost, uint32_t *keyframe_requests, uint32_t *round_trip_us);
+// Most recent ping round trip, zero before the first reply or after three seconds without one.
+uint32_t rm_client_latest_round_trip_us(const rm_client *client);
 
 // Input. None of these block. Positions are fractions (0 to 1) of the display from its top left.
 void rm_client_pointer_to(const rm_client *client, float x, float y);
@@ -409,6 +416,9 @@ uint64_t rm_host_now_us(const rm_host *host);
 // before encoding and never after (every frame refers to the one before; no B-frames, no
 // periodic keyframes). Returns 1 if taken, 0 if no client is connected.
 int32_t rm_host_send_frame(const rm_host *host, const uint8_t *data, size_t len, uint8_t key, uint64_t capture_us);
+/* Same as rm_host_send_frame, with the host's rm_host_now_us readings around the encoder call. */
+int32_t rm_host_send_frame_timed(const rm_host *host, const uint8_t *data, size_t len, uint8_t key,
+                                uint64_t capture_us, uint64_t encode_start_us, uint64_t encode_end_us);
 
 // For clients with cursor_apart: the cursor's image when it changes (premultiplied RGBA, rows
 // top to bottom, in the display's pixels; width 0 for no cursor), and its position whenever it

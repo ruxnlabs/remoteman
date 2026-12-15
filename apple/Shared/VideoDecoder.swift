@@ -24,15 +24,40 @@ struct StreamInfo: Equatable {
     }
 }
 
+/// Host intervals use a single monotonic clock. The RTT is the sample used
+/// to align that clock with the viewer, independent of the latest ping.
+struct HostFrameTiming {
+    struct Stages {
+        let beforeEncodeMs: Double
+        let encodeMs: Double
+        let afterEncodeMs: Double
+        let captureToSendMs: Double
+
+        init?(captureUs: UInt64, encodeStartUs: UInt64, encodeEndUs: UInt64, sendUs: UInt64) {
+            guard captureUs <= encodeStartUs, encodeStartUs <= encodeEndUs, encodeEndUs <= sendUs else { return nil }
+            beforeEncodeMs = Double(encodeStartUs - captureUs) / 1000
+            encodeMs = Double(encodeEndUs - encodeStartUs) / 1000
+            afterEncodeMs = Double(sendUs - encodeEndUs) / 1000
+            captureToSendMs = Double(sendUs - captureUs) / 1000
+        }
+    }
+
+    var stages: Stages?
+    var syncRTTUs: UInt64 = 0
+}
+
 struct DecodedFrame {
     let pixelBuffer: CVPixelBuffer
     let number: UInt32
     let captureUs: UInt64
     /// From handing the frame to VideoToolbox to getting the picture back.
-    let decodeSeconds: Double
+    var decodeSeconds: Double { Double(decodedNs - decodeStartNs) / 1e9 }
+    let decodeStartNs: UInt64
+    let decodedNs: UInt64
     /// The frame's age when the core handed it over (-1 if unknown), and when that was (uptime ns).
     let ageUs: Int64
     let receivedNs: UInt64
+    let hostTiming: HostFrameTiming
 }
 
 final class VideoDecoder {
@@ -71,8 +96,8 @@ final class VideoDecoder {
     }
 
     /// Decode one frame. Call from one thread at a time, in stream order.
-    func decode(_ data: UnsafeRawBufferPointer, key: Bool, number: UInt32, captureUs: UInt64, ageUs: Int64 = -1) throws {
-        let receivedNs = DispatchTime.now().uptimeNanoseconds
+    func decode(_ data: UnsafeRawBufferPointer, key: Bool, number: UInt32, captureUs: UInt64, ageUs: Int64 = -1,
+                receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds, hostTiming: HostFrameTiming = .init()) throws {
         let bytes = data.bindMemory(to: UInt8.self)
         var payload: [UInt8]
         switch info.codec {
@@ -155,11 +180,10 @@ final class VideoDecoder {
             #if MAC_GPUI_REPLAY
                 ReplayTrace.shared.add("decoded", number, decoded, receivedNs)
             #endif
-            let took = Double(decoded - started) / 1e9
             onFrame(
                 DecodedFrame(
-                    pixelBuffer: image, number: number, captureUs: captureUs, decodeSeconds: took, ageUs: ageUs,
-                    receivedNs: receivedNs))
+                    pixelBuffer: image, number: number, captureUs: captureUs, decodeStartNs: started,
+                    decodedNs: decoded, ageUs: ageUs, receivedNs: receivedNs, hostTiming: hostTiming))
         }
         guard st == 0 else { throw BitstreamError("VTDecompressionSessionDecodeFrame(\(number)): \(st)") }
     }

@@ -138,6 +138,9 @@ pub enum Message {
         /// Accept reliable cursor samples taken immediately after a button down.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cursor_click: bool,
+        /// The client accepts optional host timings for the primary picture (kind 10).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        frame_timing: bool,
     },
     HostHello {
         proto: u32,
@@ -402,11 +405,12 @@ mod tests {
     fn hello_matches_the_spec() {
         let json = r#"{"t":"client_hello","proto":0,"name":"Anna's iPad","display":{"width":2752,"height":2064,"scale":2.0,"refresh":120},"decoders":[{"codec":"av1","chroma":"420","depth":10},{"codec":"hevc","chroma":"444","depth":10}]}"#;
         let m = Message::parse(json.as_bytes()).unwrap();
-        let Message::ClientHello { display, decoders, cursor, input_preview, cursor_motion, cursor_click, .. } = &m else { panic!("{m:?}") };
+        let Message::ClientHello { display, decoders, cursor, frame_timing, input_preview, cursor_motion, cursor_click, .. } = &m else { panic!("{m:?}") };
         assert!(!input_preview);
         assert!(!cursor_motion);
         assert!(!cursor_click);
         assert!(!cursor);
+        assert!(!frame_timing);
         assert_eq!((display.width, display.refresh, display.placement), (2752, 120, Placement::Extend));
         let only = Message::parse(br#"{"t":"client_hello","proto":0,"name":"x","display":{"width":2,"height":2,"scale":1.0,"refresh":60,"placement":"only"},"decoders":[]}"#).unwrap();
         assert!(matches!(only, Message::ClientHello { display: Display { placement: Placement::Only, .. }, .. }));
@@ -424,6 +428,14 @@ mod tests {
         let wire = br#"{"t":"cursor_click","epoch":23,"click":9007199254740993,"motion":9007199254740992,"x":0.5,"y":0.25}"#;
         let parsed = Message::parse(wire).unwrap();
         assert_eq!(serde_json::to_vec(&parsed).unwrap(), wire);
+    }
+
+    #[test]
+    fn frame_timing_is_opt_in() {
+        let json = br#"{"t":"client_hello","proto":0,"name":"x","display":{"width":2,"height":2,"scale":1.0,"refresh":60},"decoders":[],"frame_timing":true}"#;
+        let hello = Message::parse(json).unwrap();
+        assert!(matches!(hello, Message::ClientHello { frame_timing: true, .. }));
+        assert_eq!(serde_json::to_vec(&hello).unwrap(), json);
     }
 
     #[test]
