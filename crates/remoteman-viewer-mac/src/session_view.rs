@@ -573,7 +573,20 @@ fn build_pill(
 
     // ---- Picture menu ----
     let profile = s.s("profile").to_owned();
-    let mut pic_items = vec![MenuItem::note("Picture profile")];
+    let gaming = s.s("gaming_mode");
+    let label = match gaming {
+        "turningOn" => "Starting Gaming Mode…",
+        "turningOff" => "Restoring picture settings…",
+        "restoreFailed" => "Retry restoring picture settings",
+        "on" => "Gaming Mode (4:2:0)",
+        _ => "Gaming Mode (4:2:0, up to 80 Mb/s)",
+    };
+    let mut pic_items = vec![
+        MenuItem::new(label, Viewer::act(cx, "gaming-mode", Value::Null))
+            .checked(gaming == "on")
+            .enabled(s.b("has_configure") && matches!(gaming, "on" | "off" | "restoreFailed")),
+        MenuItem::note("Picture profile"),
+    ];
     for (key, lbl) in [
         ("auto", "Balanced"),
         ("sharp", "Sharp Text (4:4:4)"),
@@ -588,6 +601,9 @@ fn build_pill(
 
     // Picture size
     pic_items.push(MenuItem::note("Picture size"));
+    if s.b("window_fitted") {
+        pic_items.push(MenuItem::new("Match window size now", Viewer::act(cx, "match-window", Value::Null)));
+    }
     let size_idx = s.n("size") as usize;
     for (i, item) in s.a("sizes").iter().enumerate() {
         pic_items.push(

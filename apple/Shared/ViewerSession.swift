@@ -827,6 +827,9 @@ final class ViewerSession: ObservableObject {
     func setBitrateLimit(_ bits: Int) {
         guard sendBitrateLimit(bits) else { return }
         manualBitrate = true
+        #if os(macOS)
+            limitBeforeOverride = nil
+        #endif
     }
 
     @discardableResult private func sendBitrateLimit(_ bits: Int) -> Bool {
@@ -843,8 +846,33 @@ final class ViewerSession: ObservableObject {
         return client.send(["t": "configure", "adapt": on])
     }
 
-    private func applyPreferredBitrate(for d: Display) {
-        guard !manualBitrate, has("configure") else { return }
+    #if os(macOS)
+        private(set) var initialDecoders: [String] = []
+        private(set) var primaryChroma: Int?
+        private var limitBeforeOverride: Int?
+
+        /// Change format and ceiling together without touching the display.
+        /// Only commit local state once the entire configure has been sent.
+        func configurePicture(decoders: [[String: Any]]?, temporaryLimit: Int?) -> Bool {
+            guard case .streaming = state, has("configure"), let client else { return false }
+            var message: [String: Any] = ["t": "configure"]
+            if let decoders { message["decoders"] = decoders }
+            var limit = temporaryLimit
+            if temporaryLimit == nil, let previous = limitBeforeOverride {
+                limit = previous
+                if !manualBitrate, let sentDisplay { limit = preferredBitrate(for: sentDisplay) }
+            }
+            if let limit { message["bitrate"] = limit }
+            // With a manually chosen rate and no change of format there is nothing to undo.
+            guard limit != nil || decoders != nil else { return true }
+            guard client.send(message) else { return false }
+            limitBeforeOverride = temporaryLimit == nil ? nil : (limitBeforeOverride ?? bitrateLimit)
+            if let limit { bitrateLimit = limit }
+            return true
+        }
+    #endif
+
+    private func preferredBitrate(for d: Display) -> Int {
         let chosen = BitrateCap.saved(for: target) * 1_000_000
         var bits = chosen > 0 ? chosen : activeProfile.ceiling(width: d.width, height: d.height, refresh: d.refresh)
         #if os(iOS)
@@ -853,6 +881,15 @@ final class ViewerSession: ObservableObject {
                 notice = "On mobile data: the picture is kept to \(bits / 1_000_000) Mb/s."
             }
         #endif
+        return bits
+    }
+
+    private func applyPreferredBitrate(for d: Display) {
+        guard !manualBitrate, has("configure") else { return }
+        #if os(macOS)
+            guard limitBeforeOverride == nil else { return }
+        #endif
+        let bits = preferredBitrate(for: d)
         if bits != bitrateLimit { sendBitrateLimit(bits) }
     }
 
@@ -1130,6 +1167,9 @@ final class ViewerSession: ObservableObject {
         sentHeadroom = headroom
         // Unless given (a test), in the order this computer's picture profile wants them.
         let decoders = decoders ?? Self.decoderList(for: profile)
+        #if os(macOS)
+            initialDecoders = decoders.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        #endif
         let config = CoreClient.Config(
             host: target, stateDir: Self.stateDir, name: name, pair: pair, width: display.width,
             height: display.height, scale: display.scale, refresh: display.refresh, decoders: decoders,
@@ -1451,6 +1491,11 @@ final class ViewerSession: ObservableObject {
         hostBitrate = 0
         hostUs = 0
         bitrateLimit = 0
+        #if os(macOS)
+            initialDecoders = []
+            primaryChroma = nil
+            limitBeforeOverride = nil
+        #endif
         hostCursor = nil
         hostCursorAt = nil
         cursorShapeChanged?()
@@ -1464,6 +1509,14 @@ final class ViewerSession: ObservableObject {
             self.renderer?.headroom = { [weak self] in self?.currentHeadroomNow() ?? ViewerSession.headroomNow }
             self.renderer?.setHDR(info.hdr)
             self.streamHDR = info.hdr
+            #if os(macOS)
+                // Windows tears down the second display on a primary format restart.
+                if let old = self.primaryChroma, old != info.chroma, self.client?.host.os == "windows",
+                   self.secondOn, let second = self.secondDisplay {
+                    self.setSecondDisplay(second)
+                }
+                self.primaryChroma = info.chroma
+            #endif
         }
         let d = VideoDecoder(
             info: info,

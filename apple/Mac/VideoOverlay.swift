@@ -96,6 +96,8 @@ final class VideoOverlay {
     var isGpuiHidden: Bool { gpuiView?.isHidden == true }
 
     var onSizeChanged: ((CGSize) -> Void)?
+    var onSync: (() -> Void)?
+    var onWillExitFullScreen: (() -> Void)?
     var onFullScreenChanged: ((Bool) -> Void)?
     var onToggleFigures: (() -> Void)?
     var onToggleFullScreen: (() -> Void)?
@@ -196,6 +198,7 @@ final class VideoOverlay {
         syncTimer?.invalidate()
         syncTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
             self?.syncOverlayFocus()
+            self?.onSync?()
         }
     }
 
@@ -292,6 +295,7 @@ final class VideoOverlay {
         )
         observers.append(
             center.addObserver(forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
+                self?.onWillExitFullScreen?()
                 self?.applyChrome(leavingFullScreen: true)
             }
         )
