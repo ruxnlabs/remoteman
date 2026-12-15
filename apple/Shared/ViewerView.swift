@@ -107,12 +107,12 @@ final class RefreshMeter {
         private var on = false
         private var captureID: UUID?
         private var prediction = CursorPrediction(
-            adaptive: ProcessInfo.processInfo.environment["RM_CURSOR_ADAPT"] != "0",
-            qualityControl: ProcessInfo.processInfo.environment["RM_CURSOR_QUALITY"] != "0",
-            stable: ProcessInfo.processInfo.environment["RM_CURSOR_STABLE"] == "1",
-            shadow: ProcessInfo.processInfo.environment["RM_CURSOR_SHADOW"] == "1")
-        private let baselineDirect = ProcessInfo.processInfo.environment["RM_CURSOR_DIRECT"] == "1"
-        private let crossover = ProcessInfo.processInfo.environment["RM_CURSOR_ABBA"] == "1"
+            adaptive: VideoRenderer.cursorOptions.adaptive,
+            qualityControl: VideoRenderer.cursorOptions.quality,
+            stable: VideoRenderer.cursorOptions.stable,
+            shadow: VideoRenderer.cursorOptions.shadow)
+        private let baselineDirect = VideoRenderer.cursorOptions.direct
+        private let crossover = VideoRenderer.cursorOptions.crossover
         private var block: Int?
         private var warmup = 0
         private var direct: Bool {
@@ -662,14 +662,13 @@ final class RefreshMeter {
             if on {
                 session.aim(index)
                 let client = session.input
-                let predict = index == 0 && session.pointerHere && ProcessInfo.processInfo.environment["RM_CURSOR_PREDICT"] == "1"
+                let options = VideoRenderer.cursorOptions
+                let predict = index == 0 && session.pointerHere && options.predict
                     && client?.host.os == "windows" && client?.features.contains("cursor_motion_v1") == true
-                let env = ProcessInfo.processInfo.environment
-                if env["RM_CURSOR_TIMING"] == "1" {
-                    let stable = env["RM_CURSOR_STABLE"] == "1" && env["RM_CURSOR_ADAPT"] != "0" && env["RM_CURSOR_QUALITY"] != "0"
+                if options.timing {
                     print("remoteman: capture prediction=\(predict) mice=\(GCMouse.mice().count) click=\(client?.features.contains("cursor_click_v1") == true)"
-                          + " local=\(session.pointerHere) captured=\(capturing) direct=\(env["RM_CURSOR_DIRECT"] == "1")"
-                          + " abba=\(env["RM_CURSOR_ABBA"] == "1") stable=\(stable) shadow=\(env["RM_CURSOR_SHADOW"] == "1")"
+                          + " local=\(session.pointerHere) captured=\(capturing) direct=\(options.direct)"
+                          + " abba=\(options.crossover) stable=\(options.stable) shadow=\(options.shadow)"
                           + String(format: " t_s=%.6f", CACurrentMediaTime()))
                     fflush(stdout)
                 }

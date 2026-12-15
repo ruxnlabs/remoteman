@@ -1418,7 +1418,11 @@ final class ViewerSession: ObservableObject {
                     // own mailbox before scheduling the main-queue reset, so a
                     // previous drain can never consume its first position.
                     let env = ProcessInfo.processInfo.environment
+                    #if os(macOS)
+                    let coalesce = env["RM_CURSOR_FEEDBACK"] == "1" || VideoRenderer.cursorOptions.predict
+                    #else
                     let coalesce = env["RM_CURSOR_FEEDBACK"] == "1" || env["RM_CURSOR_PREDICT"] == "1"
+                    #endif
                     let timeClicks = env["RM_CURSOR_TIMING"] == "1"
                     var streamInbox: CursorInbox?
                     c.onStream = { [weak self] info in

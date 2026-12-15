@@ -34,7 +34,11 @@ enum InputSettings {
     static var naturalScroll: Bool { flag(naturalScrollKey, default: true) }
     static var pinchZooms: Bool { flag(pinchZoomsKey, default: true) }
     static var localPointer: Bool { flag(localPointerKey, default: true) }
-    static var captured: Bool { flag(capturedKey, default: false) }
+    static let captureByDefault = true
+    static var captured: Bool { captureEnabled(in: d) }
+    static func captureEnabled(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: capturedKey) as? Bool ?? captureByDefault
+    }
     #if os(macOS)
     // Both timed tests require a separately drawn, captured cursor. Requiring
     // explicit ABBA=0 for the continuous run leaves ordinary direct use alone.

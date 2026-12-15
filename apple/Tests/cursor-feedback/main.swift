@@ -62,6 +62,23 @@ if CommandLine.arguments.dropFirst().elementsEqual(["--synthetic"]) {
 
 let suite = "cursor-test-" + UUID().uuidString
 let defaults = UserDefaults(suiteName: suite)!
+let standard = VideoRenderer.CursorOptions([:])
+let play = VideoRenderer.CursorOptions([
+    "RM_CURSOR_PREDICT":"1", "RM_CURSOR_ADAPT":"1", "RM_CURSOR_QUALITY":"1",
+    "RM_CURSOR_STABLE":"1", "RM_CURSOR_DIRECT":"1", "RM_CURSOR_TIMING":"0",
+    "RM_CURSOR_ABBA":"0", "RM_CURSOR_SHADOW":"0"
+])
+precondition(standard == play && standard.predict && standard.direct && standard.stable)
+precondition(standard.adaptive && standard.quality && !standard.timing && !standard.crossover && !standard.shadow)
+let off = VideoRenderer.CursorOptions(["RM_CURSOR_PREDICT":"0", "RM_CURSOR_DIRECT":"0", "RM_CURSOR_STABLE":"0"])
+precondition(!off.predict && !off.direct && !off.stable)
+precondition(!VideoRenderer.CursorOptions(["RM_CURSOR_QUALITY":"0"]).stable)
+precondition(InputSettings.captureEnabled(in: defaults))
+defaults.set(false, forKey: InputSettings.capturedKey)
+precondition(!InputSettings.captureEnabled(in: defaults))
+defaults.removeObject(forKey: InputSettings.capturedKey)
+print("PASS default captured cursor matches the direct profile, honors opt-outs and leaves diagnostics off")
+
 let profile = ["RM_CURSOR_PREDICT":"1", "RM_CURSOR_TIMING":"1", "RM_CURSOR_ABBA":"0", "RM_CURSOR_DIRECT":"1"]
 let initial = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
 for key in profile.keys {

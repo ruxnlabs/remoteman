@@ -157,8 +157,24 @@ final class VideoRenderer {
 
     #if os(macOS)
     // The renderer lock protects both the overlay and its presentation history.
-    private static let timeCursor = ProcessInfo.processInfo.environment["RM_CURSOR_TIMING"] == "1"
-    private static let scoreCursor = timeCursor || ProcessInfo.processInfo.environment["RM_CURSOR_SHADOW"] == "1"
+    struct CursorOptions: Equatable {
+        let predict, adaptive, quality, stable, direct: Bool
+        let timing, shadow, crossover: Bool
+
+        init(_ env: [String: String]) {
+            predict = (env["RM_CURSOR_PREDICT"] ?? "1") == "1"
+            adaptive = env["RM_CURSOR_ADAPT"] != "0"
+            quality = env["RM_CURSOR_QUALITY"] != "0"
+            stable = (env["RM_CURSOR_STABLE"] ?? "1") == "1" && adaptive && quality
+            direct = (env["RM_CURSOR_DIRECT"] ?? "1") == "1"
+            timing = env["RM_CURSOR_TIMING"] == "1"
+            shadow = env["RM_CURSOR_SHADOW"] == "1"
+            crossover = env["RM_CURSOR_ABBA"] == "1"
+        }
+    }
+    static let cursorOptions = CursorOptions(ProcessInfo.processInfo.environment)
+    private static let timeCursor = cursorOptions.timing
+    private static let scoreCursor = timeCursor || cursorOptions.shadow
     // RawMouse and nextDrawable never acquire the renderer lock to log an event.
     // cursorTiming itself is always accessed under that lock, including first use.
     private let cursorProbes: CursorProbes? = timeCursor ? CursorProbes() : nil
@@ -739,7 +755,7 @@ final class VideoRenderer {
         zoomOrigin = .zero
         #if os(macOS)
             let batches = cursorBatches?.take()
-            samples?.report(batches: batches, direct: ProcessInfo.processInfo.environment["RM_CURSOR_DIRECT"] == "1")
+            samples?.report(batches: batches, direct: Self.cursorOptions.direct)
             scoring?.report()
             batches?.report()
         #endif

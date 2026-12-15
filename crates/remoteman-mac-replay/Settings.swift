@@ -136,7 +136,7 @@ private let preferences: [String: Preference] = [
     InputSettings.rightCommandKey: .flag(false),
     SystemKeys.settingKey: .flag(false),
     InputSettings.localPointerKey: .flag(true),
-    InputSettings.capturedKey: .flag(false),
+    InputSettings.capturedKey: .flag(InputSettings.captureByDefault),
     InputSettings.naturalScrollKey: .flag(true),
     InputSettings.scrollSpeedKey: .scrollSpeed,
     InputSettings.pinchZoomsKey: .flag(true),

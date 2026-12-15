@@ -252,7 +252,7 @@ interpolated between nearby learned speeds. A pending step keeps its original
 estimate until acknowledged. Learning is local to the capture and input source
 and resets on hide, timeout or size change. No samples are persisted or sent.
 Set `RM_CURSOR_ADAPT=0` on the Mac to retain the fixed 1:1 prediction for comparison.
-This option has no effect outside the cursor prediction experiment.
+This option has no effect when prediction is off.
 
 The Mac evaluates the learned and 1:1 projections locally. Each candidate starts
 from the same reported position and clips each pending movement to the display.
@@ -298,12 +298,12 @@ gains put the two endpoints within one pixel diagonal, a separate comparison
 starts at 1:1 to account for rounding. Both projections keep running whichever
 is shown. The decision never changes the input sent to Windows.
 Set `RM_CURSOR_QUALITY=0` on the Mac to use the learned
-projection alone. This switch has no effect with fixed prediction or outside
-the experiment.
+projection alone. This switch has no effect with fixed prediction or when
+prediction is off.
 
-The Mac viewer can opt into a steadier overlay with `RM_CURSOR_STABLE=1`
-while prediction and quality control are active. This option is local to the
-viewer. The choice of gain for a move is stored when that move is sent.
+The Mac viewer stabilizes the overlay by default while prediction, adaptation
+and quality control are active. Set `RM_CURSOR_STABLE=0` to disable this
+locally. The choice of gain for a move is stored when that move is sent.
 Replaying outstanding moves from a new host position keeps those choices.
 The two original projections remain independent for scoring. With coalesced
 reports, a new step can absorb up to one pixel of difference along its own
@@ -330,9 +330,9 @@ fresh frames with or without a raw prediction in the previous 100 ms. The
 last 16,384 samples per group supply the median, p95 and p99. These timings
 exclude the physical mouse, panel scanout and the game's own input handling.
 
-With `RM_CURSOR_DIRECT=1` the Mac can update an existing predicted overlay
-directly from the raw mouse queue after sending the move. This changes only
-the local redraw path. The renderer accepts a newer position for the same
+By default the Mac updates an existing predicted overlay directly from the
+raw mouse queue after sending the move. Set `RM_CURSOR_DIRECT=0` to schedule
+redraws on the main queue instead. This changes only the local redraw path. The renderer accepts a newer position for the same
 capture and frame size if its lock is immediately available. Otherwise the
 viewer schedules the usual coalesced update on the main queue. Both paths
 share the video redraw queue. Timing reports count direct updates and failed
