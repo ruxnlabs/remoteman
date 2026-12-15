@@ -224,7 +224,7 @@ struct CursorPrediction {
     }
 
     mutating func markClick(id: UInt64) {
-        guard let last = pending.last, id > last.motion, id > lastClickID else { return }
+        guard let last = pending.last, !last.clicked, id > last.motion, id > lastClickID else { return }
         lastClickID = id
         let i = pending.count - 1
         pending[i].clicked = true

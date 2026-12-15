@@ -86,6 +86,58 @@ fragment float4 rm_fragment_cursor_hdr(VOut in [[stage_in]], texture2d<float> te
 }
 """
 
+/// One actually presented frame. Only the network leg crosses clocks.
+struct FrameLatency {
+    let host: HostFrameTiming
+    let hostAndNetworkMs: Double
+    let preparationMs: Double
+    let decodeMs: Double
+    let displayMs: Double
+    var localMs: Double { preparationMs + decodeMs + displayMs }
+    var totalMs: Double { hostAndNetworkMs + localMs }
+    var transportMs: Double {
+        guard let stages = host.stages, hostAndNetworkMs >= stages.captureToSendMs else { return .nan }
+        return hostAndNetworkMs - stages.captureToSendMs
+    }
+    var encodedToDisplayMs: Double {
+        guard let stages = host.stages else { return .nan }
+        return stages.afterEncodeMs + transportMs + localMs
+    }
+
+    init?(ageUs: Int64, receivedNs: UInt64, decodeStartNs: UInt64, decodedNs: UInt64, presentedTime: Double,
+          host: HostFrameTiming = .init()) {
+        let presentedNs = presentedTime * 1e9
+        guard presentedTime > 0, receivedNs <= decodeStartNs, decodeStartNs <= decodedNs,
+              presentedNs.isFinite, presentedNs >= Double(decodedNs) else { return nil }
+        self.host = host
+        hostAndNetworkMs = ageUs >= 0 ? Double(ageUs) / 1000 : .nan
+        preparationMs = Double(decodeStartNs - receivedNs) / 1e6
+        decodeMs = Double(decodedNs - decodeStartNs) / 1e6
+        displayMs = (presentedNs - Double(decodedNs)) / 1e6
+    }
+
+    // Keep every leg of the median frame together. Independent medians need
+    // not add up to the latency of any frame the user saw.
+    struct Summary {
+        let median: FrameLatency
+        let p95Ms: Double
+        let fromEncoder: Bool
+        var medianMs: Double { fromEncoder ? median.encodedToDisplayMs : median.totalMs }
+    }
+
+    static func summary(_ frames: [Self], fromCapture: Bool = false) -> Summary? {
+        // Prefer pictures with the requested starting point. Occasional loss
+        // of a timing datagram must not change the meaning of the headline.
+        let encoded = fromCapture ? [] : frames.filter { $0.encodedToDisplayMs.isFinite }
+        let field: KeyPath<Self, Double> = encoded.isEmpty ? \.totalMs : \.encodedToDisplayMs
+        let timed = (encoded.isEmpty ? frames.filter { $0.totalMs.isFinite } : encoded)
+            .sorted { $0[keyPath: field] < $1[keyPath: field] }
+        guard !timed.isEmpty else { return nil }
+        return Summary(median: timed[timed.count / 2], p95Ms: timed[(timed.count * 95 - 1) / 100][keyPath: field],
+                       fromEncoder: !encoded.isEmpty)
+    }
+}
+
 final class VideoRenderer {
     struct Frame {
         let pixelBuffer: CVPixelBuffer
@@ -93,6 +145,9 @@ final class VideoRenderer {
         /// The frame's age when it was handed over by the core, and when that was (uptime ns).
         let ageUs: Int64
         let receivedNs: UInt64
+        // Some offline callers supply arrival time alone.
+        var decoding: Range<UInt64>?
+        var hostTiming = HostFrameTiming()
     }
 
     let device: MTLDevice
@@ -131,7 +186,7 @@ final class VideoRenderer {
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d) else { return nil }
-        let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000)
+        let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000, overlays: false)
         cb.commit()
         cb.waitUntilCompleted()
         _ = keep
@@ -147,6 +202,10 @@ final class VideoRenderer {
     private var pending: Frame?
     private var current: Frame?
     private var needsRedraw = false
+    #if REMOTEMAN_METAL_STATS
+        let statsTexture = StatsTexture()
+        let presentationDiagnostics = PresentationDiagnostics()
+    #endif
 
     // Metal-drawn captured host cursor (macOS captured pointer mode): keeps the view tree free
     // of AppKit subviews above CAMetalLayer so direct-to-display scanout works while captured.
@@ -326,8 +385,8 @@ final class VideoRenderer {
     private var layerSize = CGSize.zero
 
     /// The same, since last asked: for the figures kept each second.
-    private var onScreenRecent: [Double] = []
-    func takeOnScreenRecent() -> [Double] {
+    private var onScreenRecent: [FrameLatency] = []
+    func takeOnScreenRecent() -> [FrameLatency] {
         lock.lock()
         defer { lock.unlock() }
         let l = onScreenRecent
@@ -411,6 +470,11 @@ final class VideoRenderer {
     }
 
     /// Hand over a decoded frame. Any thread. The newest frame wins.
+    func submit(_ f: DecodedFrame) {
+        submit(Frame(pixelBuffer: f.pixelBuffer, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs,
+                     decoding: f.decodeStartNs..<f.decodedNs, hostTiming: f.hostTiming))
+    }
+
     func submit(_ f: Frame) {
         lock.lock()
         if pending != nil { superseded += 1 }
@@ -440,7 +504,14 @@ final class VideoRenderer {
         lock.lock()
         pending = nil
         current = nil
+        #if REMOTEMAN_METAL_STATS
+            presentationDiagnostics.reset()
+            statsTexture.hide()
+        #endif
         cursorOverlay.visible = false
+        #if os(macOS)
+            cursorStamp = nil
+        #endif
         needsRedraw = true
         lock.unlock()
         // The next session starts with the whole picture in view.
@@ -507,9 +578,11 @@ final class VideoRenderer {
         return (ty, tc, y, c, eightBit)
     }
 
-    private func encode(
+    /// One pass for video and optional live controls. Probes and saved images
+    /// request the video alone, independently of zoom.
+    func encode(
         _ pb: CVPixelBuffer?, into target: MTLTexture, format: MTLPixelFormat, commandBuffer: MTLCommandBuffer, zoomed: Bool = true,
-        room: Float? = nil
+        room: Float? = nil, overlays: Bool = true
     ) -> [Any] {
         // An HDR picture into a float target keeps its light; into any other (a screenshot) it is
         // eased down to SDR white.
@@ -544,8 +617,13 @@ final class VideoRenderer {
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             keep = [ky, kc, pb]
 
-            // Draw captured host cursor inside Metal (live view only, not probe/snapshot).
-            if zoomed {
+            if overlays {
+                #if REMOTEMAN_METAL_STATS
+                    statsTexture.encode(into: target, encoder: enc, commandBuffer: commandBuffer) {
+                        cursorPipeline(format, hdr: float)
+                    }
+                #endif
+                // Keep the captured host cursor above the card.
                 lock.lock()
                 let cur = cursorOverlay
                 lock.unlock()
@@ -576,6 +654,9 @@ final class VideoRenderer {
     /// Draw the newest frame if there is one that hasn't been shown. Call at each display refresh.
     func draw(sized: Bool = true) {
         lock.lock()
+        #if REMOTEMAN_METAL_STATS
+            let ticket = pending.map { _ in presentationDiagnostics.beginFrame() }
+        #endif
         let fresh = pending
         pending = nil
         if let fresh { current = fresh }
@@ -593,32 +674,47 @@ final class VideoRenderer {
         #if MAC_GPUI_REPLAY
             let waiting = DispatchTime.now().uptimeNanoseconds
         #endif
-        guard let drawable = layer.nextDrawable(), let cb = queue.makeCommandBuffer() else {
+        let drawable = layer.nextDrawable()
+        guard let drawable, let cb = queue.makeCommandBuffer() else {
+            #if REMOTEMAN_METAL_STATS
+                if redraw { setNeedsRedraw() }
+            #endif
             if !reportedNoDrawable { reportedNoDrawable = true; print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))") }
             return
         }
+        let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
+        #if REMOTEMAN_METAL_STATS
+            if let ticket, !keep.isEmpty {
+                drawable.addPresentedHandler { [weak self] d in
+                    self?.presentationDiagnostics.presented(ticket, at: d.presentedTime)
+                }
+            }
+        #endif
         #if !targetEnvironment(simulator)  // the simulator's drawables have no presented handler
-        if let fresh {
+        if let fresh, !keep.isEmpty {
             // When the screen really showed it, against when it came.
             let came = fresh.receivedNs
             #if MAC_GPUI_REPLAY
                 let number = fresh.number
                 ReplayTrace.shared.add("drawable", number, waiting, DispatchTime.now().uptimeNanoseconds)
             #endif
+            // Capture only timestamps so the handler never holds a decoder surface.
+            let age = fresh.ageUs, host = fresh.hostTiming
+            let decode = fresh.decoding ?? came..<came
             drawable.addPresentedHandler { [weak self] d in
-                guard d.presentedTime > 0, let self else { return }
+                guard d.presentedTime.isFinite, d.presentedTime > 0, let self else { return }
                 #if MAC_GPUI_REPLAY
                     ReplayTrace.shared.add("display", number, UInt64(d.presentedTime * 1e9), 0)
                 #endif
-                let ms = (d.presentedTime * 1e9 - Double(came)) / 1e6
+                guard let timing = FrameLatency(ageUs: age, receivedNs: came, decodeStartNs: decode.lowerBound,
+                                                decodedNs: decode.upperBound, presentedTime: d.presentedTime, host: host) else { return }
                 self.lock.lock()
-                if self.onScreenLog.count < 200_000 { self.onScreenLog.append(ms) }
-                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(ms) }
+                if self.onScreenLog.count < 200_000 { self.onScreenLog.append(timing.localMs) }
+                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(timing) }
                 self.lock.unlock()
             }
         }
         #endif
-        let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
         cb.present(drawable)
         // With no picture left to show, the decoded pictures the texture cache still holds go
         // back once this (black) frame is done.
@@ -631,6 +727,11 @@ final class VideoRenderer {
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
             // When the GPU had finished drawing it, against when it came.
+            #if REMOTEMAN_METAL_STATS
+                if let ticket, !keep.isEmpty, done.status == .completed {
+                    self?.presentationDiagnostics.gpuEnded(ticket, at: done.gpuEndTime)
+                }
+            #endif
             if let came, let self, done.gpuEndTime > 0 {
                 #if MAC_GPUI_REPLAY
                     if let n = gpuFrame { ReplayTrace.shared.add("gpu", n, UInt64(done.gpuEndTime * 1e9), 0) }
@@ -669,7 +770,7 @@ final class VideoRenderer {
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d), let cb = queue.makeCommandBuffer() else { return nil }
-        let keep = encode(pb, into: target, format: .bgra8Unorm, commandBuffer: cb, zoomed: false)
+        let keep = encode(pb, into: target, format: .bgra8Unorm, commandBuffer: cb, zoomed: false, overlays: false)
         guard !keep.isEmpty else { return nil }
         withExtendedLifetime(keep) {
             cb.commit()

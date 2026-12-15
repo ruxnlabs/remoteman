@@ -1,5 +1,6 @@
 # Local macOS replay prototype tools
 
+- `tools/test-macos-stats.sh` tests presentation ordering, the Metal card, and local input routing. Build its core with `apple/build-core.sh mac`.
 - `tools/test-macos-media-loopback.sh` sends generated camera and microphone samples over local QUIC and checks the decoded output on the Mac. Build its core with `apple/build-core.sh mac`.
 - `DEVELOPER_DIR=/Applications/Xcode-27.2.0.app/Contents/Developer tools/build-viewer-app.sh` builds and verifies the ad-hoc-signed Apple silicon viewer at `../viewer/Remoteman Viewer.app` for opening in Finder. Use the full Xcode developer directory when the command line tools are selected.
 - Add `--dmg` to make `../viewer/remoteman-gpui-viewer-VERSION-BUILD-macos-arm64.dmg` with the app, an Applications shortcut, and a `.sha256` file. Run `shasum -a 256 -c FILE.dmg.sha256` from the directory containing both files.
@@ -55,3 +56,7 @@ python3 tools/read-live-text.py text.csv START_NS
 The offline crop is 380 × 122 pixels. For live capture, specify its rectangle on the Mac main display in points. On a display at 1× use 380 × 122 points. Check registration against a stationary target. ScreenCaptureKit requests 240 samples per second and writes a timestamp and five errors for each complete display sample. An idle display can supply fewer samples.
 
 Capture the previous scene first. Record the Mac host-clock time in nanoseconds immediately before triggering the switch and hold the target through the final sample. The analyzer uses the first sample at or beyond the default 1000 ms endpoint as its final check and reports missing coverage. The provisional limits are a mean absolute error of 32 for the marker and 5 for each glyph group. Output includes the first observed marker, the onset of a pass sustained through the final sample, its preceding failing sample or trigger, and the largest sampling gap. Options `--duration-ms`, `--marker-limit` and `--glyph-limit` adjust these criteria.
+
+## Mac viewer
+
+- `tools/test-macos-gaming.sh` checks live Gaming Mode transitions, decoder restoration and fullscreen exit fitting without starting the app or connecting to a host.

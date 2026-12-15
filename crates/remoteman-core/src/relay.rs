@@ -60,7 +60,7 @@ pub enum ToDaemon {
     Hello { features: Vec<String> },
     Accepted(Accept),
     Refused(String),
-    Frame { key: bool, recovery: bool, capture_us: u64, data: Vec<u8> },
+    Frame { key: bool, recovery: bool, capture_us: u64, encode_us: Option<std::ops::Range<u64>>, data: Vec<u8> },
     CursorShape(CursorShape),
     CursorAt { x: f32, y: f32, visible: bool },
     /// For the daemon's own command (`remotemand ctl ...`), not from agents.
@@ -191,7 +191,11 @@ impl ToDaemon {
             ToDaemon::Hello { features } => put(w, 0x01, &[&serde_json::to_vec(features)?]),
             ToDaemon::Accepted(accept) => put(w, 0x02, &[&serde_json::to_vec(accept)?]),
             ToDaemon::Refused(why) => put(w, 0x03, &[why.as_bytes()]),
-            ToDaemon::Frame { key, recovery, capture_us, data } => put(w, 0x04, &[&[*key as u8 | (*recovery as u8) << 1], &capture_us.to_le_bytes(), data]),
+            ToDaemon::Frame { key, recovery, capture_us, encode_us: Some(t), data } => {
+                let flags = *key as u8 | (*recovery as u8) << 1;
+                put(w, 0x0E, &[&[flags], &capture_us.to_le_bytes(), &t.start.to_le_bytes(), &t.end.to_le_bytes(), data])
+            }
+            ToDaemon::Frame { key, recovery, capture_us, encode_us: None, data } => put(w, 0x04, &[&[*key as u8 | (*recovery as u8) << 1], &capture_us.to_le_bytes(), data]),
             ToDaemon::CursorShape(s) => put(w, 0x05, &[&s.width.to_le_bytes(), &s.height.to_le_bytes(), &s.hot_x.to_le_bytes(), &s.hot_y.to_le_bytes(), &s.rgba]),
             ToDaemon::CursorAt { x, y, visible } => put(w, 0x06, &[&x.to_le_bytes(), &y.to_le_bytes(), &[*visible as u8]]),
             ToDaemon::Control(text) => put(w, 0x20, &[text.as_bytes()]),
@@ -212,7 +216,11 @@ impl ToDaemon {
             0x01 => ToDaemon::Hello { features: serde_json::from_slice(&b)? },
             0x02 => ToDaemon::Accepted(serde_json::from_slice(&b)?),
             0x03 => ToDaemon::Refused(text(b)?),
-            0x04 if b.len() >= 9 => ToDaemon::Frame { key: b[0] & 1 != 0, recovery: b[0] & 2 != 0, capture_us: u64::from_le_bytes(b[1..9].try_into().unwrap()), data: b[9..].to_vec() },
+            0x0E if b.len() >= 25 => {
+                let us = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+                ToDaemon::Frame { key: b[0] & 1 != 0, recovery: b[0] & 2 != 0, capture_us: us(1), encode_us: Some(us(9)..us(17)), data: b[25..].to_vec() }
+            }
+            0x04 if b.len() >= 9 => ToDaemon::Frame { key: b[0] & 1 != 0, recovery: b[0] & 2 != 0, capture_us: u64::from_le_bytes(b[1..9].try_into().unwrap()), encode_us: None, data: b[9..].to_vec() },
             0x05 if b.len() >= 16 => {
                 let n = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
                 ToDaemon::CursorShape(CursorShape { width: n(0), height: n(4), hot_x: n(8) as i32, hot_y: n(12) as i32, rgba: b[16..].to_vec() })
@@ -267,7 +275,7 @@ pub fn run_agent(socket: UnixStream, features: Vec<String>, mut handler: impl Ho
         match message {
             ToAgent::Client { info, elapsed_us } => {
                 stop(&mut handler, &mut serving, &mut carrying);
-                let (link, mut end) = Link::pipe(elapsed_us);
+                let (link, mut end) = Link::agent_pipe(elapsed_us, info.frame_clock_us);
                 match handler.connected(&info, link) {
                     Ok(accept) => {
                         // Told before any frame: frames wait in the link until now.
@@ -277,7 +285,7 @@ pub fn run_agent(socket: UnixStream, features: Vec<String>, mut handler: impl Ho
                         carrying.push(std::thread::Builder::new().name("to daemon: frames".into()).spawn(move || {
                             while let Some(out) = end.frames.blocking_recv() {
                                 let m = match out {
-                                    Out::Frame(f) => ToDaemon::Frame { key: f.key, recovery: f.recovery, capture_us: f.capture_us, data: f.data },
+                                    Out::Frame(f) => ToDaemon::Frame { key: f.key, recovery: f.recovery, capture_us: f.capture_us, encode_us: f.encode_us, data: f.data },
                                     Out::Restart(accept) => ToDaemon::Restart(accept),
                                     Out::Second(second) => match *second {
                                         Out::Frame(f) => ToDaemon::Frame2 { key: f.key, recovery: f.recovery, capture_us: f.capture_us, data: f.data },
@@ -361,6 +369,23 @@ mod tests {
     use crate::{Chroma, Codec, Display, Mode};
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[test]
+    fn primary_frame_timing_survives_ipc_and_legacy_frames_keep_their_layout() {
+        for timing in [None, Some(11..19)] {
+            let frame = ToDaemon::Frame { key: false, recovery: true, capture_us: 7, encode_us: timing.clone(), data: vec![8, 9] };
+            let mut wire = Vec::new();
+            frame.write(&mut wire).unwrap();
+            assert_eq!(wire[4], if timing.is_some() { 0x0E } else { 0x04 });
+            let Some(ToDaemon::Frame { key, recovery, capture_us, encode_us, data }) = ToDaemon::read(&mut &wire[..]).unwrap() else { panic!("missing frame") };
+            assert!(!key && recovery);
+            assert_eq!((capture_us, encode_us, data), (7, timing, vec![8, 9]));
+        }
+        assert!(!Link::pipe(0).0.measure_frames());
+        let link = Link::agent_pipe(0, Some(1)).0;
+        assert!(link.measure_frames());
+        assert!(!link.second().measure_frames());
+    }
+
     /// Sends numbered frames as fast as the link takes them, from inside `connected` on.
     struct Counting {
         stop: Arc<AtomicBool>,
@@ -432,7 +457,7 @@ mod tests {
 
     fn client(name: &str, width: u32) -> ToAgent {
         let display = Display { width, height: 2, scale: 1.0, refresh: 120, placement: Default::default(), hdr: false, headroom: 0.0 };
-        ToAgent::Client { info: ClientInfo { name: name.into(), fingerprint: "f".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false }, elapsed_us: 5 }
+        ToAgent::Client { info: ClientInfo { name: name.into(), fingerprint: "f".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None }, elapsed_us: 5 }
     }
 
     /// The next `count` frames' numbers, having skipped nothing else.

@@ -10,6 +10,8 @@ fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
+xcrun --sdk macosx swiftc Shared/{Bitstream,VideoDecoder,Renderer}.swift Tests/frame-latency/main.swift -o "$tmp/frame-latency"
+"$tmp/frame-latency"
 xcrun --sdk macosx swiftc -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework SystemConfiguration -framework Security \
     Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback}.swift \

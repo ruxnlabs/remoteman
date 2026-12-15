@@ -323,6 +323,16 @@ final class RefreshMeter {
         private var pendingPointer: (Float, Float)?
         private var modifiersDown: Set<UInt16> = []
         var keyboardFocusChanged: ((Bool) -> Void)?
+        #if REMOTEMAN_METAL_STATS
+            weak var statistics: MetalStats?
+            var statisticsRect = CGRect.zero {
+                didSet {
+                    guard oldValue != statisticsRect else { return }
+                    window?.invalidateCursorRects(for: self)
+                    if capturing { placeCapturedCursor() }
+                }
+            }
+        #endif
 
         /// Which of the session's displays this view shows and sends its pointer to: 0 the
         /// first, 1 the second (a window of its own; the computer draws its pointer into that picture).
@@ -353,6 +363,9 @@ final class RefreshMeter {
             }
             session.cursorMoved = { [weak self] _, _, _ in
                 guard let self, self.capturing else { return }
+                #if REMOTEMAN_METAL_STATS
+                    self.statistics?.hostMoved()
+                #endif
                 self.placeCapturedCursor(confirm: true)
             }
         }
@@ -390,6 +403,9 @@ final class RefreshMeter {
             // With the pointer drawn by the computer (in the picture) there is none of this Mac's.
             if index != 0 { return addCursorRect(bounds, cursor: Self.noCursor) }
             addCursorRect(bounds, cursor: hostCursor ?? (session.pointerHere || session.input == nil ? .arrow : Self.noCursor))
+            #if REMOTEMAN_METAL_STATS
+                if !statisticsRect.isEmpty { addCursorRect(statisticsRect, cursor: .arrow) }
+            #endif
         }
 
         required init?(coder: NSCoder) { fatalError() }
@@ -401,6 +417,9 @@ final class RefreshMeter {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            #if REMOTEMAN_METAL_STATS
+                statistics?.windowChanged()
+            #endif
             link?.invalidate()
             link = nil
             NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
@@ -465,7 +484,12 @@ final class RefreshMeter {
                 updateCursor()
             }
             if capturing {
-                guard let client = session.input, rawMouse.targets(client) else { capture(false); return }
+                #if REMOTEMAN_METAL_STATS
+                    let local = rawMouseLocal
+                #else
+                    let local = false
+                #endif
+                guard let client = session.input, local || rawMouse.targets(client) else { capture(false); return }
                 placeCapturedCursor(confirm: resized)
             }
         }
@@ -477,6 +501,17 @@ final class RefreshMeter {
         /// losing the keyboard or the session ending lets go.
         private(set) var capturing = false
         private let rawMouse = RawMouse()
+        #if REMOTEMAN_METAL_STATS
+            private var rawMouseLocal = false
+        #endif
+
+        private func startRawMouse() {
+            let predict = index == 0 && session.canPredictCursor
+            rawMouse.start(session.input, output: predict ? renderer : nil) { [weak self] in
+                guard let self, self.capturing else { return }
+                self.placeCapturedCursor()
+            }
+        }
 
         private func capture(_ on: Bool) {
             guard on != capturing else { return }
@@ -488,17 +523,19 @@ final class RefreshMeter {
             NSEvent.isMouseCoalescingEnabled = !on
             if on {
                 session.aim(index)
-                let predict = index == 0 && session.canPredictCursor
-                rawMouse.start(session.input, output: predict ? renderer : nil) { [weak self] in
-                    guard let self, self.capturing else { return }
-                    self.placeCapturedCursor()
-                }
+                startRawMouse()
                 placeCapturedCursor(confirm: true)
             } else {
+                #if REMOTEMAN_METAL_STATS
+                    rawMouseLocal = false
+                #endif
                 rawMouse.stop()
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
             }
             pendingPointer = nil
+            #if REMOTEMAN_METAL_STATS
+                statistics?.captureChanged()
+            #endif
             session.pointerCaptured?(on)
         }
 
@@ -534,19 +571,48 @@ final class RefreshMeter {
         }
 
         /// Draw the host position plus any unacknowledged movement in the video pass.
-        private func placeCapturedCursor(confirm: Bool = false) {
+        /// Drawn in Metal inside `VideoRenderer` so fullscreen direct-to-display scanout stays
+        /// intact and no `NSImage` is allocated per tick.
+        func placeCapturedCursor(confirm: Bool = false) {
             guard index == 0, let known = session.hostCursor, let c = known,
                   let at = session.hostCursorAt, at.visible, let r = renderer,
                   let v = r.videoSize, v.width > 0, v.height > 0 else {
+                #if REMOTEMAN_METAL_STATS
+                    statistics?.cursorHidden()
+                #endif
                 rawMouse.resetPrediction()
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
                 return
             }
             let motion = session.cursorStreamSize == v ? session.cursorMotion : nil
             let point = rawMouse.cursor(x: at.x, y: at.y, motion: motion, size: v, confirm: confirm)
-            r.setCapturedCursor(image: c.image, hotX: c.hotX, hotY: c.hotY, x: point.x, y: point.y,
-                                visible: true, stamp: point.stamp)
+            var x = point.x, y = point.y
+            var stamp = point.stamp
+            #if REMOTEMAN_METAL_STATS
+                if !statisticsRect.isEmpty, let statistics {
+                    let rect = r.videoRect(in: bounds.size)
+                    let drawn = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
+                    if let local = statistics.capturedPoint(drawn, remoteDrag: !pressedButtons.isEmpty || swallowedDown),
+                       rect.width > 0, rect.height > 0 {
+                        x = Float((local.x - rect.minX) / rect.width)
+                        y = Float((local.y - rect.minY) / rect.height)
+                        stamp = nil
+                    }
+                }
+            #endif
+            r.setCapturedCursor(image: c.image, hotX: c.hotX, hotY: c.hotY, x: x, y: y,
+                                visible: true, stamp: stamp)
         }
+
+        #if REMOTEMAN_METAL_STATS
+            // Stopping invalidates queued raw callbacks and drops unsent counts.
+            // AppKit deltas alone move the local cursor until it leaves the card.
+            func routeRawMouseLocally(_ local: Bool) {
+                guard capturing else { return }
+                rawMouseLocal = local
+                if local { rawMouse.stop() } else { startRawMouse() }
+            }
+        #endif
 
         // MARK: Pointer
 

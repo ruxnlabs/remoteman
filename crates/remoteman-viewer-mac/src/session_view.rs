@@ -365,7 +365,9 @@ fn render_live(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Context<
     let menu_open = v.open_menu.as_deref().is_some_and(|m| m.starts_with("session."));
     let dialog_open = !v.state.o("dialog").is_null();
     let shown = !hover_mode || hover_near() || menu_open;
-    let figures_on = s.b("show_stats");
+    // Keep the GPUI strip as a fallback. The Metal card itself must not
+    // keep the transparent view above the video visible in fullscreen.
+    let figures_on = s.b("show_stats") && !s.b("metal_stats");
     let has_figures = figures_on && !s.s("figures_line").is_empty();
     let has_notes = !s.s("transfer").is_empty() || !s.s("notice").is_empty();
     let has_toast = v.state.get("toast").and_then(Value::as_str).is_some_and(|t| !t.is_empty());
@@ -573,7 +575,20 @@ fn build_pill(
 
     // ---- Picture menu ----
     let profile = s.s("profile").to_owned();
-    let mut pic_items = vec![MenuItem::note("Picture profile")];
+    let gaming = s.s("gaming_mode");
+    let label = match gaming {
+        "turningOn" => "Starting Gaming Mode…",
+        "turningOff" => "Restoring picture settings…",
+        "restoreFailed" => "Retry restoring picture settings",
+        "on" => "Gaming Mode (4:2:0)",
+        _ => "Gaming Mode (4:2:0, up to 80 Mb/s)",
+    };
+    let mut pic_items = vec![
+        MenuItem::new(label, Viewer::act(cx, "gaming-mode", Value::Null))
+            .checked(gaming == "on")
+            .enabled(s.b("has_configure") && matches!(gaming, "on" | "off" | "restoreFailed")),
+        MenuItem::note("Picture profile"),
+    ];
     for (key, lbl) in [
         ("auto", "Balanced"),
         ("sharp", "Sharp Text (4:4:4)"),
@@ -588,6 +603,9 @@ fn build_pill(
 
     // Picture size
     pic_items.push(MenuItem::note("Picture size"));
+    if s.b("window_fitted") {
+        pic_items.push(MenuItem::new("Match window size now", Viewer::act(cx, "match-window", Value::Null)));
+    }
     let size_idx = s.n("size") as usize;
     for (i, item) in s.a("sizes").iter().enumerate() {
         pic_items.push(

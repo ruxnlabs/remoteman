@@ -54,6 +54,8 @@ final class SecondWindowWatcher: NSObject, NSWindowDelegate {
     func windowWillClose(_ n: Notification) { closed?() }
 }
 
+extension ViewerSession: GamingSession {}
+
 final class ViewerController {
     // MARK: Settings keys (matching existing Mac viewer UserDefaults keys)
 
@@ -116,6 +118,10 @@ final class ViewerController {
     private var pendingWakeMessage: String?
     private var fullScreen = false
     private var resizeCount = 0
+    private var leavingFullScreen = false
+    private var fittingWindow = false
+    private var windowFit: WindowFit?
+    private var gaming = GamingMode()
     private var shortcutsNote = ""
     private var askedAccessForPC = false
     private var automationStarted = false
@@ -165,6 +171,11 @@ final class ViewerController {
         overlay.isAutomated = { [weak self] in self?.automated == true }
         overlay.isHoverMode = { [weak self] in self?.isHoverBarEnabled() == true }
         overlay.onSizeChanged = { [weak self] _ in self?.windowResized() }
+        overlay.onSync = { [weak self] in self?.updatePictureSettings() }
+        overlay.onWillExitFullScreen = { [weak self] in
+            self?.leavingFullScreen = true
+            self?.resizeCount += 1
+        }
         overlay.onFullScreenChanged = { [weak self] on in self?.fullScreenChanged(on) }
         overlay.onToggleFigures = { [weak self] in
             self?.session.showStats.toggle()
@@ -173,6 +184,7 @@ final class ViewerController {
         overlay.onToggleFullScreen = { [weak self] in
             self?.toggleFullScreen()
         }
+        overlay.onStatsChanged = { [weak self] in self?.notifyChanged() }
         overlay.onFilesDropped = { [weak self] urls in
             self?.sendFiles(urls) ?? false
         }
@@ -237,6 +249,22 @@ final class ViewerController {
         rm_viewer_window_changed()
     }
 
+    private func updatePictureSettings() {
+        guard self.hasPicture, case .streaming = self.session.state else { return }
+        if self.gaming.state != .off || self.gaming.pendingRestore {
+            let previous = self.gaming.state
+            if let problem = self.gaming.update(self.session, now: ProcessInfo.processInfo.systemUptime) {
+                self.session.notice = problem
+            }
+            if previous != self.gaming.state { self.notifyChanged() }
+        }
+        // The first frame at the fullscreen resolution can arrive after the animation.
+        if let fit = self.windowFit, let video = self.session.renderer?.videoSize, video != fit.video,
+           self.overlay.pictureSize == fit.picture, self.overlay.window?.inLiveResize == false {
+            self.fitWindowToPicture(video)
+        }
+    }
+
     private func setupBindings() {
         store.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.notifyChanged() }
@@ -275,6 +303,10 @@ final class ViewerController {
                 guard let self, !self.overlay.isGpuiHidden else { return }
                 self.notifyChanged()
             }
+        }.store(in: &sinks)
+
+        session.$hostBitrate.dropFirst().sink { [weak self] _ in
+            self?.gaming.bitrateReported()
         }.store(in: &sinks)
 
         session.$notice.sink { [weak self] notice in
@@ -542,6 +574,7 @@ final class ViewerController {
 
     private func reconnect(placement: ViewerSession.Placement? = nil, rejoin: Bool = false) {
         guard let id = activeId, case .streaming = session.state else { return }
+        windowFit = nil
         if let placement { store.update(id) { $0.place = placement } }
         guard let c = store[id] else { return }
         let size = overlay.pictureSize
@@ -594,16 +627,40 @@ final class ViewerController {
         }
     }
 
+    private var followsWindow: Bool {
+        guard let c = activeComputer, hasPicture, !automated, c.place != .mirror else { return false }
+        return ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)) == .window
+    }
+
+    private func fitWindowToPicture(_ video: CGSize) {
+        guard let window = overlay.window, !overlay.isFullScreen, let screen = window.screen else { return }
+        let minimum = window.frameRect(forContentRect: CGRect(origin: .zero, size: window.contentMinSize)).size
+        guard let frame = WindowFit.frame(window: window.frame, picture: overlay.pictureSize, video: video,
+                                          visible: screen.visibleFrame,
+                                          minimum: CGSize(width: max(minimum.width, window.minSize.width),
+                                                          height: max(minimum.height, window.minSize.height))) else { return }
+        fittingWindow = true
+        defer { fittingWindow = false }
+        if frame != window.frame {
+            window.setFrame(frame, display: true)
+            window.contentView?.layoutSubtreeIfNeeded()
+        }
+        windowFit = WindowFit(picture: overlay.pictureSize, video: video)
+    }
+
     private func windowResized() {
         resizeCount += 1
         let count = resizeCount
-        guard let id = activeId, hasPicture, !automated,
-              let c = store[id], c.place != .mirror,
-              ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)) == .window
-        else { return }
+        guard !leavingFullScreen, !fittingWindow, let id = activeId, followsWindow else { return }
+        if let fit = windowFit {
+            guard fit.picture != overlay.pictureSize else { return }
+            windowFit = nil
+            notifyChanged()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, count == self.resizeCount, self.activeId == id, self.hasPicture,
-                  !self.reconnecting, self.session.has("configure")
+                  !self.reconnecting, !self.leavingFullScreen, self.windowFit == nil,
+                  self.followsWindow, self.session.has("configure")
             else { return }
             let size = self.overlay.pictureSize
             guard size.width > 0, size.height > 0 else { return }
@@ -621,13 +678,26 @@ final class ViewerController {
 
     private func fullScreenChanged(_ on: Bool) {
         fullScreen = on
-        notifyChanged()
-        guard let id = activeId, hasPicture, !automated,
-              let c = store[id], c.place != .mirror,
-              ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)) == .window
-        else { return }
+        leavingFullScreen = false
+        resizeCount += 1
+        windowFit = nil
+        defer { notifyChanged() }
+        guard let id = activeId, followsWindow else { return }
+        if !on, session.has("configure"), let last = requested,
+           let video = session.renderer?.videoSize {
+            overlay.window?.contentView?.layoutSubtreeIfNeeded()
+            let current = capped(DeviceDisplay.current(for: overlay.pictureSize, on: overlay.window?.screen,
+                                                displayScale: DeviceDisplay.panelScale(of: overlay.window?.screen),
+                                                measured: session.refreshMeter.rate))
+            if WindowFit.shouldPreserve(width: last.width, height: last.height,
+                                        windowWidth: current.width, windowHeight: current.height) {
+                fitWindowToPicture(video)
+                if windowFit != nil { return }
+            }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self, self.fullScreen == on, self.activeId == id, self.hasPicture else { return }
+            guard let self, self.activeId == id, self.fullScreen == on, self.followsWindow,
+                  !self.leavingFullScreen, self.windowFit == nil else { return }
             let size = self.overlay.pictureSize
             guard size.width > 0, size.height > 0 else { return }
             let screen = self.overlay.window?.screen
@@ -657,6 +727,10 @@ final class ViewerController {
         guard let id = activeId else { return }
         switch s {
         case .connecting:
+            gaming = GamingMode()
+            windowFit = nil
+            leavingFullScreen = false
+            resizeCount += 1
             notifyChanged()
         case .streaming:
             reconnecting = false
@@ -740,6 +814,10 @@ final class ViewerController {
         activeId = nil
         hasPicture = false
         requested = nil
+        gaming = GamingMode()
+        windowFit = nil
+        leavingFullScreen = false
+        resizeCount += 1
         pictureTimer?.invalidate()
         pictureTimer = nil
         overlay.setSessionVisible(false, bare: false)
@@ -1416,6 +1494,8 @@ final class ViewerController {
             "has_displays": session.has("displays"),
             "second_shown": secondShown,
             "profile": profile.rawValue,
+            "gaming_mode": gaming.state.rawValue,
+            "window_fitted": windowFit != nil,
             "sizes": sizes.map { ["text": $0.label] },
             "size": sizeIdx,
             "adapt_can": session.has("adapt"),
@@ -1445,6 +1525,7 @@ final class ViewerController {
             "clipboard": session.clipboardOn,
             "has_files": Features.fileTransfer && session.has("files"),
             "show_stats": session.showStats,
+            "metal_stats": overlay.metalStatsVisible,
             "figures_line": figuresLine,
             "transfer": transferText,
             "transfer_moving": transferMoving,
@@ -1659,6 +1740,13 @@ final class ViewerController {
                 ViewerPrefs.saveProfile(profile, for: hostKey)
                 if profile != prev { reconnect(rejoin: true) }
             }
+        case "gaming-mode":
+            if hasPicture, session.has("configure"),
+               let problem = gaming.toggle(session, now: ProcessInfo.processInfo.systemUptime) {
+                session.notice = problem
+            }
+        case "match-window":
+            if windowFit != nil, followsWindow { reconnect() }
         case "picture-size":
             if let n = cmd["n"] as? Int,
                let c = activeComputer,
@@ -1666,7 +1754,7 @@ final class ViewerController {
             {
                 let hostKey = ViewerSession.key(for: c.address)
                 let picked = ViewerSession.PictureSize.choices[n]
-                if picked != ViewerSession.PictureSize.saved(for: hostKey) {
+                if windowFit != nil || picked != ViewerSession.PictureSize.saved(for: hostKey) {
                     picked.save(for: hostKey)
                     reconnect()
                 }
@@ -1682,7 +1770,18 @@ final class ViewerController {
         case "session-refresh":
             if let full = cmd["full"] as? Bool, full != ViewerPrefs.fullRefresh {
                 d.set(full, forKey: ViewerPrefs.fullRefreshKey)
-                reconnect()
+                if windowFit != nil, var display = requested {
+                    let screen = overlay.window?.screen
+                    display.refresh = capped(DeviceDisplay.current(for: overlay.pictureSize, on: screen,
+                        displayScale: DeviceDisplay.panelScale(of: screen), measured: session.refreshMeter.rate)).refresh
+                    if session.reconfigure(display: display) {
+                        requested = display
+                    } else {
+                        session.notice = "Could not change the refresh rate."
+                    }
+                } else {
+                    reconnect()
+                }
             }
         case "session-bitrate":
             if let bits = cmd["bits"] as? Int {

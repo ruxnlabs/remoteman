@@ -4920,6 +4920,7 @@ dependencies = [
  "remoteman-transport",
  "remoteman-update",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

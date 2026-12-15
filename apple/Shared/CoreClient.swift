@@ -23,6 +23,7 @@ final class CoreClient: SharingLink {
         var lost: UInt32 = 0
         var keyframeRequests: UInt32 = 0
         var roundTripUs: UInt32 = 0
+        var latestRoundTripUs: UInt32 = 0
     }
 
     // Called on the core's threads, one at a time.
@@ -236,7 +237,10 @@ final class CoreClient: SharingLink {
 
     var stats: Stats {
         var s = Stats()
-        with { rm_client_stats($0, &s.lost, &s.keyframeRequests, &s.roundTripUs) }
+        with {
+            rm_client_stats($0, &s.lost, &s.keyframeRequests, &s.roundTripUs)
+            s.latestRoundTripUs = rm_client_latest_round_trip_us($0)
+        }
         return s
     }
 

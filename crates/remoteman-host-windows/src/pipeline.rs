@@ -918,8 +918,14 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         if reported.is_some() {
             tracing::debug!(?reported, n, ?plan, "loss report");
         }
-        let encode_at = Instant::now();
-        let made = if refining { encoder.encode_refined(0, n, plan.how, REFINE_FACTOR, refine_qp(p_size.0, p_size.1)) } else { encoder.encode_how(0, n, plan.how) }.context("encode")?;
+        let qp = refining.then(|| refine_qp(p_size.0, p_size.1));
+        let encode_start_us = link.now_us();
+        let made = match qp {
+            Some(qp) => encoder.encode_refined(0, n, plan.how, REFINE_FACTOR, qp),
+            None => encoder.encode_how(0, n, plan.how),
+        };
+        let encode_end_us = link.now_us();
+        let made = made.context("encode")?;
         if refining {
             refines += 1;
             tracing::info!(bytes = made.data.len(), qp = made.qp, "refined the still picture");
@@ -928,7 +934,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             motion.add(made.data.len(), made.qp);
         }
         if !refining {
-            took_encode.push(encode_at.elapsed().as_secs_f32() * 1000.0);
+            took_encode.push((encode_end_us - encode_start_us) as f32 / 1000.0);
         }
         if let Some(at) = taken_at.take() {
             took.push(at.elapsed().as_secs_f32() * 1000.0);
@@ -972,11 +978,9 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             qp_said += 1;
         }
         qp_last = made.qp;
-        let delivered = match sent {
-            Sent::Key => link.send_frame(made.data, true, capture_us),
-            Sent::Recovery => link.send_recovery_frame(made.data, capture_us),
-            Sent::Delta => link.send_frame(made.data, false, capture_us),
-        };
+        let delivered = link.send_frame_with_timing(
+            made.data, sent == Sent::Key, sent == Sent::Recovery, capture_us, Some(encode_start_us..encode_end_us),
+        );
         last_sent = turn;
         // The next beat a frame time after this one; a beat long missed starts again from now.
         beat = if turn > beat + interval { turn + interval } else { beat + interval };

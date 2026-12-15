@@ -26,4 +26,6 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("bad text in an input event")]
     Text,
+    #[error("frame timestamps out of order")]
+    InvalidTiming,
 }
