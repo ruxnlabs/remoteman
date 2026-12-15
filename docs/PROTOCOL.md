@@ -198,7 +198,7 @@ sample after at least 8 ms repeats the last sequence. No move waits for this rep
 ignore repeats and older sequences (signed wrapping difference). A single newest numbered
 position that arrives before its stream announcement is retained until that epoch starts.
 
-The Mac viewer requests `cursor_motion:true` by default with a separate cursor.
+The Mac viewer requests `input_preview:true`, `cursor_motion:true`, and `cursor_click:true` by default with a separate cursor.
 A Windows host offers `cursor_motion_v1` and `input_preview_v1` together to
 the primary viewer with input permission. Earlier viewers that request only
 `cursor_click:true` also understand motion numbers. Without either request,
