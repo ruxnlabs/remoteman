@@ -965,7 +965,13 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
                 "convert and encode, in the last ten seconds (take and encode: median/p99; drawn: frames Windows gave the driver)"
             );
             driver_at = driver_now;
+            // Keep a bounded window so multi-day sessions do not grow memory unboundedly.
+            const MAX_TOOK_ALL: usize = 4096;
             took_all.append(&mut took);
+            if took_all.len() > MAX_TOOK_ALL {
+                let excess = took_all.len() - MAX_TOOK_ALL;
+                took_all.drain(..excess);
+            }
             said_at = Instant::now();
         }
         let sent = recovery.made(&plan, made.key, made.marked, made.referred);

@@ -178,11 +178,22 @@ pub fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
 
 /// A PNG as a plain 32-bit bitmap, top row last, for programs that don't read PNG.
 pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
+    const MAX_DIM: u32 = 16_384;
+    const MAX_DECODED_BYTES: usize = 64 << 20;
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     // Palettes, grey and 16 bits come out as 8-bit colour.
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut pixels = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.info();
+    if info.width == 0 || info.height == 0 || info.width > MAX_DIM || info.height > MAX_DIM {
+        return None;
+    }
+    let out_bytes = reader.output_buffer_size()?;
+    let dib_pixels = (info.width as usize).checked_mul(info.height as usize)?.checked_mul(4)?;
+    if out_bytes > MAX_DECODED_BYTES || dib_pixels > MAX_DECODED_BYTES {
+        return None;
+    }
+    let mut pixels = vec![0u8; out_bytes];
     let info = reader.next_frame(&mut pixels).ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
     let step = match info.color_type {
@@ -193,8 +204,12 @@ pub fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
         _ => return None,
     };
     let header = size_of::<BITMAPINFOHEADER>();
-    let head = BITMAPINFOHEADER { biSize: header as u32, biWidth: w as i32, biHeight: h as i32, biPlanes: 1, biBitCount: 32, biSizeImage: (w * h * 4) as u32, ..Default::default() };
-    let mut dib = vec![0u8; header + w * h * 4];
+    let dib_size = w.checked_mul(h)?.checked_mul(4)?;
+    if dib_size > MAX_DECODED_BYTES {
+        return None;
+    }
+    let head = BITMAPINFOHEADER { biSize: header as u32, biWidth: w as i32, biHeight: h as i32, biPlanes: 1, biBitCount: 32, biSizeImage: dib_size as u32, ..Default::default() };
+    let mut dib = vec![0u8; header + dib_size];
     // SAFETY: the header is written into room made for it.
     unsafe { std::ptr::write_unaligned(dib.as_mut_ptr() as *mut BITMAPINFOHEADER, head) };
     for y in 0..h {
@@ -232,11 +247,15 @@ fn write(window: HWND, copy: &Copied) -> Option<u32> {
             let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).ok()?;
             let at = GlobalLock(memory) as *mut u8;
             if at.is_null() {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
                 return None;
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len());
             let _ = GlobalUnlock(memory);
-            SetClipboardData(format, Some(HANDLE(memory.0))).ok()?;
+            if SetClipboardData(format, Some(HANDLE(memory.0))).is_err() {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
+                return None;
+            }
         }
         // The count moves once more when the clipboard is closed: read it after.
         drop(open);
@@ -329,8 +348,8 @@ fn run(shared: Arc<Shared>, link: Link, allowed: Arc<AtomicBool>, copies: Arc<At
     let mut own_text = None::<Copied>;
     let mut last = None::<(u64, Instant)>;
     let mut message = MSG::default();
-    // SAFETY: this thread's own message loop.
-    while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+    // SAFETY: this thread's own message loop. GetMessageW returns -1 on error, so check > 0.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         match message.message {
             QUIT => break,
             OFFER => {

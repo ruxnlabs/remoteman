@@ -559,8 +559,8 @@ mod windows_main {
         let own = !mirror_only && fit != Fit::Keep && screen.has_own();
         allowed.own_monitor.store(own, Ordering::Relaxed);
         allowed.second.store(own && screen.has_second(), Ordering::Relaxed);
-        // HDR for a device's own monitor: the driver's monitors take it, and NVENC says it.
-        let hdr = (own || mirror_only) && crate::encode::WHICH.load(Ordering::Relaxed) != crate::encode::ANY_MAKERS && crate::encode::library().is_ok();
+        // HDR for a device's own monitor: the driver's monitors take it, and NVENC or D3D12 says it.
+        let hdr = (own || mirror_only) && crate::encode::WHICH.load(Ordering::Relaxed) != crate::encode::ANY_MAKERS;
         allowed.hdr.store(hdr, Ordering::Relaxed);
         if mirror_only {
             tracing::info!("test host: the driver isn't used and the desktop isn't touched; a device may mirror the PC's main screen and nothing else");

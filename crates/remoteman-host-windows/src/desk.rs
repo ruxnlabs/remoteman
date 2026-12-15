@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+use windows::Win32::Security::{GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, GetUserObjectInformationW, HDESK, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
@@ -23,10 +23,21 @@ use windows::Win32::System::StationsAndDesktops::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PWSTR;
 
+struct OwnedDesktop(HDESK);
+
+impl Drop for OwnedDesktop {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            // SAFETY: owned desktop handle, closed when replaced or when the thread exits.
+            let _ = unsafe { CloseDesktop(self.0) };
+        }
+    }
+}
+
 thread_local! {
-    /// The desktop this thread was last moved to, by name, with its handle (kept open while the
-    /// thread is on it).
-    static ON: RefCell<Option<(String, HDESK)>> = const { RefCell::new(None) };
+    /// The desktop this thread was last moved to, by name, with its owned handle (closed when
+    /// replaced or on thread exit so short-lived worker threads never leak HDESKs).
+    static ON: RefCell<Option<(String, OwnedDesktop)>> = const { RefCell::new(None) };
 }
 
 /// `GENERIC_ALL` for a desktop: what reading, writing and switching to it need.
@@ -62,11 +73,9 @@ pub fn follow() -> Option<String> {
         match unsafe { SetThreadDesktop(input) } {
             Ok(()) => {
                 let thread = std::thread::current().name().unwrap_or("?").to_string();
-                match on.replace((name.clone(), input)) {
-                    Some((was, old)) => {
+                match on.replace((name.clone(), OwnedDesktop(input))) {
+                    Some((was, _old)) => {
                         tracing::info!(thread, from = was, to = name, "a thread moved to the input desktop");
-                        // SAFETY: the thread is no longer on it.
-                        let _ = unsafe { CloseDesktop(old) };
                     }
                     None if name != "Default" => tracing::info!(thread, to = name, "a thread moved to the input desktop"),
                     None => {}
@@ -115,6 +124,30 @@ pub fn own_sid() -> Option<String> {
 /// Is this process SYSTEM (started by the service)?
 pub fn is_system() -> bool {
     own_sid().as_deref() == Some("S-1-5-18")
+}
+
+struct RevertGuard;
+
+impl Drop for RevertGuard {
+    fn drop(&mut self) {
+        // SAFETY: paired with a successful ImpersonateLoggedOnUser on this thread.
+        let _ = unsafe { RevertToSelf() };
+    }
+}
+
+/// Run `work` while impersonating the active console user when running as SYSTEM (or directly
+/// when already running as a normal user). Returns `None` if running as SYSTEM with nobody signed
+/// in or if impersonation fails.
+pub fn as_console_user<T>(work: impl FnOnce() -> T) -> Option<T> {
+    if !is_system() {
+        return Some(work());
+    }
+    let token = console_user()?;
+    // SAFETY: valid primary user token for the active console session; RevertGuard restores
+    // SYSTEM identity even if `work` unwinds.
+    unsafe { ImpersonateLoggedOnUser(token.0) }.ok()?;
+    let _revert = RevertGuard;
+    Some(work())
 }
 
 /// The token of the user signed in at the console, if anyone is (SYSTEM only). Closed on drop.

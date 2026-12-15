@@ -66,10 +66,13 @@ pub fn starter(args: &Args) -> i32 {
         // other process, so it runs where nobody could answer one (SYSTEM with nobody signed in).
         stage2(args)
     } else {
-        // Run from the install folder (the uninstaller), the rest runs from a copy outside it,
-        // so that the folder can be deleted, and nothing here keeps it open.
+        // When elevating via UAC (`Handover::Shell("runas")`), always elevate the installed exe
+        // in-place (Program Files) rather than copying it into user-writable %TEMP% before UAC,
+        // eliminating the pre-main DLL sideloading window. Once elevated, `stage2` relocates
+        // itself into an Admin/SYSTEM-only Windows\Temp directory if running from `install_dir`.
         let mut copy_dir = None;
-        let target = if inside {
+        let need_copy_here = inside && !matches!(how, Handover::Shell(_));
+        let target = if need_copy_here {
             let temp = std::env::temp_dir();
             let _ = std::env::set_current_dir(&temp);
             let dir = match system::private_dir(elevated && !args.dry_run) {
@@ -88,7 +91,7 @@ pub fn starter(args: &Args) -> i32 {
 
         let mut child_args = vec!["--stage2".to_string()];
         child_args.extend(args.forwarded());
-        if inside {
+        if need_copy_here {
             child_args.push("--temp-copy".into());
         }
         system::allow_foreground();
@@ -177,6 +180,31 @@ pub fn stage2(args: &Args) -> i32 {
     let me = std::env::current_exe().expect("this exe");
     let elevated = system::is_elevated();
     log::say(&format!("elevated part: {} (elevated: {elevated})", me.display()));
+    // If stage2 was elevated directly from the install folder (e.g. uninstall from Settings),
+    // relocate into an Admin/SYSTEM-only Windows\Temp directory so the install folder is not
+    // kept open during removal and no unprivileged user can plant DLLs beside the binary.
+    let install_dir = system::install_dir();
+    let inside = me.parent().is_some_and(|d| system::same_path(d, &install_dir));
+    if elevated && !args.dry_run && !args.temp_copy && inside {
+        if let Ok(dir) = system::private_dir(true) {
+            let copy = dir.join(format!("{}.exe", product().setup_name()));
+            if std::fs::copy(&me, &copy).is_ok() {
+                let mut child_args = vec!["--stage2".to_string(), "--temp-copy".to_string()];
+                child_args.extend(args.forwarded());
+                if let Ok(child) = system::spawn(&copy, &child_args, &dir) {
+                    if args.silent {
+                        let code = child.wait() as i32;
+                        drop(child);
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return code;
+                    }
+                    log::say("elevated stage2 relocated to Admin-only temp dir; handing over");
+                    return EXIT_DONE;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
     let code = stage2_inner(args, &me, elevated);
     if args.temp_copy {
         // The copy the starter made out of the install folder goes too.

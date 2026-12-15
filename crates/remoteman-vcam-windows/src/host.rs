@@ -46,12 +46,23 @@ fn key_exists(root: HKEY) -> bool {
 
 /// A virtual camera on this PC, and the ring that feeds it. Dropping it takes the camera away.
 pub struct VirtualCamera {
-    camera: IMFVirtualCamera,
+    camera: Option<IMFVirtualCamera>,
     ring: Ring,
     // Keeps the ring's memory mapped for as long as the ring is used.
     _mapping: Mapping,
     /// Where the ring's memory is: the global section, or the file.
     pub backing: &'static str,
+}
+
+struct MfGuard(bool);
+impl Drop for MfGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MFShutdown();
+            }
+        }
+    }
 }
 
 // SAFETY: the camera interface is free-threaded; the ring is for one writer, which `&mut self`
@@ -74,6 +85,7 @@ impl VirtualCamera {
         ring.set_active(true, shm::now_ms());
         unsafe {
             MFStartup(MF_VERSION, 0)?;
+            let mut mf_guard = MfGuard(true);
             let camera = MFCreateVirtualCamera(
                 MFVirtualCameraType_SoftwareCameraSource,
                 MFVirtualCameraLifetime_Session,
@@ -84,7 +96,8 @@ impl VirtualCamera {
             )
             .map_err(|e| windows::core::Error::new(e.code(), format!("MFCreateVirtualCamera: {e}")))?;
             camera.Start(None).map_err(|e| windows::core::Error::new(e.code(), format!("starting the virtual camera: {e}")))?;
-            Ok(VirtualCamera { camera, ring, _mapping: mapping, backing })
+            mf_guard.0 = false;
+            Ok(VirtualCamera { camera: Some(camera), ring, _mapping: mapping, backing })
         }
     }
 
@@ -103,10 +116,16 @@ impl VirtualCamera {
 impl Drop for VirtualCamera {
     fn drop(&mut self) {
         self.ring.set_active(false, shm::now_ms());
+        // Release the IMFVirtualCamera COM object *before* shutting down Media Foundation.
+        if let Some(camera) = self.camera.take() {
+            unsafe {
+                let _ = camera.Stop();
+                let _ = camera.Remove();
+                let _ = camera.Shutdown();
+            }
+            drop(camera);
+        }
         unsafe {
-            let _ = self.camera.Stop();
-            let _ = self.camera.Remove();
-            let _ = self.camera.Shutdown();
             let _ = MFShutdown();
         }
     }

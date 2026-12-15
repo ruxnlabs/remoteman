@@ -108,7 +108,7 @@ struct Inner {
     shutdown: bool,
     tokens: VecDeque<Option<IUnknown>>,
     state: MF_STREAM_STATE,
-    thread: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 struct StreamCore {
@@ -131,12 +131,16 @@ impl StreamCore {
     fn start(self: &Arc<Self>) {
         {
             let mut inner = self.inner.lock().unwrap();
+            if inner.shutdown {
+                return;
+            }
             inner.running = true;
             inner.state = MF_STREAM_STATE_RUNNING;
-            if !inner.thread {
-                inner.thread = true;
+            if inner.thread.is_none() {
                 let core = self.clone();
-                std::thread::Builder::new().name("vcam-stream".into()).spawn(move || core.run()).ok();
+                if let Ok(handle) = std::thread::Builder::new().name("vcam-stream".into()).spawn(move || core.run()) {
+                    inner.thread = Some(handle);
+                }
             }
         }
         self.cv.notify_all();
@@ -154,13 +158,21 @@ impl StreamCore {
     }
 
     fn shutdown(&self) {
-        {
+        let handle = {
             let mut inner = self.inner.lock().unwrap();
             inner.shutdown = true;
             inner.running = false;
             inner.tokens.clear();
-        }
+            inner.thread.take()
+        };
         self.cv.notify_all();
+        // Join the worker thread before MediaSource decrements LIVE so DllCanUnloadNow never
+        // unloads this DLL while vcam-stream is still executing inside FrameServer.
+        if let Some(handle) = handle {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
         unsafe {
             let _ = self.queue.Shutdown();
         }
@@ -367,7 +379,7 @@ impl MediaSource {
                 queue: MFCreateEventQueue()?,
                 descriptor: sd,
                 source: Mutex::new(None),
-                inner: Mutex::new(Inner { running: false, shutdown: false, tokens: VecDeque::new(), state: MF_STREAM_STATE_STOPPED, thread: false }),
+                inner: Mutex::new(Inner { running: false, shutdown: false, tokens: VecDeque::new(), state: MF_STREAM_STATE_STOPPED, thread: None }),
                 cv: Condvar::new(),
             });
             let stream: IMFMediaStream2 = MediaStream { core: stream_core.clone() }.into();
