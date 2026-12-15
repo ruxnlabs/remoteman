@@ -212,6 +212,43 @@ f32  x, y     fractions (0 to 1) of the display from its top left
 
 The host reports every move, the client's own included, a pipeline's delay later. A client drawing the cursor at its own pointer uses these only when it hasn't moved the pointer itself for a moment, which is how it notices the host moving it.
 
+With `cursor_motion_v1` the host sets flag bit 1 and appends a little-endian
+`u32` sequence to the same 12-byte prefix. The sequence advances on each change across the
+connection, including visibility and epoch changes. Windows samples at rest, so one matching
+sample after at least 8 ms repeats the last sequence. No move waits for this repeat. New readers
+ignore repeats and older sequences (signed wrapping difference). A single newest numbered
+position that arrives before its stream announcement is retained until that epoch starts.
+
+The Mac viewer requests `input_preview:true`, `cursor_motion:true`, and `cursor_click:true` by default with a separate cursor.
+A Windows host offers `cursor_motion_v1` and `input_preview_v1` together to
+the primary viewer with input permission. Earlier viewers that request only
+`cursor_click:true` also understand motion numbers. Without either request,
+the host keeps the original cursor format. Older hosts ignore the extra fields.
+Joined devices get the original 12-byte position without the primary viewer's input IDs.
+Readers ignore unknown flag bits and trailing bytes, but require all announced known
+fields. A motion number requires a sequence.
+Flag bit 2 adds a little-endian `u64` after the sequence. It is the one-based stream
+position of the last relative move whose host input callback returned before the OS
+cursor sample, or zero before any such move. An overlapping visible sample is skipped
+and sampled again after publication. Hidden positions carry no motion number.
+If Windows rejects a relative injection, the host omits motion numbers for 100 ms
+while continuing to send positions. This exceeds the viewer's pending-input horizon.
+The host drops queued tracked positions sampled before the current stream epoch.
+
+A viewer that also wants click receipts requests `cursor_click:true`
+in `client_hello`. A Windows host with `cursor_motion_v1` may answer with
+`cursor_click_v1`.
+The input format is unchanged. For a newly accepted button down on the primary
+display, the host queries the visible OS cursor immediately after injection,
+before processing subsequent input. It can return a reliable control message
+`{"t":"cursor_click","epoch":1,"click":3,"motion":2,"x":0.5,"y":0.25}`.
+`click` and `motion` are one-based input stream positions for the down and the last
+relative move (zero before any move). Coordinates are display fractions. No
+receipt is required for input to proceed. Hidden, unavailable or out-of-display
+positions, unstable motion after an injection failure and stale epochs are skipped.
+A click receipt is not a game hit test. A new display's stream announcement precedes
+any click receipts for that display.
+
 ## Features
 
 Everything beside the picture and input. Three rules hold for all of it:
@@ -329,6 +366,27 @@ A sequence of events on the input stream, each a `u8` type and then its fields:
 | 7 text | `u16 length`, then UTF-8 | Text typed through an on-screen keyboard or input method, put in as typed. |
 | 9 pen | `u8 phase, u8 buttons, f32 x, f32 y, f32 pressure, f32 tilt_x, f32 tilt_y, f32 twist` | See Pen. 27 bytes with the type. |
 | 10 gamepad | `u8 pad, u8 flags, u16 buttons, f32 left_trigger, f32 right_trigger, f32 left_x, f32 left_y, f32 right_x, f32 right_y` | See Game controllers. 29 bytes with the type. |
+
+### Ordered input (`input_preview_v1`)
+
+A primary viewer requests `input_preview:true` in `client_hello`. A request for
+motion or click feedback with a separate cursor also implies support for ordered input.
+The host must confirm `input_preview_v1` in its hello. Both endpoints keep the
+negotiated mode for this session. Feature updates list only the negotiated
+extensions allowed by the current permissions and host features.
+The reliable stream keeps the existing format. In this mode relative moves use the stream too,
+in place of cumulative mouse datagrams. Each complete stream record counts once from zero,
+including invalid records of known length and records discarded by the permission gate.
+
+Each key, button and relative move also sends a QUIC datagram immediately. Its first two bytes
+are 8 (input) and 3 (preview), followed by the little-endian `u64` index of its first record
+and one to eight consecutive stream records ending at the new event. Absolute positions may
+occur in the history. Other records end the history and require stream delivery. The host
+checks the entire datagram, drops gaps and already processed prefixes, and submits the
+remaining records in order at most 64 ahead of the stream. Later stream copies count without
+being submitted again. This trades more traffic for recovery of short gaps. Both paths use the
+same QUIC connection and may share a packet. If the peers do not negotiate this
+feature, the viewer uses the original input path.
 
 ### Pen
 

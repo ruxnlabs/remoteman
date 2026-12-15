@@ -38,7 +38,7 @@ impl Handler for Screen {
 fn a_new_device_waits_for_the_owners_word() {
     let dir = std::env::temp_dir().join(format!("remoteman-pairing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, input_mode: Default::default(), test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
     let address = host.address.to_string();
     let options = |state: &str, name: &str| Options {
         host: address.clone(),
@@ -47,6 +47,7 @@ fn a_new_device_waits_for_the_owners_word() {
         pair: true,
         display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
         decoders: vec![MODE],
+        input_mode: Default::default(),
         test_drop_one_in: None,
         test_delay_lost_ms: None,
         cursor: false,
@@ -137,7 +138,7 @@ impl Handler for Watched {
 fn a_device_waiting_to_be_confirmed_ends_no_session() {
     let dir = std::env::temp_dir().join(format!("remoteman-pairing-held-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
+    let host = Host::start(HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features: vec!["video".into()], pair: false, input_mode: Default::default(), test_drop_one_in: None, wan_relay: None }, Desk).unwrap();
     let address = host.address.to_string();
     let options = |state: &str, name: &str| Options {
         host: address.clone(),
@@ -146,6 +147,7 @@ fn a_device_waiting_to_be_confirmed_ends_no_session() {
         pair: true,
         display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
         decoders: vec![MODE],
+        input_mode: Default::default(),
         test_drop_one_in: None,
         test_delay_lost_ms: None,
         cursor: false,

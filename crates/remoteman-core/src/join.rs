@@ -102,6 +102,7 @@ struct Inner {
 
 /// The lead's session, as joiners see it.
 pub(crate) struct Lead {
+    pub gate: Arc<Gate>,
     pub fingerprint: String,
     inner: Mutex<Inner>,
     last_key: Mutex<Option<std::time::Instant>>,
@@ -117,8 +118,8 @@ pub(crate) enum NotJoined {
 }
 
 impl Lead {
-    pub fn new(fingerprint: String, stream: Message) -> Self {
-        Self { fingerprint, inner: Mutex::new(Inner { closed: false, stream, shape: None, sound_format: None, joiners: Vec::new(), next_id: 0 }), last_key: Mutex::new(None) }
+    pub fn new(gate: Arc<Gate>, stream: Message) -> Self {
+        Self { fingerprint: gate.fingerprint.clone(), gate, inner: Mutex::new(Inner { closed: false, stream, shape: None, sound_format: None, joiners: Vec::new(), next_id: 0 }), last_key: Mutex::new(None) }
     }
 
     pub fn is_open(&self) -> bool {
@@ -178,8 +179,9 @@ impl Lead {
         send_all(&mut inner, || JMsg::Control(m.clone()));
     }
 
-    pub fn cursor_at(&self, d: &[u8]) {
-        send_all(&mut self.inner.lock().unwrap(), || JMsg::Datagram(d.to_vec()));
+    pub fn cursor_at(&self, at: remoteman_proto::video::CursorAt) {
+        // Only the lead negotiated feedback for its own input stream.
+        send_all(&mut self.inner.lock().unwrap(), || JMsg::Datagram(at.write()));
     }
 
     pub fn sound(&self, d: &[u8]) {
@@ -280,7 +282,7 @@ impl Drop for Leave {
 /// What a joiner is offered: the lead's host features without what stays the lead's, and
 /// without input unless the host lets joiners control and the device may.
 pub(crate) fn features(mut features: Vec<String>, control: bool) -> Vec<String> {
-    features.retain(|f| !matches!(f.as_str(), "output_volume" | "clipboard" | "files" | "mic" | "camera" | "configure" | "placement" | "displays" | "mirror" | "input_datagram"));
+    features.retain(|f| !matches!(f.as_str(), "output_volume" | "clipboard" | "files" | "mic" | "camera" | "configure" | "placement" | "displays" | "mirror" | "input_datagram" | crate::input_preview::FEATURE));
     if !(control && features.iter().any(|f| f == "input")) {
         features.retain(|f| !matches!(f.as_str(), "input" | "pen" | "gamepad"));
     }
@@ -289,7 +291,7 @@ pub(crate) fn features(mut features: Vec<String>, control: bool) -> Vec<String> 
 
 /// One joined device's session, after its hello and second factor.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStream, lead: &Arc<Lead>, control: bool, name: String, decoders: &[Mode], parity: bool, calls: &mpsc::Sender<Call>, gate: Gate, address: String, record: &(dyn Fn(ConnectionEvent) + Sync)) -> Result<bool, (bool, anyhow::Error)> {
+pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStream, lead: &Arc<Lead>, control: bool, name: String, decoders: &[Mode], parity: bool, calls: &mpsc::Sender<Call>, gate: Arc<Gate>, address: String, record: &(dyn Fn(ConnectionEvent) + Sync)) -> Result<bool, (bool, anyhow::Error)> {
     let no = |e: anyhow::Error| (false, e);
     let mut send = send;
     let (tx, mut rx): (UnboundedSender<JMsg>, UnboundedReceiver<JMsg>) = tokio::sync::mpsc::unbounded_channel();
@@ -410,7 +412,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
                 if first[0] >= media::BLOB_FIRST || !control {
                     let _ = stream.stop(2u32.into());
                 } else {
-                    let _ = read_input(stream, first[0], &calls, &gate).await;
+                    let _ = read_input(stream, first[0], &calls, &gate, None).await;
                 }
             });
         }

@@ -187,6 +187,8 @@ pub struct Injector {
     /// Tests can inspect the Win32 packets without injecting into the desktop.
     #[cfg(test)]
     recorded_inputs: Option<Arc<Mutex<Vec<INPUT>>>>,
+    #[cfg(test)]
+    recorded_result: (bool, bool), // desktop found, input accepted
     /// Parts of a pixel and of a wheel unit not yet passed on.
     moved: (f32, f32),
     scrolled: (f32, f32),
@@ -219,6 +221,8 @@ impl Injector {
             buttons: Vec::new(),
             #[cfg(test)]
             recorded_inputs: None,
+            #[cfg(test)]
+            recorded_result: (true, true),
             moved: (0.0, 0.0),
             scrolled: (0.0, 0.0),
             touches: BTreeMap::new(),
@@ -243,15 +247,16 @@ impl Injector {
         }
         self.send(&[mouse_input(MOUSEEVENTF_MOVE, 1, 0, 0), mouse_input(MOUSEEVENTF_MOVE, -1, 0, 0)]);
     }
-    fn send(&mut self, inputs: &[INPUT]) {
+    /// Only accepted input on a known desktop can anchor a cursor receipt.
+    fn send(&mut self, inputs: &[INPUT]) -> bool {
         #[cfg(test)]
         if let Some(recorded) = &self.recorded_inputs {
             recorded.lock().unwrap().extend_from_slice(inputs);
-            return;
+            return self.recorded_result.0 && self.recorded_result.1;
         }
         // Started by the service: onto the desktop that takes input now (the sign-in or lock
         // screen's, or the user's).
-        crate::desk::follow();
+        let desktop = crate::desk::follow().is_some();
         // SAFETY: a slice of whole INPUTs and their size.
         let taken = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
         if taken as usize != inputs.len() {
@@ -259,7 +264,13 @@ impl Injector {
             if self.refused == 1 {
                 tracing::warn!("Windows didn't take an input event ({}); is this process in the desktop's session, and is the desktop the user's (not the sign-in or a permission prompt)? Said once.", windows::core::Error::from_thread());
             }
+            return false;
         }
+        desktop
+    }
+
+    pub fn refused_count(&self) -> u32 {
+        self.refused
     }
 
     /// A spot on the client's display, as fractions, in desktop pixels.
@@ -303,7 +314,17 @@ impl Injector {
         (injector, recorded)
     }
 
-    fn button(&mut self, button: Button, down: bool) {
+    pub fn click(&mut self, button: Button, primary: bool) -> Option<[f32; 2]> {
+        let held = self.holds_button(button);
+        // Always send exactly once, including repeats and secondary displays.
+        if self.button(button, true) && primary && !held {
+            crate::cursor::click_position(&self.area)
+        } else {
+            None
+        }
+    }
+
+    fn button(&mut self, button: Button, down: bool) -> bool {
         let (press, release, data) = match button {
             Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
             Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
@@ -318,7 +339,7 @@ impl Injector {
         } else {
             self.buttons.retain(|&held| held != button);
         }
-        self.send(&[mouse_input(if down { press } else { release }, 0, 0, data)]);
+        self.send(&[mouse_input(if down { press } else { release }, 0, 0, data)])
     }
 
     pub fn inject(&mut self, event: &Event) {
@@ -353,7 +374,7 @@ impl Injector {
                     self.send(&[mouse_input(MOUSEEVENTF_MOVE, x as i32, y as i32, 0)]);
                 }
             }
-            Event::Button { button, down } => self.button(*button, *down),
+            Event::Button { button, down } => { self.button(*button, *down); }
             Event::Scroll { dx, dy } => {
                 // Towards the end of a document is a negative wheel turn; to the right is a
                 // positive one on the other wheel.
@@ -615,6 +636,19 @@ mod tests {
         let mouse = unsafe { input.Anonymous.mi };
         assert_eq!(mouse.mouseData, u32::from(XBUTTON1));
         assert_eq!(mouse.dwFlags, if down { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP });
+    }
+
+    #[test]
+    fn click_skips_unknown_desktops_refusals_and_repeats() {
+        let (mut injector, sent) = Injector::recording(Area { left: 0, top: 0, width: 640, height: 480 });
+        injector.recorded_result = (false, true);
+        assert_eq!(injector.click(Button::Left, true), None);
+        injector.recorded_result = (true, false);
+        assert_eq!(injector.click(Button::Right, true), None);
+        injector.recorded_result = (true, true);
+        assert_eq!(injector.click(Button::Left, true), None);
+        assert_eq!(injector.click(Button::Middle, false), None);
+        assert_eq!(sent.lock().unwrap().len(), 4);
     }
 
     #[test]

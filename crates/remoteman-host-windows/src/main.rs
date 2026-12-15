@@ -126,6 +126,7 @@ mod enctest;
 mod hdr;
 #[cfg(windows)]
 mod gamepad;
+#[cfg(windows)]
 mod input;
 #[cfg(windows)]
 mod mf;
@@ -568,7 +569,7 @@ mod windows_main {
         }
         let features = crate::control::features(&allowed);
         tracing::info!(version = env!("CARGO_PKG_VERSION"), ?features, "what this host does");
-        let options = HostOptions { listen, state: state.clone(), name, os: "windows".into(), features, pair, test_drop_one_in: drop_one_in, wan_relay: None };
+        let options = HostOptions { listen, state: state.clone(), name, os: "windows".into(), features, pair, input_mode: remoteman_core::InputMode::Clicks, test_drop_one_in: drop_one_in, wan_relay: None };
         let host = std::sync::Arc::new(Host::start(options, session::Host::new(screen, bitrate * 1_000_000, fit, allowed.clone()))?);
         // What the core says of devices (paired, connected, refused) is kept for the app's notifications.
         let noted = allowed.clone();

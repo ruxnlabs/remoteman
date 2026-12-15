@@ -792,16 +792,28 @@ impl HostHandler for Host {
             return;
         }
         let second = l.second.as_mut().map(|second| &mut second.injector);
-        input_to(&mut l.injector, second, l.target, &event).inject(&event);
-        if matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. }) {
-            if let Some(c) = &l.cursor {
-                c.wake();
-            }
-            if let Some(s) = &l.second
-                && let Some(c) = &s._cursor
-            {
-                c.wake();
-            }
+        let injector = input_to(&mut l.injector, second, l.target, &event);
+        let refused = injector.refused_count();
+        injector.inject(&event);
+        if matches!(event, Event::PointerBy { .. }) && injector.refused_count() != refused {
+            l.link.motion_refused();
+        }
+    }
+
+    fn click(&mut self, button: remoteman_core::Button) -> Option<[f32; 2]> {
+        let l = self.live.as_mut()?;
+        let second = l.second.as_mut().map(|second| &mut second.injector);
+        let injector = input_to(&mut l.injector, second, l.target, &Event::Button { button, down: true });
+        injector.click(button, l.target == 0 && l.cursor_apart)
+    }
+
+    fn pointer_moved(&mut self) {
+        let Some(l) = &self.live else { return };
+        if let Some(c) = &l.cursor {
+            c.wake();
+        }
+        if let Some(s) = &l.second && let Some(c) = &s._cursor {
+            c.wake();
         }
     }
 

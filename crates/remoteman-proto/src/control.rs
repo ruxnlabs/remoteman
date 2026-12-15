@@ -129,6 +129,15 @@ pub enum Message {
         /// a host that lists `parity` in its features then sends them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         parity: bool,
+        /// Accept ordered copies of reliable input records over datagrams.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        input_preview: bool,
+        /// Accept cursor positions tagged with the last applied input record.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cursor_motion: bool,
+        /// Accept reliable cursor samples taken immediately after a button down.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cursor_click: bool,
         /// The client accepts optional host timings for the primary picture (kind 10).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         frame_timing: bool,
@@ -202,6 +211,15 @@ pub enum Message {
         hot_y: i32,
         #[serde(default)]
         rgba: String,
+    },
+    /// One-based input positions of a down and its preceding relative movement.
+    /// Coordinates are fractions of the primary display.
+    CursorClick {
+        epoch: u16,
+        click: u64,
+        motion: u64,
+        x: f32,
+        y: f32,
     },
     /// The client needs a keyframe.
     Keyframe,
@@ -387,7 +405,10 @@ mod tests {
     fn hello_matches_the_spec() {
         let json = r#"{"t":"client_hello","proto":0,"name":"Anna's iPad","display":{"width":2752,"height":2064,"scale":2.0,"refresh":120},"decoders":[{"codec":"av1","chroma":"420","depth":10},{"codec":"hevc","chroma":"444","depth":10}]}"#;
         let m = Message::parse(json.as_bytes()).unwrap();
-        let Message::ClientHello { display, decoders, cursor, frame_timing, .. } = &m else { panic!("{m:?}") };
+        let Message::ClientHello { display, decoders, cursor, frame_timing, input_preview, cursor_motion, cursor_click, .. } = &m else { panic!("{m:?}") };
+        assert!(!input_preview);
+        assert!(!cursor_motion);
+        assert!(!cursor_click);
         assert!(!cursor);
         assert!(!frame_timing);
         assert_eq!((display.width, display.refresh, display.placement), (2752, 120, Placement::Extend));
@@ -400,6 +421,13 @@ mod tests {
         assert!(matches!(newer, Message::ClientHello { display: Display { placement: Placement::Extend, .. }, .. }));
         assert_eq!(decoders[1], Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 });
         assert_eq!(serde_json::to_string(&m).unwrap(), json);
+    }
+
+    #[test]
+    fn cursor_click_preserves_stream_positions() {
+        let wire = br#"{"t":"cursor_click","epoch":23,"click":9007199254740993,"motion":9007199254740992,"x":0.5,"y":0.25}"#;
+        let parsed = Message::parse(wire).unwrap();
+        assert_eq!(serde_json::to_vec(&parsed).unwrap(), wire);
     }
 
     #[test]
