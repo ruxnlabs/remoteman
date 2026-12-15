@@ -64,7 +64,7 @@ fn start(name: &str) -> Rig {
     let (links, _) = mpsc::channel();
     let features = ["video", "input", "pen", "clipboard", "files", "sound", "output_volume", "mic", "camera"].iter().map(|f| f.to_string()).collect();
     let host = Host::start(
-        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, test_drop_one_in: None, wan_relay: None },
+        HostOptions { listen: "127.0.0.1:0".parse().unwrap(), state: dir.join("host"), name: "desk".into(), os: "test".into(), features, pair: true, input_mode: remoteman_core::InputMode::Ordered, test_drop_one_in: None, wan_relay: None },
         Desk { input: input_tx, messages: messages_tx, notices: notices_tx, links },
     )
     .unwrap();
@@ -81,6 +81,7 @@ fn connect(rig: &Rig) -> (Client, mpsc::Receiver<Message>) {
             pair: true,
             display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
             decoders: vec![MODE],
+            input_mode: remoteman_core::InputMode::Ordered,
             test_drop_one_in: None,
             test_delay_lost_ms: None,
             cursor: false,
@@ -124,11 +125,14 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
         }
     };
     assert!(!has(&features, "input") && !has(&features, "pen") && !has(&features, "sound"));
+    assert!(!has(&features, "input_preview_v1"));
     assert!(!has(&features, "output_volume"));
     assert!(has(&features, "clipboard") && has(&features, "video"));
 
     // An old client sends it all anyway: none of it gets to the handler.
     client.send(Event::PointerTo { x: 0.9, y: 0.9 });
+    client.send(Event::Key { usage: 4, down: true });
+    client.send(Event::Button { button: remoteman_core::Button::Left, down: true });
     client.send(Event::Pen { phase: remoteman_core::PenPhase::Down, buttons: 0, x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0 });
     client.send_message(mixer.clone());
     client.send_message(Message::Sound { on: true });
@@ -147,6 +151,7 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
     drop(client);
     let (again, _) = connect(&rig);
     assert!(!has(&again.host_features, "input") && !has(&again.host_features, "sound") && has(&again.host_features, "files"));
+    assert!(!has(&again.host_features, "input_preview_v1"));
     let after = Permissions { input: false, sound: false, ..Permissions::default() };
     assert_eq!(rig.host.permissions(&fp), after);
     rig.host.set_permissions(&fp, Permissions::default()).unwrap();

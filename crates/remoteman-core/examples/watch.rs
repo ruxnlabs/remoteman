@@ -110,6 +110,7 @@ fn main() -> anyhow::Result<()> {
         pair,
         display: Display { width: size.0, height: size.1, scale: 1.0, refresh, placement, hdr, headroom: if hdr { 4.0 } else { 0.0 } },
         decoders,
+        input_mode: Default::default(),
         test_drop_one_in: None,
         test_delay_lost_ms: None,
         cursor: false,

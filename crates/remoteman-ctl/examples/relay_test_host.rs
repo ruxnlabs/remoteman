@@ -195,6 +195,7 @@ fn main() -> Result<()> {
             os: "macos".into(),
             features: vec!["video".into(), "input".into()],
             pair: true,
+            input_mode: Default::default(),
             test_drop_one_in: None,
             wan_relay: wan_relay.clone(),
         },
