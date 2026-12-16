@@ -518,9 +518,11 @@ final class RefreshMeter {
             capturing = on
             CGAssociateMouseAndMouseCursorPosition(on ? 0 : 1)
             if on { NSCursor.hide() } else { NSCursor.unhide() }
-            // Every move its own event while captured (for a trackpad, and a mouse that isn't
-            // heard from directly).
-            NSEvent.isMouseCoalescingEnabled = !on
+            // Every move its own event while captured, but only for a trackpad (or a mouse that
+            // isn't heard from directly): a mouse's own counts come from GCMouse, and its AppKit
+            // events are thrown away. Left uncoalesced, an 8000 Hz mouse sent the window server
+            // 8000 of them a second, and the captured pointer felt slow and behind.
+            NSEvent.isMouseCoalescingEnabled = !on || !GCMouse.mice().isEmpty
             if on {
                 session.aim(index)
                 startRawMouse()
