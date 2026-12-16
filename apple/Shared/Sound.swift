@@ -47,7 +47,25 @@ final class SoundPlayer {
     /// many (a receiver or soundbar over HDMI, set up in Audio MIDI Setup), otherwise 2.
     static func outputChannels() -> Int {
         #if os(macOS) && canImport(RemotemanCore)
-            let n = Int(AVAudioEngine().outputNode.outputFormat(forBus: 0).channelCount)
+            // Asked of Core Audio: a throwaway AVAudioEngine's outputNode doesn't keep the
+            // engine alive, and reading its format crashed.
+            var device = AudioObjectID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout<AudioObjectID>.size)
+            var address = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice, mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+                device != kAudioObjectUnknown
+            else { return 2 }
+            address = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyStreamConfiguration, mScope: kAudioObjectPropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return 2 }
+            let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+            defer { raw.deallocate() }
+            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, raw) == noErr else { return 2 }
+            let buffers = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+            let n = buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
             return n >= 8 ? 8 : n >= 6 ? 6 : 2
         #else
             return 2
