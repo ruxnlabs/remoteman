@@ -27,7 +27,7 @@ pub use remoteman_audio::{FRAME_US, SAMPLE_RATE};
 use remoteman_core::host::Link;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
 use windows::core::BSTR;
@@ -257,17 +257,23 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
     let mut next = None::<u64>;
     let mut silent = 0u32;
     let mut held = 0u32;
+    // The output was changed under the recording (its speakers or format set anew, or its
+    // driver restarted), and how many times it has been opened again since, in vain.
+    let mut lost = false;
+    let mut tries = 0u32;
     let mut out = [0u8; MAX_PACKET];
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
         // Four times a second: is the default output still the one being recorded?
         turns += 1;
-        if turns % 50 == 0 && default_output().is_some_and(|now| now != id) {
+        if lost || (turns % 50 == 0 && default_output().is_some_and(|now| now != id)) {
             // SAFETY: a live client.
             let _ = unsafe { client.Stop() };
             match open_loopback(wanted) {
                 Ok(o) => {
-                    tracing::info!(output = o.name.as_str(), channels = o.layout.count(), "the default output changed: its sound goes to the device now");
+                    let why = if lost { "the output was set up anew" } else { "the default output changed" };
+                    tracing::info!(output = o.name.as_str(), channels = o.layout.count(), "{why}: its sound goes to the device now");
+                    (lost, tries) = (false, 0);
                     (client, capture, id) = (o.client, o.capture, o.id);
                     if o.layout != layout {
                         layout = o.layout;
@@ -283,23 +289,41 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
                     next = None;
                     silent = 0;
                 }
+                // An output being set up anew may take a moment to come back: tried for 2 s.
+                Err(_) if lost && tries < 40 => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
                 Err(e) => return Err(e.context("the default output changed and couldn't be recorded")),
             }
         }
         // SAFETY: the buffer is the capture client's between GetBuffer and ReleaseBuffer, and
         // holds `frames` frames of f32 in the layout it was opened with.
-        unsafe {
-            while capture.GetNextPacketSize()? > 0 {
-                let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
-                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                let count = frames as usize * channels;
-                if flags & BUFFER_SILENT != 0 || data.is_null() {
-                    pending.extend(std::iter::repeat_n(0.0, count));
-                } else {
-                    pending.extend_from_slice(std::slice::from_raw_parts(data as *const f32, count));
+        let captured = unsafe {
+            (|| -> windows::core::Result<()> {
+                while capture.GetNextPacketSize()? > 0 {
+                    let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                    let count = frames as usize * channels;
+                    if flags & BUFFER_SILENT != 0 || data.is_null() {
+                        pending.extend(std::iter::repeat_n(0.0, count));
+                    } else {
+                        pending.extend_from_slice(std::slice::from_raw_parts(data as *const f32, count));
+                    }
+                    capture.ReleaseBuffer(frames)?;
                 }
-                capture.ReleaseBuffer(frames)?;
+                Ok(())
+            })()
+        };
+        match captured {
+            Ok(()) => {}
+            Err(e) if e.code() == AUDCLNT_E_DEVICE_INVALIDATED => {
+                tracing::info!("the sound output was set up anew (its speakers or format): recording it again");
+                lost = true;
+                continue;
             }
+            Err(e) => return Err(e.into()),
         }
         while pending.len() >= FRAME_SAMPLES * channels {
             let waiting = (pending.len() / (FRAME_SAMPLES * channels)) as u64;
