@@ -252,6 +252,10 @@ pub enum Message {
     /// Client to host: send the desktop's sound (sound datagrams), or stop.
     Sound {
         on: bool,
+        /// The most channels this device can play: 6 (5.1) or 8 (7.1) for surround. Left out
+        /// (0) means 2. The host sends no more than this, and may send fewer.
+        #[serde(default, skip_serializing_if = "is_zero8")]
+        channels: u8,
     },
     /// Read the current default output, optionally changing its master volume or mute first.
     OutputVolume {
@@ -451,7 +455,10 @@ mod tests {
 
     #[test]
     fn feature_messages_leave_out_what_is_not_said() {
-        assert_eq!(serde_json::to_string(&Message::Sound { on: true }).unwrap(), r#"{"t":"sound","on":true}"#);
+        assert_eq!(serde_json::to_string(&Message::Sound { on: true, channels: 0 }).unwrap(), r#"{"t":"sound","on":true}"#);
+        let surround = Message::Sound { on: true, channels: 8 };
+        assert_eq!(serde_json::to_string(&surround).unwrap(), r#"{"t":"sound","on":true,"channels":8}"#);
+        assert_eq!(Message::parse(br#"{"t":"sound","on":true,"channels":8}"#).unwrap(), surround);
         let off = Message::Mic { on: false, codec: String::new(), rate: 0, channels: 0, frame_us: 0 };
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"t":"mic","on":false}"#);
         assert_eq!(Message::parse(br#"{"t":"mic","on":false}"#).unwrap(), off);

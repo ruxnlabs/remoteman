@@ -1,8 +1,14 @@
 // The computer's sound on this device, and this device's microphone on the computer.
 // Both are Opus at 48 kHz in 10 ms packets through the system's codec (AVAudioConverter), which
-// conceals a lost packet when handed an empty one in its place.
+// conceals a lost packet when handed an empty one in its place. The computer's sound in 5.1 or
+// 7.1 is Opus multistream, which the system's codec doesn't decode: the Rust core does
+// (rm_sound_decoder), in the order of Apple's WAVE layouts.
 import AVFoundation
 import AudioToolbox
+
+#if canImport(RemotemanCore)
+    import RemotemanCore
+#endif
 
 private func opusFormat(channels: UInt32, framesPerPacket: UInt32) -> AVAudioFormat? {
     var d = AudioStreamBasicDescription(
@@ -37,6 +43,26 @@ private func opusFormat(channels: UInt32, framesPerPacket: UInt32) -> AVAudioFor
 
 /// Plays the sound packets as they arrive, through a short buffer.
 final class SoundPlayer {
+    /// The most channels to ask the computer for: 8 or 6 when this device's output has that
+    /// many (a receiver or soundbar over HDMI, set up in Audio MIDI Setup), otherwise 2.
+    static func outputChannels() -> Int {
+        #if os(macOS) && canImport(RemotemanCore)
+            let n = Int(AVAudioEngine().outputNode.outputFormat(forBus: 0).channelCount)
+            return n >= 8 ? 8 : n >= 6 ? 6 : 2
+        #else
+            return 2
+        #endif
+    }
+
+    /// The layout surround is decoded in (see rm_sound_decoder).
+    private static func surroundLayout(_ channels: Int) -> AVAudioChannelLayout? {
+        switch channels {
+        case 6: return AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_WAVE_5_1_A)
+        case 8: return AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_WAVE_7_1)
+        default: return nil
+        }
+    }
+
     struct Counters {
         var packets = 0
         var concealed = 0
@@ -68,6 +94,9 @@ final class SoundPlayer {
     }
 
     private var decoder: AVAudioConverter?
+    /// For 5.1 and 7.1, in place of `decoder`, with room for one packet's samples interleaved.
+    private var surround: OpaquePointer?
+    private var interleaved: [Float] = []
     private var opus: AVAudioFormat?
     private var pcm: AVAudioFormat?
     private var framesPerPacket: UInt32 = 480
@@ -102,7 +131,7 @@ final class SoundPlayer {
     var running: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return decoder != nil
+        return decoder != nil || surround != nil
     }
 
     /// Set up for the format the host announced. Returns why not, if it can't be played.
@@ -111,10 +140,27 @@ final class SoundPlayer {
         guard route.current(for: grant.connection) == grant else { return nil }
         stop()
         let fpp = UInt32(max(120, 48 * frameUs / 1000))
-        guard let pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: UInt32(channels), interleaved: false),
-            let opus = opusFormat(channels: UInt32(channels), framesPerPacket: fpp), let decoder = AVAudioConverter(from: opus, to: pcm)
-        else {
-            return ViewerText("This device has no decoder for the computer's sound.", "Auf diesem Gerät ist kein Decoder für das Tonformat der VM verfügbar.")
+        let pcm: AVAudioFormat
+        var decoder: AVAudioConverter?
+        var opus: AVAudioFormat?
+        var surround: OpaquePointer?
+        if let layout = Self.surroundLayout(channels) {
+            #if canImport(RemotemanCore)
+                surround = rm_sound_decoder_new(UInt8(channels))
+            #endif
+            guard surround != nil else {
+                return ViewerText("This device has no decoder for the computer's sound.", "Auf diesem Gerät ist kein Decoder für das Tonformat der VM verfügbar.")
+            }
+            pcm = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, interleaved: false, channelLayout: layout)
+        } else {
+            guard let p = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: UInt32(channels), interleaved: false),
+                let o = opusFormat(channels: UInt32(channels), framesPerPacket: fpp), let d = AVAudioConverter(from: o, to: p)
+            else {
+                return ViewerText("This device has no decoder for the computer's sound.", "Auf diesem Gerät ist kein Decoder für das Tonformat der VM verfügbar.")
+            }
+            pcm = p
+            decoder = d
+            opus = o
         }
         var engine: AVAudioEngine?
         var node: AVAudioPlayerNode?
@@ -126,7 +172,22 @@ final class SoundPlayer {
             let n = AVAudioPlayerNode()
             e.attach(n)
             e.connect(n, to: e.mainMixerNode, format: pcm)
+            if surround != nil {
+                // The mixer feeds the output in all its channels, each speaker named, so that
+                // every channel lands on its own speaker (left alone, it may mix to stereo).
+                let hw = e.outputNode.outputFormat(forBus: 0)
+                if hw.channelCount > 2 {
+                    // An output whose speakers aren't named (none set in Audio MIDI Setup) and
+                    // that has as many channels is taken to be in the same order.
+                    let unnamed = hw.channelLayout == nil && hw.channelCount == pcm.channelCount
+                    let to = unnamed ? pcm.channelLayout.flatMap { AVAudioFormat(standardFormatWithSampleRate: hw.sampleRate, channelLayout: $0) } ?? hw : hw
+                    e.connect(e.mainMixerNode, to: e.outputNode, format: to)
+                }
+            }
             do { try e.start() } catch {
+                #if canImport(RemotemanCore)
+                    if let surround { rm_sound_decoder_free(surround) }
+                #endif
                 let detail = error.localizedDescription
                 return ViewerText("The sound output couldn't be started: \(detail)", "Die Tonausgabe konnte nicht gestartet werden. \(detail)")
             }
@@ -140,6 +201,8 @@ final class SoundPlayer {
         node?.volume = installed == nil ? 0 : playbackGain
         self.node = node
         self.decoder = decoder
+        self.surround = surround
+        interleaved = [Float](repeating: 0, count: Int(fpp) * channels)
         self.opus = opus
         self.pcm = pcm
         framesPerPacket = fpp
@@ -163,11 +226,16 @@ final class SoundPlayer {
         engine = nil
         node = nil
         decoder = nil
+        let s = surround
+        surround = nil
         nextSeq = nil
         queued = 0
         lock.unlock()
         n?.stop()
         e?.stop()
+        #if canImport(RemotemanCore)
+            if let s { rm_sound_decoder_free(s) }
+        #endif
         #if os(iOS)
             if e != nil { AudioSession.set(playing: false) }
         #endif
@@ -186,13 +254,13 @@ final class SoundPlayer {
     func packet(_ data: UnsafeRawBufferPointer, start: Bool, seq: UInt32, connection: Int) {
         lock.lock()
         defer { lock.unlock() }
-        guard installed?.connection == connection, decoder != nil else { return }
+        guard installed?.connection == connection, decoder != nil || surround != nil else { return }
         counters.packets += 1
         totals.packets += 1
         totals.bytes += data.count
         if start { totals.starts += 1 }
         if start {
-            decoder?.reset()
+            reset()
         } else if let expected = nextSeq {
             let missing = Int(seq &- expected)
             if missing < 0 || missing > 1 << 30 { return }  // late or doubled: already concealed
@@ -204,16 +272,52 @@ final class SoundPlayer {
                     decode(nil)
                 }
             } else if missing > 5 {
-                decoder?.reset()
+                reset()
             }
         }
         nextSeq = seq &+ 1
         decode(data)
     }
 
+    /// Start the decoder afresh. Call with the lock held.
+    private func reset() {
+        decoder?.reset()
+        #if canImport(RemotemanCore)
+            if let surround { rm_sound_decoder_reset(surround) }
+        #endif
+    }
+
+    /// Decode one surround packet (nil: a lost one) into a buffer.
+    private func decodeSurround(_ data: UnsafeRawBufferPointer?, pcm: AVAudioFormat) -> AVAudioPCMBuffer? {
+        #if canImport(RemotemanCore)
+            guard let surround, let out = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: framesPerPacket) else { return nil }
+            let channels = Int(pcm.channelCount)
+            let made = interleaved.withUnsafeMutableBufferPointer { buffer in
+                rm_sound_decoder_decode(
+                    surround, data?.baseAddress?.assumingMemoryBound(to: UInt8.self), data?.count ?? 0, buffer.baseAddress,
+                    Int(framesPerPacket))
+            }
+            guard made > 0, let planes = out.floatChannelData else { return nil }
+            for c in 0..<channels {
+                let plane = planes[c]
+                for i in 0..<Int(made) { plane[i] = interleaved[i * channels + c] }
+            }
+            out.frameLength = AVAudioFrameCount(made)
+            return out
+        #else
+            return nil
+        #endif
+    }
+
     /// Decode one packet (nil: a lost one) and queue what comes out. Call with the lock held.
     private func decode(_ data: UnsafeRawBufferPointer?) {
-        guard let decoder, let opus, let pcm else { return }
+        guard let pcm else { return }
+        if surround != nil {
+            guard let out = decodeSurround(data, pcm: pcm) else { return }
+            play(out, pcm: pcm)
+            return
+        }
+        guard let decoder, let opus else { return }
         let size = data?.count ?? 0
         let packet = AVAudioCompressedBuffer(format: opus, packetCapacity: 1, maximumPacketSize: max(size, 1))
         if let data, size > 0 { packet.data.copyMemory(from: data.baseAddress!, byteCount: size) }
@@ -233,6 +337,11 @@ final class SoundPlayer {
             return packet
         }
         guard status != .error, out.frameLength > 0 else { return }
+        play(out, pcm: pcm)
+    }
+
+    /// Measure a decoded buffer and queue it. Call with the lock held.
+    private func play(_ out: AVAudioPCMBuffer, pcm: AVAudioFormat) {
         if let p = out.floatChannelData?[0] {
             for i in 0..<Int(out.frameLength) {
                 if lastSample <= 0, p[i] > 0 { crossings += 1 }

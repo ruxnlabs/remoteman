@@ -16,6 +16,8 @@ mod join;
 pub mod permissions;
 pub mod rate;
 pub mod second_factor;
+#[cfg(target_vendor = "apple")]
+pub mod sound_decode;
 // Updates, in a crate of their own (Remoteman Host on Linux has it without the rest).
 pub use remoteman_update as update;
 pub mod receive;

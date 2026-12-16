@@ -66,7 +66,7 @@ impl HostHandler for Desk {
     }
     fn message(&mut self, message: &Message) {
         println!("message: {message:?}");
-        if let Message::Sound { on } = message {
+        if let Message::Sound { on, .. } = message {
             let generation = self.tone.fetch_add(1, Ordering::SeqCst) + 1;
             if *on {
                 let (link, tone, settings) = (self.link.clone(), self.tone.clone(), self.settings.clone());

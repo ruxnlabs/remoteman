@@ -540,7 +540,7 @@ impl Session {
                 println!("sound: {} packets played, {} concealed, {} late, {} skipped", s.played, s.concealed, s.late, s.skipped);
             }
         }
-        self.client.send_message(Message::Sound { on });
+        self.client.send_message(Message::Sound { on, channels: 0 });
         Ok(())
     }
 

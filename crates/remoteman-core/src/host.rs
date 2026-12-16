@@ -474,7 +474,7 @@ impl Gate {
 fn message_allowed(m: &Message, p: &Permissions) -> bool {
     match m {
         Message::OutputVolume { .. } => p.input && p.sound,
-        Message::Sound { on } => !on || p.sound,
+        Message::Sound { on, .. } => !on || p.sound,
         Message::Mic { on, .. } => !on || p.mic,
         Message::Camera { on, .. } => !on || p.camera,
         Message::Clipboard { on } => !on || p.clipboard,
@@ -805,7 +805,7 @@ impl Host {
         if connected {
             self.send_features();
             if before.sound && !permissions.sound {
-                self.tell_handler(Message::Sound { on: false });
+                self.tell_handler(Message::Sound { on: false, channels: 0 });
             }
             if before.mic && !permissions.mic {
                 self.tell_handler(Message::Mic { on: false, codec: String::new(), rate: 0, channels: 0, frame_us: 0 });

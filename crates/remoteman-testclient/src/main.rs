@@ -432,7 +432,7 @@ fn main() -> Result<()> {
                 }
                 "target" => client.send(Event::Display(rest.trim().parse().with_context(|| format!("line {}: target 0 or 1", i + 1))?)),
                 "mark" => println!("mark {}: {} frames so far", rest.trim(), seen.lock().unwrap().saved),
-                "sound" => client.send_message(Message::Sound { on: rest.trim() == "on" }),
+                "sound" => client.send_message(Message::Sound { on: rest.trim() == "on", channels: 0 }),
                 "mic" => {
                     let n: u32 = rest.trim().parse().with_context(|| format!("line {}: mic PACKETS", i + 1))?;
                     client.send_message(Message::Mic { on: true, codec: "opus".into(), rate: 48000, channels: 1, frame_us: 10_000 });

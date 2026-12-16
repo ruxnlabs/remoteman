@@ -5,7 +5,7 @@
 //! told of a joiner as a session; only a joiner's keyframe request and (in `control`) its input
 //! reach it.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -89,7 +89,14 @@ struct Joiner {
     conn: Connection,
     tx: UnboundedSender<JMsg>,
     queued: Arc<AtomicUsize>,
-    sound: Arc<AtomicBool>,
+    /// 0 while it has its sound off, otherwise the most channels it plays.
+    sound: Arc<AtomicU8>,
+}
+
+/// Whether a joined device gets the session's sound: it has its sound on (`plays`, the most
+/// channels it plays, is not 0) and plays at least the sound's `channels`.
+fn hears(plays: u8, channels: u8) -> bool {
+    plays != 0 && plays >= channels
 }
 
 struct Inner {
@@ -157,7 +164,7 @@ impl Lead {
             }
             let p = perms.get(&j.fingerprint);
             if !p.sound {
-                j.sound.store(false, Ordering::Relaxed);
+                j.sound.store(0, Ordering::Relaxed);
             }
             let allowed = features(p.filter(host_features), j.control);
             let _ = j.tx.send(JMsg::Control(Message::Features { features: allowed }));
@@ -205,11 +212,17 @@ impl Lead {
 
     pub fn sound(&self, d: &[u8]) {
         let mut inner = self.inner.lock().unwrap();
-        inner.joiners.retain(|j| !j.sound.load(Ordering::Relaxed) || j.tx.send(JMsg::Datagram(d.to_vec())).is_ok());
+        // A joined device that plays fewer channels than the lead asked for (stereo while the
+        // lead has 7.1) gets none: it couldn't decode them.
+        let channels = match &inner.sound_format {
+            Some(Message::SoundFormat { channels, .. }) => (*channels).max(2),
+            _ => 2,
+        };
+        inner.joiners.retain(|j| !hears(j.sound.load(Ordering::Relaxed), channels) || j.tx.send(JMsg::Datagram(d.to_vec())).is_ok());
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn join(&self, conn: &Connection, fingerprint: &str, control: bool, decoders: &[Mode], tx: UnboundedSender<JMsg>, queued: Arc<AtomicUsize>, sound: Arc<AtomicBool>) -> Result<u64, NotJoined> {
+    fn join(&self, conn: &Connection, fingerprint: &str, control: bool, decoders: &[Mode], tx: UnboundedSender<JMsg>, queued: Arc<AtomicUsize>, sound: Arc<AtomicU8>) -> Result<u64, NotJoined> {
         let mut inner = self.inner.lock().unwrap();
         if inner.closed {
             return Err(NotJoined::Gone);
@@ -316,7 +329,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
     let mut send = send;
     let (tx, mut rx): (UnboundedSender<JMsg>, UnboundedReceiver<JMsg>) = tokio::sync::mpsc::unbounded_channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    let sound = Arc::new(AtomicBool::new(false));
+    let sound = Arc::new(AtomicU8::new(0));
     let id = match lead.join(conn, &gate.fingerprint, control, decoders, tx, queued.clone(), sound.clone()) {
         Ok(id) => id,
         Err(why) => {
@@ -408,9 +421,9 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
             match m {
                 Message::Keyframe | Message::Lost { .. } => lead.request_keyframe(calls, false).await,
                 Message::Ping { id, client_us } => write_message(&mut *send.lock().await, &Message::Pong { id, client_us, host_us: clock.elapsed().as_micros() as u64 }).await?,
-                Message::Sound { on } => {
+                Message::Sound { on, channels } => {
                     if !on || gate.get().sound {
-                        sound.store(on, Ordering::Relaxed);
+                        sound.store(if on { channels.max(2) } else { 0 }, Ordering::Relaxed);
                     }
                 }
                 _ => {}
@@ -461,5 +474,20 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
         Ok(_) => Ok(false),
         Err(_) if conn.close_reason().is_some() => Ok(false),
         Err(e) => Err((false, e)),
+    }
+}
+
+#[cfg(test)]
+mod sound_tests {
+    use super::hears;
+
+    #[test]
+    fn a_joined_device_hears_only_what_it_can_play() {
+        assert!(!hears(0, 2), "sound off");
+        assert!(hears(2, 2));
+        assert!(!hears(2, 8), "a stereo device gets no 7.1");
+        assert!(!hears(6, 8), "a 5.1 device gets no 7.1");
+        assert!(hears(8, 8));
+        assert!(hears(8, 2), "a 7.1 device plays stereo too");
     }
 }

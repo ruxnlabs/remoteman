@@ -612,7 +612,7 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_sound(_env: JNIEnv, _class: 
         let on = on != 0;
         // The player first, so that the first packets find it.
         handle.sound.set(on);
-        handle.client.send_message(Message::Sound { on });
+        handle.client.send_message(Message::Sound { on, channels: 0 });
         log::info!("sound {}", if on { "on" } else { "off" });
     })
 }

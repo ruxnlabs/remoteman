@@ -236,9 +236,12 @@ fn format_param(channels: Channels) -> Result<Vec<u8>> {
     let mut position = [0; spa::param::audio::MAX_CHANNELS];
     match channels {
         Channels::Mono => position[0] = spa::sys::SPA_AUDIO_CHANNEL_MONO,
-        Channels::Stereo => {
-            position[0] = spa::sys::SPA_AUDIO_CHANNEL_FL;
-            position[1] = spa::sys::SPA_AUDIO_CHANNEL_FR;
+        layout => {
+            use spa::sys::*;
+            let order = [SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR, SPA_AUDIO_CHANNEL_FC, SPA_AUDIO_CHANNEL_LFE, SPA_AUDIO_CHANNEL_RL, SPA_AUDIO_CHANNEL_RR, SPA_AUDIO_CHANNEL_SL, SPA_AUDIO_CHANNEL_SR];
+            let n = layout.count();
+            // Stereo is the first two; 5.1 and 7.1 as `Channels` orders them.
+            position[..n].copy_from_slice(&order[..n]);
         }
     }
     info.set_position(position);

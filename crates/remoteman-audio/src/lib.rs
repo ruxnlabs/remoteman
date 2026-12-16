@@ -64,11 +64,18 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
-/// What is carried: the speaker in stereo, the microphone in mono.
+/// What is carried: the speaker in stereo, 5.1 or 7.1, the microphone in mono.
+///
+/// Surround is interleaved in the order Windows (`WAVEFORMATEXTENSIBLE`) and Apple's WAVE layouts
+/// use: front left, front right, centre, LFE, back left, back right, then for 7.1 side left and
+/// side right. On the wire it is Opus multistream laid out as RFC 7845's channel mapping family
+/// 1 ([`Channels::streams`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channels {
     Mono,
     Stereo,
+    Surround51,
+    Surround71,
 }
 
 impl Channels {
@@ -76,6 +83,42 @@ impl Channels {
         match self {
             Channels::Mono => 1,
             Channels::Stereo => 2,
+            Channels::Surround51 => 6,
+            Channels::Surround71 => 8,
+        }
+    }
+
+    /// The layout for a count of channels: 1, 2, 6 or 8.
+    pub fn from_count(count: usize) -> Option<Self> {
+        match count {
+            1 => Some(Channels::Mono),
+            2 => Some(Channels::Stereo),
+            6 => Some(Channels::Surround51),
+            8 => Some(Channels::Surround71),
+            _ => None,
+        }
+    }
+
+    /// The most of the speaker's layouts that fits both a device that plays `wanted` channels
+    /// and a sound output that has `available`: 7.1, 5.1 or stereo.
+    pub fn speaker(wanted: usize, available: usize) -> Self {
+        match wanted.min(available) {
+            8.. => Channels::Surround71,
+            6 | 7 => Channels::Surround51,
+            _ => Channels::Stereo,
+        }
+    }
+
+    /// For surround, the Opus multistream layout: streams, of which coupled (stereo) ones, and
+    /// for each channel in the order above the decoded channel of the streams it is. The
+    /// streams are those of RFC 7845's family 1 (for 5.1: front pair, back pair, centre, LFE;
+    /// for 7.1: front, side and back pairs, centre, LFE), so a decoder given family 1's own
+    /// mapping (Vorbis order) reads the same packets.
+    pub fn streams(self) -> Option<(u8, u8, &'static [u8])> {
+        match self {
+            Channels::Mono | Channels::Stereo => None,
+            Channels::Surround51 => Some((4, 2, &[0, 1, 4, 5, 2, 3])),
+            Channels::Surround71 => Some((5, 3, &[0, 1, 6, 7, 4, 5, 2, 3])),
         }
     }
 
@@ -84,6 +127,8 @@ impl Channels {
         match self {
             Channels::Mono => 48_000,
             Channels::Stereo => 128_000,
+            Channels::Surround51 => 320_000,
+            Channels::Surround71 => 448_000,
         }
     }
 }

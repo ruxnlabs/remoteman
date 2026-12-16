@@ -135,7 +135,7 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
     client.send(Event::Button { button: remoteman_core::Button::Left, down: true });
     client.send(Event::Pen { phase: remoteman_core::PenPhase::Down, buttons: 0, x: 0.5, y: 0.5, pressure: 0.5, tilt_x: 0.0, tilt_y: 0.0, twist: 0.0 });
     client.send_message(mixer.clone());
-    client.send_message(Message::Sound { on: true });
+    client.send_message(Message::Sound { on: true, channels: 0 });
     client.send_message(Message::Clipboard { on: true });
     assert!(rig.input.recv_timeout(Duration::from_millis(500)).is_err(), "input reached the handler of a view-only device");
     // The clipboard message (allowed) arrives and the sound request (not allowed) does not.
@@ -145,7 +145,7 @@ fn a_view_only_device_is_shown_the_picture_and_nothing_it_sends_is_used() {
     }
     assert!(seen.contains(&Message::Clipboard { on: true }), "{seen:?}");
     assert!(!seen.contains(&mixer), "{seen:?}");
-    assert!(!seen.contains(&Message::Sound { on: true }), "{seen:?}");
+    assert!(!seen.contains(&Message::Sound { on: true, channels: 0 }), "{seen:?}");
 
     // Persisted: the next hello lacks `input`, and so does a new client.
     drop(client);

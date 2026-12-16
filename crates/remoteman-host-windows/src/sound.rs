@@ -1,6 +1,9 @@
 //! Sound. The desktop's sound to the device: what the default output plays is recorded back
 //! from it (WASAPI loopback) and sent as Opus, set up as the Linux host sets it up: 48 kHz,
-//! stereo, 10 ms a packet, restricted low delay. And the device's microphone to the desktop:
+//! 10 ms a packet, restricted low delay. Stereo, or 5.1 or 7.1 when the device can play it and
+//! the output being recorded has that many channels (a 7.1 output, or Steam's speakers set to
+//! 7.1 in Windows' Sound settings): Windows doesn't spread stereo over more speakers, so asking
+//! a stereo output for more would only send silence. And the device's microphone to the desktop:
 //! its mono Opus packets are played into a virtual sound device whose other end programs can
 //! record from. That device is not ours (a kernel driver would need a paid signature): it is
 //! Valve's "Steam Streaming Microphone" if Steam is installed, or VB-Audio's cable.
@@ -19,17 +22,20 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use remoteman_audio::{Channels, Decoder, Encoder, FRAME_SAMPLES};
+use remoteman_core::Message;
 pub use remoteman_audio::{FRAME_US, SAMPLE_RATE};
 use remoteman_core::host::Link;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
+    AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
 use windows::core::BSTR;
 
 /// The largest packet Opus makes for one frame.
 const MAX_PACKET: usize = 1275;
+/// Frames left out after the format changes (50 ms), while the device learns the new one.
+const FORMAT_HEAD_START: u32 = 5;
 /// This many silent frames in a row (half a second) and sending pauses.
 const SILENCE_FRAMES: u32 = 50;
 
@@ -42,6 +48,41 @@ const FLOAT: u16 = 3;
 
 fn float_format(channels: u16) -> WAVEFORMATEX {
     WAVEFORMATEX { wFormatTag: FLOAT, nChannels: channels, nSamplesPerSec: SAMPLE_RATE, nAvgBytesPerSec: SAMPLE_RATE * 4 * channels as u32, nBlockAlign: 4 * channels, wBitsPerSample: 32, cbSize: 0 }
+}
+
+/// `WAVE_FORMAT_EXTENSIBLE`.
+const EXTENSIBLE: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
+const FLOAT_SUBTYPE: windows::core::GUID = windows::core::GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+/// Which speakers the channels are, in `Channels`' order: front left, front right, centre, LFE,
+/// back left, back right (`KSAUDIO_SPEAKER_5POINT1`), then side left and side right
+/// (`KSAUDIO_SPEAKER_7POINT1_SURROUND`). Windows interleaves channels in the order of the bits.
+fn speaker_mask(layout: Channels) -> u32 {
+    match layout {
+        Channels::Surround51 => 0x3F,
+        Channels::Surround71 => 0x63F,
+        Channels::Mono => 0x4,
+        Channels::Stereo => 0x3,
+    }
+}
+
+/// 32-bit float at 48 kHz with the speakers named, for 5.1 and 7.1.
+fn surround_format(layout: Channels) -> WAVEFORMATEXTENSIBLE {
+    let n = layout.count() as u16;
+    WAVEFORMATEXTENSIBLE {
+        Format: WAVEFORMATEX {
+            wFormatTag: EXTENSIBLE,
+            nChannels: n,
+            nSamplesPerSec: SAMPLE_RATE,
+            nAvgBytesPerSec: SAMPLE_RATE * 4 * n as u32,
+            nBlockAlign: 4 * n,
+            wBitsPerSample: 32,
+            cbSize: (std::mem::size_of::<WAVEFORMATEXTENSIBLE>() - std::mem::size_of::<WAVEFORMATEX>()) as u16,
+        },
+        Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+        dwChannelMask: speaker_mask(layout),
+        SubFormat: FLOAT_SUBTYPE,
+    }
 }
 
 fn com() {
@@ -59,38 +100,55 @@ fn name_of(device: &IMMDevice) -> String {
     unsafe { device.OpenPropertyStore(STGM_READ).and_then(|store| store.GetValue(&PKEY_Device_FriendlyName)) }.ok().and_then(|v| BSTR::try_from(&v).ok()).map(|b| b.to_string()).unwrap_or_default()
 }
 
+/// What the sound datagrams carry, for the device: Opus at 48 kHz in 10 ms packets, in `layout`.
+pub fn format_message(layout: Channels) -> Message {
+    Message::SoundFormat { codec: "opus".into(), rate: SAMPLE_RATE, channels: layout.count() as u8, frame_us: FRAME_US as u32 }
+}
+
 /// The desktop's sound, going to the device. Dropping it stops it.
 pub struct Speaker {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    layout: Channels,
 }
 
 impl Speaker {
-    pub fn start(link: Link) -> Result<Self> {
+    /// Start sending, in as many channels as the device plays (`wanted`: 2, 6 or 8) and the
+    /// output being recorded has, whichever is fewer.
+    pub fn start(link: Link, wanted: usize) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Channels, usize)>>();
         let s = stop.clone();
         let thread = std::thread::Builder::new().name("sound".into()).spawn(move || {
             com();
-            let opened = open_loopback();
-            let (client, capture, id) = match opened {
-                Ok((client, capture, name, id)) => {
-                    let _ = ready_tx.send(Ok(name));
-                    (client, capture, id)
+            let opened = open_loopback(wanted);
+            let (client, capture, id, layout) = match opened {
+                Ok(o) => {
+                    let _ = ready_tx.send(Ok((o.name, o.layout, o.available)));
+                    (o.client, o.capture, o.id, o.layout)
                 }
                 Err(e) => {
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
             };
-            match record(client, capture, id, &link, &s) {
+            match record(client, capture, id, layout, wanted, &link, &s) {
                 Ok((packets, bytes, pauses)) => tracing::info!(packets, kilobytes = bytes / 1000, pauses, "the desktop's sound no longer goes to the device"),
                 Err(e) => tracing::warn!("the desktop's sound stopped: {e:#}"),
             }
         })?;
-        let name = ready_rx.recv().context("the sound's thread died")??;
-        tracing::info!(output = name, "the desktop's sound goes to the device");
-        Ok(Self { stop, thread: Some(thread) })
+        let (name, layout, available) = ready_rx.recv().context("the sound's thread died")??;
+        tracing::info!(output = name.as_str(), channels = layout.count(), device_plays = wanted, output_has = available, "the desktop's sound goes to the device");
+        if layout.count() < wanted.min(8) {
+            tracing::info!("the device plays {wanted} channels and \"{name}\" has {available}: for surround, set it (or Steam Streaming Speakers) to 5.1 or 7.1 in Windows' Sound settings");
+        }
+        Ok(Self { stop, thread: Some(thread), layout })
+    }
+
+    /// The channels being sent, as they were at the start (a later change of output that
+    /// changes them is announced to the device by the sound's own thread).
+    pub fn layout(&self) -> Channels {
+        self.layout
     }
 }
 
@@ -129,8 +187,20 @@ fn default_output() -> Option<String> {
     crate::desk::as_console_user(read).flatten().or_else(read)
 }
 
-/// The default output, recorded back: its client, its recording side, its name and its id.
-fn open_loopback() -> Result<(IAudioClient, IAudioCaptureClient, String, String)> {
+/// The default output, recorded back.
+struct Loopback {
+    client: IAudioClient,
+    capture: IAudioCaptureClient,
+    name: String,
+    id: String,
+    /// The channels recorded and sent.
+    layout: Channels,
+    /// How many channels the output itself has.
+    available: usize,
+}
+
+/// Open the default output for recording, in as many channels as both it and the device have.
+fn open_loopback(wanted: usize) -> Result<Loopback> {
     // SAFETY: COM calls as documented, on this thread's own objects; the format outlives the
     // call that reads it.
     unsafe {
@@ -151,26 +221,42 @@ fn open_loopback() -> Result<(IAudioClient, IAudioCaptureClient, String, String)
             t
         }).unwrap_or_default();
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("opening the sound output")?;
-        let format = float_format(2);
+        // The channels the output mixes to, which is what programs play into.
+        let available = match client.GetMixFormat() {
+            Ok(mix) if !mix.is_null() => {
+                let n = (*mix).nChannels as usize;
+                CoTaskMemFree(Some(mix as *const _));
+                n
+            }
+            _ => 2,
+        };
+        let layout = Channels::speaker(wanted, available);
+        let stereo = float_format(2);
+        let surround = surround_format(layout);
+        let format: *const WAVEFORMATEX = if layout == Channels::Stereo { &stereo as *const WAVEFORMATEX } else { &surround as *const WAVEFORMATEXTENSIBLE as *const WAVEFORMATEX };
         // A fifth of a second of room; it is emptied every few milliseconds.
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, STREAM_LOOPBACK | STREAM_CONVERT, 2_000_000, 0, &format, None).context("recording the sound output back")?;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, STREAM_LOOPBACK | STREAM_CONVERT, 2_000_000, 0, format, None).context("recording the sound output back")?;
         let capture: IAudioCaptureClient = client.GetService().context("the recording side of the sound output")?;
         client.Start().context("starting to record the sound output")?;
-        Ok((client, capture, name, id))
+        Ok(Loopback { client, capture, name, id, layout, available })
     }
 }
 
 /// Record until told to stop, following the default output when the user picks another (the
-/// first packet from the new one is marked as a start). Says how many packets went, their
-/// bytes, and how many pauses.
-fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: String, link: &Link, stop: &AtomicBool) -> Result<(u64, u64, u32)> {
+/// first packet from the new one is marked as a start, and if it has other channels, the
+/// device is told the new format first). Says how many packets went, their bytes, and how many
+/// pauses.
+#[allow(clippy::too_many_arguments)]
+fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: String, mut layout: Channels, wanted: usize, link: &Link, stop: &AtomicBool) -> Result<(u64, u64, u32)> {
     let mut turns = 0u32;
-    let mut encoder = Encoder::new(Channels::Stereo)?;
-    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2 * 8);
+    let mut encoder = Encoder::new(layout)?;
+    let mut channels = layout.count();
+    let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * channels * 8);
     let (mut seq, mut packets, mut bytes, mut pauses) = (0u32, 0u64, 0u64, 0u32);
     // When the next frame's first sample was captured, while the sound runs on unbroken.
     let mut next = None::<u64>;
     let mut silent = 0u32;
+    let mut held = 0u32;
     let mut out = [0u8; MAX_PACKET];
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(5));
@@ -179,10 +265,20 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
         if turns % 50 == 0 && default_output().is_some_and(|now| now != id) {
             // SAFETY: a live client.
             let _ = unsafe { client.Stop() };
-            match open_loopback() {
-                Ok((c, k, name, i)) => {
-                    tracing::info!(output = name, "the default output changed: its sound goes to the device now");
-                    (client, capture, id) = (c, k, i);
+            match open_loopback(wanted) {
+                Ok(o) => {
+                    tracing::info!(output = o.name.as_str(), channels = o.layout.count(), "the default output changed: its sound goes to the device now");
+                    (client, capture, id) = (o.client, o.capture, o.id);
+                    if o.layout != layout {
+                        layout = o.layout;
+                        encoder = Encoder::new(layout)?;
+                        channels = layout.count();
+                        link.send_message(format_message(layout));
+                        // The format goes on the control stream and the packets as datagrams:
+                        // give it a head start, so the device isn't handed packets it would
+                        // decode as the old format.
+                        held = FORMAT_HEAD_START;
+                    }
                     pending.clear();
                     next = None;
                     silent = 0;
@@ -191,12 +287,12 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
             }
         }
         // SAFETY: the buffer is the capture client's between GetBuffer and ReleaseBuffer, and
-        // holds `frames` stereo frames of f32.
+        // holds `frames` frames of f32 in the layout it was opened with.
         unsafe {
             while capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
                 capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-                let count = frames as usize * 2;
+                let count = frames as usize * channels;
                 if flags & BUFFER_SILENT != 0 || data.is_null() {
                     pending.extend(std::iter::repeat_n(0.0, count));
                 } else {
@@ -205,9 +301,13 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
                 capture.ReleaseBuffer(frames)?;
             }
         }
-        while pending.len() >= FRAME_SAMPLES * 2 {
-            let waiting = (pending.len() / (FRAME_SAMPLES * 2)) as u64;
-            let frame: Vec<f32> = pending.drain(..FRAME_SAMPLES * 2).collect();
+        while pending.len() >= FRAME_SAMPLES * channels {
+            let waiting = (pending.len() / (FRAME_SAMPLES * channels)) as u64;
+            let frame: Vec<f32> = pending.drain(..FRAME_SAMPLES * channels).collect();
+            if held > 0 {
+                held -= 1;
+                continue;
+            }
             silent = if frame.iter().all(|s| s.abs() < 1e-6) { silent + 1 } else { 0 };
             if silent > SILENCE_FRAMES {
                 if next.take().is_some() {

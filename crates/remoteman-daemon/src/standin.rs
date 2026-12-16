@@ -81,7 +81,7 @@ impl HostHandler for StandIn {
     fn message(&mut self, message: &Message) {
         let Some(link) = self.link.clone() else { return };
         match message {
-            Message::Sound { on } => {
+            Message::Sound { on, .. } => {
                 self.stop_sound();
                 if *on {
                     link.send_message(Message::SoundFormat { codec: "opus".into(), rate: 48000, channels: 2, frame_us: 10_000 });
