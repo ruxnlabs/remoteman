@@ -1011,7 +1011,7 @@ impl HostHandler for Agent {
                     live.mixer.request(&live.link, *id, *level, *muted, crate::volume::output_volume);
                 }
             }
-            Message::Sound { on } => {
+            Message::Sound { on, .. } => {
                 self.send_sound(*on);
                 if let Some(now) = self.allowed.now.lock().unwrap().as_mut() {
                     now.sound = self.sound.is_some();

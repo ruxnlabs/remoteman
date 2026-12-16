@@ -149,6 +149,18 @@ void rm_client_pointer_on(const rm_client *client, uint8_t index);
 // One packet of this device's microphone (Opus), after {"t":"mic","on":true,...}. `seq` counts
 // up by one; `start` 1 for the first after a pause. Never blocks.
 void rm_client_send_mic(const rm_client *client, const uint8_t *data, size_t len, uint8_t start, uint32_t seq, uint64_t time_us);
+
+/* Surround sound (Apple builds only): the desktop's sound when it is 5.1 or 7.1 (`channels` 6 or
+ * 8 in `sound_format`), which the system's Opus decoder can't take. Samples come out interleaved
+ * as kAudioChannelLayoutTag_WAVE_5_1_A / kAudioChannelLayoutTag_WAVE_7_1 order them. */
+typedef struct rm_sound_decoder rm_sound_decoder;
+/* NULL for a count other than 1, 2, 6 or 8. */
+rm_sound_decoder *rm_sound_decoder_new(uint8_t channels);
+/* `out` has room for `frames` samples of every channel. `len` 0: a lost packet, made up.
+ * Returns the samples per channel written, or -1. */
+int32_t rm_sound_decoder_decode(rm_sound_decoder *decoder, const uint8_t *data, size_t len, float *out, size_t frames);
+void rm_sound_decoder_reset(rm_sound_decoder *decoder);
+void rm_sound_decoder_free(rm_sound_decoder *decoder);
 // One whole frame of this device's camera, after {"t":"camera","on":true,...}: H.264 or HEVC,
 // Annex-B, parameter sets in front of every keyframe, no B-frames. Never blocks. Send a
 // keyframe when on_message brings {"t":"camera_keyframe"}.

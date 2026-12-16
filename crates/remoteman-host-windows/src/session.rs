@@ -538,8 +538,9 @@ impl Host {
         }
     }
 
-    /// Send the desktop's sound to the client, or stop.
-    fn send_sound(&mut self, on: bool) {
+    /// Send the desktop's sound to the client, or stop. `channels` is the most the client plays
+    /// (0 or 2 for stereo, 6 for 5.1, 8 for 7.1).
+    fn send_sound(&mut self, on: bool, channels: u8) {
         self.sound = None;
         self.switched = None;
         let (Some(l), true) = (self.live.as_ref(), on) else { return };
@@ -548,9 +549,9 @@ impl Host {
         if self.allowed.speakers_follow.load(Ordering::Relaxed) {
             self.switched = crate::speakers::Switched::engage();
         }
-        match Speaker::start(l.link.clone()) {
+        match Speaker::start(l.link.clone(), usize::from(channels.max(2))) {
             Ok(speaker) => {
-                l.link.send_message(Message::SoundFormat { codec: "opus".into(), rate: sound::SAMPLE_RATE, channels: 2, frame_us: sound::FRAME_US as u32 });
+                l.link.send_message(sound::format_message(speaker.layout()));
                 self.sound = Some(speaker);
             }
             Err(e) => {
@@ -722,8 +723,8 @@ impl HostHandler for Host {
                     live.mixer.request(&live.link, *id, *level, *muted, crate::speakers::output_volume);
                 }
             }
-            Message::Sound { on } => {
-                self.send_sound(*on);
+            Message::Sound { on, channels } => {
+                self.send_sound(*on, *channels);
                 if let Some(now) = self.allowed.now.lock().unwrap().as_mut() {
                     now.sound = self.sound.is_some();
                 }

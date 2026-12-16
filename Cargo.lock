@@ -4916,6 +4916,7 @@ name = "remoteman-core"
 version = "0.1.31"
 dependencies = [
  "anyhow",
+ "remoteman-audio",
  "remoteman-proto",
  "remoteman-transport",
  "remoteman-update",

@@ -663,7 +663,11 @@ final class ViewerSession: ObservableObject {
             soundSetup.async { [sound] in sound.stop() }
         }
         soundOn = on
-        if has("sound") { client?.send(["t": "sound", "on": on]) }
+        guard has("sound") else { return }
+        // Ask for 5.1 or 7.1 when this device's output has the speakers for it; the computer
+        // sends no more than its own output has, and says so in sound_format.
+        let channels = on ? SoundPlayer.outputChannels() : 2
+        client?.send(channels > 2 ? ["t": "sound", "on": on, "channels": channels] : ["t": "sound", "on": on])
     }
 
     /// Use the host mixer when available. Mac hosts still use local playback gain.

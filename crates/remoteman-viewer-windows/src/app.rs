@@ -1074,7 +1074,7 @@ impl App {
             match crate::sound::Player::start() {
                 Ok(player) => {
                     *s.shared.sound.lock().unwrap() = Some(player);
-                    client.send_message(Message::Sound { on: true });
+                    client.send_message(Message::Sound { on: true, channels: 0 });
                     s.sound_on = true;
                     say!("sound: asked for");
                 }
@@ -1082,7 +1082,7 @@ impl App {
             }
         } else {
             if s.sound_on {
-                client.send_message(Message::Sound { on: false });
+                client.send_message(Message::Sound { on: false, channels: 0 });
             }
             *s.shared.sound.lock().unwrap() = None;
             s.sound_on = false;

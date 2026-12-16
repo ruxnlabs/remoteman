@@ -288,8 +288,9 @@ A blob is a stream that begins with a kind byte, then a `u32` length and that ma
 
 ### Sound (`sound`)
 
-- Client → host: `{"t":"sound","on":true}`, and `false` to stop.
-- Host → client: `{"t":"sound_format","codec":"opus","rate":48000,"channels":2,"frame_us":10000}` before the first packet and whenever it changes. Then sound datagrams.
+- Client → host: `{"t":"sound","on":true}`, and `false` to stop. A client that plays surround adds the most channels it plays: `"channels":6` (5.1) or `8` (7.1); left out, it is 2.
+- Host → client: `{"t":"sound_format","codec":"opus","rate":48000,"channels":2,"frame_us":10000}` before the first packet and whenever it changes. Then sound datagrams. `channels` is never more than the client asked for: 2, or 6 or 8 when the host's sound output has that many (a host that knows nothing of surround always sends 2).
+- 6 and 8 channels are Opus multistream with the streams of RFC 7845's channel mapping family 1 (5.1: 4 streams, 2 of them coupled; 7.1: 5 streams, 3 coupled). Decoded with the mapping `0,1,4,5,2,3` (5.1) or `0,1,6,7,4,5,2,3` (7.1), the channels come out as Windows and Apple's WAVE layouts order them: front left, front right, centre, LFE, back left, back right, side left, side right; with family 1's own mapping they come out in Vorbis order. A packet is at most 1000 bytes. A device that joins a session plays sound only if it asked for at least as many channels as the session's sound has.
 - The host stops sending while there is nothing but silence, and marks the first packet afterwards (flag bit 0). A missing `seq` is a lost packet: the client conceals it (an Opus decoder does, given an empty packet in its place) and plays through a buffer of 20 to 40 ms.
 
 ### System output volume (`output_volume`)

@@ -22,5 +22,10 @@ serde_json = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
+# Surround sound for the Apple apps, whose system Opus decoder takes only mono and stereo
+# (sound_decode.rs). The pure-Rust Opus, so nothing is linked from the system.
+[target.'cfg(target_vendor = "apple")'.dependencies]
+remoteman-audio = { path = "../remoteman-audio", default-features = false, features = ["ropus"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["time"] }
