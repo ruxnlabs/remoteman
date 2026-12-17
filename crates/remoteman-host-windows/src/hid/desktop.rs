@@ -344,4 +344,29 @@ mod tests {
         assert!(!scope.maintain_valid(t0 + Duration::from_millis(1000)));
         assert_eq!(f.wts_calls.get(), 3);
     }
+
+    #[test]
+    fn fresh_scope_can_be_acquired_after_lock_and_unlock_transition() {
+        let f = FakeChecks::new();
+        let t0 = Instant::now();
+        let scope1 = ScopeMachine::acquire(f.clone(), t0).expect("initial acquire");
+        assert!(scope1.valid_fast());
+
+        // Windows locks: WTS epoch bumps, session locked (logon=None), Winlogon desktop.
+        f.epoch.set(Some(8));
+        f.logon.set(None);
+        f.desktop_ok.set(false);
+        assert!(!scope1.valid_fast());
+        assert!(ScopeMachine::acquire(f.clone(), t0 + Duration::from_secs(1)).is_none());
+
+        // Windows unlocks back onto WinSta0\Default with a new WTS epoch.
+        f.epoch.set(Some(9));
+        f.logon.set(Some(LOGON_A));
+        f.desktop_ok.set(true);
+        // Old scope stays revoked, but a fresh scope acquires cleanly.
+        assert!(!scope1.valid_fast());
+        let scope2 = ScopeMachine::acquire(f.clone(), t0 + Duration::from_secs(2))
+            .expect("re-acquire after unlock");
+        assert!(scope2.valid_fast());
+    }
 }

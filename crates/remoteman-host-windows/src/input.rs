@@ -300,6 +300,10 @@ impl Injector {
         self.submit_one(input, timing)
     }
 
+    pub(crate) fn has_held(&self) -> bool {
+        !self.keys.is_empty() || !self.buttons.is_empty()
+    }
+
     fn follow(&mut self, mut timing: Option<&mut Injection>) -> Option<String> {
         // Started by the service: onto the desktop that takes input now (the sign-in or lock
         // screen's, or the user's).
@@ -308,10 +312,6 @@ impl Injector {
             if self.recorded_inputs.is_some() {
                 self.recorded_desktop.checks += 1;
                 return (self.recorded_result.0.then(|| self.recorded_desktop.name.to_owned()), "full");
-            }
-            if crate::hid::desktop_enabled() {
-                // A native event in this mode must stay on the same user desktop.
-                return (crate::hid::default_desktop().then(|| "Default".to_owned()), "fast");
             }
             crate::desk::follow_for_input()
         });
@@ -361,9 +361,6 @@ impl Injector {
                     return taken;
                 }
                 return if self.recorded_result.1 { inputs.len() as u32 } else { 0 };
-            }
-            if crate::hid::desktop_enabled() && !crate::hid::default_desktop() {
-                return 0;
             }
             // SAFETY: a slice of whole INPUTs and their size.
             unsafe { SendInput(inputs, size_of::<INPUT>() as i32) }
@@ -609,7 +606,6 @@ impl Injector {
     }
 
     fn select_pointer_desktop() -> bool {
-        if crate::hid::desktop_enabled() { return crate::hid::default_desktop(); }
         crate::desk::follow();
         true
     }
@@ -668,7 +664,6 @@ impl Injector {
                 // only the service can make Windows see it.
                 let held = |a: u16, b: u16| self.keys.contains(&a) || self.keys.contains(&b);
                 if *down && *usage == 0x4C && held(0xE0, 0xE4) && held(0xE2, 0xE6) {
-                    if crate::hid::desktop_enabled() { return; }
                     let asked = crate::desk::secure_attention();
                     tracing::info!(asked, "Ctrl+Alt+Del from the device");
                     return;

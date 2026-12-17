@@ -400,14 +400,6 @@ pub(crate) fn needs_display(event: &Event) -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn default_desktop() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    return guard::input_desktop();
-    #[cfg(not(target_arch = "x86_64"))]
-    false
-}
-
-#[cfg(windows)]
 pub(crate) enum Action {
     Native,
     Handled,
@@ -416,9 +408,14 @@ pub(crate) enum Action {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 enum Connection {
-    Pending,
-    Active(regular::Router<device::Device>),
-    Fallback,
+    Pending(desktop::DesktopScope),
+    Active(desktop::DesktopScope, regular::Router<device::Device>),
+    Fallback(desktop::DesktopScope),
+    /// Desktop is locked or on a secure desktop (e.g. Winlogon / UAC). The HID
+    /// handle is closed so no kernel HID reports can reach Winlogon; native
+    /// SendInput handles the lock screen / UAC until an unlocked local desktop
+    /// is active again and a fresh `DesktopScope` is acquired.
+    Suspended,
     Closed,
 }
 
@@ -426,8 +423,6 @@ enum Connection {
 /// strictly window-bound authorization and never uses the native fallback.
 #[cfg(windows)]
 pub(crate) struct Desktop {
-    #[cfg(target_arch = "x86_64")]
-    scope: desktop::DesktopScope,
     #[cfg(target_arch = "x86_64")]
     connection: Connection,
     permission: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -447,13 +442,20 @@ impl Desktop {
         return Err("desktop HID requires Windows x64".into());
         #[cfg(target_arch = "x86_64")]
         {
-            let Some(scope) = desktop::DesktopScope::acquire() else {
-                status::set("error", None, Some("console"));
-                return Err("desktop HID requires an unlocked local Windows desktop".into());
+            // If unlock_for() just unlocked Windows on this thread, move back
+            // from Winlogon to Default before checking the input desktop.
+            crate::desk::follow();
+            let connection = match desktop::DesktopScope::acquire() {
+                Some(scope) => Connection::Pending(scope),
+                None => {
+                    tracing::info!(
+                        "desktop HID starting suspended until unlocked local desktop is active"
+                    );
+                    Connection::Suspended
+                }
             };
             Ok(Some(Self {
-                scope,
-                connection: Connection::Pending,
+                connection,
                 permission: None,
             }))
         }
@@ -465,7 +467,7 @@ impl Desktop {
 
     pub(crate) fn native_button(&mut self, button: Button, held: bool) {
         #[cfg(target_arch = "x86_64")]
-        if let Connection::Active(router) = &mut self.connection {
+        if let Connection::Active(_, router) = &mut self.connection {
             router.native_button(button, held);
         }
     }
@@ -477,6 +479,13 @@ impl Desktop {
         true
     }
 
+    pub(crate) fn is_suspended(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        return matches!(self.connection, Connection::Suspended);
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
     pub(crate) fn close(&mut self, reason: &'static str) {
         #[cfg(target_arch = "x86_64")]
         if !matches!(self.connection, Connection::Closed) {
@@ -486,7 +495,37 @@ impl Desktop {
         }
     }
 
-    pub(crate) fn maintain(&mut self, held: bool) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    fn suspend(&mut self, reason: &'static str) {
+        if !matches!(self.connection, Connection::Closed | Connection::Suspended) {
+            self.connection = Connection::Suspended;
+            status::set("fallback", Some("sendinput"), Some(reason));
+            tracing::info!(
+                reason,
+                "desktop HID suspended for lock or secure desktop; using SendInput"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn try_resume(&mut self, native_held: bool) -> bool {
+        if !matches!(self.connection, Connection::Suspended) || native_held {
+            return false;
+        }
+        // Move the input worker thread back from Winlogon to Default if unlocked.
+        crate::desk::follow();
+        let Some(scope) = desktop::DesktopScope::acquire() else {
+            return false;
+        };
+        self.connection = Connection::Pending(scope);
+        status::set("waiting", None, Some("resumed"));
+        tracing::info!("unlocked local desktop active again; desktop HID ready");
+        true
+    }
+
+    /// Returns `false` when the caller should release any held native keys/buttons
+    /// (on close or immediately upon transitioning from active HID to suspended).
+    pub(crate) fn maintain(&mut self, held: bool, native_held: bool) -> bool {
         #[cfg(not(target_arch = "x86_64"))]
         return false;
         #[cfg(target_arch = "x86_64")]
@@ -494,21 +533,44 @@ impl Desktop {
             if matches!(self.connection, Connection::Closed) {
                 return false;
             }
-            if !self.scope.maintain_valid() || !self.permission.as_ref().is_some_and(|live| live()) {
+            if !self.permission.as_ref().is_some_and(|live| live()) {
                 self.close("authorization");
                 return false;
             }
-            if let Connection::Active(router) = &mut self.connection
-                && !router.maintain(held, Instant::now())
-            {
-                self.close("lease");
-                return false;
+            match &mut self.connection {
+                Connection::Closed => false,
+                Connection::Suspended => {
+                    self.try_resume(native_held);
+                    true
+                }
+                Connection::Pending(scope) | Connection::Fallback(scope) => {
+                    if !scope.maintain_valid() {
+                        self.suspend("secure-desktop");
+                        return false;
+                    }
+                    true
+                }
+                Connection::Active(scope, router) => {
+                    if !scope.maintain_valid() {
+                        self.suspend("secure-desktop");
+                        return false;
+                    }
+                    if !router.maintain(held, Instant::now()) {
+                        self.close("lease");
+                        return false;
+                    }
+                    true
+                }
             }
-            true
         }
     }
 
-    pub(crate) fn route(&mut self, area: Option<crate::display::Area>, event: &Event) -> Action {
+    pub(crate) fn route(
+        &mut self,
+        area: Option<crate::display::Area>,
+        event: &Event,
+        native_held: bool,
+    ) -> Action {
         #[cfg(not(target_arch = "x86_64"))]
         return Action::Refused;
         #[cfg(target_arch = "x86_64")]
@@ -517,44 +579,66 @@ impl Desktop {
             if matches!(self.connection, Connection::Closed) {
                 return Action::Refused;
             }
+            if !self.permission.as_ref().is_some_and(|live| live()) {
+                self.close("authorization");
+                return Action::Refused;
+            }
+            if matches!(self.connection, Connection::Suspended) && !self.try_resume(native_held) {
+                return Action::Native;
+            }
             // Permission is checked both on dequeue and after potentially slow
             // setup. A spectator never opens the device or consumes a lease.
-            if matches!(self.connection, Connection::Pending) {
-                if !self.scope.valid_full() || !self.maintain(false) {
-                    self.close("authorization");
-                    return Action::Refused;
+            if matches!(self.connection, Connection::Pending(_)) {
+                let Connection::Pending(scope) =
+                    std::mem::replace(&mut self.connection, Connection::Suspended)
+                else {
+                    unreachable!();
+                };
+                if !scope.valid_full() {
+                    status::set("fallback", Some("sendinput"), Some("secure-desktop"));
+                    tracing::info!(
+                        "desktop HID suspended before open for lock or secure desktop; using SendInput"
+                    );
+                    return Action::Native;
                 }
                 self.connection = match device::Device::open_desktop() {
                     Ok((device, version)) => {
                         let route = version.label();
                         tracing::info!(route, "desktop input connected");
                         status::set("active", Some(route), None);
-                        Connection::Active(regular::Router::with_version(
-                            device,
-                            version,
-                            Instant::now(),
-                        ))
+                        Connection::Active(
+                            scope,
+                            regular::Router::with_version(device, version, Instant::now()),
+                        )
                     }
                     Err(error) => {
                         tracing::warn!(%error, "HID could not start, using SendInput for this connection");
                         status::set("fallback", Some("sendinput"), Some("device-unavailable"));
-                        Connection::Fallback
+                        Connection::Fallback(scope)
                     }
                 };
             }
-            if !self.scope.valid() || !self.permission.as_ref().is_some_and(|live| live()) {
+            let scope_ok = match &self.connection {
+                Connection::Active(scope, _) | Connection::Fallback(scope) => scope.valid(),
+                _ => false,
+            };
+            if !scope_ok {
+                self.suspend("secure-desktop");
+                return Action::Refused;
+            }
+            if !self.permission.as_ref().is_some_and(|live| live()) {
                 self.close("authorization");
                 return Action::Refused;
             }
             let screen = match &self.connection {
-                Connection::Active(router) if router.needs_screen(event) => {
+                Connection::Active(_, router) if router.needs_screen(event) => {
                     area.and_then(geometry).filter(|s| guard::screen() == Some((s.0, s.1)))
                 }
                 _ => None,
             };
             let result = match &mut self.connection {
-                Connection::Active(router) => router.send(event, screen, Instant::now()),
-                Connection::Fallback => Route::Native,
+                Connection::Active(_, router) => router.send(event, screen, Instant::now()),
+                Connection::Fallback(_) => Route::Native,
                 _ => return Action::Refused,
             };
             match result {

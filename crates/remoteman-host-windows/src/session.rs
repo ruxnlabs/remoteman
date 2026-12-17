@@ -788,8 +788,7 @@ impl HostHandler for Host {
         }
         hid::status::reset();
         let hid = hid::Backend::open().inspect_err(|_| hid::status::set("error", None, Some("lab-unavailable")))?;
-        let desktop = hid::Desktop::start()?;
-        if !hid::supervised() {
+        if !hid::lab() {
             self.unlock_for(client)?;
         }
         let screen = client.display;
@@ -800,7 +799,7 @@ impl HostHandler for Host {
         // the PC's 5 minutes, every device that came failed for want of a first frame).
         // wake_displays synthesizes a pointer event. An unattended lab
         // connection must not wake or move anything through SendInput.
-        let asleep = if !hid::supervised() { crate::awake::displays_asleep() } else { None };
+        let asleep = if !hid::lab() { crate::awake::displays_asleep() } else { None };
         self.awake = crate::awake::Awake::new();
         if let Some((idle, timeout)) = asleep {
             tracing::info!(idle_s = idle, timeout_s = timeout, "the PC's displays are asleep (no input for longer than their timeout): waking them");
@@ -808,6 +807,7 @@ impl HostHandler for Host {
             // Monitors take a moment to come back (DisplayPort ones may have dropped off).
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
+        let desktop = hid::Desktop::start()?;
         let accepted = self.start(client.name.clone(), screen, client.decoders.clone(), client.cursor, 0, link, false).map_err(|e| match asleep {
             Some((idle, _)) if e.contains("frame channel didn't appear") => format!("this computer's displays were asleep (no input for {} min) and didn't wake to draw the picture: {e}", idle / 60),
             _ => e,
@@ -825,8 +825,12 @@ impl HostHandler for Host {
         if !hid::supervised() {
             self.input.devices(|d| d.primary.injector.wake_pointer());
             hid::status::set("active", Some("sendinput"), None);
-        } else if desktop.is_some() {
-            hid::status::set("waiting", None, Some("first-input"));
+        } else if let Some(d) = &desktop {
+            if d.is_suspended() {
+                hid::status::set("fallback", Some("sendinput"), Some("secure-desktop"));
+            } else {
+                hid::status::set("waiting", None, Some("first-input"));
+            }
         }
         self.input.with(|s| {
             s.hid = hid;
@@ -980,16 +984,18 @@ impl InputBackend for InputWorker {
         // The picture can be absent while the handler changes displays.
         // Only maintain the existing lease. Native cleanup resumes afterwards.
         self.input.with(|s| {
+            let native_held = s.native_held();
             if let Some(desktop) = &mut s.desktop {
-                if authorized { desktop.maintain(held); } else { desktop.close("session"); }
+                if authorized { desktop.maintain(held, native_held); } else { desktop.close("session"); }
             }
         });
     }
 
     fn maintain_input(&mut self, live: bool) {
         self.input.with(|s| {
+            let native_held = s.native_held();
             if let Some(desktop) = &mut s.desktop {
-                if !desktop.maintain(live) { s.release_native(); }
+                if !desktop.maintain(live, native_held) { s.release_native(); }
                 return;
             }
             let area = s.single_area();
@@ -1037,9 +1043,18 @@ impl Inputs {
         }
     }
 
+    fn native_held(&self) -> bool {
+        self.devices.as_ref().is_some_and(|d| {
+            d.primary.injector.has_held()
+                || d.second.as_ref().is_some_and(|s| s.injector.has_held())
+        })
+    }
+
     // A selected lab backend owns *all* input, even while waiting for
     // consent or after a failure. Never retry a report through SendInput.
     fn route_hid(&mut self, event: &Event) -> bool {
+        let was_suspended = self.desktop.as_ref().is_some_and(hid::Desktop::is_suspended);
+        let native_held = self.native_held();
         let action = if self.hid.is_none() && self.desktop.is_none() {
             hid::Action::Native
         } else {
@@ -1049,7 +1064,7 @@ impl Inputs {
                 if !display && hid::needs_display(event) {
                     hid::Action::Refused
                 } else {
-                    desktop.route(area, event)
+                    desktop.route(area, event, native_held)
                 }
             } else if self.hid.as_mut().is_some_and(|lab| lab.send(area, event)) {
                 hid::Action::Handled
@@ -1061,7 +1076,8 @@ impl Inputs {
             hid::status::native();
             return false;
         }
-        if self.desktop.as_ref().is_some_and(hid::Desktop::closed) {
+        let became_suspended = !was_suspended && self.desktop.as_ref().is_some_and(hid::Desktop::is_suspended);
+        if became_suspended || self.desktop.as_ref().is_some_and(hid::Desktop::closed) {
             self.release_native();
         }
         if matches!(action, hid::Action::Refused)
@@ -1104,7 +1120,7 @@ impl Inputs {
         {
             // Text injection can last seconds. Interrupt it on loss of
             // authorization and maintain a held chord between characters.
-            devices.primary.injector.text(text, || desktop.maintain(true));
+            devices.primary.injector.text(text, || desktop.maintain(true, false));
             if desktop.closed() { self.release_native(); }
             return;
         }
