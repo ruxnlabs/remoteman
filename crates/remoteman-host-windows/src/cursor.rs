@@ -4,11 +4,7 @@
 //! What keeps the cursor out of the picture is the display driver, not this file: with its
 //! hardware cursor on (the Guesthouse driver's default) Windows hands the driver ordinary
 //! cursors apart from the frames, so the frames this host captures have no cursor in them.
-//! That holds for cursors with see-through pixels only. The driver declares no support for
-//! cursors that invert what is under them (the text cursor, as a rule), and Windows is taken
-//! to draw those into the frames itself; for them the client is sent an empty image, so that
-//! it doesn't draw a second one. Seen on a run in a Guesthouse guest (2026-11-18): the arrow
-//! is not in the captured frames, the text cursor is.
+//! Inverting pixels, common in text cursors, get a contrasting outline in `stand_in`.
 //!
 //! The other side of it: a client that does not ask for the cursor, and every second display
 //! (the protocol has no cursor channel for one), gets it drawn into the picture: the same
@@ -20,7 +16,7 @@
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use remoteman_core::CursorShape;
 use remoteman_core::host::Link;
@@ -28,6 +24,8 @@ use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO};
 
 use crate::display::Area;
+
+mod shape_cache;
 
 /// The hot spot in display fractions. A point on the right or bottom edge is
 /// already outside this display, even if Windows shows the cursor there.
@@ -38,13 +36,50 @@ fn position_on(info: &CURSORINFO, a: Area) -> (f32, f32, bool) {
     (x as f32 / a.width.max(1) as f32, y as f32 / a.height.max(1) as f32, visible)
 }
 
-/// Sample only after an accepted down on a known input desktop.
-pub fn click_position(area: &Mutex<Area>) -> Option<[f32; 2]> {
-    let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
-    // SAFETY: `info` is sized as the call wants.
-    unsafe { GetCursorInfo(&mut info) }.ok()?;
-    let (x, y, visible) = position_on(&info, *area.try_lock().ok()?);
-    visible.then_some([x, y])
+/// Read on the input thread, independent of the cursor thread's polling interval.
+pub struct ClickProbe {
+    area: Arc<Mutex<Area>>,
+    timing: Option<(u64, Duration)>,
+}
+
+impl ClickProbe {
+    pub fn new(area: Arc<Mutex<Area>>) -> Self {
+        let timing = (std::env::var("RM_CLICK_TIMING").as_deref() == Ok("1")).then_some((0, Duration::ZERO));
+        Self { area, timing }
+    }
+
+    pub fn before(&self) -> Option<[f32; 2]> {
+        // Keep RM_CLICK_TIMING specific to the original post-injection query.
+        Self::query(&self.area, None)
+    }
+
+    pub fn after(&mut self) -> Option<[f32; 2]> {
+        Self::query(&self.area, self.timing.as_mut())
+    }
+
+    fn query(area: &Mutex<Area>, timing: Option<&mut (u64, Duration)>) -> Option<[f32; 2]> {
+        // Both queries run on the input thread after following the desktop.
+        let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let start = timing.as_ref().map(|_| Instant::now());
+        // SAFETY: `info` is sized as the call wants.
+        let result = unsafe { GetCursorInfo(&mut info) };
+        if let (Some(start), Some((count, total))) = (start, timing) {
+            *total += start.elapsed();
+            *count += 1;
+        }
+        result.ok()?;
+        // Never hold up subsequent input while the display area is being updated.
+        let (x, y, visible) = position_on(&info, *area.try_lock().ok()?);
+        visible.then_some([x, y])
+    }
+}
+
+impl Drop for ClickProbe {
+    fn drop(&mut self) {
+        if let Some((queries, total)) = self.timing && queries > 0 {
+            tracing::info!(queries, mean_us = total.as_secs_f64() * 1e6 / queries as f64, "GetCursorInfo after button down");
+        }
+    }
 }
 
 /// The pointer as a picture draws it: its image (RGBA, colour premultiplied), where its top
@@ -115,7 +150,7 @@ impl Cursor {
         let wake_thread = wake.clone();
         let thread = std::thread::Builder::new().name("cursor".into()).spawn(move || {
             // The image last sent, by Windows' handle for it.
-            let mut shown = None::<isize>;
+            let mut images = shape_cache::ShapeCache::default();
             let mut sent = None::<CursorShape>;
             let mut failed = false;
             loop {
@@ -138,10 +173,8 @@ impl Cursor {
                         // The core skips unstable visible samples on tracked links.
                         let motion = before.filter(|&id| after == Some(id));
                         let showing = info.flags.0 & CURSOR_SHOWING.0 != 0;
-                        let handle = info.hCursor.0 as isize;
-                        if showing && shown != Some(handle) {
-                            shown = Some(handle);
-                            let shape = shape(HICON(info.hCursor.0)).unwrap_or_else(|| CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() });
+                        let handle = showing.then_some(info.hCursor.0 as isize);
+                        if let Some(shape) = images.read(handle, Instant::now(), || shape(HICON(info.hCursor.0))) {
                             // Another handle isn't always another image. Seen with a viewer
                             // running on the desktop it shows: it wears the image it is sent
                             // as a cursor of its own making, which comes back here under a new
@@ -179,6 +212,7 @@ impl Cursor {
                     // The desktop isn't the user's just now (a permission prompt, the lock
                     // screen), or this isn't the desktop's session.
                     Err(e) => {
+                        images = shape_cache::ShapeCache::default();
                         if !std::mem::replace(&mut failed, true) {
                             tracing::warn!("Windows wouldn't say where the cursor is ({e}). Said once.");
                         }
@@ -268,7 +302,8 @@ fn shape(cursor: HICON) -> Option<CursorShape> {
     let mut info = ICONINFO::default();
     // SAFETY: `info` is live; the two bitmaps it returns are ours to delete.
     unsafe { GetIconInfo(cursor, &mut info) }.ok()?;
-    let colour = (!info.hbmColor.is_invalid()).then(|| pixels(info.hbmColor)).flatten();
+    let has_colour = !info.hbmColor.is_invalid();
+    let colour = has_colour.then(|| pixels(info.hbmColor)).flatten();
     let mask = (!info.hbmMask.is_invalid()).then(|| pixels(info.hbmMask)).flatten();
     // SAFETY: as said above.
     unsafe {
@@ -303,7 +338,7 @@ fn shape(cursor: HICON) -> Option<CursorShape> {
             }
             (if alpha { "colour with alpha" } else { "colour with a mask" }, CursorShape { width, height, hot_x, hot_y, rgba: bgra })
         }
-        (None, Some((m, width, double))) => {
+        (None, Some((m, width, double))) if !has_colour => {
             // A black-and-white cursor: the upper half of the bitmap is the mask, the lower
             // half the picture. Masked out and white means "invert".
             let height = double / 2;
@@ -325,7 +360,9 @@ fn shape(cursor: HICON) -> Option<CursorShape> {
             }
             ("black and white", CursorShape { width, height, hot_x, hot_y, rgba })
         }
-        (None, None) => return None,
+        // A failed colour read does not turn its single-height mask into
+        // the double-height picture of a monochrome cursor.
+        (None, _) => return None,
     };
     tracing::debug!(width = made.width, height = made.height, hot_x, hot_y, "cursor: {kind}");
     Some(made)

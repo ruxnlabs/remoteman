@@ -315,7 +315,7 @@ impl Drop for Leave {
 /// What a joiner is offered: the lead's host features without what stays the lead's, and
 /// without input unless the host lets joiners control and the device may.
 pub(crate) fn features(mut features: Vec<String>, control: bool) -> Vec<String> {
-    features.retain(|f| !matches!(f.as_str(), "output_volume" | "clipboard" | "files" | "mic" | "camera" | "configure" | "placement" | "displays" | "mirror" | "input_datagram" | crate::input_preview::FEATURE));
+    features.retain(|f| !matches!(f.as_str(), "output_volume" | "clipboard" | "files" | "mic" | "camera" | "configure" | "placement" | "displays" | "mirror" | "input_datagram" | crate::input_preview::FEATURE | crate::input_preview::BUTTON_AT | crate::input_preview::RELATIVE_START | crate::input_preview::CURSOR_ABSOLUTE | crate::input_preview::POINTER_CURVE));
     if !(control && features.iter().any(|f| f == "input")) {
         features.retain(|f| !matches!(f.as_str(), "input" | "pen" | "gamepad"));
     }
@@ -446,7 +446,7 @@ pub(crate) async fn serve(conn: &Connection, send: SendStream, mut recv: RecvStr
                 if first[0] >= media::BLOB_FIRST || !control {
                     let _ = stream.stop(2u32.into());
                 } else {
-                    let _ = read_input(stream, first[0], &calls, &gate, None).await;
+                    read_input(stream, first[0], &calls, &gate, None).await;
                 }
             });
         }

@@ -190,16 +190,27 @@ uint32_t rm_client_latest_round_trip_us(const rm_client *client);
 
 // Input. None of these block. Positions are fractions (0 to 1) of the display from its top left.
 void rm_client_pointer_to(const rm_client *client, float x, float y);
+// Same move, returning a one-based ordered input ID, or zero when untracked.
+uint64_t rm_client_pointer_to_tracked(const rm_client *client, float x, float y);
 void rm_client_pointer_by(const rm_client *client, float dx, float dy);          // display pixels
 // Same move, returning a one-based ordered input ID, or zero when untracked.
 uint64_t rm_client_pointer_by_tracked(const rm_client *client, float dx, float dy);
 // Sends one button down even if it returns zero (no dedicated click feedback).
 uint64_t rm_client_button_tracked(const rm_client *client, uint8_t button);
+// Sends one positioned button transition. Returns the down receipt ID (or zero),
+// and writes the motion ID to `motion` when non-null.
+uint64_t rm_client_button_at(const rm_client *client, float x, float y, uint8_t button, uint8_t down, uint64_t *motion);
+// Same single send. `sequence` receives the edge position even without a receipt.
+uint64_t rm_client_button_at_tracked(const rm_client *client, float x, float y, uint8_t button, uint8_t down, uint64_t *motion, uint64_t *sequence);
 // Only during on_cursor_at. Zero before any motion, UINT64_MAX if unavailable.
 uint64_t rm_current_cursor_motion(void);
 void rm_client_button(const rm_client *client, uint8_t button, uint8_t down);    // 0 left, 1 right, 2 middle, 3 back, 4 forward
 void rm_client_scroll(const rm_client *client, float dx, float dy);              // display pixels
 void rm_client_key(const rm_client *client, uint16_t usage, uint8_t down);       // USB HID usage, page 7
+// Same key event, returning its one-based ordered stream position, or zero when untracked.
+uint64_t rm_client_key_tracked(const rm_client *client, uint16_t usage, uint8_t down);
+// Estimated host session time in microseconds, or zero if not synchronized. Writes the sample RTT when non-null.
+uint64_t rm_client_input_clock(const rm_client *client, uint64_t *rtt_us);
 void rm_client_touch(const rm_client *client, uint8_t phase, uint8_t slot, float x, float y); // 0 down, 1 move, 2 up
 void rm_client_text(const rm_client *client, const char *utf8);
 // Pen (docs/PROTOCOL.md, "Pen"): phase 0 down, 1 move in contact, 2 up, 3 hover, 4 left range;

@@ -17,6 +17,9 @@ default = ["c-opus"]
 c-opus = ["remoteman-audio/c-opus"]
 ropus = ["remoteman-audio/ropus"]
 
+[target.'cfg(not(windows))'.dev-dependencies]
+remoteman-proto = { path = "../remoteman-proto" }
+
 [target.'cfg(windows)'.dependencies]
 remoteman-audio = { path = "../remoteman-audio", default-features = false }
 remoteman-core = { path = "../remoteman-core" }
@@ -53,6 +56,7 @@ windows = { version = "0.62", features = [
     "Win32_System_StationsAndDesktops",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

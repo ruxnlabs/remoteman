@@ -12,6 +12,19 @@ pub enum Button {
     Forward,
 }
 
+impl Button {
+    fn parse(value: u8) -> Result<Self, Error> {
+        match value {
+            0 => Ok(Self::Left),
+            1 => Ok(Self::Right),
+            2 => Ok(Self::Middle),
+            3 => Ok(Self::Back),
+            4 => Ok(Self::Forward),
+            b => Err(Error::Unknown("button", b as u32)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TouchPhase {
     Down,
@@ -36,6 +49,8 @@ pub enum Event {
     /// The pointer moved by this many display pixels.
     PointerBy { dx: f32, dy: f32 },
     Button { button: Button, down: bool },
+    /// One move and button transition at display fractions in [0, 1).
+    ButtonAt { x: f32, y: f32, button: Button, down: bool },
     /// In display pixels; positive `dy` moves towards the end of a document.
     Scroll { dx: f32, dy: f32 },
     /// A USB HID usage on page 7, by physical position.
@@ -70,6 +85,12 @@ impl Event {
                 f(out, *dy);
             }
             Event::Button { button, down } => out.extend_from_slice(&[3, *button as u8, *down as u8]),
+            Event::ButtonAt { x, y, button, down } => {
+                out.push(11);
+                f(out, *x);
+                f(out, *y);
+                out.extend_from_slice(&[*button as u8, *down as u8]);
+            }
             Event::Scroll { dx, dy } => {
                 out.push(4);
                 f(out, *dx);
@@ -122,7 +143,7 @@ impl Event {
             1 | 2 | 4 => Some(9),
             3 => Some(3),
             5 => Some(4),
-            6 => Some(11),
+            6 | 11 => Some(11),
             9 => Some(27),
             10 => Some(29),
             8 => Some(2),
@@ -135,21 +156,10 @@ impl Event {
     /// or `None` if `buf` doesn't hold a whole event yet.
     pub fn parse(buf: &[u8]) -> Result<Option<(Self, usize)>, Error> {
         let Some(&ty) = buf.first() else { return Ok(None) };
-        let need = match ty {
-            1 | 2 | 4 => 9,
-            3 => 3,
-            5 => 4,
-            6 => 11,
-            9 => 27,
-            10 => 29,
-            8 => 2,
-            7 => {
-                if buf.len() < 3 {
-                    return Ok(None);
-                }
-                3 + u16::from_le_bytes([buf[1], buf[2]]) as usize
-            }
-            other => return Err(Error::Unknown("input event", other as u32)),
+        let need = match Self::length(buf) {
+            Some(n) => n,
+            None if ty == 7 => return Ok(None),
+            None => return Err(Error::Unknown("input event", ty as u32)),
         };
         if buf.len() < need {
             return Ok(None);
@@ -158,17 +168,21 @@ impl Event {
         let ev = match ty {
             1 => Event::PointerTo { x: f(1), y: f(5) },
             2 => Event::PointerBy { dx: f(1), dy: f(5) },
-            3 => Event::Button {
-                button: match buf[1] {
-                    0 => Button::Left,
-                    1 => Button::Right,
-                    2 => Button::Middle,
-                    3 => Button::Back,
-                    4 => Button::Forward,
-                    b => return Err(Error::Unknown("button", b as u32)),
-                },
-                down: buf[2] != 0,
-            },
+            3 => Event::Button { button: Button::parse(buf[1])?, down: buf[2] != 0 },
+            11 => {
+                let (x, y) = (f(1), f(5));
+                for v in [x, y] {
+                    if !(0.0..1.0).contains(&v) {
+                        return Err(Error::Unknown("button coordinate bits", v.to_bits()));
+                    }
+                }
+                let down = match buf[10] {
+                    0 => false,
+                    1 => true,
+                    b => return Err(Error::Unknown("button state", b as u32)),
+                };
+                Event::ButtonAt { x, y, button: Button::parse(buf[9])?, down }
+            }
             4 => Event::Scroll { dx: f(1), dy: f(5) },
             5 => Event::Key { usage: u16::from_le_bytes([buf[1], buf[2]]), down: buf[3] != 0 },
             8 => Event::Display(buf[1]),
@@ -229,6 +243,7 @@ mod tests {
             Event::Button { button: Button::Right, down: true },
             Event::Button { button: Button::Back, down: true },
             Event::Button { button: Button::Forward, down: false },
+            Event::ButtonAt { x: 0.125, y: 0.75, button: Button::Middle, down: true },
             Event::Scroll { dx: 0.0, dy: 40.0 },
             Event::Key { usage: 0xE3, down: false },
             Event::Touch { phase: TouchPhase::Move, slot: 2, x: 0.5, y: 0.5 },
@@ -275,6 +290,44 @@ mod tests {
             Event::Button { button, down: true }.write(&mut b);
             assert_eq!(b, [3, n as u8, 1]);
         }
+    }
+
+    #[test]
+    fn button_at_is_one_fixed_record() {
+        for down in [false, true] {
+            let event = Event::ButtonAt { x: 0.25, y: 0.5, button: Button::Forward, down };
+            let mut buf = vec![];
+            event.write(&mut buf);
+            assert_eq!(buf, [11, 0, 0, 0x80, 0x3e, 0, 0, 0, 0x3f, 4, down as u8]);
+            assert_eq!(Event::length(&buf[..1]), Some(11));
+            for n in 0..11 {
+                assert_eq!(Event::parse(&buf[..n]).unwrap(), None);
+            }
+            assert_eq!(Event::parse(&buf).unwrap(), Some((event, 11)));
+        }
+    }
+
+    #[test]
+    fn invalid_button_at_can_be_skipped_without_relaxing_its_fields() {
+        let event = Event::ButtonAt { x: 0.0, y: f32::from_bits(1.0f32.to_bits() - 1), button: Button::Left, down: false };
+        let mut buf = vec![];
+        event.write(&mut buf);
+        assert_eq!(Event::parse(&buf).unwrap(), Some((event, 11)));
+        for i in [1, 5] {
+            for v in [-0.01, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut bad = buf.clone();
+                bad[i..i+4].copy_from_slice(&v.to_le_bytes());
+                assert!(Event::parse(&bad).is_err());
+                assert_eq!(Event::length(&bad), Some(11));
+            }
+        }
+        for (i, v) in [(9, 5), (10, 2), (10, 255)] {
+            let mut bad = buf.clone();
+            bad[i] = v;
+            assert!(Event::parse(&bad).is_err());
+            assert_eq!(Event::length(&bad), Some(11));
+        }
+        assert_eq!(Event::parse(&[3, 0, 2]).unwrap(), Some((Event::Button { button: Button::Left, down: true }, 3)));
     }
 
     #[test]

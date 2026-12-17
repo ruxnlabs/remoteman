@@ -77,3 +77,10 @@ A 3840×2160 run of 90 pictures takes about 3 GB for each kind of picture.
 - `tools/validate-hid-package.ps1 -InputDir INPUT -OutDir NEW -KitRoot WDK` runs the Windows package checks and creates the unsigned submission CAB. Pass `-ApiValidatorXml` with the x64 `UniversalDDIs.xml` to check the imported APIs as well.
 - `tools/test-sign-hid.sh VALIDATED_PACKAGE_DIR NEW_TEST_DIR` signs separate SYS and CAT copies with a disposable test key. `tools/test-hid-membership.ps1 -PackageDir NEW_TEST_DIR` checks the two Windows catalog member digests. Both operations leave the system trust stores alone.
 - `tools/verify-hid-signature.ps1 -PackageDir RETURNED_DIR -SubmittedDir ORIGINAL_DRIVER_DIR -SignTool SDK_SIGNTOOL_PATH` checks the Microsoft attestation return on Windows against the submitted build. The local test certificate must fail this check.
+
+## DirectWire input worker, HID backend and lab tools
+
+- The Windows host defaults to `SendInput`. Set `RM_INPUT_HID=desktop` for the unlocked console or `RM_INPUT_HID=lab` for a window with local authorization. See [the HID driver guide](../windows/hid-driver/README.md).
+- Run `cargo test --release -p remoteman-host-windows --bin remoteman-host --example hid-lab --example hid-receiver` and `cargo test --release -p remoteman-core --test input_worker --test input_isolation` for offline regression tests (no live desktop required).
+- Run `python3 -IB tools/read-hid-lab.py RUN.csv` and `python3 -IB tools/tests/test_read_hid_lab.py` for the HID lab analyzer and its offline tests.
+- Run `python3 -IB tools/read-input-timing.py HOST.csv [APP.csv]` and `python3 -IB tools/tests/test_read_input_timing.py` for the Windows/Mac input timing analyzer and its offline tests.

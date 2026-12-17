@@ -340,6 +340,10 @@ pub struct Client {
     input_dgram: std::sync::Mutex<InputDatagramSender>,
     preview_enabled: bool,
     motion_feedback: bool,
+    absolute_preview: bool,
+    combined_buttons: bool,
+    input_origin: Instant,
+    input_sync: tokio::sync::watch::Receiver<Option<(i64, u64)>>,
     click_feedback: bool,
     counters: Arc<Counters>,
     /// The host's name and operating system, from its hello.
@@ -448,8 +452,10 @@ impl Client {
         let (mut send, mut recv) = conn.open_bi().await?;
         let input_preview = o.input_mode >= InputMode::Ordered;
         let cursor_motion = o.cursor && o.input_mode >= InputMode::Motion;
+        let cursor_absolute = cursor_motion;
         let cursor_click = cursor_motion && o.input_mode == InputMode::Clicks;
-        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, frame_timing: true, input_preview, cursor_motion, cursor_click }).await?;
+        let pointer_curve = cursor_motion;
+        write_message(&mut send, &Message::ClientHello { proto: remoteman_proto::PROTO, name: o.name, display: o.display, decoders: o.decoders, cursor: o.cursor, unlock: o.unlock, way_in: o.attach_only.then(|| "attach".to_owned()), parity: true, frame_timing: true, input_preview, cursor_motion, cursor_absolute, cursor_click, pointer_curve }).await?;
         let (host_name, host_os, host_features, host_second_factor) = loop {
             match read_message(&mut recv).await?.context("the host closed the connection")? {
                 Message::HostHello { name, os, features, second_factor, .. } => break (name, os, features, second_factor.is_some()),
@@ -462,6 +468,8 @@ impl Client {
         let offered = |name| host_features.iter().any(|f| f == name);
         let preview_enabled = input_preview && offered(input_preview::FEATURE);
         let motion_feedback = preview_enabled && cursor_motion && offered(input_preview::CURSOR_MOTION);
+        let absolute_preview = motion_feedback && cursor_absolute && offered(input_preview::CURSOR_ABSOLUTE);
+        let combined_buttons = absolute_preview && offered(input_preview::BUTTON_AT);
         let click_feedback = motion_feedback && cursor_click && offered(input_preview::CURSOR_CLICK);
         // The host sends its hello after accepting this device. A cancelled pairing
         // leaves no pin, and concurrent confirmations cannot replace an existing one.
@@ -491,6 +499,7 @@ impl Client {
         let control = ctl_tx.clone();
         let (epoch_tx, mut epoch_rx) = tokio::sync::mpsc::unbounded_channel::<FromHost>();
         let (clock_tx, clock_rx) = tokio::sync::watch::channel(None::<(i64, u64)>);
+        let input_sync = clock_rx.clone();
 
         // Control out: pings and keyframe requests.
         tokio::spawn(async move {
@@ -550,7 +559,7 @@ impl Client {
                     Message::Error { code, message } => {
                         let _ = failed.send(format!("{code}: {message}"));
                     }
-                    m @ (Message::CursorClick { .. } | Message::OutputVolumeState { .. } | Message::SoundFormat { .. } | Message::CameraKeyframe | Message::Status { .. } | Message::FileResult { .. } | Message::Features { .. } | Message::Display { .. }) => {
+                    m @ (Message::CursorClick { .. } | Message::PointerCurve { .. } | Message::OutputVolumeState { .. } | Message::SoundFormat { .. } | Message::CameraKeyframe | Message::Status { .. } | Message::FileResult { .. } | Message::Features { .. } | Message::Display { .. }) => {
                         let _ = epoch_tx.send(FromHost::Message(m));
                     }
                     _ => {}
@@ -654,7 +663,8 @@ impl Client {
                         }
                         FromHost::Message(m) => {
                             if let Message::CursorClick { epoch, click, motion, x, y, .. } = &m
-                                && (!click_feedback || !started || *epoch != r.epoch() || click <= motion
+                                && (!click_feedback || !started || *epoch != r.epoch() || *click == 0
+                                    || click < motion || (click == motion && !combined_buttons)
                                     || !(0.0..1.0).contains(x) || !(0.0..1.0).contains(y)) {
                                 continue;
                             }
@@ -819,6 +829,10 @@ impl Client {
             click_feedback,
             preview_enabled,
             motion_feedback,
+            absolute_preview,
+            combined_buttons,
+            input_origin: clock,
+            input_sync,
             counters,
             host_name,
             host_os,
@@ -928,28 +942,34 @@ impl Client {
     /// analog-only `Gamepad` updates travel as QUIC datagrams to avoid reliable-stream
     /// head-of-line stalls on Wi-Fi.
     pub fn send(&self, event: Event) {
-        if (matches!(event, Event::Pen { .. }) && !self.host_has_pen()) || (matches!(event, Event::Gamepad { .. }) && !self.host_has_gamepad()) {
-            return;
+        self.send_tracked(event);
+    }
+
+    pub(crate) fn send_tracked(&self, event: Event) -> u64 {
+        if let Event::ButtonAt { x, y, button, down } = event {
+            return self.button_at(x, y, button, down).0;
         }
+        if (matches!(event, Event::Pen { .. }) && !self.host_has_pen()) || (matches!(event, Event::Gamepad { .. }) && !self.host_has_gamepad()) {
+            return 0;
+        }
+        let mut st = self.input_dgram.lock().unwrap();
         if self.host_has_input_datagrams() {
             match event {
-                Event::Display(d) => {
-                    if let Ok(mut st) = self.input_dgram.lock() {
-                        st.display = d;
-                    }
-                }
+                Event::Display(d) => st.display = d,
                 // In preview mode the delta and the following click must share
                 // one sequence, even across a lost movement and a reversal.
                 Event::PointerBy { dx, dy } if !self.preview_enabled => {
-                    let payload = self.input_dgram.lock().ok().and_then(|mut st| {
-                        let idx = st.display as usize;
-                        if idx >= st.pointer_seq.len() {
-                            return None;
-                        }
+                    // A capture boundary has no displacement. It must precede
+                    // the first button on the reliable stream.
+                    if dx == 0.0 && dy == 0.0 && self.host_features.iter().any(|f| f == input_preview::RELATIVE_START) {
+                        return self.enqueue(&mut st, event, false);
+                    }
+                    let idx = st.display as usize;
+                    if idx < st.pointer_seq.len() {
                         let dx_q8 = (dx as f64 * 256.0).round() as i64;
                         let dy_q8 = (dy as f64 * 256.0).round() as i64;
                         if dx_q8 == 0 && dy_q8 == 0 {
-                            return Some(Vec::new());
+                            return 0;
                         }
                         st.cum_dx_q8[idx] = st.cum_dx_q8[idx].wrapping_add(dx_q8);
                         st.cum_dy_q8[idx] = st.cum_dy_q8[idx].wrapping_add(dy_q8);
@@ -960,88 +980,91 @@ impl Client {
                             cum_dx_q8: st.cum_dx_q8[idx],
                             cum_dy_q8: st.cum_dy_q8[idx],
                         };
-                        Some(dg.write())
-                    });
-                    if let Some(bytes) = payload {
-                        if bytes.is_empty() || self.conn.send_datagram(bytes.into()).is_ok() {
-                            return;
+                        if self.conn.send_datagram(dg.write().into()).is_ok() {
+                            return 0;
                         }
                     }
                 }
                 Event::Gamepad { pad, flags, buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y } => {
-                    let analog_only = self.input_dgram.lock().ok().and_then(|mut st| {
-                        let idx = pad as usize;
-                        if idx >= st.pad_seq.len() {
-                            return None;
-                        }
-                        let discrete = (flags, buttons);
-                        if st.pad_discrete[idx] != Some(discrete) {
-                            st.pad_discrete[idx] = Some(discrete);
-                            return None;
-                        }
+                    let idx = pad as usize;
+                    if idx < st.pad_seq.len() && st.pad_discrete[idx].replace((flags, buttons)) == Some((flags, buttons)) {
                         st.pad_seq[idx] = st.pad_seq[idx].wrapping_add(1);
-                        Some(
-                            media::InputDatagram::Gamepad {
-                                pad,
-                                flags,
-                                seq: st.pad_seq[idx],
-                                buttons,
-                                left_trigger,
-                                right_trigger,
-                                left_x,
-                                left_y,
-                                right_x,
-                                right_y,
-                            }
-                            .write(),
-                        )
-                    });
-                    if let Some(bytes) = analog_only
-                        && self.conn.send_datagram(bytes.into()).is_ok()
-                    {
-                        return;
+                        let dg = media::InputDatagram::Gamepad {
+                            pad, flags, seq: st.pad_seq[idx], buttons, left_trigger, right_trigger, left_x, left_y, right_x, right_y,
+                        };
+                        if self.conn.send_datagram(dg.write().into()).is_ok() {
+                            return 0;
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if self.preview_enabled {
-            self.send_ordered(event);
-        } else {
-            let _ = self.input.send(event);
-        }
+        self.enqueue(&mut st, event, false)
     }
 
-    // Assign stream positions in enqueue order even if two input sources race.
-    fn send_ordered(&self, event: Event) -> u64 {
-        let mut st = self.input_dgram.lock().unwrap();
-        if let Some(packet) = st.preview.record(&event) {
+    // All senders hold the same lock through enqueue, including on legacy connections.
+    fn enqueue(&self, st: &mut InputDatagramSender, event: Event, preview_absolute: bool) -> u64 {
+        if self.preview_enabled && let Some(packet) = st.preview.record(&event, preview_absolute) {
             let _ = self.conn.send_datagram(packet.into());
         }
-        if self.input.send(event).is_err() { return 0; }
+        if self.input.send(event).is_err() || !self.preview_enabled { return 0; }
         st.preview.position()
     }
 
-    /// Send once, returning its one-based stream position or zero on the legacy path.
+    /// The ordered stream position is available even if the host only acknowledges relative moves.
+    pub fn pointer_to_tracked(&self, x: f32, y: f32) -> u64 {
+        let mut st = self.input_dgram.lock().unwrap();
+        self.enqueue(&mut st, Event::PointerTo { x, y }, self.absolute_preview)
+    }
+
+    /// Keep a relative move ordered with buttons even without input previews.
+    /// Returns its one-based stream position or zero on the legacy path.
     pub fn pointer_by_tracked(&self, dx: f32, dy: f32) -> u64 {
-        let event = Event::PointerBy { dx, dy };
-        if self.motion_feedback {
-            self.send_ordered(event)
-        } else {
-            self.send(event);
-            0
+        if !self.motion_feedback {
+            self.send(Event::PointerBy { dx, dy });
+            return 0;
         }
+        let mut st = self.input_dgram.lock().unwrap();
+        self.enqueue(&mut st, Event::PointerBy { dx, dy }, false)
     }
 
     /// Send a down exactly once. Zero means the host won't provide a dedicated receipt.
     pub fn button_tracked(&self, button: Button) -> u64 {
-        let event = Event::Button { button, down: true };
-        if self.click_feedback {
-            self.send_ordered(event)
-        } else {
-            self.send(event);
-            0
+        let id = self.send_tracked(Event::Button { button, down: true });
+        if self.click_feedback { id } else { 0 }
+    }
+
+    /// Return the motion and down receipt IDs. One combined record shares a single position.
+    pub fn button_at(&self, x: f32, y: f32, button: Button, down: bool) -> (u64, u64) {
+        let (motion, id) = self.positioned_edge(x, y, button, down);
+        (motion, if down && self.click_feedback { id } else { 0 })
+    }
+
+    // Both positions are useful for timing even when receipts are disabled.
+    pub(crate) fn positioned_edge(&self, x: f32, y: f32, button: Button, down: bool) -> (u64, u64) {
+        if !(0.0..1.0).contains(&x) || !(0.0..1.0).contains(&y) {
+            if !down { self.send(Event::Button { button, down }); }
+            return (0, 0);
         }
+        let mut st = self.input_dgram.lock().unwrap();
+        if self.combined_buttons {
+            let id = self.enqueue(&mut st, Event::ButtonAt { x, y, button, down }, true);
+            return (id, id);
+        }
+        // The button's preview carries both records, even with absolute motion enabled.
+        let motion = self.enqueue(&mut st, Event::PointerTo { x, y }, false);
+        let id = self.enqueue(&mut st, Event::Button { button, down }, false);
+        (motion, id)
+    }
+
+    /// Host session time and the round trip of the clock sample used to estimate it.
+    /// Read only for opt-in timing. Never send a ping or wait for a reply here.
+    pub(crate) fn input_clock(&self) -> Option<(u64, u64)> {
+        self.latest_round_trip_us()?;
+        let (offset, rtt) = (*self.input_sync.borrow())?;
+        let us = (self.input_origin.elapsed().as_micros() as i64).checked_add(offset)?;
+        (us > 0).then_some((us as u64, rtt))
     }
 
     /// The latest ping round trip. Expire it after three missed one-second pings.

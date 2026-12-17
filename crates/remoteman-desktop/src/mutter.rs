@@ -220,6 +220,7 @@ impl VirtualDisplay {
             Event::Display(_) => {}
             Event::Pen { .. } => {}
             Event::Gamepad { .. } => {}
+            Event::ButtonAt { .. } => {}
             Event::Button { button, down } => {
                 // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
                 let code: i32 = match button {
