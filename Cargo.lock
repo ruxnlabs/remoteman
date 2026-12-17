@@ -4744,7 +4744,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-agent"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "libc",
@@ -4764,7 +4764,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-android"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "android_logger",
  "anyhow",
@@ -4780,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-audio"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -4790,7 +4790,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-camera"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "ffmpeg-next",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-capture"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "libc",
@@ -4811,7 +4811,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-core"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "remoteman-audio",
@@ -4828,7 +4828,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-ctl"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4843,7 +4843,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-daemon"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "libc",
@@ -4858,7 +4858,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-desktop"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -4880,7 +4880,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-encode"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "cc",
@@ -4888,7 +4888,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-gamepad"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "libc",
  "remoteman-proto",
@@ -4897,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-gpu"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "ash",
@@ -4906,7 +4906,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-host-app-windows"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4920,7 +4920,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-host-installer-windows"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4935,7 +4935,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-host-mac"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4948,7 +4948,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-host-ui"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -4957,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-host-windows"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "png",
@@ -4974,7 +4974,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-proto"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -4984,7 +4984,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-testclient"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "remoteman-audio",
@@ -4994,7 +4994,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-transport"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "getrandom 0.2.17",
@@ -5015,7 +5015,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-tray"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "futures",
  "gpui",
@@ -5031,7 +5031,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-ui"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "ashpd 0.11.1",
  "futures",
@@ -5049,7 +5049,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-update"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "libc",
  "ring",
@@ -5057,7 +5057,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-vcam-windows"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
@@ -5065,7 +5065,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-viewer"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "ash",
@@ -5090,7 +5090,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-viewer-app"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -5100,7 +5100,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-viewer-app-windows"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "raw-window-handle",
@@ -5114,7 +5114,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-viewer-mac"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "gpui",
  "gpui_platform",
@@ -5127,7 +5127,7 @@ dependencies = [
 
 [[package]]
 name = "remoteman-viewer-windows"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "anyhow",
  "ffmpeg-sys-next",
