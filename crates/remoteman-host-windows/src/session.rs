@@ -54,10 +54,10 @@ struct Live {
     files: Files,
     /// The clipboard shared with the client, while it is.
     clipboard: Option<Clipboard>,
-    /// Last clipboard sequence number applied from the client (monotonic).
-    clipboard_seq: Option<u64>,
+    /// Highest clipboard sequence number accepted from the client (drops stale out-of-order blobs).
+    clipboard_seq: Option<u32>,
     /// What the client copied, on its way in: its seq, type and the content so far.
-    copied: BTreeMap<u32, (u64, String, Vec<u8>)>,
+    copied: BTreeMap<u32, (u32, String, Vec<u8>)>,
     /// What the picture is encoded as: a second display's picture is the same.
     mode: Mode,
     /// The client's second picture, while it has one.
