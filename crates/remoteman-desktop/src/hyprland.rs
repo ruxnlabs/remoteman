@@ -107,6 +107,20 @@ impl Monitor {
     }
 }
 
+/// The scale Hyprland takes for a monitor of `pixels` when `wanted` is asked: `wanted` if it
+/// divides the monitor into whole units, else the nearest that does, searched as Hyprland
+/// searches (in 120ths, up before down, up to 89 steps either way); 1 when none does. Asked a
+/// scale that doesn't divide, Hyprland picks this one itself but also puts "Invalid scale passed
+/// to monitor" on the screen, so the host asks for this one instead.
+pub fn clean_scale(pixels: (i32, i32), wanted: f64) -> f64 {
+    let (w, h) = (pixels.0 as f64, pixels.1 as f64);
+    // Exactly as Hyprland checks it: the logical size, unrounded, is whole.
+    let divides = |s: f64| (w / s).round() == w / s && (h / s).round() == h / s;
+    let zero = (wanted * 120.0).round();
+    let steps = std::iter::once(zero).chain((1..90).flat_map(|i| [zero + i as f64, zero - i as f64]));
+    steps.filter(|n| *n > 0.0).map(|n| n / 120.0).find(|s| divides(*s)).unwrap_or(1.0)
+}
+
 /// Every monitor, on or off.
 pub async fn monitors() -> Result<Vec<Monitor>> {
     let json: serde_json::Value = serde_json::from_str(&ask("j/monitors all").await?).context("Hyprland's monitor list")?;
@@ -216,5 +230,17 @@ mod tests {
         assert_eq!(rate(119.95), "119.950");
         assert_eq!(rate(119.997), "120");
         assert_eq!(rate(120.004), "120");
+    }
+
+    #[test]
+    fn scales_hyprland_takes() {
+        // Sizes and scales viewers asked for, and what Hyprland 0.57.2 chose for them itself.
+        assert_eq!(clean_scale((2752, 2064), 1.75), 215.0 / 120.0);
+        assert_eq!(clean_scale((2862, 1540), 1.25), 1.0);
+        assert_eq!(clean_scale((2046, 1450), 1.25), 1.0);
+        // Ones that divide are kept.
+        assert_eq!(clean_scale((3840, 2160), 1.25), 1.25);
+        assert_eq!(clean_scale((1920, 1080), 1.5), 1.5);
+        assert_eq!(clean_scale((2560, 1600), 2.0), 2.0);
     }
 }

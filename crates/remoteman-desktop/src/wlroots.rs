@@ -136,17 +136,22 @@ impl VirtualDisplay {
         if self.mirrored.is_some() {
             return Ok(());
         }
-        let scale = scale.clamp(1.0, 4.0) as f64;
+        let wanted = (width as i32, height as i32);
+        let asked = scale.clamp(1.0, 4.0) as f64;
+        // Hyprland takes only scales that divide the monitor into whole units; asked another, it
+        // picks the nearest such one itself and puts an error on the screen. So ask for that one.
+        let scale = hyprland::clean_scale(wanted, asked);
+        if scale != asked {
+            tracing::info!(asked, scale, width, height, "the client's scale doesn't divide its display: using the nearest that does");
+        }
         *self.want_scale.lock().unwrap() = scale;
         let now = hyprland::wait_for(&self.output).await?;
-        let wanted = (width as i32, height as i32);
         hyprland::set(&self.output, &Rule::On { mode: (wanted.0, wanted.1, refresh as f64), at: (now.x, now.y), scale }).await?;
         let mut now = now;
         for _ in 0..20 {
             now = hyprland::wait_for(&self.output).await?;
             if now.pixels == wanted && (now.refresh - refresh as f64).abs() < 1.0 {
-                // Hyprland takes only scales that divide the monitor into whole pixels, and
-                // picks the nearest such one itself.
+                // Should be the one asked for now; kept for a Hyprland that rules differently.
                 if (now.scale - scale).abs() > 0.01 {
                     tracing::warn!(asked = scale, got = now.scale, "Hyprland chose another scale for the display");
                     *self.want_scale.lock().unwrap() = now.scale;
