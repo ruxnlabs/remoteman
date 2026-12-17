@@ -46,6 +46,9 @@ typedef struct rm_nvenc_cfg {
     // 60, and a picture that changes all over (a window opening) comes out coarse however high
     // the rate.
     uint32_t rate_buffer_div;
+    // Split encoding (HEVC and AV1): 0 as the driver likes; 1 never; 2, 3 or 4 strips, or as many
+    // as the card has encoder engines where it has fewer.
+    uint32_t split;
 } rm_nvenc_cfg;
 
 typedef struct rm_nvenc {
@@ -59,6 +62,8 @@ typedef struct rm_nvenc {
     int av1;
     uint32_t short_term;  // recent frames kept to refer to
     uint32_t long_term;   // long-term frames: what the encoder agreed to
+    uint32_t engines;     // the card's encoder engines for this codec
+    uint32_t split;       // the split mode the encoder was opened with (NV_ENC_SPLIT_ENCODE_MODE)
     uint32_t pitch;
     NV_ENC_REGISTERED_PTR inputs[RM_MAX_INPUTS];
     int n_inputs;
@@ -348,7 +353,18 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
     e->init.frameRateDen = 1;
     e->init.enablePTD = 1;
     e->init.encodeConfig = &e->config;
-    if ((s = e->f.nvEncInitializeEncoder(e->enc, &e->init))) FAIL("initialize encoder");
+    // Split encoding: the picture cut into strips, each encoded by one of the card's encoder
+    // engines at the same time. Left to itself the driver does it for large pictures only and
+    // with two engines (measured 2026-12-16 on an RTX 5090, which has three: nothing below 4K,
+    // two strips at 4K). A card with one engine encodes as ever whatever is asked.
+    e->engines = (uint32_t)cap(e, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
+    if (cfg->split == 1) e->init.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
+    else if (cfg->split >= 2 && cfg->split <= 4) e->init.splitEncodeMode = cfg->split;
+    s = e->f.nvEncInitializeEncoder(e->enc, &e->init);
+    // A driver that will not split this way: as it likes, then.
+    if (s && e->init.splitEncodeMode) { e->init.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE; s = e->f.nvEncInitializeEncoder(e->enc, &e->init); }
+    if (s) FAIL("initialize encoder");
+    e->split = e->init.splitEncodeMode;
 
     e->fmt = cfg->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444_10BIT : NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
     // 4:4:4 from Direct3D: an R10G10B10A2 texture of R'G'B' (DXGI's R in the low bits is
@@ -427,6 +443,8 @@ int rm_nvenc_register(rm_nvenc *e, uint64_t devptr, uint32_t pitch) {
 uint32_t rm_nvenc_last_qp(rm_nvenc *e) { return e->last_qp; }
 uint32_t rm_nvenc_short_term(rm_nvenc *e) { return e->short_term; }
 uint32_t rm_nvenc_long_term(rm_nvenc *e) { return e->long_term; }
+uint32_t rm_nvenc_engines(rm_nvenc *e) { return e->engines; }
+uint32_t rm_nvenc_split(rm_nvenc *e) { return e->split == NV_ENC_SPLIT_DISABLE_MODE ? 1 : e->split; }
 
 // The stream's first keyframe may be up to this many times the bits the rate buffer gives a frame.
 // Nothing waits behind it then (the client has no picture yet), and at one frame's worth it came

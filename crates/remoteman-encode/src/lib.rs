@@ -60,6 +60,7 @@ struct Cfg {
     hdr_max_fall: u32,
     slices: u32,
     rate_buffer_div: u32,
+    split: u32,
 }
 
 /// What an HDR stream (BT.2020 PQ) says about the picture's light, as the mastering display
@@ -105,6 +106,8 @@ unsafe extern "C" {
     fn rm_nvenc_short_term(e: *mut c_void) -> u32;
     fn rm_nvenc_last_qp(e: *mut c_void) -> u32;
     fn rm_nvenc_long_term(e: *mut c_void) -> u32;
+    fn rm_nvenc_engines(e: *mut c_void) -> u32;
+    fn rm_nvenc_split(e: *mut c_void) -> u32;
     fn rm_nvenc_set_bitrate(e: *mut c_void, bitrate: u32) -> c_int;
     fn rm_nvenc_invalidate(e: *mut c_void, ts: u64) -> c_int;
     fn rm_nvenc_boost_begin(e: *mut c_void, factor: u32, qp: u32) -> c_int;
@@ -135,6 +138,11 @@ pub struct Config {
     pub short_term: Option<u32>,
     /// HEVC: cut each picture into this many slices (0: one), so a software decoder can use threads.
     pub slices: u32,
+    /// Split encoding: the picture cut into strips, each encoded by one of the card's encoder
+    /// engines at the same time, so a picture takes less time. 0: as the driver likes (large
+    /// pictures only, and two strips); 1: never; 2 to 4: that many, or as many as the card has
+    /// engines where it has fewer (one engine: no strips).
+    pub split: u32,
 }
 
 /// How to encode one frame.
@@ -233,6 +241,7 @@ impl Config {
             hdr_max_fall: 0,
             slices: self.slices,
             rate_buffer_div: rate_buffer_divisor(self.fps, RATE_BUFFER_FPS.load(std::sync::atomic::Ordering::Relaxed)),
+            split: self.split,
         }
     }
 }
@@ -349,6 +358,19 @@ impl Encoder {
     pub fn long_term(&self) -> u32 {
         // SAFETY: a live encoder.
         unsafe { rm_nvenc_long_term(self.enc) }
+    }
+
+    /// How many encoder engines the card has for this codec.
+    pub fn engines(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_engines(self.enc) }
+    }
+
+    /// The split the encoder was opened with, as [`Config::split`] counts it (0 where the
+    /// driver was left to choose, also after it refused what was asked).
+    pub fn split(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_split(self.enc) }
     }
 
     /// Encode input `idx`; returns the bitstream and whether it is a keyframe.

@@ -73,6 +73,37 @@ pub fn hdr_light(meta: &crate::vdd::Metadata, sdr_white: f32) -> remoteman_encod
     remoteman_encode::HdrLight { peak, min, max_cll: peak.round() as u32, max_fall: fall.min(peak).round() as u32 }
 }
 
+/// `--split-encode`: how many strips NVENC cuts a picture into, one to each of the card's
+/// encoder engines (`remoteman_encode::Config::split`); `u32::MAX` until it is said.
+pub static SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// The split for a picture: what `--split-encode` said, else what was measured to cost the
+/// picture little or nothing (RTX 5090, three engines, 2026-12-16; `splittest.rs` and
+/// `tools/split-quality.py`: bits for the same PSNR against the driver's own choice, which is no
+/// strips below 3840x2160 and two there). Three strips are taken by a card with fewer engines as
+/// all it has.
+/// - HEVC 4:2:0, any size: three strips. 2.7 ms to 2.0 at 3840x2160, 2.2 to 1.2 at 2560x1440, 1.4
+///   to 0.9 at 1920x1080; from 11% fewer bits to 8% more, moving game pictures or a scrolling page.
+/// - AV1 at 3840x2160 and larger: three strips. 2.7 ms to 2.0; within a few percent of the bits.
+/// - AV1 below that: the driver's choice. Three strips take 2.3 ms to 1.2 at 2560x1440 and cost
+///   game pictures 5% more bits, but a scrolling page 30% more.
+/// - 4:4:4: the driver's choice. At 3840x2160 a third strip made it no faster (3.9 ms) and its
+///   frames larger; below that it is faster (3.3 ms to 1.7 at 2560x1440) but the picture was not
+///   measured.
+fn split(s: &Settings) -> u32 {
+    split_for(SPLIT.load(std::sync::atomic::Ordering::Relaxed), s.mode, s.width, s.height)
+}
+
+fn split_for(said: u32, mode: Mode, width: u32, height: u32) -> u32 {
+    let large = width as u64 * height as u64 >= 3840 * 2160;
+    match said {
+        u32::MAX if mode.chroma == Chroma::C444 => 0,
+        u32::MAX if mode.codec == Codec::Av1 && !large => 0,
+        u32::MAX => 3,
+        said => said,
+    }
+}
+
 /// Which encoder backend to open for a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Backend {
@@ -310,13 +341,13 @@ mod nvidia {
         let from = load()?;
         // The Linux host's settings: the fastest preset, two long-term frames, and the usual
         // number of recent ones for the picture's size.
-        let config = Config { codec: if s.mode.codec == Codec::Av1 { remoteman_encode::Codec::Av1 } else { remoteman_encode::Codec::Hevc }, chroma444: s.mode.chroma == Chroma::C444, width: s.width, height: s.height, fps: s.fps, bitrate: s.bitrate, preset: 1, long_term: 2, short_term: None, slices: if s.mode.codec == Codec::Hevc && s.mode.chroma == Chroma::C444 { hevc444_slices() } else { 0 } };
+        let config = Config { codec: if s.mode.codec == Codec::Av1 { remoteman_encode::Codec::Av1 } else { remoteman_encode::Codec::Hevc }, chroma444: s.mode.chroma == Chroma::C444, width: s.width, height: s.height, fps: s.fps, bitrate: s.bitrate, preset: 1, long_term: 2, short_term: None, slices: if s.mode.codec == Codec::Hevc && s.mode.chroma == Chroma::C444 { hevc444_slices() } else { 0 }, split: super::split(s) };
         // SAFETY: a live device with multithread protection on (`Gpu` sees to that) and a live
         // texture of that device; the pipeline keeps both for longer than the encoder.
         let mut encoder = unsafe { Encoder::new_d3d11_light(gpu.device.as_raw(), &config, s.hdr, s.light) }?;
         let index = unsafe { encoder.add_texture(input.as_raw()) }.context("registering the picture's texture")?;
         anyhow::ensure!(index == 0, "the picture's texture became input {index}");
-        tracing::debug!(library = %from, "NVENC");
+        tracing::debug!(library = %from, engines = encoder.engines(), split = encoder.split(), "NVENC");
         Ok(Box::new(encoder))
     }
 }
@@ -337,6 +368,25 @@ mod tests {
     const HEVC444: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 };
     const HEVC: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
     const INTEL: u32 = 0x8086;
+
+    #[test]
+    fn three_strips_where_they_were_measured_to_cost_little() {
+        assert_eq!(split_for(u32::MAX, HEVC, 3840, 2160), 3);
+        assert_eq!(split_for(u32::MAX, HEVC, 2560, 1440), 3);
+        assert_eq!(split_for(u32::MAX, HEVC, 1920, 1080), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 3840, 2160), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 5120, 2880), 3);
+        // AV1 below 3840x2160 and 4:4:4 at any size: as the driver likes.
+        assert_eq!(split_for(u32::MAX, AV1, 2560, 1440), 0);
+        assert_eq!(split_for(u32::MAX, AV1, 3440, 1440), 0);
+        assert_eq!(split_for(u32::MAX, HEVC444, 3840, 2160), 0);
+        assert_eq!(split_for(u32::MAX, HEVC444, 2560, 1440), 0);
+        // What `--split-encode` said stands, whatever the picture.
+        for said in [0, 1, 2, 3, 4] {
+            assert_eq!(split_for(said, HEVC444, 3840, 2160), said);
+            assert_eq!(split_for(said, AV1, 1920, 1080), said);
+        }
+    }
 
     #[test]
     fn amd_prefers_d3d12_hevc_over_mf_av1() {
