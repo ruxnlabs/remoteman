@@ -103,11 +103,13 @@ fn main() {
             swift.arg(path);
         }
         for source in [
+            "../../apple/Mac/AbsoluteCursor.swift",
             "../../apple/Mac/ComputerStore.swift",
             "../../apple/Mac/CursorFeedback.swift",
             "../../apple/Mac/CursorGain.swift",
             "../../apple/Mac/CursorPrediction.swift",
             "../../apple/Mac/CursorQuality.swift",
+            "../../apple/Mac/FastDesktopInput.swift",
             "../../apple/Mac/SystemKeys.swift",
             "../../apple/Mac/Kit.swift",
             "../../apple/Mac/SessionCapsule.swift",

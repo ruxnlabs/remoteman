@@ -456,6 +456,9 @@ final class ViewerSession: ObservableObject {
     private(set) var cursorMotion: UInt64?
     private(set) var cursorStreamSize: CGSize?
     private(set) var canPredictCursor = false
+    /// White-box Windows OS pointer acceleration curve parameters sent by the host.
+    private(set) var pointerCurve: CursorPrediction.PointerCurve?
+    var pointerCurveChanged: ((CursorPrediction.PointerCurve?) -> Void)?
     var resetCursorPrediction: (() -> Void)?
     var cursorClicked: ((CursorClick) -> Void)?
     #endif
@@ -938,6 +941,13 @@ final class ViewerSession: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == gen else { return }
                 self.cursorClicked?(click)
+            }
+        case "pointer_curve":
+            let curve = CursorPrediction.PointerCurve(m)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.pointerCurve = curve
+                self.pointerCurveChanged?(curve)
             }
         #endif
         case "output_volume_state":
@@ -1549,6 +1559,8 @@ final class ViewerSession: ObservableObject {
         cursorMotion = nil
         cursorStreamSize = nil
         canPredictCursor = false
+        pointerCurve = nil
+        pointerCurveChanged?(nil)
         resetCursorPrediction?()
         #endif
         cursorShapeChanged?()

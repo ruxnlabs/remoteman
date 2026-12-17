@@ -185,7 +185,13 @@ do {
         c.report(8, 220, 120, at: 90)
         c.send(9, 10, 0, at: 91)
         c.send(10, 10, 0, at: 92)
-        c.expect(240, 120, at: 92)
+        if mode == "timeout" {
+            // Transient network timeout pauses tracking without wiping calibrated curves.
+            let p = c.position(now: 92_000_000)!
+            precondition(p.x * 1000 > 245 && abs(p.y * 500 - 120) < 0.1, "timeout must preserve learned gain, got \(p)")
+        } else {
+            c.expect(240, 120, at: 92)
+        }
     }
     print("PASS fresh capture baseline, frozen pending steps, source switch and learned-state resets")
 }

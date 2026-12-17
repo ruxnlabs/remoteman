@@ -17,6 +17,11 @@ enum InputSettings {
     static let pinchZoomsKey = "input.pinchZooms"
     static let localPointerKey = "input.localPointer"  // the Mac draws the pointer itself
     static let capturedKey = "input.pointerCaptured"
+    #if os(macOS)
+    static let absoluteDesktopKey = "input.absoluteDesktop"
+    static let desktopSensitivityKey = "input.desktopSensitivity"
+    static let desktopSensitivities: [Double] = [0.5, 0.75, 1, 1.5, 2]
+    #endif
     static let viewZoomKey = "input.viewZoom"  // a pinch magnifies this device's view
     static let touchModeKey = "input.touchMode"  // "direct" or "trackpad"
     static let tapToClickKey = "input.tapToClick"
@@ -35,6 +40,17 @@ enum InputSettings {
     static var pinchZooms: Bool { flag(pinchZoomsKey, default: true) }
     static var localPointer: Bool { flag(localPointerKey, default: true) }
     static var captured: Bool { flag(capturedKey, default: false) }
+    #if os(macOS)
+    static var absoluteDesktop: Bool { flag(absoluteDesktopKey, default: true) }
+    static var desktopSensitivity: Double { desktopSensitivity(for: d.object(forKey: desktopSensitivityKey)) }
+
+    // Keep the menu selection and the multiplier in sync even for hand-edited defaults.
+    static func desktopSensitivity(for value: Any?) -> Double {
+        guard let speed = value as? Double, speed.isFinite else { return 1 }
+        let bounded = min(2, max(0.5, speed))
+        return desktopSensitivities.min { abs($0 - bounded) < abs($1 - bounded) } ?? 1
+    }
+    #endif
     static var trackpadTouch: Bool { (d.string(forKey: touchModeKey) ?? "trackpad") == "trackpad" }
     static var viewZoom: Bool { flag(viewZoomKey, default: true) }
     static var tapToClick: Bool { flag(tapToClickKey, default: true) }
