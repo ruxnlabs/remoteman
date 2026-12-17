@@ -89,6 +89,48 @@ do {
     var releasedKeys: [UInt16] = []
     fast.releaseHeld(sendButton: { releasedButtons.append($0) }, sendKey: { releasedKeys.append($0) })
     precondition(releasedButtons == [1] && releasedKeys == [0x04])
+
+    // Linux hosts get the exact same DirectWire absolute/buttonAt and PC key mapping path.
+    var linuxLog: [String] = []
+    let linuxFast = FastDesktopInput()
+    linuxFast.update { snap in
+        snap.active = true
+        snap.capturing = false
+        snap.captureOnClick = false
+        snap.canSendPointer = true
+        snap.canSendKeys = true
+        snap.supportsTrackedAbsolute = true
+        snap.supportsButtonAt = true
+        snap.displayIndex = 0
+        snap.hostOS = "linux"
+        snap.commandSendsCtrl = true
+        snap.videoCGFrame = frame
+        snap.videoSize = video
+        snap.excludedCGFrames = [stats]
+        snap.sendMove = { wire, _, tracked in
+            linuxLog.append("move:\(Int(floor(Double(wire.x) * 2000))),\(Int(floor(Double(wire.y) * 1000))):\(tracked ? 1 : 0)")
+        }
+        snap.sendButtonAt = { wire, btn, down, _, atomic in
+            linuxLog.append("btn:\(btn):\(down ? "d" : "u"):\(Int(floor(Double(wire.x) * 2000))),\(Int(floor(Double(wire.y) * 1000))):\(atomic ? 1 : 0)")
+        }
+        snap.sendKey = { usage, down, _ in
+            linuxLog.append("key:\(String(format: "0x%02X", usage)):\(down ? "d" : "u")")
+        }
+    }
+    // Left Command (keyCode 55, mask 0x8) maps to Left Ctrl (0xE0) on Linux when commandSendsCtrl is set.
+    linuxFast.handleFlags(code: 55, flags: 0x8, timestampNs: 3_000_000_000)
+    linuxFast.handleMove(location: CGPoint(x: 600, y: 450), timestampNs: 3_001_000_000)
+    linuxFast.handleButton(0, down: true, location: CGPoint(x: 600, y: 450), timestampNs: 3_002_000_000)
+    linuxFast.handleButton(0, down: false, location: CGPoint(x: 600, y: 450), timestampNs: 3_003_000_000)
+    linuxFast.handleFlags(code: 55, flags: 0x0, timestampNs: 3_004_000_000)
+    let linuxExpected = [
+        "key:0xE0:d",
+        "move:1000,500:1",
+        "btn:0:d:1000,500:1",
+        "btn:0:u:1000,500:1",
+        "key:0xE0:u",
+    ]
+    precondition(linuxLog == linuxExpected, "unexpected linux fast input log: \(linuxLog)")
     print("PASS FastDesktopInput geometry, ordering, deduplication and cleanup")
 }
 

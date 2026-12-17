@@ -94,6 +94,7 @@ fn main() {
             "Camera",
             "Gamepads",
             "PictureProfile",
+            "PictureSizeMigration",
             "DeviceDisplay",
             "Gate",
             "Nearby",

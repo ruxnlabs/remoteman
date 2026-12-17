@@ -1333,7 +1333,6 @@ final class ViewerSession: ObservableObject {
                     self.client = client
                     #if os(macOS)
                     self.canPredictCursor = self.pointerHere && features.contains("cursor_motion_v1")
-                        && client.host.os == "windows"
                     #endif
                     self.features = features
                     if let reason = self.earlyClose {
