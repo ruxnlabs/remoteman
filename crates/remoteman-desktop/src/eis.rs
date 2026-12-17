@@ -1,13 +1,12 @@
-//! Absolute pointer positions and touches through libei, for KDE.
+//! Unified direct input through libei (EIS), for KDE/KWin.
 //!
-//! The portal's own `NotifyPointerMotionAbsolute` and `NotifyTouch*` can't serve a virtual
-//! monitor: xdg-desktop-portal refuses any position outside the stream's size as the KDE
-//! portal reported it when the stream was made (1920 by 1080, before KWin resized the monitor),
-//! and KDE's portal sends touches without the frame that ends them. So these go through a
-//! second remote-desktop session with no screen, connected to KWin's EIS server
-//! (`ConnectToEIS`), where positions are in the desktop's units over KWin's own regions.
-//! A session that has connected to EIS can't use the `Notify*` calls, which is why keys,
-//! text, buttons and the wheel stay on the first session.
+//! The portal's `Notify*` D-Bus calls hop through xdg-desktop-portal -> xdg-desktop-portal-kde
+//! -> KWin, refuse absolute positions outside the initial 1920x1080 stream size, and send
+//! touches without a terminating frame. Connecting a screenless remote-desktop session directly
+//! to KWin's EIS server (`ConnectToEIS`) puts pointer motion (absolute and relative), buttons
+//! (including atomic move+click frames), scroll, keyboard keys, and touches onto one ordered
+//! Unix socket in KWin's own desktop regions. Only Unicode text (`NotifyKeyboardKeysym`) or
+//! capabilities KWin did not attach fall back to the first session's portal D-Bus proxy.
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
@@ -26,6 +25,9 @@ struct Live {
     device: ei::Device,
     rel_pointer: Option<ei::Pointer>,
     pointer: Option<ei::PointerAbsolute>,
+    button: Option<ei::Button>,
+    scroll: Option<ei::Scroll>,
+    keyboard: Option<ei::Keyboard>,
     touch: Option<ei::Touchscreen>,
     /// For its regions: the monitors it covers.
     info: reis::event::Device,
@@ -46,8 +48,8 @@ pub(crate) struct Eis {
 }
 
 impl Eis {
-    /// Open a screenless remote-desktop session for the pointer and touchscreen, and connect
-    /// it to KWin's EIS server.
+    /// Open a screenless remote-desktop session for keyboard, pointer and touchscreen, and
+    /// connect it to KWin's EIS server.
     pub(crate) async fn open(conn: &Connection) -> Result<Self> {
         let session_token = super::kde::token();
         let created = super::kde::request(conn, super::kde::REMOTE, "CreateSession", |mut o| {
@@ -58,9 +60,9 @@ impl Eis {
         let session: String = created.get("session_handle").and_then(|v| String::try_from(v.try_clone().ok()?).ok()).context("no session handle")?;
         let session = OwnedObjectPath::try_from(session)?;
         let s = session.clone();
-        // Pointer and touchscreen.
+        // Keyboard (1), pointer (2) and touchscreen (4).
         super::kde::request(conn, super::kde::REMOTE, "SelectDevices", move |mut o| {
-            o.insert("types", Value::from(6u32));
+            o.insert("types", Value::from(7u32));
             (s, o)
         })
         .await?;
@@ -110,9 +112,10 @@ impl Eis {
             .find(|r| r.mapping_id.as_deref() == Some(output))
             .or_else(|| regions.iter().find(|r| (r.x as f64 - fallback.0).abs() < 1.0 && (r.y as f64 - fallback.1).abs() < 1.0))
             .map_or(fallback, |r| (r.x as f64, r.y as f64, r.width as f64, r.height as f64));
-        // Just inside the far edges: a region ends before x + width.
-        let x = rx + (x.clamp(0.0, 1.0) as f64 * rw).min(rw - 0.5);
-        let y = ry + (y.clamp(0.0, 1.0) as f64 * rh).min(rh - 0.5);
+        // Just inside the far edges: a region ends before x + width, while preserving the
+        // rightmost/bottommost physical pixel on 2x and fractional HiDPI displays.
+        let x = rx + (x.clamp(0.0, 1.0) as f64 * rw).min((rw - 0.01).max(0.0));
+        let y = ry + (y.clamp(0.0, 1.0) as f64 * rh).min((rh - 0.01).max(0.0));
         (x as f32, y as f32)
     }
 
@@ -122,6 +125,9 @@ impl Eis {
 
     /// Move the pointer by `(dx, dy)` relative to its current position.
     pub(crate) fn pointer_by(&self, dx: f32, dy: f32) -> bool {
+        if dx == 0.0 && dy == 0.0 {
+            return true;
+        }
         let s = self.state.lock().unwrap();
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.rel_pointer.is_some()) else { return false };
         l.rel_pointer.as_ref().unwrap().motion_relative(dx, dy);
@@ -136,6 +142,67 @@ impl Eis {
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.pointer.is_some()) else { return false };
         let (x, y) = Self::place(l.info.regions(), output, fallback, x, y);
         l.pointer.as_ref().unwrap().motion_absolute(x, y);
+        l.device.frame(l.serial, Self::now());
+        let _ = self.context.flush();
+        true
+    }
+
+    /// Press or release a mouse button (`linux/input-event-codes.h` code).
+    pub(crate) fn button(&self, code: u32, down: bool) -> bool {
+        let s = self.state.lock().unwrap();
+        let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.button.is_some()) else { return false };
+        let state = if down { ei::button::ButtonState::Press } else { ei::button::ButtonState::Released };
+        l.button.as_ref().unwrap().button(code, state);
+        l.device.frame(l.serial, Self::now());
+        let _ = self.context.flush();
+        true
+    }
+
+    /// Move the pointer to `(x, y)` on `output` and change button `code` in one atomic EIS frame
+    /// when both capabilities share a device, or back-to-back in a single socket flush when KWin
+    /// separates them across devices.
+    pub(crate) fn button_at(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32, code: u32, down: bool) -> bool {
+        let s = self.state.lock().unwrap();
+        let state = if down { ei::button::ButtonState::Press } else { ei::button::ButtonState::Released };
+        let now = Self::now();
+        if let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.pointer.is_some() && l.button.is_some()) {
+            let (px, py) = Self::place(l.info.regions(), output, fallback, x, y);
+            l.pointer.as_ref().unwrap().motion_absolute(px, py);
+            l.button.as_ref().unwrap().button(code, state);
+            l.device.frame(l.serial, now);
+            let _ = self.context.flush();
+            return true;
+        }
+        let Some(p) = s.devices.iter().find(|l| l.serial != 0 && l.pointer.is_some()) else { return false };
+        let Some(b) = s.devices.iter().find(|l| l.serial != 0 && l.button.is_some()) else { return false };
+        let (px, py) = Self::place(p.info.regions(), output, fallback, x, y);
+        p.pointer.as_ref().unwrap().motion_absolute(px, py);
+        p.device.frame(p.serial, now);
+        b.button.as_ref().unwrap().button(code, state);
+        b.device.frame(b.serial, now);
+        let _ = self.context.flush();
+        true
+    }
+
+    /// Smooth scroll in logical pixels; positive `dy` scrolls down (matching libei / Wayland).
+    pub(crate) fn scroll(&self, dx: f32, dy: f32) -> bool {
+        if dx == 0.0 && dy == 0.0 {
+            return true;
+        }
+        let s = self.state.lock().unwrap();
+        let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.scroll.is_some()) else { return false };
+        l.scroll.as_ref().unwrap().scroll(dx, dy);
+        l.device.frame(l.serial, Self::now());
+        let _ = self.context.flush();
+        true
+    }
+
+    /// Press or release a keyboard key (`linux/input-event-codes.h` evdev keycode).
+    pub(crate) fn key(&self, code: u32, down: bool) -> bool {
+        let s = self.state.lock().unwrap();
+        let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.keyboard.is_some()) else { return false };
+        let state = if down { ei::keyboard::KeyState::Press } else { ei::keyboard::KeyState::Released };
+        l.keyboard.as_ref().unwrap().key(code, state);
         l.device.frame(l.serial, Self::now());
         let _ = self.context.flush();
         true
@@ -171,12 +238,41 @@ async fn read(events: &mut reis::tokio::EiConvertEventStream, state: &Mutex<Stat
     while let Some(Ok(event)) = events.next().await {
         let mut s = state.lock().unwrap();
         match event {
-            EiEvent::SeatAdded(e) => e.seat.bind_capabilities(DeviceCapability::Pointer | DeviceCapability::PointerAbsolute | DeviceCapability::Touch),
+            EiEvent::SeatAdded(e) => e.seat.bind_capabilities(
+                DeviceCapability::Pointer
+                    | DeviceCapability::PointerAbsolute
+                    | DeviceCapability::Button
+                    | DeviceCapability::Scroll
+                    | DeviceCapability::Keyboard
+                    | DeviceCapability::Touch,
+            ),
             EiEvent::DeviceAdded(e) => {
                 let d = &e.device;
-                if d.has_capability(DeviceCapability::Pointer) || d.has_capability(DeviceCapability::PointerAbsolute) || d.has_capability(DeviceCapability::Touch) {
+                let rel_pointer: Option<ei::Pointer> = d.interface();
+                let pointer: Option<ei::PointerAbsolute> = d.interface();
+                let button: Option<ei::Button> = d.interface();
+                let scroll: Option<ei::Scroll> = d.interface();
+                let keyboard: Option<ei::Keyboard> = d.interface();
+                let touch: Option<ei::Touchscreen> = d.interface();
+                if rel_pointer.is_some()
+                    || pointer.is_some()
+                    || button.is_some()
+                    || scroll.is_some()
+                    || keyboard.is_some()
+                    || touch.is_some()
+                {
                     tracing::debug!(name = ?d.name(), regions = ?d.regions(), "an input device of KWin's");
-                    s.devices.push(Live { device: d.device().clone(), rel_pointer: d.interface(), pointer: d.interface(), touch: d.interface(), info: d.clone(), serial: 0 });
+                    s.devices.push(Live {
+                        device: d.device().clone(),
+                        rel_pointer,
+                        pointer,
+                        button,
+                        scroll,
+                        keyboard,
+                        touch,
+                        info: d.clone(),
+                        serial: 0,
+                    });
                 }
             }
             EiEvent::DeviceResumed(e) => {
@@ -184,6 +280,17 @@ async fn read(events: &mut reis::tokio::EiConvertEventStream, state: &Mutex<Stat
                     l.serial = e.serial;
                     sequence += 1;
                     l.device.start_emulating(e.serial, sequence);
+                    tracing::info!(
+                        name = ?l.info.name(),
+                        pointer_rel = l.rel_pointer.is_some(),
+                        pointer_abs = l.pointer.is_some(),
+                        button = l.button.is_some(),
+                        scroll = l.scroll.is_some(),
+                        keyboard = l.keyboard.is_some(),
+                        touch = l.touch.is_some(),
+                        regions = l.info.regions().len(),
+                        "EIS device resumed"
+                    );
                 }
             }
             EiEvent::DevicePaused(e) => {
@@ -201,4 +308,55 @@ async fn read(events: &mut reis::tokio::EiConvertEventStream, state: &Mutex<Stat
         let _ = ctx.flush();
     }
     state.lock().unwrap().devices.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(x: u32, y: u32, width: u32, height: u32, scale: f32, mapping_id: Option<&str>) -> Region {
+        Region { x, y, width, height, scale, mapping_id: mapping_id.map(str::to_owned) }
+    }
+
+    #[test]
+    fn place_clamps_hidpi_edges_strictly_inside_region() {
+        // 3840x2160 physical at 2x HiDPI = 1920x1080 logical region offset at (1920, 0).
+        let regions = [
+            region(0, 0, 1920, 1080, 1.0, Some("DP-1")),
+            region(1920, 0, 1920, 1080, 2.0, Some("Virtual-1")),
+        ];
+        let fallback = (0.0, 0.0, 1920.0, 1080.0);
+
+        let (x0, y0) = Eis::place(&regions, "Virtual-1", fallback, 0.0, 0.0);
+        assert_eq!((x0, y0), (1920.0, 0.0));
+
+        // Near-1.0 fraction targeting the last physical pixel on a 2x HiDPI display:
+        // 3839.5 / 3840.0 = 0.9998698 -> logical 1919.75 inside [1920, 3840).
+        let last_phys = 3839.5f32 / 3840.0f32;
+        let (xp, yp) = Eis::place(&regions, "Virtual-1", fallback, last_phys, 2159.5 / 2160.0);
+        assert!(xp > 1920.0 + 1919.5 && xp < 3840.0, "expected last physical pixel preserved, got {xp}");
+        assert!(yp > 1079.5 && yp < 1080.0, "expected bottom physical pixel preserved, got {yp}");
+
+        // Exact 1.0 and out-of-range coordinates stay strictly below rx + rw / ry + rh.
+        for v in [1.0f32, 1.5] {
+            let (xe, ye) = Eis::place(&regions, "Virtual-1", fallback, v, v);
+            assert!((3839.98..3840.0).contains(&xe), "x edge out of range: {xe}");
+            assert!((1079.98..1080.0).contains(&ye), "y edge out of range: {ye}");
+        }
+
+        // Negative values clamp to region origin.
+        let (xn, yn) = Eis::place(&regions, "Virtual-1", fallback, -0.5, -1.0);
+        assert_eq!((xn, yn), (1920.0, 0.0));
+    }
+
+    #[test]
+    fn place_matches_fallback_and_handles_zero_sized_region() {
+        let regions = [region(2560, 100, 1280, 720, 1.5, None)];
+        let (x, y) = Eis::place(&regions, "Virtual-unknown", (2560.0, 100.0, 1280.0, 720.0), 0.5, 0.5);
+        assert_eq!((x, y), (3200.0, 460.0));
+
+        // Zero-sized fallback doesn't underflow below rx/ry.
+        let (zx, zy) = Eis::place(&[], "Virtual-1", (100.0, 200.0, 0.0, 0.0), 1.0, 1.0);
+        assert_eq!((zx, zy), (100.0, 200.0));
+    }
 }

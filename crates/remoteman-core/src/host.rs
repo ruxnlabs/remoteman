@@ -32,6 +32,21 @@ use crate::second_factor::{self, Check, SecondFactorStore};
 use crate::rate::RateController;
 use crate::{CursorShape, Display, InputMode, Mode, input_preview};
 
+/// Optional host features for combined motion/button injection and relative capture.
+pub const BUTTON_AT: &str = input_preview::BUTTON_AT;
+pub const RELATIVE_START: &str = input_preview::RELATIVE_START;
+
+/// Input extensions agreed with this particular client, including when a
+/// session is handed to another desktop without a new network handshake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputConfig {
+    pub input_mode: InputMode,
+    pub absolute_motion: bool,
+    pub button_at: bool,
+    pub pointer_curve: bool,
+    pub click_feedback: bool,
+}
+
 pub struct HostOptions {
     /// Highest input extension supported by the host handler.
     pub input_mode: InputMode,
@@ -310,14 +325,16 @@ pub(crate) fn monotonic_us() -> u64 {
 /// The way to one connected client. Cheap to clone; usable from any thread.
 #[derive(Clone)]
 pub struct Link {
-    input_mode: InputMode,
+    input: InputConfig,
     motion: Option<Arc<AtomicU64>>,
     cursor_epoch: Option<Arc<AtomicU32>>,
+    // Keep samples, refusals and click replies in order, separate from media.
+    #[cfg(unix)]
+    pub(crate) feedback: Option<mpsc::Sender<crate::relay::FastToDaemon>>,
     frames: tokio::sync::mpsc::Sender<Out>,
     cursor: tokio::sync::mpsc::UnboundedSender<CursorMsg>,
     clock: Instant,
     frame_timing: bool,
-    pointer_curve: bool,
     /// What is sent through this copy is the second display's picture.
     second: bool,
 }
@@ -339,10 +356,10 @@ impl Link {
     /// client through another process (the Linux agent behind the system daemon). `elapsed_us`
     /// is what the client's session clock reads now, so both processes stamp alike.
     pub fn pipe(elapsed_us: u64) -> (Link, LinkEnd) {
-        Self::agent_pipe(elapsed_us, None)
+        Self::agent_pipe(elapsed_us, None, InputConfig::default())
     }
 
-    pub(crate) fn agent_pipe(elapsed_us: u64, origin: Option<u64>) -> (Link, LinkEnd) {
+    pub(crate) fn agent_pipe(elapsed_us: u64, origin: Option<u64>, input: InputConfig) -> (Link, LinkEnd) {
         let (frames, frame_rx) = tokio::sync::mpsc::channel::<Out>(4);
         let (cursor, cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
         // Account for time spent handing off the desktop between processes.
@@ -350,7 +367,23 @@ impl Link {
         let elapsed_us = origin.map_or(elapsed_us, |start| monotonic_us().saturating_sub(start));
         let now = Instant::now();
         let clock = now.checked_sub(Duration::from_micros(elapsed_us)).unwrap_or(now);
-        (Link { frames, cursor, clock, frame_timing: origin.is_some(), pointer_curve: false, second: false, input_mode: InputMode::Legacy, motion: None, cursor_epoch: None }, LinkEnd { frames: frame_rx, cursor: cursor_rx })
+        let motion = (input.input_mode >= InputMode::Motion).then(|| Arc::new(AtomicU64::new(0)));
+        let cursor_epoch = motion.as_ref().map(|_| Arc::new(AtomicU32::new(1)));
+        let link = Link {
+            frames, cursor, clock, frame_timing: origin.is_some(), second: false, input, motion, cursor_epoch,
+            #[cfg(unix)]
+            feedback: None,
+        };
+        (link, LinkEnd { frames: frame_rx, cursor: cursor_rx })
+    }
+
+    pub fn input_config(&self) -> InputConfig {
+        self.input
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn motion_progress(&self) -> Option<Arc<AtomicU64>> {
+        self.motion.clone()
     }
 
     pub fn measure_frames(&self) -> bool {
@@ -358,7 +391,7 @@ impl Link {
     }
 
     pub fn wants_pointer_curve(&self) -> bool {
-        self.pointer_curve && !self.second
+        self.input.pointer_curve && !self.second
     }
 
     /// Start the picture afresh as something else: another size or codec, or another desktop
@@ -419,21 +452,49 @@ impl Link {
         (id != u64::MAX).then_some(id)
     }
 
+    /// The primary picture's epoch at the time of a cursor sample.
+    pub fn cursor_epoch(&self) -> Option<u16> {
+        self.cursor_epoch.as_ref().map(|epoch| epoch.load(Ordering::Acquire) as u16)
+    }
+
     pub fn cursor_at_motion(&self, x: f32, y: f32, visible: bool, motion: Option<u64>) {
         // A poll overlapping injection cannot anchor a visible pointer. The
         // post-publication wake requests a fresh sample. Always pass hides.
         if self.second || (visible && self.motion.is_some() && motion.is_none()) {
             return;
         }
-        let sampled_epoch = self.cursor_epoch.as_ref().map(|epoch| epoch.load(Ordering::Acquire) as u16);
+        let sampled_epoch = self.cursor_epoch();
+        #[cfg(unix)]
+        if let Some(tx) = &self.feedback {
+            let _ = tx.send(crate::relay::FastToDaemon::CursorAt { x, y, visible, motion, epoch: sampled_epoch });
+            return;
+        }
+        self.relay_cursor_at(x, y, visible, motion, sampled_epoch);
+    }
+
+    /// The desktop already checked the sample against its injection progress.
+    /// Its epoch must survive any restart queued while the sample was in transit.
+    pub fn relay_cursor_at(&self, x: f32, y: f32, visible: bool, motion: Option<u64>, sampled_epoch: Option<u16>) {
+        if self.second { return; }
         let _ = self.cursor.send(CursorMsg::At { x, y, visible, motion, sampled_epoch });
     }
 
     /// Call inside the input callback, before the next motion ID is visible.
     pub fn motion_refused(&self) {
         if self.motion.as_ref().is_some_and(|id| id.load(Ordering::SeqCst) == u64::MAX) {
-            let _ = self.cursor.send(CursorMsg::MotionRefused);
+            #[cfg(unix)]
+            if let Some(tx) = &self.feedback {
+                let _ = tx.send(crate::relay::FastToDaemon::MotionRefused);
+                return;
+            }
+            self.relay_motion_refused();
         }
+    }
+
+    /// A refusal validated inside the agent's callback can arrive after the
+    /// broker has finished writing the motion and published its own progress.
+    pub fn relay_motion_refused(&self) {
+        let _ = self.cursor.send(CursorMsg::MotionRefused);
     }
 
     /// Send one of the feature messages (`sound_format`, `camera_keyframe`, `status`,
@@ -583,7 +644,7 @@ fn with_parity(mut features: Vec<String>) -> Vec<String> {
 // Only hosts implementing the combined injection may offer it. Each connection
 // must also negotiate numbered absolute motion before using this record.
 fn negotiate_button_at(features: &mut Vec<String>, options: &HostOptions, absolute: bool) -> bool {
-    let enabled = absolute && options.os == "windows"
+    let enabled = absolute
         && options.features.iter().any(|f| f == input_preview::BUTTON_AT)
         && features.iter().any(|f| f == input_preview::BUTTON_AT);
     if !enabled {
@@ -899,7 +960,7 @@ impl Host {
         let lead = self.who.lock().unwrap().clone();
         if let (Some(link), Some(lead)) = (self.link(), lead) {
             let mut features = lead.get().filter(&host_features);
-            link.input_mode.advertise(&mut features);
+            link.input.input_mode.advertise(&mut features);
             // Negotiated input extensions are established only in HostHello.
             features.retain(|f| f != input_preview::BUTTON_AT);
             link.send_message(Message::Features { features });
@@ -1587,7 +1648,12 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
             probe: std::env::var("RM_CURSOR_PROBE").as_deref() == Ok("1"),
         })),
     }));
-    let link = Link { frames: frame_tx, cursor: cursor_tx, clock, frame_timing, pointer_curve, second: false, input_mode, motion, cursor_epoch: cursor_epoch.clone() };
+    let input = InputConfig { input_mode, absolute_motion, button_at, pointer_curve, click_feedback };
+    let link = Link {
+        frames: frame_tx, cursor: cursor_tx, clock, frame_timing, second: false, input, motion, cursor_epoch: cursor_epoch.clone(),
+        #[cfg(unix)]
+        feedback: None,
+    };
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let client_name = name.trim().to_owned();
     #[cfg(target_os = "linux")]
@@ -2188,7 +2254,7 @@ mod tests {
     use remoteman_proto::input::Button;
 
     #[test]
-    fn button_at_needs_a_windows_offer_and_negotiated_absolute_motion() {
+    fn button_at_needs_an_explicit_offer_and_negotiated_absolute_motion() {
         let mut options = HostOptions {
             input_mode: InputMode::Clicks,
             listen: "127.0.0.1:0".parse().unwrap(), state: PathBuf::new(), name: String::new(),
@@ -2208,7 +2274,8 @@ mod tests {
         check(&options, false, false);
         check(&options, true, true);
         options.os = "linux".into();
-        check(&options, true, false);
+        check(&options, true, true);
+        check(&options, false, false);
     }
 
     #[test]

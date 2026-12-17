@@ -111,6 +111,17 @@ impl VirtualDisplay {
         }
     }
 
+    /// Put one input event into the desktop synchronously without going through Tokio when
+    /// the backend supports direct synchronous injection (KDE EIS or wlroots Wayland).
+    /// Returns `None` if the event must be dispatched through async [`Self::inject`].
+    pub fn try_inject_sync(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        match self {
+            Self::Gnome(_) => None,
+            Self::Kde(d) => d.try_inject_sync(event, size, scale),
+            Self::Wlroots(d) => d.try_inject_sync(event, size, scale),
+        }
+    }
+
     /// Put one input event into the desktop.
     pub async fn inject(&self, event: &Event, size: (u32, u32), scale: f32) -> Result<()> {
         match self {
@@ -118,6 +129,24 @@ impl VirtualDisplay {
             Self::Kde(d) => d.inject(event, size, scale).await,
             Self::Wlroots(d) => d.inject(event, size, scale).await,
         }
+    }
+
+    /// Whether the desktop needs a brief settle delay between the first pointer move and the
+    /// first button press of a session (`true` only for GNOME/Mutter).
+    pub fn needs_first_click_settle(&self) -> bool {
+        matches!(self, Self::Gnome(_))
+    }
+
+    /// Linear scale factor mapping relative pointer deltas (logical units) to stream pixels,
+    /// when the backend injects 1:1 unaccelerated relative deltas (KDE EIS or wlroots).
+    /// Returns `None` for Mutter or when KDE fell back to portal D-Bus without EIS.
+    pub fn pointer_curve_linear_scale(&self, display_scale: f32) -> Option<f32> {
+        let direct_linear = match self {
+            Self::Gnome(_) => false,
+            Self::Kde(d) => d.has_eis(),
+            Self::Wlroots(_) => true,
+        };
+        linear_pointer_scale(direct_linear, display_scale)
     }
 
     /// End the session; the virtual monitor goes with it.
@@ -139,4 +168,27 @@ pub async fn mirror_target() -> Result<Mirrored> {
         return wlroots::mirror_target().await;
     }
     mutter::mirror_target().await
+}
+
+fn linear_pointer_scale(direct_linear: bool, display_scale: f32) -> Option<f32> {
+    direct_linear.then(|| display_scale.max(0.25))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linear_pointer_scale;
+
+    #[test]
+    fn pointer_curve_linear_scale_by_backend_and_scale() {
+        // Mutter or KDE D-Bus fallback without EIS: no linear curve override.
+        assert_eq!(linear_pointer_scale(false, 1.0), None);
+        assert_eq!(linear_pointer_scale(false, 2.0), None);
+        // KDE EIS and wlroots: display_scale clamped at >= 0.25.
+        assert_eq!(linear_pointer_scale(true, 1.0), Some(1.0));
+        assert_eq!(linear_pointer_scale(true, 1.5), Some(1.5));
+        assert_eq!(linear_pointer_scale(true, 2.0), Some(2.0));
+        assert_eq!(linear_pointer_scale(true, 0.0), Some(0.25));
+        assert_eq!(linear_pointer_scale(true, -1.0), Some(0.25));
+        assert_eq!(linear_pointer_scale(true, f32::NAN), Some(0.25));
+    }
 }
