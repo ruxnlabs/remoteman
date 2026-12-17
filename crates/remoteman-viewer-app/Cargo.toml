@@ -5,8 +5,8 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The viewer's window, shared by Windows (crates/remoteman-viewer-app-windows) , Linux
-# (crates/remoteman-viewer) and macOS (crates/remoteman-mac-replay): GPUI with remoteman-ui, in Guesthouse's look. What is on screen is
+# The viewer's window, shared by Windows (crates/remoteman-viewer-app-windows), Linux
+# (crates/remoteman-viewer) and macOS (crates/remoteman-viewer-mac): GPUI with remoteman-ui, in Guesthouse's look. What is on screen is
 # the platform's engine's state, as JSON; what people do goes back to it as its commands
 # (`Platform`, src/view.rs). On other systems it is empty.
 

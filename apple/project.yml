@@ -83,10 +83,7 @@ targets:
     platform: macOS
     sources:
       - Shared
-      - path: Mac
-        excludes:
-          - Kit.swift
-          - SessionCapsule.swift
+      - Mac
       - Support/Assets.xcassets
     dependencies:
       # The Rust client core with the viewer's GPUI window (crates/remoteman-viewer-mac), made by
