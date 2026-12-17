@@ -179,34 +179,21 @@ impl VirtualDisplay {
             let list = hyprland::monitors().await?;
             // Still there, and not ours.
             let rest: Vec<&Monitor> = before.iter().filter(|b| b.name != output && list.iter().any(|m| m.name == b.name)).collect();
+            // Two monitors on the same place, even for a moment, is a layout Hyprland puts an
+            // error up on the screen for. So the others go off before ours takes the origin, and
+            // ours moves beside them before they come back.
             if placement == Placement::Only {
-                hyprland::set(&output, &rule((0, 0))).await?;
                 for m in &rest {
                     hyprland::set(&m.name, &Rule::Off).await?;
                 }
                 *others_off.lock().unwrap() = true;
+                hyprland::set(&output, &rule((0, 0))).await?;
                 return hyprland::focus(&output).await;
             }
+            hyprland::set(&output, &rule(beside(&rest, side, ours.logical()))).await?;
             if std::mem::take(&mut *others_off.lock().unwrap()) {
                 put_back(&before, &output).await;
             }
-            let (w, h) = ours.logical();
-            let at = match rest.first() {
-                None => (0, 0),
-                Some(first) => {
-                    let right = rest.iter().max_by_key(|o| o.x + o.logical().0).unwrap_or(first);
-                    let left = rest.iter().min_by_key(|o| o.x).unwrap_or(first);
-                    let top = rest.iter().min_by_key(|o| o.y).unwrap_or(first);
-                    let bottom = rest.iter().max_by_key(|o| o.y + o.logical().1).unwrap_or(first);
-                    match side {
-                        Side::Right => (right.x + right.logical().0, right.y),
-                        Side::Left => (left.x - w, left.y),
-                        Side::Above => (top.x, top.y - h),
-                        Side::Below => (bottom.x, bottom.y + bottom.logical().1),
-                    }
-                }
-            };
-            hyprland::set(&output, &rule(at)).await?;
             // Hyprland has no main monitor; the client's gets the focus, so what opens next
             // opens there.
             if placement == Placement::Main {
@@ -227,6 +214,16 @@ impl VirtualDisplay {
     pub async fn close(self) {
         self.input.into_inner().unwrap().close();
         if *self.others_off.lock().unwrap() {
+            // Ours holds the origin, where the main one comes back: out of its way first.
+            if self.made
+                && let Ok(ours) = hyprland::wait_for(&self.output).await
+            {
+                let rest: Vec<&Monitor> = self.before.iter().filter(|m| m.name != self.output).collect();
+                let rule = Rule::On { mode: (ours.pixels.0, ours.pixels.1, ours.refresh), at: beside(&rest, Side::Right, ours.logical()), scale: ours.scale };
+                if let Err(e) = hyprland::set(&self.output, &rule).await {
+                    tracing::warn!("couldn't move the virtual monitor aside: {e:#}");
+                }
+            }
             put_back(&self.before, &self.output).await;
         }
         if self.made {
@@ -234,6 +231,22 @@ impl VirtualDisplay {
                 tracing::warn!("couldn't take away the virtual monitor: {e:#}");
             }
         }
+    }
+}
+
+/// Where a monitor of logical size `(w, h)` goes on `side` of `rest` (the computer's own, where
+/// they are or were), touching them and overlapping none; the origin when there are none.
+fn beside(rest: &[&Monitor], side: Side, (w, h): (i32, i32)) -> (i32, i32) {
+    let Some(first) = rest.first() else { return (0, 0) };
+    let right = rest.iter().max_by_key(|o| o.x + o.logical().0).unwrap_or(first);
+    let left = rest.iter().min_by_key(|o| o.x).unwrap_or(first);
+    let top = rest.iter().min_by_key(|o| o.y).unwrap_or(first);
+    let bottom = rest.iter().max_by_key(|o| o.y + o.logical().1).unwrap_or(first);
+    match side {
+        Side::Right => (right.x + right.logical().0, right.y),
+        Side::Left => (left.x - w, left.y),
+        Side::Above => (top.x, top.y - h),
+        Side::Below => (bottom.x, bottom.y + bottom.logical().1),
     }
 }
 
@@ -467,5 +480,34 @@ impl Input {
         self.pointer.destroy();
         self.keyboard.destroy();
         let _ = self.conn.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor(name: &str, pixels: (i32, i32), at: (i32, i32), scale: f64) -> Monitor {
+        Monitor { name: name.into(), pixels, refresh: 60.0, x: at.0, y: at.1, scale, transform: 0, disabled: false }
+    }
+
+    /// Does a monitor of logical size `size` at `at` share any area with `m`?
+    fn overlaps(m: &Monitor, at: (i32, i32), size: (i32, i32)) -> bool {
+        let (w, h) = m.logical();
+        at.0 < m.x + w && m.x < at.0 + size.0 && at.1 < m.y + h && m.y < at.1 + size.1
+    }
+
+    #[test]
+    fn beside_touches_and_never_overlaps() {
+        // A VM's own screen at the origin, as Hyper-V's Virtual-1 is, and a 4K one to its right.
+        let own = [monitor("Virtual-1", (1920, 1080), (0, 0), 1.0), monitor("DP-1", (3840, 2160), (1920, 0), 1.25)];
+        let rest: Vec<&Monitor> = own.iter().collect();
+        let ours = (1573, 1179); // 2752x2064 at 1.75
+        let want = [(Side::Right, (4992, 0)), (Side::Left, (-1573, 0)), (Side::Above, (0, -1179)), (Side::Below, (1920, 1728))];
+        for (side, at) in want {
+            assert_eq!(beside(&rest, side, ours), at, "{side:?}");
+            assert!(rest.iter().all(|m| !overlaps(m, at, ours)), "{side:?} overlaps");
+        }
+        assert_eq!(beside(&[], Side::Right, ours), (0, 0));
     }
 }
