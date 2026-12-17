@@ -69,3 +69,11 @@ The Windows host cuts a picture into strips for the card's encoder engines (`--s
 2. On a Mac with `dav1d` and `vmaf` (Homebrew's `dav1d` and `libvmaf`), build the HEVC decoder with `swiftc -O tools/hevc-to-yuv.swift -o hevc-to-yuv`, copy the directory over and run `python3 tools/split-quality.py DIR --hevc-decoder ./hevc-to-yuv`. It prints PSNR and VMAF for each stream and how many more bits each split needs for the same quality as the driver's own choice.
 
 A 3840×2160 run of 90 pictures takes about 3 GB for each kind of picture.
+
+## Windows virtual HID driver
+
+- `tools/build-hid-x64.ps1 -VcBin HOSTX64_X64 -WdkC WDK_C -SdkC SDK_C -OutDir NEW_OUT` builds the unsigned x64 driver on Windows with MSVC. See [the package procedure](../windows/hid-driver/README.md#package-validation-and-signing).
+- `tools/build-hid-x64.sh KIT_C NEW_OUT` cross-links a comparison build with LLVM and checks the CodeView symbols. `KIT_C` contains the merged Windows SDK and WDK headers and libraries.
+- `tools/validate-hid-package.ps1 -InputDir INPUT -OutDir NEW -KitRoot WDK` runs the Windows package checks and creates the unsigned submission CAB. Pass `-ApiValidatorXml` with the x64 `UniversalDDIs.xml` to check the imported APIs as well.
+- `tools/test-sign-hid.sh VALIDATED_PACKAGE_DIR NEW_TEST_DIR` signs separate SYS and CAT copies with a disposable test key. `tools/test-hid-membership.ps1 -PackageDir NEW_TEST_DIR` checks the two Windows catalog member digests. Both operations leave the system trust stores alone.
+- `tools/verify-hid-signature.ps1 -PackageDir RETURNED_DIR -SubmittedDir ORIGINAL_DRIVER_DIR -SignTool SDK_SIGNTOOL_PATH` checks the Microsoft attestation return on Windows against the submitted build. The local test certificate must fail this check.
