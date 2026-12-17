@@ -90,7 +90,6 @@ One Rust core (`crates/remoteman-core`) shared across native apps for each platf
   cargo build --release --locked -p remoteman-host-windows -p remoteman-vcam-windows
   ```
 - **Apple (macOS &amp; iOS):** see [apple/README.md](apple/README.md) (`./build-core.sh` and XcodeGen).
-- **macOS GPUI viewer (Apple silicon):** run `tools/build-viewer-app.sh --dmg` with a full Xcode installation. [Build and launch the GPUI viewer](crates/remoteman-mac-replay/README.md#remoteman-viewer-for-macos).
 - **Android &amp; Android TV:** see [android/README.md](android/README.md).
 
 The audio crate, Windows host, Win32 viewer and Windows GPUI viewer accept the
