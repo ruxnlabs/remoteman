@@ -591,6 +591,18 @@ final class RefreshMeter {
             link?.isPaused = paused
         }
 
+        override func viewDidHide() {
+            super.viewDidHide()
+            setDisplayLinkPaused(true)
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            setDisplayLinkPaused(false)
+            resize()
+            renderer?.tick()
+        }
+
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             trackingAreas.forEach(removeTrackingArea)
@@ -614,6 +626,7 @@ final class RefreshMeter {
             let scale = window?.backingScaleFactor ?? 2
             r.layer.contentsScale = scale
             r.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+            r.syncLayerSize()
             r.setNeedsRedraw()
             updateCursor()
             syncFastInput()

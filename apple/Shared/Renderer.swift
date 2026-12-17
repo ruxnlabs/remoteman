@@ -468,20 +468,28 @@ final class VideoRenderer {
         return l
     }
 
-    /// Main thread: keep the layer's size and, when frames are drawn as they come, draw what needs
-    /// drawing again (a zoom, a new size, the end of a picture). Call at each display refresh.
-    func tick() {
-        guard Self.onArrival else { return draw() }
+    /// Main thread: sync `CAMetalLayer.drawableSize` immediately after a view resize or unhide
+    /// so arrival-driven draws never render into a stale drawable size.
+    func syncLayerSize() {
         lock.lock()
-        let frame = pending ?? current
-        let redraw = needsRedraw
+        let hasFrame = (pending ?? current) != nil
         lock.unlock()
-        let size = frame == nil ? CGSize(width: 16, height: 16) : drawableSize
+        let size = hasFrame ? drawableSize : CGSize(width: 16, height: 16)
         if size.width >= 1, size.height >= 1, layer.drawableSize != size {
             layer.drawableSize = size
             setNeedsRedraw()
         }
         layerSize = layer.drawableSize
+    }
+
+    /// Main thread: keep the layer's size and, when frames are drawn as they come, draw what needs
+    /// drawing again (a zoom, a new size, the end of a picture). Call at each display refresh.
+    func tick() {
+        guard Self.onArrival else { return draw() }
+        syncLayerSize()
+        lock.lock()
+        let redraw = needsRedraw
+        lock.unlock()
         if redraw { presentQueue.async { [weak self] in self?.draw(sized: false) } }
     }
 
