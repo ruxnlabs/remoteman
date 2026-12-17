@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 /// and Display are exclusive with input. The backend is dropped before left.
 pub trait InputBackend: Send + 'static {
     fn input(&mut self, event: Event);
+    /// Ordered motion. A broker forwards the stream position to the desktop
+    /// that actually injects the event and samples the cursor.
+    fn input_motion(&mut self, event: Event, _id: u64) {
+        self.input(event);
+    }
     /// Once at supervised worker startup. Check between individual operations
     /// in a long input call. False is permanent for this lead, even on a quick
     /// re-grant. Cleanup and release must always remain possible.
@@ -33,6 +38,9 @@ pub trait InputBackend: Send + 'static {
     /// lead loses authorization, until cleanup can run outside the fence.
     fn maintain_fenced(&mut self, _authorized: bool, _held: bool) {}
     fn finish_input(&mut self) {}
+    /// Also drain held keys and buttons at shutdown for a backend that
+    /// otherwise sleeps indefinitely between input calls.
+    fn release_on_disconnect(&self) -> bool { false }
     /// An explicit withdrawal of the lead's grant also applies while idle.
     fn revoke_input(&mut self) {}
     /// Host-initiated cleanup after revocation or disconnect, with no client input stamp.
@@ -46,6 +54,9 @@ pub trait InputBackend: Send + 'static {
         let _ = receipt;
         self.input(Event::ButtonAt { x, y, button, down });
         None
+    }
+    fn button_at_motion(&mut self, x: f32, y: f32, button: Button, down: bool, _id: u64, receipt: Option<bool>) -> Option<ClickSample> {
+        self.button_at(x, y, button, down, receipt)
     }
     fn pointer_moved(&mut self) {}
     fn begin_input(&mut self, _stamp: InputStamp) {}
@@ -226,7 +237,7 @@ impl Delivery {
             }
             Delivery::Motion(event, id, progress) => {
                 progress.store(u64::MAX, Ordering::SeqCst);
-                with_input(handler, stamp, supervised, |h| h.input(event))?;
+                with_input(handler, stamp, supervised, |h| h.input_motion(event, id))?;
                 progress.store(id, Ordering::SeqCst);
                 handler.pointer_moved();
             }
@@ -244,7 +255,7 @@ impl Delivery {
                 let receipt = receipt.as_ref().map(|sink| (sink, sink.epoch.load(Ordering::Acquire) as u16));
                 progress.store(u64::MAX, Ordering::SeqCst);
                 let sample = with_input(handler, stamp, supervised, |h| {
-                    h.button_at(x, y, button, down, receipt.map(|(sink, _)| sink.probe))
+                    h.button_at_motion(x, y, button, down, id, receipt.map(|(sink, _)| sink.probe))
                 })?;
                 progress.store(id, Ordering::SeqCst);
                 if let (Some((sink, epoch)), Some(sample)) = (receipt, sample) {
@@ -614,7 +625,7 @@ impl Worker {
             while let Ok(work) = rx.recv() {
                 work.run(&mut *backend, &mut held, None);
             }
-            if lead.state.supervised_input {
+            if lead.state.supervised_input || backend.release_on_disconnect() {
                 held.release_all(&mut *backend);
                 backend.finish_input();
             }

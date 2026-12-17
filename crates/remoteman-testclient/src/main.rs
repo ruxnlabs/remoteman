@@ -76,6 +76,8 @@ struct Seen {
     /// Cursor shapes and positions reported, and the last of each.
     shapes: Vec<(u32, u32, i32, i32)>,
     positions: u32,
+    motion_acks: u32,
+    max_motion: u64,
     last_at: Option<(f32, f32, bool)>,
     /// For --pointer-delay: every position reported, and when.
     reported: Vec<(Instant, f32, f32)>,
@@ -162,9 +164,15 @@ impl Handler for Watcher {
         self.seen.lock().unwrap().shapes.push((s.width, s.height, s.hot_x, s.hot_y));
     }
 
-    fn cursor_at(&mut self, x: f32, y: f32, visible: bool) {
+    fn cursor_at_motion(&mut self, x: f32, y: f32, visible: bool, motion: Option<u64>) {
         let mut s = self.seen.lock().unwrap();
         s.positions += 1;
+        if let Some(m) = motion {
+            if m > s.max_motion {
+                s.max_motion = m;
+            }
+            s.motion_acks += 1;
+        }
         s.last_at = Some((x, y, visible));
         s.reported.push((Instant::now(), x, y));
     }
@@ -257,6 +265,8 @@ fn main() -> Result<()> {
     let mut adapt = None::<bool>;
     let mut drop_one_in = None::<u32>;
     let mut delay_lost = None::<u32>;
+    let mut cursor_motion_ids = 0u32;
+    let mut directwire = false;
     let mut placement = Placement::Extend;
     let mut headroom = 0.0f32;
     while let Some(a) = args.next() {
@@ -283,6 +293,10 @@ fn main() -> Result<()> {
             "--pointer-picture" => pointer_picture = Some(value()?.parse()?),
             "--pointer-delay" => {
                 pointer_delay = Some(value()?.parse()?);
+                cursor = true;
+            }
+            "--directwire" => {
+                directwire = true;
                 cursor = true;
             }
             "--raw-mouse-bench" => {
@@ -331,7 +345,8 @@ fn main() -> Result<()> {
         None => None,
     };
     let watcher = Watcher { decoder: None, seen: seen.clone(), file, record, warm: Instant::now() + Duration::from_secs(2) };
-    let options = Options { host, state, name: "testclient".into(), pair, display: Display { width: size.0, height: size.1, scale, refresh, placement, hdr: headroom > 0.0, headroom }, decoders, input_mode: Default::default(), test_drop_one_in: drop_one_in, test_delay_lost_ms: delay_lost, unlock: unlock.clone(), attach_only, cursor, wan_relay: None };
+    let input_mode = if directwire { remoteman_core::InputMode::Clicks } else { Default::default() };
+    let options = Options { host, state, name: "testclient".into(), pair, display: Display { width: size.0, height: size.1, scale, refresh, placement, hdr: headroom > 0.0, headroom }, decoders, input_mode, test_drop_one_in: drop_one_in, test_delay_lost_ms: delay_lost, unlock: unlock.clone(), attach_only, cursor, wan_relay: None };
     let client = Client::connect(options, watcher)?;
     println!("host: {} ({}), features {:?}, fingerprint {}", client.host_name, client.host_os, client.host_features, &client.host_fingerprint[..12]);
 
@@ -529,7 +544,14 @@ fn main() -> Result<()> {
             }
             let (x, y) = (0.3 + (i % 2) as f32 * 0.4, 0.4 + (i % 3) as f32 * 0.1);
             let sent = Instant::now();
-            client.send(Event::PointerTo { x, y });
+            if directwire {
+                let id = client.pointer_to_tracked(x, y);
+                if id > 0 {
+                    cursor_motion_ids += 1;
+                }
+            } else {
+                client.send(Event::PointerTo { x, y });
+            }
             let mut found = None;
             while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
                 std::thread::sleep(Duration::from_micros(200));
@@ -562,7 +584,14 @@ fn main() -> Result<()> {
             // can only be this move's.
             let (x, y) = (0.25 + (i % 2) as f32 * 0.5 + (i / 2) as f32 * 0.0004, 0.4 + (i % 2) as f32 * 0.2);
             let sent = Instant::now();
-            client.send(Event::PointerTo { x, y });
+            if directwire {
+                let id = client.pointer_to_tracked(x, y);
+                if id > 0 {
+                    cursor_motion_ids += 1;
+                }
+            } else {
+                client.send(Event::PointerTo { x, y });
+            }
             let mut found = None;
             while found.is_none() && sent.elapsed() < Duration::from_millis(250) {
                 std::thread::sleep(Duration::from_micros(200));
@@ -577,6 +606,16 @@ fn main() -> Result<()> {
         }
         delays.sort_by(|a, b| a.partial_cmp(b).unwrap());
         println!("pointer move to its position reported back ms: median {:.2}  p95 {:.2}  p99 {:.2}  max {:.2}  ({} moves, {unanswered} unanswered)", pct(&delays, 0.5), pct(&delays, 0.95), pct(&delays, 0.99), delays.last().copied().unwrap_or(0.0), delays.len());
+        if directwire {
+            println!("directwire tracked absolute moves sent: {cursor_motion_ids}");
+            let (click_id, motion_id) = client.button_at(0.01, 0.01, Button::Left, true);
+            std::thread::sleep(Duration::from_millis(20));
+            let _ = client.button_at(0.01, 0.01, Button::Left, false);
+            println!("directwire atomic button_at down sent: click={click_id} motion={motion_id}");
+            std::thread::sleep(Duration::from_millis(120));
+            let s = seen.lock().unwrap();
+            println!("directwire cursor motion acks: {} (max_motion={})", s.motion_acks, s.max_motion);
+        }
     }
     if let Some(hz) = raw_mouse_bench {
         std::thread::sleep(Duration::from_secs(3));

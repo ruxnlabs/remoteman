@@ -4,14 +4,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use remoteman_core::host::{Accept, ClientInfo, HostHandler, Link};
-use std::sync::{Arc, mpsc};
-use std::sync::atomic::{AtomicU32, Ordering};
+use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, Link};
+use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FileHeader, safe_file_name};
 use remoteman_desktop::clipboard::{self, Clipboard};
 use remoteman_audio::{DefaultSink, MicSource, SpeakerSink};
-use remoteman_core::{BlobEvent, Display, Event, Message, Mode, Packet, Side};
+use remoteman_core::{BlobEvent, Button, Display, Event, Message, Mode, Packet, Side};
 use remoteman_desktop::VirtualDisplay;
 
 use crate::pipeline::{Pipeline, Settings};
@@ -44,12 +44,227 @@ fn first_opened<T>(modes: &[Mode], mut open: impl FnMut(Mode) -> anyhow::Result<
     Err(format!("no encoder opened: {}", refused.join("; ")))
 }
 
+/// Pack normalized cursor coordinates in `[0, 1)` into a single `u64` (`u64::MAX` means unset/hidden).
+pub(crate) fn pack_cursor(x: f32, y: f32) -> u64 {
+    (x.to_bits() as u64) | ((y.to_bits() as u64) << 32)
+}
+
+fn unpack_cursor(packed: u64) -> Option<[f32; 2]> {
+    if packed == u64::MAX {
+        return None;
+    }
+    let x = f32::from_bits(packed as u32);
+    let y = f32::from_bits((packed >> 32) as u32);
+    ((0.0..1.0).contains(&x) && (0.0..1.0).contains(&y)).then_some([x, y])
+}
+
+/// Official Windows `SPI_GETMOUSESPEED` (1..=20) linear sensitivity table shared with the viewer's
+/// `PointerCurve` model. When a Linux compositor applies unaccelerated 1:1 logical deltas, the
+/// stream-pixel gain equals `display_scale`, so any matching scale sends an exact linear curve.
+const LINEAR_SPEED_TABLE: [(u8, f32); 20] = [
+    (1, 0.03125),
+    (2, 0.0625),
+    (3, 0.125),
+    (4, 0.25),
+    (5, 0.375),
+    (6, 0.5),
+    (7, 0.625),
+    (8, 0.75),
+    (9, 0.875),
+    (10, 1.0),
+    (11, 1.25),
+    (12, 1.5),
+    (13, 1.75),
+    (14, 2.0),
+    (15, 2.25),
+    (16, 2.5),
+    (17, 2.75),
+    (18, 3.0),
+    (19, 3.25),
+    (20, 3.5),
+];
+
+/// Build a linear `Message::PointerCurve` when `linear_scale` matches an exact table entry.
+/// Unusual fractional scales return `None` so the viewer's online gain learner measures them.
+pub(crate) fn pointer_curve_message(linear_scale: f32, display_scale: f32, refresh: u32) -> Option<Message> {
+    let (speed, _) = LINEAR_SPEED_TABLE.iter().copied().find(|&(_, mult)| (mult - linear_scale).abs() < 0.01)?;
+    let dpi = (96.0 * display_scale.clamp(1.0, 4.0)).round().max(96.0) as u32;
+    Some(Message::PointerCurve {
+        speed,
+        threshold1: 0,
+        threshold2: 0,
+        accel: 0,
+        dpi,
+        refresh: refresh.max(30),
+        smooth_x: None,
+        smooth_y: None,
+    })
+}
+
+fn close_desktop(runtime: &tokio::runtime::Runtime, desktop: Arc<VirtualDisplay>) {
+    match Arc::try_unwrap(desktop) {
+        Ok(desktop) => runtime.block_on(desktop.close()),
+        Err(_) => tracing::warn!("virtual display still referenced during close"),
+    }
+}
+
+struct DisplayInput {
+    desktop: Arc<VirtualDisplay>,
+    size: (u32, u32),
+    scale: Arc<AtomicU32>,
+}
+
+struct InputState {
+    primary: Option<DisplayInput>,
+    second: Option<DisplayInput>,
+    target: u8,
+    pointed: Option<std::time::Instant>,
+    gamepad: Option<crate::gamepad::HostGamepad>,
+    last_cursor: Arc<AtomicU64>,
+    link: Option<Link>,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        Self {
+            primary: None,
+            second: None,
+            target: 0,
+            pointed: None,
+            gamepad: None,
+            last_cursor: Arc::new(AtomicU64::new(u64::MAX)),
+            link: None,
+        }
+    }
+}
+
+/// Dedicated serial input backend for the Linux agent. Runs synchronously on EIS / wlroots
+/// without Tokio overhead, and falls back to the desktop runtime only for async D-Bus calls.
+struct AgentInputBackend {
+    state: Arc<Mutex<InputState>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl AgentInputBackend {
+    fn inject_event(&self, event: Event, release: bool) -> (bool, bool, Option<Link>) {
+        // The desktop takes a moment to notice where a new display's pointer has first been
+        // put on GNOME Shell 51; KDE EIS and wlroots do not need this settle sleep.
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+        let (desktop, size, scale, wait, primary_target, link) = {
+            let mut st = self.state.lock().unwrap();
+            if matches!(event, Event::Gamepad { .. }) {
+                if let Some(gamepad) = st.gamepad.as_mut() {
+                    gamepad.inject(&event);
+                }
+                return (true, true, None);
+            }
+            if let Event::Display(index) = event {
+                st.target = index;
+                return (true, true, None);
+            }
+            let pointing = matches!(
+                event,
+                Event::PointerTo { .. }
+                    | Event::PointerBy { .. }
+                    | Event::Button { .. }
+                    | Event::ButtonAt { .. }
+                    | Event::Scroll { .. }
+                    | Event::Touch { .. }
+            );
+            let use_second = st.target == 1 && pointing && st.second.is_some();
+            let (desktop, size, scale, needs_settle) = {
+                let display = if use_second { st.second.as_ref() } else { st.primary.as_ref() };
+                let Some(display) = display else { return (false, !use_second, None) };
+                (
+                    display.desktop.clone(),
+                    display.size,
+                    f32::from_bits(display.scale.load(Ordering::Relaxed)),
+                    display.desktop.needs_first_click_settle(),
+                )
+            };
+            let wait = if !release && needs_settle {
+                match &event {
+                    Event::PointerTo { .. } | Event::PointerBy { .. } if st.pointed.is_none() => {
+                        st.pointed = Some(std::time::Instant::now());
+                        None
+                    }
+                    Event::Button { down: true, .. } | Event::ButtonAt { down: true, .. } => {
+                        st.pointed.and_then(|at| SETTLE.checked_sub(at.elapsed()))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (desktop, size, scale, wait, !use_second, st.link.clone())
+        };
+        if let Some(wait) = wait {
+            std::thread::sleep(wait);
+        }
+        let result = match desktop.try_inject_sync(&event, size, scale) {
+            Some(r) => r,
+            None => self.runtime.block_on(desktop.inject(&event, size, scale)),
+        };
+        if let Err(e) = result {
+            tracing::warn!("input: {e:#}");
+            return (false, primary_target, link);
+        }
+        (true, primary_target, link)
+    }
+
+    fn current_cursor(&self) -> Option<[f32; 2]> {
+        let cursor = self.state.lock().unwrap().last_cursor.clone();
+        unpack_cursor(cursor.load(Ordering::Acquire))
+    }
+}
+
+impl InputBackend for AgentInputBackend {
+    fn input(&mut self, event: Event) {
+        let is_motion = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. });
+        let (ok, primary, link) = self.inject_event(event, false);
+        if !ok && is_motion && primary
+            && let Some(link) = link
+        {
+            link.motion_refused();
+        }
+    }
+
+    fn release_input(&mut self, up: Event) {
+        let _ = self.inject_event(up, true);
+    }
+
+    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
+        let before = probe.then(|| self.current_cursor()).flatten();
+        let (ok, primary, _) = self.inject_event(Event::Button { button, down: true }, false);
+        if !ok || !primary {
+            return None;
+        }
+        self.current_cursor().map(|after| ClickSample { before, after })
+    }
+
+    fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        let before = (receipt == Some(true)).then(|| self.current_cursor()).flatten();
+        let (ok, primary, link) = self.inject_event(Event::ButtonAt { x, y, button, down }, false);
+        if !ok {
+            if primary
+                && let Some(link) = link
+            {
+                link.motion_refused();
+            }
+            return None;
+        }
+        if down && receipt.is_some() && primary && (0.0..1.0).contains(&x) && (0.0..1.0).contains(&y) {
+            return Some(ClickSample { before, after: [x, y] });
+        }
+        None
+    }
+}
+
 /// A client being served.
 /// A second display in the same session: a monitor and a picture of its own.
 struct Second {
-    desktop: VirtualDisplay,
+    desktop: Arc<VirtualDisplay>,
     pipeline: Pipeline,
-    size: (u32, u32),
     placing: tokio::task::JoinHandle<()>,
 }
 
@@ -57,13 +272,8 @@ struct Live {
     mixer: remoteman_core::host::OutputMixer,
     /// The client's second display, while it has one.
     second: Option<Second>,
-    /// Which of its displays the client's pointer is on (0, or 1 for the second).
-    target: u8,
-    desktop: VirtualDisplay,
+    desktop: Arc<VirtualDisplay>,
     pipeline: Pipeline,
-    size: (u32, u32),
-    /// When this display's pointer was first put somewhere.
-    pointed: Option<std::time::Instant>,
     /// Putting the display where the client asked for it, which waits for the monitor to exist.
     placing: tokio::task::JoinHandle<()>,
     /// The client's name, for what is shown on the desktop (its speaker, its microphone).
@@ -83,8 +293,6 @@ struct Live {
     clipboard: Option<(Arc<Clipboard>, tokio::task::JoinHandle<()>)>,
     /// What the client copied, on its way in: its type and the content so far.
     copied: BTreeMap<u32, (String, Vec<u8>)>,
-    /// Virtual Xbox 360 game controllers + `FF_RUMBLE` forwarding, while connected.
-    gamepad: crate::gamepad::HostGamepad,
 }
 
 /// A file on its way in.
@@ -167,6 +375,8 @@ pub struct Agent {
     /// Counts what was copied here and sent, for the client to tell new from stale.
     copies: Arc<AtomicU32>,
     live: Option<Live>,
+    /// Shared state for the dedicated serial input worker thread.
+    input: Arc<Mutex<InputState>>,
     /// The session was locked when this client came and was unlocked for it: this
     /// computer's own screens stay off while it is here, and the session is locked again
     /// when it goes.
@@ -252,7 +462,7 @@ impl Agent {
             tracing::info!("this is a login screen's session: no files, no clipboard, and it ends when its client goes");
         }
 
-        Ok(Self { runtime, bitrate, refs, allowed, login_screen, clipboard_wanted: false, sound: None, microphone: None, mic_count: (0, 0, None), camera: None, early: Vec::new(), last_copy: Arc::default(), take_output, copies: Arc::default(), live: None, unlocked_for_client: false, wrong: (0, None), ending: None, told_logging_in: 0 })
+        Ok(Self { runtime, bitrate, refs, allowed, login_screen, clipboard_wanted: false, sound: None, microphone: None, mic_count: (0, 0, None), camera: None, early: Vec::new(), last_copy: Arc::default(), take_output, copies: Arc::default(), live: None, input: Arc::default(), unlocked_for_client: false, wrong: (0, None), ending: None, told_logging_in: 0 })
     }
 
     /// What the picture is encoded at when the client's ceiling is `ceiling`.
@@ -330,6 +540,9 @@ impl Agent {
             tracing::warn!("couldn't give the display its refresh rate and scale: {e:#}");
         }
         let (picture, bitrate, refs) = (desktop.picture(), self.rate(ceiling), self.refs);
+        let clamped_scale = screen.scale.clamp(1.0, 4.0);
+        let linear_scale = desktop.pointer_curve_linear_scale(clamped_scale);
+        let last_cursor = Arc::new(AtomicU64::new(u64::MAX));
         let opened = first_opened(&modes, |mode| {
             if tell {
                 link.restart(Accept { mode, width: screen.width, height: screen.height, refresh, colour: "bt709".into(), sdr_white: 0, peak: 0 });
@@ -339,11 +552,13 @@ impl Agent {
                 width: screen.width,
                 height: screen.height,
                 fps: refresh,
-                scale: screen.scale.clamp(1.0, 4.0),
+                scale: clamped_scale,
                 mode,
                 bitrate,
                 cursor,
                 refs,
+                last_cursor: Some(last_cursor.clone()),
+                linear_pointer_curve: linear_scale.is_some(),
             };
             Pipeline::start(settings, link.clone())
         });
@@ -354,6 +569,12 @@ impl Agent {
                 return Err(e);
             }
         };
+        if link.wants_pointer_curve()
+            && let Some(linear) = linear_scale
+            && let Some(msg) = pointer_curve_message(linear, clamped_scale, refresh)
+        {
+            link.send_message(msg);
+        }
         // Not waited for: the client must hear about its stream before the first frame reaches it.
         let place = desktop.place(screen.placement);
         let placing = self.runtime.spawn(async move {
@@ -362,11 +583,22 @@ impl Agent {
                 tracing::warn!("couldn't make the display {:?}: {e:#}", screen.placement);
             }
         });
+        let desktop = Arc::new(desktop);
         let rumble_link = link.clone();
         let gamepad = crate::gamepad::HostGamepad::with_rumble(Some(Arc::new(move |pad, large, small| {
             let _ = rumble_link.rumble(pad, large, small);
         })));
-        self.live = Some(Live { mixer: Default::default(), second: None, target: 0, desktop, pipeline, size: (screen.width, screen.height), pointed: None, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new(), gamepad });
+        {
+            let mut input = self.input.lock().unwrap();
+            input.primary = Some(DisplayInput { desktop: desktop.clone(), size: (screen.width, screen.height), scale: pipeline.scale.clone() });
+            input.second = None;
+            input.target = 0;
+            input.pointed = None;
+            input.gamepad = Some(gamepad);
+            input.last_cursor = last_cursor;
+            input.link = Some(link.clone());
+        }
+        self.live = Some(Live { mixer: Default::default(), second: None, desktop, pipeline, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
         // The clipboard belongs to the display's session, so a new display shares it anew.
         self.share_clipboard(self.clipboard_wanted);
         *self.allowed.link.lock().unwrap() = self.live.as_ref().map(|l| l.link.clone());
@@ -466,10 +698,14 @@ impl Agent {
     fn second_display(&mut self, on: bool, display: Option<Display>, side: Side) {
         let Some(l) = self.live.as_mut() else { return };
         if let Some(old) = l.second.take() {
+            {
+                let mut input = self.input.lock().unwrap();
+                input.second = None;
+                input.target = 0;
+            }
             old.placing.abort();
             drop(old.pipeline);
-            self.runtime.block_on(old.desktop.close());
-            l.target = 0;
+            close_desktop(&self.runtime, old.desktop);
             tracing::info!("the device's second display is gone");
         }
         let (true, Some(screen)) = (on, display) else { return };
@@ -498,7 +734,19 @@ impl Agent {
         if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
             tracing::warn!("couldn't give the second display its refresh rate and scale: {e:#}");
         }
-        let settings = Settings { picture: desktop.picture(), width: screen.width, height: screen.height, fps: refresh, scale: screen.scale.clamp(1.0, 4.0), mode: l.mode, bitrate: self.bitrate.min(40_000_000), cursor: false, refs: self.refs };
+        let settings = Settings {
+            picture: desktop.picture(),
+            width: screen.width,
+            height: screen.height,
+            fps: refresh,
+            scale: screen.scale.clamp(1.0, 4.0),
+            mode: l.mode,
+            bitrate: self.bitrate.min(40_000_000),
+            cursor: false,
+            refs: self.refs,
+            last_cursor: None,
+            linear_pointer_curve: false,
+        };
         let pipeline = match Pipeline::start(settings, second) {
             Ok(p) => p,
             Err(e) => {
@@ -512,19 +760,31 @@ impl Agent {
                 tracing::warn!("couldn't place the second display: {e:#}");
             }
         });
+        let desktop = Arc::new(desktop);
+        self.input.lock().unwrap().second = Some(DisplayInput { desktop: desktop.clone(), size: (screen.width, screen.height), scale: pipeline.scale.clone() });
         tracing::info!(width = screen.width, height = screen.height, refresh, ?side, "the device has a second display");
-        l.second = Some(Second { desktop, pipeline, size: (screen.width, screen.height), placing });
+        l.second = Some(Second { desktop, pipeline, placing });
     }
 
     /// Stop the picture and take the display away. Files half received are thrown away.
-    fn stop(&mut self) -> Option<Live> {
+    fn stop(&mut self) -> Option<(Live, Option<crate::gamepad::HostGamepad>)> {
         let mut l = self.live.take()?;
+        let gamepad = {
+            let mut input = self.input.lock().unwrap();
+            input.primary = None;
+            input.second = None;
+            input.target = 0;
+            input.pointed = None;
+            input.link = None;
+            input.last_cursor.store(u64::MAX, Ordering::Release);
+            input.gamepad.take()
+        };
         *self.allowed.link.lock().unwrap() = None;
         // The second display goes with the first.
         if let Some(second) = l.second.take() {
             second.placing.abort();
             drop(second.pipeline);
-            self.runtime.block_on(second.desktop.close());
+            close_desktop(&self.runtime, second.desktop);
         }
         tracing::info!(skipped = l.pipeline.skipped.load(std::sync::atomic::Ordering::Relaxed), "session over");
         l.placing.abort();
@@ -535,7 +795,7 @@ impl Agent {
             watching.abort();
             let _ = self.runtime.block_on(clipboard.disable());
         }
-        Some(l)
+        Some((l, gamepad))
     }
 
     /// Send the desktop's sound to the client, or stop. The client gets a speaker of its own
@@ -817,11 +1077,14 @@ impl Agent {
         tracing::info!(?screen, ?decoders, "the client asked for another picture");
         // The old picture goes first, display and all; then the new one starts, and the client
         // is told of it before its first frame.
-        let Some(old) = self.stop() else { return };
+        let Some((old, mut gamepad)) = self.stop() else { return };
+        if let Some(gamepad) = gamepad.as_mut() {
+            gamepad.release();
+        }
         let (link, cursor, ceiling, name) = (old.link.clone(), old.cursor, old.ceiling, old.name.clone());
         let (was_screen, was_decoders) = (old.screen, old.decoders.clone());
         drop(old.pipeline);
-        self.runtime.block_on(old.desktop.close());
+        close_desktop(&self.runtime, old.desktop);
         // (Not `start`, which locks a computer that was unlocked for a device left with no
         // picture: this device is still here, and gets the picture it had back.)
         if let Err(e) = self.start_picture(name.clone(), screen, decoders, cursor, ceiling, link.clone(), true, true) {
@@ -1061,43 +1324,32 @@ impl HostHandler for Agent {
         }
     }
 
+    fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+        Some(Box::new(AgentInputBackend {
+            state: self.input.clone(),
+            runtime: self.runtime.handle().clone(),
+        }))
+    }
+
     fn input(&mut self, event: Event) {
         self.clipboard_switched_off();
-        let Some(l) = &mut self.live else { return };
-        if matches!(event, Event::Gamepad { .. }) {
-            l.gamepad.inject(&event);
-            return;
-        }
-        // The desktop takes a moment to notice where a new display's pointer has first been
-        // put: a button pressed sooner lands on nothing (seen on GNOME Shell 51: a click
-        // 80 ms after the first position is lost, one 190 ms after lands). A tap on a touch
-        // device is exactly that, a position and a press at once, so the first press of a
-        // session waits out that moment.
-        const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
-        match &event {
-            Event::PointerTo { .. } | Event::PointerBy { .. } if l.pointed.is_none() => l.pointed = Some(std::time::Instant::now()),
-            Event::Button { down: true, .. } => {
-                if let Some(wait) = l.pointed.and_then(|at| SETTLE.checked_sub(at.elapsed())) {
-                    std::thread::sleep(wait);
-                }
-            }
-            _ => {}
-        }
-        // Which of its displays the pointer is on from here on.
-        if let Event::Display(index) = event {
-            l.target = index;
-            return;
-        }
-        // The pointer and touches go to the display they are on; keys to the desktop, by way
-        // of the first.
-        let pointing = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. } | Event::Button { .. } | Event::Scroll { .. } | Event::Touch { .. });
-        let (desktop, size, scale) = match &l.second {
-            Some(second) if l.target == 1 && pointing => (&second.desktop, second.size, f32::from_bits(second.pipeline.scale.load(std::sync::atomic::Ordering::Relaxed))),
-            _ => (&l.desktop, l.size, f32::from_bits(l.pipeline.scale.load(std::sync::atomic::Ordering::Relaxed))),
-        };
-        if let Err(e) = self.runtime.block_on(desktop.inject(&event, size, scale)) {
-            tracing::warn!("input: {e:#}");
-        }
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        backend.input(event);
+    }
+
+    fn release_input(&mut self, up: Event) {
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        backend.release_input(up);
+    }
+
+    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        backend.click(button, probe)
+    }
+
+    fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        backend.button_at(x, y, button, down, receipt)
     }
 
     fn left(&mut self) {
@@ -1106,10 +1358,12 @@ impl HostHandler for Agent {
         self.drop_camera();
         self.drop_microphone();
         self.sound = None;
-        if let Some(mut l) = self.stop() {
-            l.gamepad.release();
+        if let Some((l, mut gamepad)) = self.stop() {
+            if let Some(gamepad) = gamepad.as_mut() {
+                gamepad.release();
+            }
             drop(l.pipeline);
-            self.runtime.block_on(l.desktop.close());
+            close_desktop(&self.runtime, l.desktop);
             // A headless login screen exists for one client; when that client has logged in
             // (and been moved to its session) or gone, nobody else will ever see it, and GDM
             // leaves ending it to us.
@@ -1195,5 +1449,31 @@ mod tests {
     #[test]
     fn nothing_to_try_is_an_error() {
         assert!(first_opened(&[], |_| Ok(())).is_err());
+    }
+
+    #[test]
+    fn cursor_packing_round_trips_and_rejects_out_of_bounds() {
+        assert_eq!(unpack_cursor(u64::MAX), None);
+        let packed = pack_cursor(0.25, 0.75);
+        assert_eq!(unpack_cursor(packed), Some([0.25, 0.75]));
+        assert_eq!(unpack_cursor(pack_cursor(1.0, 0.5)), None);
+        assert_eq!(unpack_cursor(pack_cursor(-0.1, 0.5)), None);
+    }
+
+    #[test]
+    fn pointer_curve_maps_exact_linear_scales_and_omits_irregular_scales() {
+        assert!(matches!(
+            pointer_curve_message(1.0, 1.0, 120),
+            Some(Message::PointerCurve { speed: 10, accel: 0, dpi: 96, refresh: 120, smooth_x: None, smooth_y: None, .. })
+        ));
+        assert!(matches!(
+            pointer_curve_message(1.5, 1.5, 60),
+            Some(Message::PointerCurve { speed: 12, accel: 0, dpi: 144, refresh: 60, .. })
+        ));
+        assert!(matches!(
+            pointer_curve_message(2.0, 2.0, 144),
+            Some(Message::PointerCurve { speed: 14, accel: 0, dpi: 192, refresh: 144, .. })
+        ));
+        assert!(pointer_curve_message(1.333, 1.333, 60).is_none());
     }
 }

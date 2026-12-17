@@ -7,19 +7,27 @@
 //! Every message is a `u32` length (little-endian, of what follows), a `u8` kind, and a body:
 //! JSON for the rare ones, raw bytes for frames, cursor and input.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, IoSlice, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::net::Shutdown;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use remoteman_proto::control::Message;
-use remoteman_proto::input::Event;
+use remoteman_proto::input::{Button, Event};
 use remoteman_proto::media::Packet;
 use remoteman_proto::video::Frame;
 
-use crate::CursorShape;
+use rustix::net::{self, RecvAncillaryBuffer, RecvAncillaryMessage, SendAncillaryBuffer, SendAncillaryMessage};
+
+use crate::{CursorShape, InputMode};
 use crate::blob::{BlobEvent, Chunk};
-use crate::host::{Accept, ClientInfo, CursorMsg, HostHandler, Link, Out};
+use crate::host::{Accept, ClickSample, ClientInfo, CursorMsg, HostHandler, InputBackend, InputConfig, Link, Out};
 
 /// Where the daemon listens for agents: `/run/remoteman/agent.sock` for the system service,
 /// and under the user's runtime folder for one run by hand.
@@ -33,15 +41,84 @@ pub fn socket_path(system: bool) -> std::path::PathBuf {
 /// The largest message taken: a keyframe of a large display fits many times over.
 const LIMIT: usize = 64 << 20;
 
+/// An agent offering this in Hello understands ClientV2. Only a ClientV2
+/// can be answered with AcceptedFast. A fresh socket per acceptance keeps
+/// queued input and cursor samples from crossing a desktop handoff.
+pub const DIRECTWIRE: &str = "relay_directwire_v1";
+
+/// Bound writes as well as waits for click receipts and layout barriers.
+pub const INPUT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The byte immediately following AcceptedFast carries exactly one socket.
+/// Hold the main writer across both writes. The main reader never reads ahead.
+pub fn send_fast_channel(main: &UnixStream, peer: &UnixStream) -> io::Result<()> {
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let rights = [peer.as_fd()];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    if !control.push(SendAncillaryMessage::ScmRights(&rights)) {
+        return Err(bad("no space for input socket"));
+    }
+    #[cfg(target_os = "linux")]
+    let flags = net::SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = net::SendFlags::empty();
+    if rustix::io::retry_on_intr(|| net::sendmsg(main, &[IoSlice::new(b"F")], &mut control, flags))? != 1 {
+        return Err(bad("missing input socket marker"));
+    }
+    Ok(())
+}
+
+pub fn recv_fast_channel(main: &UnixStream) -> io::Result<UnixStream> {
+    let mut marker = [0];
+    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    #[cfg(target_os = "linux")]
+    let flags = net::RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = net::RecvFlags::empty();
+    let msg = rustix::io::retry_on_intr(|| net::recvmsg(main, &mut [IoSliceMut::new(&mut marker)], &mut control, flags))?;
+    if msg.bytes != 1 || marker != *b"F" || msg.flags.contains(net::ReturnFlags::CTRUNC) {
+        return Err(bad("invalid input socket marker"));
+    }
+    let mut fd = None;
+    for msg in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(rights) = msg {
+            for received in rights {
+                if fd.replace(received).is_some() { return Err(bad("extra input socket")); }
+            }
+        }
+    }
+    let fd = fd.ok_or_else(|| bad("missing input socket"))?;
+    #[cfg(not(target_os = "linux"))]
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    // Darwin reports no address at all for a connected, unnamed socketpair.
+    // getpeername still fails for an unconnected stream.
+    if net::sockopt::socket_type(&fd)? != net::SocketType::STREAM
+        || net::getpeername(&fd)?.is_some_and(|a| a.address_family() != net::AddressFamily::UNIX)
+    {
+        return Err(bad("expected a connected Unix stream"));
+    }
+    #[cfg(target_os = "linux")]
+    if net::sockopt::socket_domain(&fd)? != net::AddressFamily::UNIX {
+        return Err(bad("expected a Unix socket"));
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_write_timeout(Some(INPUT_TIMEOUT))?;
+    Ok(stream)
+}
+
 /// Daemon to agent.
 #[derive(Debug)]
 pub enum ToAgent {
     /// A client is yours: make its display and answer with `Accepted` or `Refused`, then send
     /// frames. `elapsed_us` is the client's session clock at the moment of sending.
     Client { info: ClientInfo, elapsed_us: u64 },
+    ClientV2 { info: ClientInfo, elapsed_us: u64, input: InputConfig },
     Keyframe,
     Lost { first: u32, last: u32 },
     Input(Event),
+    /// DirectWire over the main socket if no separate backend was available.
+    Direct(FastToAgent),
     /// The client is gone, or was given to another agent: stop and take the display away.
     Left,
     /// One of the client's feature messages.
@@ -59,10 +136,14 @@ pub enum ToDaemon {
     /// The first message: what this agent can do (`video`, `input`, ...).
     Hello { features: Vec<String> },
     Accepted(Accept),
+    /// Immediately followed by the single byte read by recv_fast_channel.
+    AcceptedFast(Accept),
     Refused(String),
     Frame { key: bool, recovery: bool, capture_us: u64, encode_us: Option<std::ops::Range<u64>>, data: Vec<u8> },
     CursorShape(CursorShape),
-    CursorAt { x: f32, y: f32, visible: bool },
+    CursorAt { x: f32, y: f32, visible: bool, motion: Option<u64>, epoch: Option<u16> },
+    MotionRefused,
+    ClickReply { seq: u64, sample: Option<ClickSample> },
     /// For the daemon's own command (`remotemand ctl ...`), not from agents.
     Control(String),
     /// A feature message for the client.
@@ -136,6 +217,183 @@ fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_owned())
 }
 
+// On both sockets these tags use the same length and event encoding. Build
+// the whole record before writing so a move costs one write, with no flush
+// timer. A buffered reader can consume a burst with a single read.
+#[derive(Debug, PartialEq)]
+pub enum FastToAgent {
+    Input { event: Event, motion_id: Option<u64> },
+    ButtonAt { x: f32, y: f32, button: Button, down: bool, motion_id: u64, receipt: Option<bool>, seq: u64 },
+    Click { button: Button, probe: bool, seq: u64 },
+    ReleaseInput(Event),
+    Fence { seq: u64 },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum FastToDaemon {
+    CursorAt { x: f32, y: f32, visible: bool, motion: Option<u64>, epoch: Option<u16> },
+    MotionRefused,
+    ClickReply { seq: u64, sample: Option<ClickSample> },
+    FenceAck { seq: u64 },
+}
+
+fn read_fast<T>(r: &mut impl Read, max: usize, parse: fn(u8, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
+    let mut head = [0; 5];
+    match r.read_exact(&mut head) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        result => result?,
+    }
+    let len = u32::from_le_bytes(head[..4].try_into().unwrap()) as usize;
+    if len == 0 || len > max + 1 { return Err(bad("bad input channel length")); }
+    // All but long text fit on the stack.
+    let mut small = [0; 48];
+    let mut text;
+    let body = if len - 1 <= small.len() {
+        &mut small[..len - 1]
+    } else {
+        text = vec![0; len - 1];
+        &mut text[..]
+    };
+    r.read_exact(body)?;
+    parse(head[4], body).map(Some)
+}
+
+fn number(b: &[u8]) -> u64 {
+    u64::from_le_bytes(b[..8].try_into().unwrap())
+}
+
+fn event(b: &[u8]) -> io::Result<Event> {
+    match Event::parse(b) {
+        Ok(Some((event, n))) if n == b.len() => Ok(event),
+        _ => Err(bad("bad input event")),
+    }
+}
+
+impl FastToAgent {
+    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        self.write_reusing(w, &mut Vec::with_capacity(48))
+    }
+
+    /// Keep a packet buffer on the broker's input worker. Ordinary motion
+    /// needs neither a heap allocation nor a reply channel after startup.
+    pub fn write_reusing(&self, w: &mut impl Write, b: &mut Vec<u8>) -> io::Result<()> {
+        b.clear();
+        b.resize(5, 0);
+        b[4] = match *self {
+            Self::Input { ref event, motion_id } => {
+                if let Some(id) = motion_id { b.extend_from_slice(&id.to_le_bytes()); }
+                event.write(b);
+                if motion_id.is_some() { 0x31 } else { 0x30 }
+            }
+            Self::ButtonAt { x, y, button, down, motion_id, receipt, seq } => {
+                b.extend_from_slice(&motion_id.to_le_bytes());
+                b.extend_from_slice(&seq.to_le_bytes());
+                b.push(receipt.map_or(0, |probe| 1 + probe as u8));
+                Event::ButtonAt { x, y, button, down }.write(b);
+                0x32
+            }
+            Self::Click { button, probe, seq } => {
+                b.extend_from_slice(&seq.to_le_bytes());
+                b.push(probe as u8);
+                Event::Button { button, down: true }.write(b);
+                0x33
+            }
+            Self::ReleaseInput(ref up) => { up.write(b); 0x34 }
+            Self::Fence { seq } => { b.extend_from_slice(&seq.to_le_bytes()); 0x35 }
+        };
+        let len = (b.len() - 4) as u32;
+        b[..4].copy_from_slice(&len.to_le_bytes());
+        w.write_all(b)
+    }
+
+    pub fn read(r: &mut impl Read) -> io::Result<Option<Self>> {
+        read_fast(r, u16::MAX as usize + 11, Self::parse)
+    }
+
+    fn parse(kind: u8, b: &[u8]) -> io::Result<Self> {
+        Ok(match kind {
+            0x30 => Self::Input { event: event(b)?, motion_id: None },
+            0x31 if b.len() > 8 => Self::Input { event: event(&b[8..])?, motion_id: Some(number(b)) },
+            0x32 if b.len() == 28 && b[16] <= 2 => {
+                let Event::ButtonAt { x, y, button, down } = event(&b[17..])? else { return Err(bad("expected button at")) };
+                Self::ButtonAt { x, y, button, down, motion_id: number(b), receipt: (b[16] != 0).then_some(b[16] == 2), seq: number(&b[8..]) }
+            }
+            0x33 if b.len() == 12 && b[8] <= 1 => {
+                let Event::Button { button, down: true } = event(&b[9..])? else { return Err(bad("expected click")) };
+                Self::Click { button, probe: b[8] != 0, seq: number(b) }
+            }
+            0x34 => Self::ReleaseInput(event(b)?),
+            0x35 if b.len() == 8 => Self::Fence { seq: number(b) },
+            _ => return Err(bad("bad input channel request")),
+        })
+    }
+}
+
+impl FastToDaemon {
+    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        // Largest reply: a sequence number and two pairs of coordinates.
+        let mut b = [0u8; 5 + 24];
+        let mut n = 5;
+        let mut append = |bytes: &[u8]| {
+            b[n..n + bytes.len()].copy_from_slice(bytes);
+            n += bytes.len();
+        };
+        let kind = match *self {
+            Self::CursorAt { x, y, visible, motion, epoch } => {
+                append(&x.to_le_bytes());
+                append(&y.to_le_bytes());
+                append(&[visible as u8 | (motion.is_some() as u8) << 1 | (epoch.is_some() as u8) << 2]);
+                if let Some(id) = motion { append(&id.to_le_bytes()); }
+                if let Some(epoch) = epoch { append(&epoch.to_le_bytes()); }
+                0x06
+            }
+            Self::MotionRefused => 0x21,
+            Self::ClickReply { seq, sample } => {
+                append(&seq.to_le_bytes());
+                if let Some(ClickSample { after, before }) = sample {
+                    for v in after.into_iter().chain(before.into_iter().flatten()) {
+                        append(&v.to_le_bytes());
+                    }
+                }
+                0x22
+            }
+            Self::FenceAck { seq } => { append(&seq.to_le_bytes()); 0x23 }
+        };
+        b[..4].copy_from_slice(&((n - 4) as u32).to_le_bytes());
+        b[4] = kind;
+        w.write_all(&b[..n])
+    }
+
+    pub fn read(r: &mut impl Read) -> io::Result<Option<Self>> {
+        read_fast(r, 24, Self::parse)
+    }
+
+    fn parse(kind: u8, b: &[u8]) -> io::Result<Self> {
+        let f = |i| f32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        Ok(match kind {
+            0x06 if b.len() >= 9 && b[8] <= 7 => {
+                let (motion, epoch) = (b[8] & 2 != 0, b[8] & 4 != 0);
+                let at = 9 + 8 * motion as usize;
+                if b.len() != at + 2 * epoch as usize { return Err(bad("bad cursor position")); }
+                Self::CursorAt {
+                    x: f(0), y: f(4), visible: b[8] & 1 != 0,
+                    motion: motion.then(|| number(&b[9..])),
+                    epoch: epoch.then(|| u16::from_le_bytes(b[at..].try_into().unwrap())),
+                }
+            }
+            0x21 if b.is_empty() => Self::MotionRefused,
+            0x22 if matches!(b.len(), 8 | 16 | 24) => Self::ClickReply {
+                seq: number(b),
+                sample: (b.len() >= 16).then(|| ClickSample {
+                    after: [f(8), f(12)], before: (b.len() == 24).then(|| [f(16), f(20)]),
+                }),
+            },
+            0x23 if b.len() == 8 => Self::FenceAck { seq: number(b) },
+            _ => return Err(bad("bad input channel reply")),
+        })
+    }
+}
+
 impl ToAgent {
     pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
         match self {
@@ -143,6 +401,15 @@ impl ToAgent {
                 let json = serde_json::to_vec(info)?;
                 put(w, 0x11, &[&elapsed_us.to_le_bytes(), &json])
             }
+            ToAgent::ClientV2 { info, elapsed_us, input } => {
+                let mode = match input.input_mode {
+                    InputMode::Legacy => 0, InputMode::Ordered => 1, InputMode::Motion => 2, InputMode::Clicks => 3,
+                };
+                let flags = mode | (input.absolute_motion as u8) << 2 | (input.button_at as u8) << 3
+                    | (input.pointer_curve as u8) << 4 | (input.click_feedback as u8) << 5;
+                put(w, 0x1A, &[&elapsed_us.to_le_bytes(), &[flags], &serde_json::to_vec(info)?])
+            }
+            ToAgent::Direct(input) => input.write(w),
             ToAgent::Keyframe => put(w, 0x12, &[]),
             ToAgent::Lost { first, last } => put(w, 0x13, &[&first.to_le_bytes(), &last.to_le_bytes()]),
             ToAgent::Input(event) => {
@@ -162,6 +429,18 @@ impl ToAgent {
         let Some((kind, b)) = get(r)? else { return Ok(None) };
         Ok(Some(match kind {
             0x11 if b.len() > 8 => ToAgent::Client { elapsed_us: u64::from_le_bytes(b[..8].try_into().unwrap()), info: serde_json::from_slice(&b[8..])? },
+            0x1A if b.len() > 9 => {
+                let flags = b[8];
+                let input_mode = match flags & 3 {
+                    0 => InputMode::Legacy, 1 => InputMode::Ordered, 2 => InputMode::Motion, _ => InputMode::Clicks,
+                };
+                let input = InputConfig {
+                    input_mode, absolute_motion: flags & 4 != 0, button_at: flags & 8 != 0,
+                    pointer_curve: flags & 16 != 0, click_feedback: flags & 32 != 0,
+                };
+                ToAgent::ClientV2 { info: serde_json::from_slice(&b[9..])?, elapsed_us: number(&b), input }
+            }
+            0x30..=0x34 => ToAgent::Direct(FastToAgent::parse(kind, &b)?),
             0x12 => ToAgent::Keyframe,
             0x13 if b.len() == 8 => ToAgent::Lost { first: u32::from_le_bytes(b[..4].try_into().unwrap()), last: u32::from_le_bytes(b[4..].try_into().unwrap()) },
             0x14 => match Event::parse(&b) {
@@ -190,6 +469,7 @@ impl ToDaemon {
         match self {
             ToDaemon::Hello { features } => put(w, 0x01, &[&serde_json::to_vec(features)?]),
             ToDaemon::Accepted(accept) => put(w, 0x02, &[&serde_json::to_vec(accept)?]),
+            ToDaemon::AcceptedFast(accept) => put(w, 0x0F, &[&serde_json::to_vec(accept)?]),
             ToDaemon::Refused(why) => put(w, 0x03, &[why.as_bytes()]),
             ToDaemon::Frame { key, recovery, capture_us, encode_us: Some(t), data } => {
                 let flags = *key as u8 | (*recovery as u8) << 1;
@@ -197,7 +477,9 @@ impl ToDaemon {
             }
             ToDaemon::Frame { key, recovery, capture_us, encode_us: None, data } => put(w, 0x04, &[&[*key as u8 | (*recovery as u8) << 1], &capture_us.to_le_bytes(), data]),
             ToDaemon::CursorShape(s) => put(w, 0x05, &[&s.width.to_le_bytes(), &s.height.to_le_bytes(), &s.hot_x.to_le_bytes(), &s.hot_y.to_le_bytes(), &s.rgba]),
-            ToDaemon::CursorAt { x, y, visible } => put(w, 0x06, &[&x.to_le_bytes(), &y.to_le_bytes(), &[*visible as u8]]),
+            &ToDaemon::CursorAt { x, y, visible, motion, epoch } => FastToDaemon::CursorAt { x, y, visible, motion, epoch }.write(w),
+            ToDaemon::MotionRefused => FastToDaemon::MotionRefused.write(w),
+            &ToDaemon::ClickReply { seq, sample } => FastToDaemon::ClickReply { seq, sample }.write(w),
             ToDaemon::Control(text) => put(w, 0x20, &[text.as_bytes()]),
             ToDaemon::Message(m) => put(w, 0x07, &[&serde_json::to_vec(m)?]),
             ToDaemon::Sound(p) => put(w, 0x08, &[&p.write()]),
@@ -215,6 +497,7 @@ impl ToDaemon {
         Ok(Some(match kind {
             0x01 => ToDaemon::Hello { features: serde_json::from_slice(&b)? },
             0x02 => ToDaemon::Accepted(serde_json::from_slice(&b)?),
+            0x0F => ToDaemon::AcceptedFast(serde_json::from_slice(&b)?),
             0x03 => ToDaemon::Refused(text(b)?),
             0x0E if b.len() >= 25 => {
                 let us = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
@@ -225,7 +508,12 @@ impl ToDaemon {
                 let n = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
                 ToDaemon::CursorShape(CursorShape { width: n(0), height: n(4), hot_x: n(8) as i32, hot_y: n(12) as i32, rgba: b[16..].to_vec() })
             }
-            0x06 if b.len() == 9 => ToDaemon::CursorAt { x: f32::from_le_bytes(b[..4].try_into().unwrap()), y: f32::from_le_bytes(b[4..8].try_into().unwrap()), visible: b[8] != 0 },
+            0x06 | 0x21 | 0x22 => match FastToDaemon::parse(kind, &b)? {
+                FastToDaemon::CursorAt { x, y, visible, motion, epoch } => ToDaemon::CursorAt { x, y, visible, motion, epoch },
+                FastToDaemon::MotionRefused => ToDaemon::MotionRefused,
+                FastToDaemon::ClickReply { seq, sample } => ToDaemon::ClickReply { seq, sample },
+                FastToDaemon::FenceAck { .. } => unreachable!(),
+            },
             0x20 => ToDaemon::Control(text(b)?),
             0x07 => ToDaemon::Message(serde_json::from_slice(&b)?),
             0x08 => ToDaemon::Sound(Packet::parse(&b).map_err(|_| bad("sound packet"))?),
@@ -239,128 +527,330 @@ impl ToDaemon {
     }
 }
 
-/// The agent's side: serve whatever clients the daemon at the other end of `socket` hands
-/// over, with the same handler a standalone host would use. Returns when the daemon goes away.
-pub fn run_agent(socket: UnixStream, features: Vec<String>, mut handler: impl HostHandler) -> Result<()> {
-    let mut reader = socket.try_clone().context("the daemon's socket")?;
-    let writer = Arc::new(Mutex::new(socket));
-    ToDaemon::Hello { features }.write(&mut *writer.lock().unwrap()).context("say hello to the daemon")?;
+#[derive(Clone)]
+struct AgentInput {
+    progress: Option<Arc<AtomicU64>>,
+    feedback: Option<mpsc::Sender<FastToDaemon>>,
+}
 
-    // While a client is being served: the threads carrying its frames and cursor to the daemon.
-    let mut carrying: Vec<std::thread::JoinHandle<()>> = Vec::new();
-    let mut serving = false;
-    // Blobs are numbered through all of this agent's clients, never from 1 again for the next
-    // one: what is still being read for a client that has gone (a long file) keeps arriving
-    // at the daemon under its number, and must not land in a blob of the next client's.
-    let blobs = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let stop = |handler: &mut dyn HostHandler, serving: &mut bool, carrying: &mut Vec<std::thread::JoinHandle<()>>| {
-        if std::mem::take(serving) {
-            // Ends the picture, which drops every copy of the link, which ends the threads: so
-            // nothing of this client can follow what the daemon is told next.
-            handler.left();
-            for t in carrying.drain(..) {
-                let _ = t.join();
-            }
-        }
-    };
-    loop {
-        let message = match ToAgent::read(&mut reader) {
-            Ok(Some(m)) => m,
-            Ok(None) => break,
-            Err(e) => {
-                stop(&mut handler, &mut serving, &mut carrying);
-                bail!("the daemon's socket: {e}");
-            }
+impl AgentInput {
+    fn reply(&self, message: FastToDaemon) {
+        if let Some(tx) = &self.feedback { let _ = tx.send(message); }
+    }
+
+    fn dispatch(&self, backend: &mut (impl InputBackend + ?Sized), input: FastToAgent) {
+        let progress = |id| {
+            if let Some(p) = &self.progress { p.store(id, Ordering::SeqCst); }
         };
-        match message {
-            ToAgent::Client { info, elapsed_us } => {
-                stop(&mut handler, &mut serving, &mut carrying);
-                let (link, mut end) = Link::agent_pipe(elapsed_us, info.frame_clock_us);
-                match handler.connected(&info, link) {
-                    Ok(accept) => {
-                        // Told before any frame: frames wait in the link until now.
-                        ToDaemon::Accepted(accept).write(&mut *writer.lock().unwrap())?;
-                        serving = true;
-                        let w = writer.clone();
-                        carrying.push(std::thread::Builder::new().name("to daemon: frames".into()).spawn(move || {
-                            while let Some(out) = end.frames.blocking_recv() {
-                                let m = match out {
-                                    Out::Frame(f) => ToDaemon::Frame { key: f.key, recovery: f.recovery, capture_us: f.capture_us, encode_us: f.encode_us, data: f.data },
-                                    Out::Restart(accept) => ToDaemon::Restart(accept),
-                                    Out::Second(second) => match *second {
-                                        Out::Frame(f) => ToDaemon::Frame2 { key: f.key, recovery: f.recovery, capture_us: f.capture_us, data: f.data },
-                                        Out::Restart(accept) => ToDaemon::Restart2(accept),
-                                        Out::Second(_) => continue,
-                                    },
-                                };
-                                if m.write(&mut *w.lock().unwrap()).is_err() {
-                                    break;
-                                }
-                            }
-                        })?);
-                        let (w, blobs) = (writer.clone(), blobs.clone());
-                        carrying.push(std::thread::Builder::new().name("to daemon: the rest".into()).spawn(move || {
-                            while let Some(c) = end.cursor.blocking_recv() {
-                                let m = match c {
-                                    CursorMsg::Shape(s) => ToDaemon::CursorShape(s),
-                                    CursorMsg::MotionRefused => continue,
-                                    CursorMsg::At { x, y, visible, .. } => ToDaemon::CursorAt { x, y, visible },
-                                    CursorMsg::Message(m) => ToDaemon::Message(m),
-                                    CursorMsg::Sound(p) => ToDaemon::Sound(p),
-                                    CursorMsg::Rumble(pad, large, small) => ToDaemon::Rumble { pad, large, small },
-                                    CursorMsg::Blob { kind, header, mut content } => {
-                                        // Carried by a thread of its own, so a long file
-                                        // doesn't hold up the cursor or the sound.
-                                        let id = blobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-                                        let w = w.clone();
-                                        let _ = std::thread::Builder::new().name("to daemon: blob".into()).spawn(move || {
-                                            let say = |event: BlobEvent| ToDaemon::Blob(event).write(&mut *w.lock().unwrap()).is_ok();
-                                            if !say(BlobEvent::Open { id, kind, header }) {
-                                                return;
-                                            }
-                                            loop {
-                                                match content.blocking_recv() {
-                                                    Some(Chunk::Data(bytes)) => {
-                                                        if !say(BlobEvent::Data { id, bytes }) {
-                                                            return;
-                                                        }
-                                                    }
-                                                    Some(Chunk::End) => {
-                                                        say(BlobEvent::Close { id, complete: true });
-                                                        return;
-                                                    }
-                                                    None => {
-                                                        say(BlobEvent::Close { id, complete: false });
-                                                        return;
-                                                    }
-                                                }
-                                            }
-                                        });
-                                        continue;
-                                    }
-                                };
-                                if m.write(&mut *w.lock().unwrap()).is_err() {
-                                    break;
-                                }
-                            }
-                        })?);
-                    }
-                    Err(why) => ToDaemon::Refused(why).write(&mut *writer.lock().unwrap())?,
+        match input {
+            FastToAgent::Input { event, motion_id } => {
+                let moved = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. });
+                if let Some(id) = motion_id {
+                    progress(u64::MAX);
+                    backend.input_motion(event, id);
+                    progress(id);
+                } else {
+                    backend.input(event);
                 }
+                if moved { backend.pointer_moved(); }
             }
-            ToAgent::Keyframe if serving => handler.keyframe(),
-            ToAgent::Lost { first, last } if serving => handler.lost(first, last),
-            ToAgent::Input(event) if serving => handler.input(event),
-            ToAgent::Message(message) if serving => handler.message(&message),
-            ToAgent::Mic(packet) if serving => handler.mic(&packet),
-            ToAgent::Camera(frame) if serving => handler.camera(&frame),
-            ToAgent::Blob(event) if serving => handler.blob(&event),
-            ToAgent::Left => stop(&mut handler, &mut serving, &mut carrying),
-            _ => {}
+            FastToAgent::ButtonAt { x, y, button, down, motion_id, receipt, seq } => {
+                progress(u64::MAX);
+                let sample = backend.button_at_motion(x, y, button, down, motion_id, receipt);
+                progress(motion_id);
+                if receipt.is_some() {
+                    self.reply(FastToDaemon::ClickReply { seq, sample });
+                }
+                backend.pointer_moved();
+            }
+            FastToAgent::Click { button, probe, seq } => {
+                let sample = backend.click(button, probe);
+                self.reply(FastToDaemon::ClickReply { seq, sample });
+            }
+            FastToAgent::ReleaseInput(up) => backend.release_input(up),
+            FastToAgent::Fence { .. } => unreachable!("only the input worker receives fences"),
         }
     }
-    stop(&mut handler, &mut serving, &mut carrying);
-    Ok(())
+}
+
+enum InputChannel {
+    Fast(UnixStream),
+    Main(mpsc::SyncSender<FastToAgent>),
+}
+
+enum InputSource {
+    Fast(BufReader<UnixStream>),
+    Main(mpsc::Receiver<FastToAgent>),
+}
+
+impl InputSource {
+    fn next(&mut self) -> Option<FastToAgent> {
+        match self {
+            Self::Fast(r) => FastToAgent::read(r).ok().flatten(),
+            Self::Main(rx) => rx.recv().ok(),
+        }
+    }
+}
+
+impl Drop for InputSource {
+    fn drop(&mut self) {
+        // A failed reader (including a backend panic) must wake the broker
+        // even while the cursor writer still holds a copy of the socket.
+        if let Self::Fast(r) = self { let _ = r.get_ref().shutdown(Shutdown::Both); }
+    }
+}
+
+struct AgentWorker {
+    channel: InputChannel,
+    paused: mpsc::Receiver<mpsc::Sender<()>>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl AgentWorker {
+    fn start(mut backend: Box<dyn InputBackend>, input: AgentInput, fast: Option<&UnixStream>) -> io::Result<Self> {
+        let (ready, paused) = mpsc::channel();
+        let (channel, mut source) = match fast {
+            Some(s) => (InputChannel::Fast(s.try_clone()?), InputSource::Fast(BufReader::new(s.try_clone()?))),
+            None => {
+                let (tx, rx) = mpsc::sync_channel(256);
+                (InputChannel::Main(tx), InputSource::Main(rx))
+            }
+        };
+        let thread = thread::Builder::new().name("agent input".into()).spawn(move || {
+            while let Some(message) = source.next() {
+                if let FastToAgent::Fence { seq } = message {
+                    // The daemon may resume its own worker as soon as it has
+                    // written Configure. Keep this worker parked until the
+                    // desktop has actually finished applying it.
+                    let (resume, wait) = mpsc::channel();
+                    if ready.send(resume).is_err() { break; }
+                    if matches!(source, InputSource::Fast(_)) { input.reply(FastToDaemon::FenceAck { seq }); }
+                    if wait.recv().is_err() { break; }
+                } else {
+                    input.dispatch(&mut *backend, message);
+                }
+            }
+            backend.finish_input();
+        })?;
+        Ok(Self { channel, paused, thread })
+    }
+
+    fn enqueue(&self, event: FastToAgent) -> Result<()> {
+        match &self.channel {
+            InputChannel::Main(tx) => tx.send(event).map_err(|_| anyhow::anyhow!("input worker stopped")),
+            InputChannel::Fast(_) => bail!("input on two sockets"),
+        }
+    }
+
+    fn fence(&self) -> Result<mpsc::Sender<()>> {
+        if matches!(self.channel, InputChannel::Main(_)) {
+            self.enqueue(FastToAgent::Fence { seq: 0 })?;
+        }
+        self.paused.recv_timeout(INPUT_TIMEOUT).context("desktop input fence")
+    }
+
+    fn stop(self) {
+        // Wake a reader blocked either in read or at a layout barrier.
+        drop(self.paused);
+        match self.channel {
+            InputChannel::Fast(socket) => { let _ = socket.shutdown(Shutdown::Read); }
+            InputChannel::Main(tx) => drop(tx),
+        }
+        let _ = self.thread.join();
+    }
+}
+
+struct Session {
+    writer: Arc<Mutex<UnixStream>>,
+    // Blob IDs survive client changes. A file can still be draining after Left.
+    blobs: Arc<std::sync::atomic::AtomicU32>,
+    input: Option<AgentInput>,
+    worker: Option<AgentWorker>,
+    carrying: Vec<thread::JoinHandle<()>>,
+}
+
+impl Session {
+    fn stop(&mut self, handler: &mut dyn HostHandler) {
+        if self.input.take().is_none() { return; }
+        if let Some(worker) = self.worker.take() { worker.stop(); }
+        handler.left();
+        for t in self.carrying.drain(..) { let _ = t.join(); }
+    }
+
+    fn deliver(&self, handler: &mut dyn HostHandler, message: FastToAgent) -> Result<()> {
+        if let Some(worker) = &self.worker {
+            worker.enqueue(message)?;
+        } else if let Some(input) = &self.input {
+            input.dispatch(handler, message);
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, handler: &mut dyn HostHandler, info: ClientInfo, elapsed_us: u64, config: Option<InputConfig>) -> Result<()> {
+        self.stop(handler);
+        let (mut link, end) = Link::agent_pipe(elapsed_us, info.frame_clock_us, config.unwrap_or_default());
+        let feedback = config.map(|_| {
+            let (tx, rx) = mpsc::channel();
+            link.feedback = Some(tx);
+            rx
+        });
+        let input = AgentInput { progress: link.motion_progress(), feedback: link.feedback.clone() };
+        let accept = match handler.connected(&info, link) {
+            Ok(accept) => accept,
+            Err(why) => {
+                ToDaemon::Refused(why).write(&mut *self.writer.lock().unwrap())?;
+                return Ok(());
+            }
+        };
+        self.input = Some(input.clone());
+        let backend = handler.input_backend();
+        // The daemon only starts writing after it has consumed
+        // the complete acceptance, including the descriptor.
+        let pair = if backend.is_some() && config.is_some() { UnixStream::pair().ok() } else { None };
+        let (fast, peer) = pair.unzip();
+        if let Some(s) = &fast { s.set_write_timeout(Some(INPUT_TIMEOUT))?; }
+        if let Some(backend) = backend {
+            self.worker = Some(AgentWorker::start(backend, input, fast.as_ref())?);
+        }
+        {
+            let mut w = self.writer.lock().unwrap();
+            if let Some(peer) = peer {
+                ToDaemon::AcceptedFast(accept).write(&mut *w)?;
+                send_fast_channel(&w, &peer)?;
+            } else {
+                ToDaemon::Accepted(accept).write(&mut *w)?;
+            }
+        }
+        if let Some(rx) = feedback {
+            let w = self.writer.clone();
+            self.carrying.push(thread::Builder::new().name("to daemon: cursor".into()).spawn(move || {
+                let mut fast = fast;
+                while let Ok(message) = rx.recv() {
+                    let result = match &mut fast {
+                        Some(s) => message.write(s),
+                        None => message.write(&mut *w.lock().unwrap()),
+                    };
+                    if result.is_err() {
+                        if let Some(s) = &fast { let _ = s.shutdown(Shutdown::Both); }
+                        break;
+                    }
+                }
+            })?);
+        }
+        self.carry(end)?;
+        Ok(())
+    }
+
+    fn carry(&mut self, mut end: crate::host::LinkEnd) -> io::Result<()> {
+        let w = self.writer.clone();
+        self.carrying.push(thread::Builder::new().name("to daemon: frames".into()).spawn(move || {
+            while let Some(out) = end.frames.blocking_recv() {
+                let m = match out {
+                    Out::Frame(f) => ToDaemon::Frame { key: f.key, recovery: f.recovery, capture_us: f.capture_us, encode_us: f.encode_us, data: f.data },
+                    Out::Restart(accept) => ToDaemon::Restart(accept),
+                    Out::Second(second) => match *second {
+                        Out::Frame(f) => ToDaemon::Frame2 { key: f.key, recovery: f.recovery, capture_us: f.capture_us, data: f.data },
+                        Out::Restart(accept) => ToDaemon::Restart2(accept),
+                        Out::Second(_) => continue,
+                    },
+                };
+                if m.write(&mut *w.lock().unwrap()).is_err() {
+                    break;
+                }
+            }
+        })?);
+        let (w, blobs) = (self.writer.clone(), self.blobs.clone());
+        self.carrying.push(thread::Builder::new().name("to daemon: the rest".into()).spawn(move || {
+            while let Some(c) = end.cursor.blocking_recv() {
+                let m = match c {
+                    CursorMsg::Shape(s) => ToDaemon::CursorShape(s),
+                    CursorMsg::MotionRefused => ToDaemon::MotionRefused,
+                    CursorMsg::At { x, y, visible, motion, sampled_epoch: epoch } => ToDaemon::CursorAt { x, y, visible, motion, epoch },
+                    CursorMsg::Message(m) => ToDaemon::Message(m),
+                    CursorMsg::Sound(p) => ToDaemon::Sound(p),
+                    CursorMsg::Rumble(pad, large, small) => ToDaemon::Rumble { pad, large, small },
+                    CursorMsg::Blob { kind, header, mut content } => {
+                        // Carried by a thread of its own, so a long file
+                        // doesn't hold up the cursor or the sound.
+                        let id = blobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
+                        let w = w.clone();
+                        let _ = thread::Builder::new().name("to daemon: blob".into()).spawn(move || {
+                            let say = |event: BlobEvent| ToDaemon::Blob(event).write(&mut *w.lock().unwrap()).is_ok();
+                            if !say(BlobEvent::Open { id, kind, header }) {
+                                return;
+                            }
+                            loop {
+                                match content.blocking_recv() {
+                                    Some(Chunk::Data(bytes)) => {
+                                        if !say(BlobEvent::Data { id, bytes }) {
+                                            return;
+                                        }
+                                    }
+                                    Some(Chunk::End) => {
+                                        say(BlobEvent::Close { id, complete: true });
+                                        return;
+                                    }
+                                    None => {
+                                        say(BlobEvent::Close { id, complete: false });
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                        continue;
+                    }
+                };
+                if m.write(&mut *w.lock().unwrap()).is_err() {
+                    break;
+                }
+            }
+        })?);
+        Ok(())
+    }
+
+    fn serve(&mut self, reader: &mut UnixStream, handler: &mut dyn HostHandler) -> Result<()> {
+        while let Some(message) = ToAgent::read(reader).context("the daemon's socket")? {
+            let serving = self.input.is_some();
+            match message {
+                ToAgent::Client { info, elapsed_us } => self.start(handler, info, elapsed_us, None)?,
+                ToAgent::ClientV2 { info, elapsed_us, input } => self.start(handler, info, elapsed_us, Some(input))?,
+                ToAgent::Keyframe if serving => handler.keyframe(),
+                ToAgent::Lost { first, last } if serving => handler.lost(first, last),
+                ToAgent::Input(event) if serving => self.deliver(handler, FastToAgent::Input { event, motion_id: None })?,
+                ToAgent::Direct(input) if serving => self.deliver(handler, input)?,
+                ToAgent::Message(message) if serving => {
+                    let resume = if matches!(message, Message::Configure { .. } | Message::Display { .. }) {
+                        self.worker.as_ref().map(AgentWorker::fence).transpose()?
+                    } else { None };
+                    handler.message(&message);
+                    if let Some(resume) = resume { let _ = resume.send(()); }
+                }
+                ToAgent::Mic(packet) if serving => handler.mic(&packet),
+                ToAgent::Camera(frame) if serving => handler.camera(&frame),
+                ToAgent::Blob(event) if serving => handler.blob(&event),
+                ToAgent::Left => self.stop(handler),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The agent's side: serve whatever clients the daemon at the other end of `socket` hands
+/// over, with the same handler a standalone host would use. Returns when the daemon goes away.
+pub fn run_agent(socket: UnixStream, mut features: Vec<String>, mut handler: impl HostHandler) -> Result<()> {
+    let mut reader = socket.try_clone().context("the daemon's socket")?;
+    let writer = Arc::new(Mutex::new(socket));
+    if features.iter().any(|f| f == "input") && !features.iter().any(|f| f == DIRECTWIRE) {
+        features.push(DIRECTWIRE.into());
+    }
+    ToDaemon::Hello { features }.write(&mut *writer.lock().unwrap()).context("say hello to the daemon")?;
+    let mut session = Session { writer, blobs: Arc::default(), input: None, worker: None, carrying: Vec::new() };
+    let result = session.serve(&mut reader, &mut handler);
+    // Also end any writes still in progress when the daemon went away.
+    let _ = reader.shutdown(Shutdown::Both);
+    session.stop(&mut handler);
+    result
 }
 
 #[cfg(test)]
@@ -381,7 +871,7 @@ mod tests {
             assert_eq!((capture_us, encode_us, data), (7, timing, vec![8, 9]));
         }
         assert!(!Link::pipe(0).0.measure_frames());
-        let link = Link::agent_pipe(0, Some(1)).0;
+        let link = Link::agent_pipe(0, Some(1), InputConfig::default()).0;
         assert!(link.measure_frames());
         assert!(!link.second().measure_frames());
     }

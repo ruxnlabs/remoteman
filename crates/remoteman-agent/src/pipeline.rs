@@ -2,7 +2,7 @@
 //! converts each frame while the compositor's buffer is still valid, and the encoder's.
 
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
@@ -27,6 +27,10 @@ pub struct Settings {
     pub cursor: bool,
     /// For trying things out: how many recent and long-term frames the encoder keeps.
     pub refs: Option<(u32, u32)>,
+    /// Shared lock-free latest normalized primary cursor position (`u64::MAX` when hidden/unset).
+    pub last_cursor: Option<Arc<AtomicU64>>,
+    /// Whether this display uses linear relative motion (`scale` -> `PointerCurve`) on scale changes.
+    pub linear_pointer_curve: bool,
 }
 
 pub struct Pipeline {
@@ -56,7 +60,7 @@ impl Pipeline {
     /// the one before).
     pub fn start(settings: Settings, link: Link) -> Result<Self> {
         const SLOTS: usize = 4;
-        let Settings { picture, width, height, fps, scale, mode, bitrate, cursor, refs } = settings;
+        let Settings { picture, width, height, fps, scale, mode, bitrate, cursor, refs, last_cursor, linear_pointer_curve } = settings;
         let chroma = match mode.chroma {
             control::Chroma::C420 => Chroma::C420,
             control::Chroma::C444 => Chroma::C444,
@@ -284,16 +288,34 @@ impl Pipeline {
             let cursor_meta = cursor;
             let converts = std::rc::Rc::new(std::cell::RefCell::new(crate::gpu::Times::new()));
             let converts_w = converts.clone();
+            let mut last_curve_scale = scale;
             let on_event = Box::new(move |ev: Event| match ev {
                 Event::Scale(s) => {
                     tracing::info!(scale = s, "the compositor draws the monitor at this scale");
                     scale_w.store(s.to_bits(), Ordering::Relaxed);
+                    if linear_pointer_curve && link.wants_pointer_curve() && (s - last_curve_scale).abs() >= 0.01 {
+                        last_curve_scale = s;
+                        if let Some(msg) = crate::session::pointer_curve_message(s.max(0.25), s, fps) {
+                            link.send_message(msg);
+                        }
+                    }
                 }
                 Event::Cursor(c) => {
+                    let motion = link.cursor_motion();
+                    let max_unit = f32::from_bits(1.0f32.to_bits() - 1);
+                    let nx = (c.x as f32 / width as f32).clamp(0.0, max_unit);
+                    let ny = (c.y as f32 / height as f32).clamp(0.0, max_unit);
+                    if let Some(pos) = &last_cursor {
+                        if c.on_screen {
+                            pos.store(crate::session::pack_cursor(nx, ny), Ordering::Release);
+                        } else {
+                            pos.store(u64::MAX, Ordering::Release);
+                        }
+                    }
                     if let Some(s) = c.shape {
                         link.cursor_shape(CursorShape { width: s.width, height: s.height, hot_x: s.hot_x, hot_y: s.hot_y, rgba: s.rgba });
                     }
-                    link.cursor_at(c.x as f32 / width as f32, c.y as f32 / height as f32, c.on_screen);
+                    link.cursor_at_motion(nx, ny, c.on_screen, motion);
                 }
                 Event::Format { width, height, modifier } => {
                     tracing::info!(width, height, modifier = format!("{modifier:#x}"), "stream format");

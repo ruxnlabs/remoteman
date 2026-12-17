@@ -241,6 +241,11 @@ pub struct Decoder {
     channels: Channels,
 }
 
+// SAFETY: `OpusMSDecoder` / `OpusMSEncoder` hold only owned heap state with no thread affinity,
+// and all operations require `&mut self`.
+unsafe impl Send for Encoder {}
+unsafe impl Send for Decoder {}
+
 impl Decoder {
     pub fn new(channels: Channels) -> Result<Self> {
         #[cfg(feature = "ropus")]
