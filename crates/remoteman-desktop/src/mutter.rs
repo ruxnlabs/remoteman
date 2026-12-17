@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use remoteman_proto::control::{Placement, Side};
-use remoteman_proto::input::{Button, Event, TouchPhase};
+use remoteman_proto::input::{Event, TouchPhase};
 use remoteman_proto::keys::hid_to_linux;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy};
@@ -214,21 +214,25 @@ impl VirtualDisplay {
                 let (x, y) = at(*x, *y);
                 r.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(self.stream_path.as_str(), x, y)).await?
             }
-            Event::PointerBy { dx, dy } => r.call::<_, _, ()>("NotifyPointerMotionRelative", &(*dx as f64, *dy as f64)).await?,
+            Event::PointerBy { dx, dy } => {
+                if *dx == 0.0 && *dy == 0.0 {
+                    return Ok(());
+                }
+                r.call::<_, _, ()>("NotifyPointerMotionRelative", &(*dx as f64, *dy as f64)).await?
+            }
             // Which display the pointer is on is the caller's to keep track of: it picks the
             // display this is asked of.
             Event::Display(_) => {}
             Event::Pen { .. } => {}
             Event::Gamepad { .. } => {}
             Event::Button { button, down } => {
-                // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
-                let code: i32 = match button {
-                    Button::Left => 0x110,
-                    Button::Right => 0x111,
-                    Button::Middle => 0x112,
-                    Button::Back => 0x113,
-                    Button::Forward => 0x114,
-                };
+                let code = crate::kde::linux_button(*button) as i32;
+                r.call::<_, _, ()>("NotifyPointerButton", &(code, *down)).await?
+            }
+            Event::ButtonAt { x, y, button, down } => {
+                let (x, y) = at(*x, *y);
+                r.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(self.stream_path.as_str(), x, y)).await?;
+                let code = crate::kde::linux_button(*button) as i32;
                 r.call::<_, _, ()>("NotifyPointerButton", &(code, *down)).await?
             }
             Event::Scroll { dx, dy } => r.call::<_, _, ()>("NotifyPointerAxis", &(*dx as f64, *dy as f64, 0u32)).await?,

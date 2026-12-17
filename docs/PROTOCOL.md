@@ -219,21 +219,25 @@ sample after at least 8 ms repeats the last sequence. No move waits for this rep
 ignore repeats and older sequences (signed wrapping difference). A single newest numbered
 position that arrives before its stream announcement is retained until that epoch starts.
 
-The Mac viewer requests `input_preview:true`, `cursor_motion:true`, and `cursor_click:true` by default with a separate cursor.
-A Windows host offers `cursor_motion_v1` and `input_preview_v1` together to
-the primary viewer with input permission. Earlier viewers that request only
-`cursor_click:true` also understand motion numbers. Without either request,
+The Mac viewer requests `input_preview:true`, `cursor_motion:true`, `cursor_absolute:true`, `cursor_click:true`, and `pointer_curve:true` by default with a separate cursor.
+A Windows host offers `cursor_motion_v1`, `input_preview_v1`, and `cursor_absolute_v1` together to
+the primary viewer with input permission, and may also offer `input_button_at_v1`, `input_relative_start_v1`, and `pointer_curve_v1`.
+Earlier viewers that request only `cursor_click:true` also understand motion numbers. Without either request,
 the host keeps the original cursor format. Older hosts ignore the extra fields.
 Joined devices get the original 12-byte position without the primary viewer's input IDs.
 Readers ignore unknown flag bits and trailing bytes, but require all announced known
 fields. A motion number requires a sequence.
 Flag bit 2 adds a little-endian `u64` after the sequence. It is the one-based stream
-position of the last relative move whose host input callback returned before the OS
-cursor sample, or zero before any such move. An overlapping visible sample is skipped
+position of the last tracked move whose host input callback returned before the OS
+cursor sample, or zero before any such move. Tracking always covers `PointerBy`, and also covers
+`PointerTo` when both sides negotiate `cursor_absolute_v1`. An accepted type 11 (`button_at`)
+record advances motion to its own stream position. An overlapping visible sample is skipped
 and sampled again after publication. Hidden positions carry no motion number.
-If Windows rejects a relative injection, the host omits motion numbers for 100 ms
+If Windows rejects a tracked injection, the host omits motion numbers for 100 ms
 while continuing to send positions. This exceeds the viewer's pending-input horizon.
 The host drops queued tracked positions sampled before the current stream epoch.
+
+When `pointer_curve_v1` is negotiated, the Windows host sends `{"t":"pointer_curve","speed":10,"threshold1":6,"threshold2":10,"accel":1,"dpi":96,"refresh":120,"smooth_x":[...],"smooth_y":[...]}` on connect and desktop/display changes so any viewer can simulate Windows relative pointer speed and Enhance Pointer Precision deterministically.
 
 A viewer that also wants click receipts requests `cursor_click:true`
 in `client_hello`. A Windows host with `cursor_motion_v1` may answer with
@@ -241,9 +245,10 @@ in `client_hello`. A Windows host with `cursor_motion_v1` may answer with
 The input format is unchanged. For a newly accepted button down on the primary
 display, the host queries the visible OS cursor immediately after injection,
 before processing subsequent input. It can return a reliable control message
-`{"t":"cursor_click","epoch":1,"click":3,"motion":2,"x":0.5,"y":0.25}`.
+`{"t":"cursor_click","epoch":1,"click":3,"motion":2,"x":0.5,"y":0.25}` (with an optional
+diagnostic `"before":[x,y]` pair when `RM_CURSOR_PROBE=1` is set on the host).
 `click` and `motion` are one-based input stream positions for the down and the last
-relative move (zero before any move). Coordinates are display fractions. No
+tracked move (zero before any move; equal to `click` for a combined type 11 record). Coordinates are display fractions. No
 receipt is required for input to proceed. Hidden, unavailable or out-of-display
 positions, unstable motion after an injection failure and stale epochs are skipped.
 A click receipt is not a game hit test. A new display's stream announcement precedes
@@ -365,8 +370,10 @@ A sequence of events on the input stream, each a `u8` type and then its fields:
 | 5 key | `u16 usage, u8 down` | A USB HID usage on page 7 (keyboard), by physical position, modifiers included. Any ⌘/Ctrl swapping is done by the client. |
 | 6 touch | `u8 phase, u8 slot, f32 x, f32 y` | Phase 0 down, 1 move, 2 up. `slot` tells fingers apart. Position as for type 1. |
 | 7 text | `u16 length`, then UTF-8 | Text typed through an on-screen keyboard or input method, put in as typed. |
+| 8 display | `u8 index` | Select the target display for following pointer input. |
 | 9 pen | `u8 phase, u8 buttons, f32 x, f32 y, f32 pressure, f32 tilt_x, f32 tilt_y, f32 twist` | See Pen. 27 bytes with the type. |
 | 10 gamepad | `u8 pad, u8 flags, u16 buttons, f32 left_trigger, f32 right_trigger, f32 left_x, f32 left_y, f32 right_x, f32 right_y` | See Game controllers. 29 bytes with the type. |
+| 11 button at | `f32 x, f32 y, u8 button, u8 down` | 11 bytes, little-endian. Finite coordinates in [0,1), button 0 to 4, down 0 or 1. Requires `input_button_at_v1` and `cursor_absolute_v1`. |
 
 ### Ordered input (`input_preview_v1`)
 
@@ -382,12 +389,21 @@ including invalid records of known length and records discarded by the permissio
 Each key, button and relative move also sends a QUIC datagram immediately. Its first two bytes
 are 8 (input) and 3 (preview), followed by the little-endian `u64` index of its first record
 and one to eight consecutive stream records ending at the new event. Absolute positions may
-occur in the history. Other records end the history and require stream delivery. The host
+occur in the history. With `cursor_absolute_v1`, a tracked absolute move can also end a preview
+and send it immediately. Type 11 (`button_at`) can end a preview and counts as one record on
+both paths; hosts skip an unnegotiated type 11 on the stream and discard previews containing it.
+Other records end the history and require stream delivery. The host
 checks the entire datagram, drops gaps and already processed prefixes, and submits the
 remaining records in order at most 64 ahead of the stream. Later stream copies count without
 being submitted again. This trades more traffic for recovery of short gaps. Both paths use the
 same QUIC connection and may share a packet. If the peers do not negotiate this
 feature, the viewer uses the original input path.
+
+Windows processes input on a dedicated serial worker by default, coalescing consecutive
+unheld tracked hover moves in the 256-item queue while fencing configuration/display changes
+and releasing held keys and buttons in FIFO order on permission revocation or disconnect.
+Set `RM_INPUT_WORKER=0`, `RM_INPUT_DESKTOP_FAST=0`, or `RM_INPUT_COALESCE=0` on Windows to
+disable the worker, fast desktop check, or hover coalescing respectively.
 
 ### Pen
 

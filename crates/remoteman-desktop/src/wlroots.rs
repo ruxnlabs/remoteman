@@ -208,9 +208,22 @@ impl VirtualDisplay {
         }
     }
 
+    /// Put one input event into the desktop synchronously without going through Tokio.
+    /// Returns `None` for `Event::Text`, which sleeps briefly per character.
+    pub fn try_inject_sync(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        if matches!(event, Event::Text(_)) {
+            return None;
+        }
+        let mut input = self.input.lock().unwrap();
+        Some(input.inject(event, size, scale))
+    }
+
     /// Put one input event into the desktop. `size` is the monitor's size in pixels and
     /// `scale` the scale it is drawn at.
     pub async fn inject(&self, event: &Event, size: (u32, u32), scale: f32) -> Result<()> {
+        if let Some(res) = self.try_inject_sync(event, size, scale) {
+            return res;
+        }
         let mut input = self.input.lock().unwrap();
         input.inject(event, size, scale)
     }
@@ -275,6 +288,8 @@ struct Input {
     start: Instant,
     /// Whether the left button is down for a touch.
     touching: bool,
+    /// Mouse buttons down now (`BTN_LEFT`..=`BTN_EXTRA`), to let go when the session ends.
+    held_buttons: [bool; 5],
     /// Keys down now, to let go when the session ends.
     held: Vec<u32>,
 }
@@ -333,6 +348,25 @@ fn one_key_keymap(keysym: u32) -> String {
     )
 }
 
+fn button_index(button: Button) -> usize {
+    match button {
+        Button::Left => 0,
+        Button::Right => 1,
+        Button::Middle => 2,
+        Button::Back => 3,
+        Button::Forward => 4,
+    }
+}
+
+/// Convert normalized display coordinates in `[0, 1]` into `(px, py, extent_w, extent_h)` for
+/// `zwlr_virtual_pointer_v1::motion_absolute`, clamped strictly inside `0..extent`.
+fn abs_coords(size: (u32, u32), x: f32, y: f32) -> (u32, u32, u32, u32) {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let px = (x.clamp(0.0, 1.0) * (w - 1) as f32).round() as u32;
+    let py = (y.clamp(0.0, 1.0) * (h - 1) as f32).round() as u32;
+    (px.min(w - 1), py.min(h - 1), w, h)
+}
+
 impl Input {
     async fn open(output: &str) -> Result<Self> {
         // The computer's layout, or the default one.
@@ -360,7 +394,7 @@ impl Input {
         let (fd, size) = keymap_fd(&keymap)?;
         keyboard.keymap(1, fd.as_fd(), size);
         conn.flush()?;
-        Ok(Self { conn, pointer, keyboard, keymap, state, start: Instant::now(), touching: false, held: Vec::new() })
+        Ok(Self { conn, pointer, keyboard, keymap, state, start: Instant::now(), touching: false, held_buttons: [false; 5], held: Vec::new() })
     }
 
     fn now(&self) -> u32 {
@@ -384,36 +418,42 @@ impl Input {
     }
 
     fn inject(&mut self, event: &Event, size: (u32, u32), scale: f32) -> Result<()> {
-        let (w, h) = (size.0.max(1), size.1.max(1));
         let t = self.now();
         let p = &self.pointer;
-        let to = |x: f32, y: f32| ((x.clamp(0.0, 1.0) * (w - 1) as f32).round() as u32, (y.clamp(0.0, 1.0) * (h - 1) as f32).round() as u32);
         let scale = if scale > 0.0 { scale as f64 } else { 1.0 };
         match event {
             Event::PointerTo { x, y } => {
-                let (x, y) = to(*x, *y);
-                p.motion_absolute(t, x, y, w, h);
+                let (px, py, w, h) = abs_coords(size, *x, *y);
+                p.motion_absolute(t, px, py, w, h);
                 p.frame();
             }
             Event::PointerBy { dx, dy } => {
+                if *dx == 0.0 && *dy == 0.0 {
+                    return Ok(());
+                }
                 p.motion(t, *dx as f64, *dy as f64);
                 p.frame();
             }
             Event::Button { button, down } => {
-                // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
-                let code = match button {
-                    Button::Left => 0x110,
-                    Button::Right => 0x111,
-                    Button::Middle => 0x112,
-                    Button::Back => 0x113,
-                    Button::Forward => 0x114,
-                };
+                let code = crate::kde::linux_button(*button);
                 p.button(t, code, if *down { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released });
+                self.held_buttons[button_index(*button)] = *down;
+                p.frame();
+            }
+            Event::ButtonAt { x, y, button, down } => {
+                let (px, py, w, h) = abs_coords(size, *x, *y);
+                let code = crate::kde::linux_button(*button);
+                p.motion_absolute(t, px, py, w, h);
+                p.button(t, code, if *down { wl_pointer::ButtonState::Pressed } else { wl_pointer::ButtonState::Released });
+                self.held_buttons[button_index(*button)] = *down;
                 p.frame();
             }
             // In display pixels, positive towards the end of a document, as Wayland's axes are;
             // the compositor wants the desktop's units.
             Event::Scroll { dx, dy } => {
+                if *dx == 0.0 && *dy == 0.0 {
+                    return Ok(());
+                }
                 p.axis_source(wl_pointer::AxisSource::Continuous);
                 if *dy != 0.0 {
                     p.axis(t, wl_pointer::Axis::VerticalScroll, *dy as f64 / scale);
@@ -426,14 +466,16 @@ impl Input {
             Event::Key { usage, down } => {
                 if let Some(code) = hid_to_linux(*usage) {
                     self.key(code as u32, *down);
+                } else {
+                    return Ok(());
                 }
             }
             // The first finger as the pointer; the rest are let go.
             Event::Touch { phase, slot, x, y } => {
                 if *slot == 0 {
-                    let (x, y) = to(*x, *y);
+                    let (px, py, w, h) = abs_coords(size, *x, *y);
                     if *phase != TouchPhase::Up {
-                        p.motion_absolute(t, x, y, w, h);
+                        p.motion_absolute(t, px, py, w, h);
                     }
                     let down = *phase != TouchPhase::Up;
                     if down != self.touching {
@@ -441,10 +483,12 @@ impl Input {
                         self.touching = down;
                     }
                     p.frame();
+                } else {
+                    return Ok(());
                 }
             }
             Event::Text(text) => self.type_text(text)?,
-            Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => {}
+            Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => return Ok(()),
         }
         self.conn.flush().context("talk to the compositor")?;
         Ok(())
@@ -478,8 +522,27 @@ impl Input {
         for code in std::mem::take(&mut self.held) {
             self.key(code, false);
         }
+        let mut released_left = false;
+        let mut any_button = false;
+        let t = self.now();
+        for (i, held) in self.held_buttons.iter_mut().enumerate() {
+            if *held {
+                *held = false;
+                if i == 0 {
+                    released_left = true;
+                }
+                self.pointer.button(t, 0x110 + i as u32, wl_pointer::ButtonState::Released);
+                any_button = true;
+            }
+        }
         if self.touching {
-            self.pointer.button(self.now(), 0x110, wl_pointer::ButtonState::Released);
+            self.touching = false;
+            if !released_left {
+                self.pointer.button(t, 0x110, wl_pointer::ButtonState::Released);
+                any_button = true;
+            }
+        }
+        if any_button {
             self.pointer.frame();
         }
         self.pointer.destroy();
@@ -514,5 +577,24 @@ mod tests {
             assert!(rest.iter().all(|m| !overlaps(m, at, ours)), "{side:?} overlaps");
         }
         assert_eq!(beside(&[], Side::Right, ours), (0, 0));
+    }
+
+    #[test]
+    fn button_at_abs_coords_stay_within_bounds() {
+        assert_eq!(abs_coords((2560, 1440), 0.0, 0.0), (0, 0, 2560, 1440));
+        assert_eq!(abs_coords((2560, 1440), 1.0, 1.0), (2559, 1439, 2560, 1440));
+        let near_one = f32::from_bits(1.0f32.to_bits() - 1);
+        let (px, py, w, h) = abs_coords((3840, 2160), near_one, near_one);
+        assert_eq!((px, py, w, h), (3839, 2159, 3840, 2160));
+        // Out-of-range and degenerate sizes clamp safely.
+        assert_eq!(abs_coords((1920, 1080), -0.25, 2.0), (0, 1079, 1920, 1080));
+        assert_eq!(abs_coords((0, 0), 0.5, 0.5), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn held_button_indices_match_linux_codes() {
+        for button in [Button::Left, Button::Right, Button::Middle, Button::Back, Button::Forward] {
+            assert_eq!(0x110 + button_index(button) as u32, crate::kde::linux_button(button));
+        }
     }
 }

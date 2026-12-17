@@ -121,9 +121,9 @@ struct Geometry {
 pub struct VirtualDisplay {
     conn: Connection,
     session: OwnedObjectPath,
-    /// The remote-desktop portal, for input.
+    /// The remote-desktop portal, for fallback input and text keysyms.
     portal: Proxy<'static>,
-    /// Absolute pointer positions and touches, when KWin's input server let us in.
+    /// Direct EIS connection to KWin's input server, when available.
     eis: Option<crate::eis::Eis>,
     /// KScreen's name for the monitor.
     output: String,
@@ -138,6 +138,17 @@ pub struct VirtualDisplay {
     pub mirrored: Option<Mirrored>,
     /// Whether the portal let the clipboard in for this session.
     pub(crate) clipboard: bool,
+}
+
+/// Linux input event button code (`BTN_LEFT`, `BTN_RIGHT`, `BTN_MIDDLE`, `BTN_SIDE`, `BTN_EXTRA`).
+pub(crate) fn linux_button(button: Button) -> u32 {
+    match button {
+        Button::Left => 0x110,
+        Button::Right => 0x111,
+        Button::Middle => 0x112,
+        Button::Back => 0x113,
+        Button::Forward => 0x114,
+    }
 }
 
 static TOKENS: AtomicU32 = AtomicU32::new(0);
@@ -344,9 +355,59 @@ impl VirtualDisplay {
         }
     }
 
+    /// Whether this session is connected to KWin's EIS input server.
+    pub fn has_eis(&self) -> bool {
+        self.eis.is_some()
+    }
+
+    /// Put one input event into KWin synchronously over EIS (or drop ignored events) with zero
+    /// Tokio overhead. Returns `None` for `Event::Text` or when EIS cannot handle that event
+    /// and the caller must fall back to async portal D-Bus in [`Self::inject`].
+    pub fn try_inject_sync(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        let scale = if scale > 0.0 { scale as f64 } else { 1.0 };
+        let logical = (size.0 as f64 / scale, size.1 as f64 / scale);
+        let fallback = || {
+            let g = *self.geometry.lock().unwrap();
+            (g.x, g.y, logical.0, logical.1)
+        };
+        match event {
+            Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => Some(Ok(())),
+            Event::PointerTo { x, y } => self.eis.as_ref().is_some_and(|e| e.pointer_to(&self.output, fallback(), *x, *y)).then_some(Ok(())),
+            Event::PointerBy { dx, dy } => {
+                if *dx == 0.0 && *dy == 0.0 {
+                    return Some(Ok(()));
+                }
+                self.eis.as_ref().is_some_and(|e| e.pointer_by(*dx, *dy)).then_some(Ok(()))
+            }
+            Event::Button { button, down } => self.eis.as_ref().is_some_and(|e| e.button(linux_button(*button), *down)).then_some(Ok(())),
+            Event::ButtonAt { x, y, button, down } => {
+                self.eis.as_ref().is_some_and(|e| e.button_at(&self.output, fallback(), *x, *y, linux_button(*button), *down)).then_some(Ok(()))
+            }
+            Event::Scroll { dx, dy } => {
+                if *dx == 0.0 && *dy == 0.0 {
+                    return Some(Ok(()));
+                }
+                // Event::Scroll is in display pixels; libei scroll takes logical pixels.
+                self.eis.as_ref().is_some_and(|e| e.scroll((*dx as f64 / scale) as f32, (*dy as f64 / scale) as f32)).then_some(Ok(()))
+            }
+            Event::Key { usage, down } => match hid_to_linux(*usage) {
+                Some(code) => self.eis.as_ref().is_some_and(|e| e.key(code as u32, *down)).then_some(Ok(())),
+                None => Some(Ok(())),
+            },
+            Event::Touch { phase, slot, x, y } => {
+                let place = (*phase != TouchPhase::Up).then_some((*x, *y));
+                self.eis.as_ref().is_some_and(|e| e.touch(&self.output, fallback(), *slot as u32, *phase == TouchPhase::Down, place)).then_some(Ok(()))
+            }
+            Event::Text(_) => None,
+        }
+    }
+
     /// Put one input event into the desktop. `size` is the virtual monitor's size in pixels and
     /// `scale` the scale it is drawn at.
     pub async fn inject(&self, event: &Event, size: (u32, u32), scale: f32) -> Result<()> {
+        if let Some(res) = self.try_inject_sync(event, size, scale) {
+            return res;
+        }
         let portal = &self.portal;
         let s = &self.session;
         let none = HashMap::<&str, Value>::new;
@@ -354,35 +415,24 @@ impl VirtualDisplay {
         let logical = (size.0 as f64 / scale, size.1 as f64 / scale);
         let at = |x: f32, y: f32| (x.clamp(0.0, 1.0) as f64 * logical.0, y.clamp(0.0, 1.0) as f64 * logical.1);
         let g = *self.geometry.lock().unwrap();
-        // Where the monitor is, in case KWin's regions don't say.
-        let fallback = (g.x, g.y, logical.0, logical.1);
         match event {
             Event::PointerTo { x, y } => {
-                if self.eis.as_ref().is_some_and(|e| e.pointer_to(&self.output, fallback, *x, *y)) {
-                    return Ok(());
-                }
                 let (x, y) = at(*x, *y);
                 portal.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(s, none(), self.node, x, y)).await?
             }
-            Event::PointerBy { dx, dy } => {
-                if self.eis.as_ref().is_some_and(|e| e.pointer_by(*dx, *dy)) {
-                    return Ok(());
-                }
-                portal.call::<_, _, ()>("NotifyPointerMotion", &(s, none(), *dx as f64, *dy as f64)).await?
-            }
+            Event::PointerBy { dx, dy } => portal.call::<_, _, ()>("NotifyPointerMotion", &(s, none(), *dx as f64, *dy as f64)).await?,
             Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => {}
             Event::Button { button, down } => {
-                // Linux BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
-                let code: i32 = match button {
-                    Button::Left => 0x110,
-                    Button::Right => 0x111,
-                    Button::Middle => 0x112,
-                    Button::Back => 0x113,
-                    Button::Forward => 0x114,
-                };
+                let code = linux_button(*button) as i32;
                 portal.call::<_, _, ()>("NotifyPointerButton", &(s, none(), code, *down as u32)).await?
             }
-            // KDE turns the vertical axis around (see above).
+            Event::ButtonAt { x, y, button, down } => {
+                let (x, y) = at(*x, *y);
+                portal.call::<_, _, ()>("NotifyPointerMotionAbsolute", &(s, none(), self.node, x, y)).await?;
+                let code = linux_button(*button) as i32;
+                portal.call::<_, _, ()>("NotifyPointerButton", &(s, none(), code, *down as u32)).await?
+            }
+            // KDE's portal D-Bus backend turns the vertical axis around (see above).
             Event::Scroll { dx, dy } => portal.call::<_, _, ()>("NotifyPointerAxis", &(s, none(), *dx as f64, -(*dy as f64))).await?,
             Event::Key { usage, down } => {
                 if let Some(code) = hid_to_linux(*usage) {
@@ -390,10 +440,6 @@ impl VirtualDisplay {
                 }
             }
             Event::Touch { phase, slot, x, y } => {
-                let place = (*phase != TouchPhase::Up).then_some((*x, *y));
-                if self.eis.as_ref().is_some_and(|e| e.touch(&self.output, fallback, *slot as u32, *phase == TouchPhase::Down, place)) {
-                    return Ok(());
-                }
                 // Touches are placed in the whole desktop, not the monitor (and the portal
                 // refuses them past 1920 by 1080).
                 let (x, y) = at(*x, *y);
@@ -661,5 +707,14 @@ mod tests {
         assert_eq!(adaptive_sync(&list[1]).as_deref(), Some("output.2.vrrpolicy.automatic"));
         // Already automatic: nothing to change.
         assert_eq!(adaptive_sync(&list[2]), None);
+    }
+
+    #[test]
+    fn linux_button_maps_all_buttons() {
+        assert_eq!(linux_button(Button::Left), 0x110);
+        assert_eq!(linux_button(Button::Right), 0x111);
+        assert_eq!(linux_button(Button::Middle), 0x112);
+        assert_eq!(linux_button(Button::Back), 0x113);
+        assert_eq!(linux_button(Button::Forward), 0x114);
     }
 }

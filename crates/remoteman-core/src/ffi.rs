@@ -581,6 +581,17 @@ macro_rules! input {
 
 input!(/// The pointer at (x, y), as fractions of the display from its top left.
     rm_client_pointer_to(x: f32, y: f32) => Event::PointerTo { x, y });
+
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_pointer_to_tracked(client: *const Client, x: f32, y: f32) -> u64 {
+    if client.is_null() {
+        return 0;
+    }
+    unsafe { &*client }.pointer_to_tracked(x, y)
+}
+
 input!(/// The pointer moved by (dx, dy) display pixels.
     rm_client_pointer_by(dx: f32, dy: f32) => Event::PointerBy { dx, dy });
 
@@ -588,6 +599,9 @@ input!(/// The pointer moved by (dx, dy) display pixels.
 /// `client` must come from `rm_client_connect`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_client_pointer_by_tracked(client: *const Client, dx: f32, dy: f32) -> u64 {
+    if client.is_null() {
+        return 0;
+    }
     unsafe { &*client }.pointer_by_tracked(dx, dy)
 }
 fn mouse_button(button: u8) -> Button {
@@ -598,7 +612,49 @@ fn mouse_button(button: u8) -> Button {
 /// `client` must come from `rm_client_connect`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_client_button_tracked(client: *const Client, button: u8) -> u64 {
+    if client.is_null() {
+        return 0;
+    }
     unsafe { &*client }.button_tracked(mouse_button(button))
+}
+
+/// # Safety
+/// `client` must come from `rm_client_connect`. Non-null `motion` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_button_at(
+    client: *const Client,
+    x: f32,
+    y: f32,
+    button: u8,
+    down: u8,
+    motion: *mut u64,
+) -> u64 {
+    unsafe { rm_client_button_at_tracked(client, x, y, button, down, motion, std::ptr::null_mut()) }
+}
+
+/// # Safety
+/// `client` must come from `rm_client_connect`. Non-null output pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_button_at_tracked(
+    client: *const Client,
+    x: f32,
+    y: f32,
+    button: u8,
+    down: u8,
+    motion: *mut u64,
+    sequence: *mut u64,
+) -> u64 {
+    if client.is_null() {
+        if !motion.is_null() { unsafe { motion.write(0) }; }
+        if !sequence.is_null() { unsafe { sequence.write(0) }; }
+        return 0;
+    }
+    let client = unsafe { &*client };
+    let down = down != 0;
+    let (position, id) = client.positioned_edge(x, y, mouse_button(button), down);
+    if !motion.is_null() { unsafe { motion.write(position) }; }
+    if !sequence.is_null() { unsafe { sequence.write(id) }; }
+    if down && client.click_feedback { id } else { 0 }
 }
 input!(/// A mouse button: 0 left, 1 right, 2 middle, 3 back, 4 forward.
     rm_client_button(button: u8, down: u8) => Event::Button { button: mouse_button(button), down: down != 0 });
@@ -606,6 +662,31 @@ input!(/// Scrolling by (dx, dy) display pixels; positive dy moves towards the e
     rm_client_scroll(dx: f32, dy: f32) => Event::Scroll { dx, dy });
 input!(/// A key by USB HID usage (page 7), modifiers included.
     rm_client_key(usage: u16, down: u8) => Event::Key { usage, down: down != 0 });
+
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_key_tracked(client: *const Client, usage: u16, down: u8) -> u64 {
+    if client.is_null() {
+        return 0;
+    }
+    unsafe { &*client }.send_tracked(Event::Key { usage, down: down != 0 })
+}
+
+/// # Safety
+/// `client` must come from `rm_client_connect`. A non-null `rtt_us` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_input_clock(client: *const Client, rtt_us: *mut u64) -> u64 {
+    if client.is_null() {
+        if !rtt_us.is_null() { unsafe { rtt_us.write(0) }; }
+        return 0;
+    }
+    let (host, rtt) = unsafe { &*client }.input_clock().unwrap_or_default();
+    if !rtt_us.is_null() {
+        unsafe { rtt_us.write(rtt) };
+    }
+    host
+}
 input!(/// A finger: phase 0 down, 1 move, 2 up; `slot` tells fingers apart.
     rm_client_touch(phase: u8, slot: u8, x: f32, y: f32) => Event::Touch { phase: match phase { 0 => TouchPhase::Down, 2 => TouchPhase::Up, _ => TouchPhase::Move }, slot, x, y });
 
@@ -926,6 +1007,11 @@ impl HostHandler for RmHostCallbacks {
         let mut text = None;
         match event {
             Event::PointerTo { x, y } => (i.kind, i.x, i.y) = (1, x, y),
+            Event::ButtonAt { x, y, button, down } => {
+                self.input(Event::PointerTo { x, y });
+                self.input(Event::Button { button, down });
+                return;
+            }
             Event::PointerBy { dx, dy } => (i.kind, i.x, i.y) = (2, dx, dy),
             Event::Button { button, down } => (i.kind, i.button, i.down) = (3, button as u8, down as u8),
             Event::Scroll { dx, dy } => (i.kind, i.x, i.y) = (4, dx, dy),

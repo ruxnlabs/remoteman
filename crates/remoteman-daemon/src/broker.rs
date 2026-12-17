@@ -6,14 +6,17 @@
 //! none from another agent in between. `sending` is held around each of those steps.
 
 use std::collections::BTreeMap;
+use std::io::{self, BufReader};
+use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use remoteman_core::host::{Accept, ClientInfo, HostHandler, Link};
-use remoteman_core::{BlobEvent, BlobSender, Event, Frame, Message, Packet};
-use remoteman_core::relay::{ToAgent, ToDaemon};
+use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, Link};
+use remoteman_core::{BlobEvent, BlobSender, Button, Event, Frame, Message, Packet};
+use remoteman_core::relay::{self, FastToAgent, FastToDaemon, INPUT_TIMEOUT, ToAgent, ToDaemon};
 
 use crate::gdm::{self, Gdm};
 use crate::users::{self, LoggedIn, Users, may_serve};
@@ -35,6 +38,8 @@ type Writer = Arc<Mutex<UnixStream>>;
 
 struct Agent {
     writer: Writer,
+    /// Fresh for each accepted client, including switches back to this agent.
+    input: Option<Arc<InputPeer>>,
     /// Who it runs as and its process, from the kernel.
     uid: u32,
     pid: i32,
@@ -42,6 +47,144 @@ struct Agent {
     /// Answers still to come from it for clients that have gone since it was asked. An agent
     /// answers every `Client` it is sent, in order, so that many answers are nobody's.
     owed: u32,
+}
+
+impl Agent {
+    fn direct(&self) -> bool {
+        self.features.iter().any(|f| f == relay::DIRECTWIRE)
+    }
+
+    fn client(&self, info: ClientInfo, link: &Link) -> ToAgent {
+        let elapsed_us = link.now_us();
+        if self.direct() {
+            ToAgent::ClientV2 { info, elapsed_us, input: link.input_config() }
+        } else {
+            ToAgent::Client { info, elapsed_us }
+        }
+    }
+}
+
+struct Pending {
+    seq: u64,
+    fence: bool,
+    reply: mpsc::Sender<FastToDaemon>,
+}
+
+struct InputPeer {
+    fast: Option<UnixStream>,
+    writer: Writer,
+    direct: bool,
+    pending: Mutex<Option<Pending>>,
+    link: Link,
+    // Agent epochs always start at 1. This client may have seen several
+    // restarts already, including the switch that activated this desktop.
+    epoch_offset: u16,
+}
+
+impl InputPeer {
+    fn start(agent: &Agent, fast: Option<UnixStream>, main: &UnixStream, link: Link, switching: bool) -> io::Result<Arc<Self>> {
+        let epoch_offset = link.cursor_epoch().unwrap_or(1).wrapping_sub(1).wrapping_add(switching as u16);
+        let peer = Arc::new(Self {
+            fast, writer: agent.writer.clone(), direct: agent.direct(),
+            pending: Mutex::default(), link, epoch_offset,
+        });
+        if let Some(socket) = &peer.fast {
+            let mut reader = BufReader::new(socket.try_clone()?);
+            let main = main.try_clone()?;
+            let weak = Arc::downgrade(&peer);
+            std::thread::Builder::new().name("agent cursor".into()).spawn(move || {
+                while let Ok(Some(message)) = FastToDaemon::read(&mut reader) {
+                    let Some(peer) = weak.upgrade() else { return };
+                    peer.feedback(message);
+                }
+                // A failed fast stream may have a partial record. Never replay
+                // it on the main socket or leave an unanswered click waiting.
+                if let Some(peer) = weak.upgrade() {
+                    peer.pending.lock().unwrap().take();
+                    let _ = main.shutdown(Shutdown::Both);
+                }
+            })?;
+        }
+        Ok(peer)
+    }
+
+    fn feedback(&self, message: FastToDaemon) {
+        match message {
+            FastToDaemon::CursorAt { x, y, visible, motion, epoch } => {
+                let epoch = epoch.map(|e| e.wrapping_add(self.epoch_offset));
+                self.link.relay_cursor_at(x, y, visible, motion, epoch);
+            }
+            FastToDaemon::MotionRefused => self.link.relay_motion_refused(),
+            FastToDaemon::ClickReply { seq, .. } | FastToDaemon::FenceAck { seq } => {
+                let mut pending = self.pending.lock().unwrap();
+                let fence = matches!(message, FastToDaemon::FenceAck { .. });
+                if pending.as_ref().is_some_and(|p| p.seq == seq && p.fence == fence) {
+                    let _ = pending.take().unwrap().reply.send(message);
+                }
+            }
+        }
+    }
+
+    // The core serializes input. Only clicks and layout changes need a
+    // round trip. A late reply cannot satisfy the next request, even after
+    // reconnecting to the same agent on the legacy socket.
+    fn send(&self, mut message: FastToAgent, packet: &mut Vec<u8>) -> Option<FastToDaemon> {
+        if !self.direct {
+            match message {
+                FastToAgent::Input { event, .. } | FastToAgent::ReleaseInput(event) => tell(&self.writer, ToAgent::Input(event)),
+                FastToAgent::Click { button, .. } => tell(&self.writer, ToAgent::Input(Event::Button { button, down: true })),
+                FastToAgent::ButtonAt { x, y, button, down, .. } => {
+                    tell(&self.writer, ToAgent::Input(Event::PointerTo { x, y }));
+                    tell(&self.writer, ToAgent::Input(Event::Button { button, down }));
+                }
+                FastToAgent::Fence { .. } => {}
+            }
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let fence = matches!(message, FastToAgent::Fence { .. });
+        let wait = match &mut message {
+            FastToAgent::ButtonAt { seq, receipt: Some(_), .. } | FastToAgent::Click { seq, .. } | FastToAgent::Fence { seq } => {
+                *seq = NEXT.fetch_add(1, Ordering::Relaxed);
+                let (reply, rx) = mpsc::channel();
+                *self.pending.lock().unwrap() = Some(Pending { seq: *seq, fence, reply });
+                Some(rx)
+            }
+            _ => None,
+        };
+        if let Some(socket) = &self.fast {
+            if message.write_reusing(&mut &*socket, packet).is_err() {
+                self.pending.lock().unwrap().take();
+                let _ = socket.shutdown(Shutdown::Both);
+                return None;
+            }
+        } else {
+            tell(&self.writer, ToAgent::Direct(message));
+        }
+        let result = wait?.recv_timeout(INPUT_TIMEOUT).ok();
+        if result.is_none() { self.pending.lock().unwrap().take(); }
+        result
+    }
+
+    fn fence(&self) -> bool {
+        let Some(socket) = &self.fast else { return true };
+        if self.send(FastToAgent::Fence { seq: 0 }, &mut Vec::with_capacity(13)).is_some() { return true; }
+        // Without an ack the position of input relative to Configure is
+        // unknown. End this attachment instead of racing the desktop.
+        let _ = socket.shutdown(Shutdown::Both);
+        false
+    }
+
+    fn message(&self, message: Message) {
+        if matches!(message, Message::Configure { .. } | Message::Display { .. }) && !self.fence() { return; }
+        tell(&self.writer, ToAgent::Message(message));
+    }
+}
+
+impl Drop for InputPeer {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.fast { let _ = socket.shutdown(Shutdown::Both); }
+    }
 }
 
 /// An agent that was handed the client and hasn't answered yet.
@@ -123,6 +266,9 @@ enum Follow {
 pub struct Shared {
     /// Held while a frame goes to the client and while the agent in charge changes.
     sending: Mutex<()>,
+    /// A handoff must finish replaying display settings before input goes
+    /// to the new desktop. Frames and cursor replies never take this lock.
+    routing: Mutex<()>,
     state: Mutex<State>,
     /// Whose the paired devices are that have no user of their own: name and uid.
     owner: Option<(String, u32)>,
@@ -147,11 +293,16 @@ impl Shared {
         let users = Users::load(state, owner.as_ref().map(|o| o.1));
         // SAFETY: no arguments, no state.
         let euid = unsafe { libc::geteuid() };
-        Arc::new(Self { sending: Mutex::new(()), state: Mutex::default(), owner, users, pairing: Mutex::default(), euid, people, login, host: Default::default() })
+        Arc::new(Self { sending: Mutex::new(()), routing: Mutex::new(()), state: Mutex::default(), owner, users, pairing: Mutex::default(), euid, people, login, host: Default::default() })
     }
 
     fn host(&self) -> Option<Arc<remoteman_core::host::Host>> {
         self.host.get().and_then(|h| h.upgrade())
+    }
+
+    fn input(&self) -> Option<Arc<InputPeer>> {
+        let st = self.state.lock().unwrap();
+        st.agents.get(&st.current?)?.input.clone()
     }
 
     /// Whose a device is: the user it was paired by, else the `--user` user, else nobody's.
@@ -332,10 +483,10 @@ async fn follow(shared: Arc<Shared>, remote_id: String, generation: u64, owner: 
 fn begin_switch(shared: &Shared, id: u32) -> Result<(), &'static str> {
     let mut st = shared.state.lock().unwrap();
     let (Some(client), Some(link)) = (st.client.clone(), st.link.clone()) else { return Err("no client is connected") };
-    let Some((writer, uid)) = st.agents.get(&id).map(|a| (a.writer.clone(), a.uid)) else { return Err("no such agent") };
+    let Some(agent) = st.agents.get(&id) else { return Err("no such agent") };
     // The one rule, whoever asks: a device goes to its own user's session only. (A login
     // screen is reached when the device arrives, never by a move.)
-    if !may_serve(st.client_user, uid, false) {
+    if !may_serve(st.client_user, agent.uid, false) {
         return Err("that session is another user's than the connected device's");
     }
     if st.current == Some(id) {
@@ -344,9 +495,10 @@ fn begin_switch(shared: &Shared, id: u32) -> Result<(), &'static str> {
     if st.waiting.is_some() {
         return Err("a change is under way already");
     }
+    let (writer, request) = (agent.writer.clone(), agent.client(client, &link));
     st.waiting = Some(Waiting { agent: id, reply: None });
     drop(st);
-    tell(&writer, ToAgent::Client { info: client, elapsed_us: link.now_us() });
+    tell(&writer, request);
     Ok(())
 }
 
@@ -361,6 +513,44 @@ fn tell(writer: &Writer, message: ToAgent) {
 }
 
 pub struct Broker(pub Arc<Shared>);
+
+struct BrokerInputBackend {
+    shared: Arc<Shared>,
+    packet: Vec<u8>,
+}
+
+impl BrokerInputBackend {
+    fn new(shared: &Arc<Shared>) -> Self {
+        Self { shared: shared.clone(), packet: Vec::with_capacity(48) }
+    }
+
+    fn send(&mut self, message: FastToAgent) -> Option<ClickSample> {
+        let _routing = self.shared.routing.lock().unwrap();
+        match self.shared.input()?.send(message, &mut self.packet) {
+            Some(FastToDaemon::ClickReply { sample, .. }) => sample,
+            _ => None,
+        }
+    }
+}
+
+impl InputBackend for BrokerInputBackend {
+    fn input(&mut self, event: Event) {
+        self.send(FastToAgent::Input { event, motion_id: None });
+    }
+    fn input_motion(&mut self, event: Event, id: u64) {
+        self.send(FastToAgent::Input { event, motion_id: Some(id) });
+    }
+    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
+        self.send(FastToAgent::Click { button, probe, seq: 0 })
+    }
+    fn button_at_motion(&mut self, x: f32, y: f32, button: Button, down: bool, motion_id: u64, receipt: Option<bool>) -> Option<ClickSample> {
+        self.send(FastToAgent::ButtonAt { x, y, button, down, motion_id, receipt, seq: 0 })
+    }
+    fn release_input(&mut self, up: Event) {
+        self.send(FastToAgent::ReleaseInput(up));
+    }
+    fn release_on_disconnect(&self) -> bool { true }
+}
 
 impl Broker {
     fn to_current(&self, message: ToAgent) {
@@ -444,10 +634,11 @@ impl Broker {
             }
             (None, _, None) => return Err("nobody is logged in on this computer".into()),
         };
-        let writer = {
+        let (writer, request) = {
             let mut st = self.0.state.lock().unwrap();
             let Some(agent) = st.agents.get(&id) else { return Err("the desktop session ended".into()) };
             let writer = agent.writer.clone();
+            let request = agent.client(client.clone(), &link);
             match (following, &self.0.login) {
                 (Some(Follow::Gdm(remote_id, uid)), Some(login)) => drop(login.runtime.spawn(follow(self.0.clone(), remote_id, generation, uid))),
                 (Some(Follow::Plasma(uid)), Some(login)) => drop(login.runtime.spawn(follow_plasma(self.0.clone(), generation, uid))),
@@ -457,10 +648,10 @@ impl Broker {
             st.client = Some(client.clone());
             st.client_user = user;
             st.waiting = Some(Waiting { agent: id, reply: Some(tx) });
-            writer
+            (writer, request)
         };
         tracing::info!(name = %client.name, agent = id, user = ?user, "client");
-        tell(&writer, ToAgent::Client { info: client.clone(), elapsed_us: link.now_us() });
+        tell(&writer, request);
         let answer = match rx.recv_timeout(ANSWER) {
             Ok(answer) => answer,
             Err(_) => {
@@ -506,7 +697,11 @@ impl HostHandler for Broker {
     }
 
     fn input(&mut self, event: Event) {
-        self.to_current(ToAgent::Input(event));
+        BrokerInputBackend::new(&self.0).input(event);
+    }
+
+    fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+        Some(Box::new(BrokerInputBackend::new(&self.0)))
     }
 
     fn message(&mut self, message: &Message) {
@@ -549,7 +744,12 @@ impl HostHandler for Broker {
                 st.said.push(message.clone());
             }
         }
-        self.to_current(ToAgent::Message(message.clone()));
+        if matches!(message, Message::Configure { .. } | Message::Display { .. }) {
+            let _routing = self.0.routing.lock().unwrap();
+            if let Some(peer) = self.0.input() { peer.message(message.clone()); }
+        } else {
+            self.to_current(ToAgent::Message(message.clone()));
+        }
     }
 
     fn mic(&mut self, packet: &Packet) {
@@ -567,11 +767,18 @@ impl HostHandler for Broker {
 
     fn left(&mut self) {
         let _sending = self.0.sending.lock().unwrap();
+        let _routing = self.0.routing.lock().unwrap();
+        // Drain the worker's final ReleaseInput records before Left can
+        // overtake them on the main socket.
+        if let Some(peer) = self.0.input() { peer.fence(); }
         let writers: Vec<Writer> = {
             let mut st = self.0.state.lock().unwrap();
             // An agent the client was being moved to still owes its answer.
             let waiting = st.abandon();
-            let current = st.current.take().and_then(|id| st.agents.get(&id)).map(|a| a.writer.clone());
+            let current = st.current.take().and_then(|id| st.agents.get_mut(&id)).map(|agent| {
+                agent.input.take();
+                agent.writer.clone()
+            });
             (st.link, st.client, st.client_user, st.ceiling) = (None, None, None, None);
             st.said.clear();
             st.generation += 1;
@@ -641,12 +848,13 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
         }
         _ => return,
     };
+    let direct = features.iter().any(|f| f == relay::DIRECTWIRE);
     let _ = reader.set_read_timeout(None);
     let (id, orphan) = {
         let mut st = shared.state.lock().unwrap();
         st.last_id += 1;
         let id = st.last_id;
-        st.agents.insert(id, Agent { writer: writer.clone(), uid, pid, features, owed: 0 });
+        st.agents.insert(id, Agent { writer: writer.clone(), input: None, uid, pid, features, owed: 0 });
         // A client whose session's agent went away, and this is its user's: it is taken up.
         (id, st.client.is_some() && st.current.is_none() && st.waiting.is_none() && may_serve(st.client_user, uid, false))
     };
@@ -658,9 +866,22 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
     let mut sending: BTreeMap<u32, BlobSender> = BTreeMap::new();
 
     while let Ok(Some(message)) = ToDaemon::read(&mut reader) {
+        // Consume the descriptor even for an abandoned acceptance. It is
+        // part of this answer, never the first byte of the next record.
+        let (message, fast) = match message {
+            ToDaemon::AcceptedFast(accept) if direct => {
+                if reader.set_read_timeout(Some(HELLO)).is_err() { break; }
+                let Ok(socket) = relay::recv_fast_channel(&reader) else { break };
+                if reader.set_read_timeout(None).is_err() { break; }
+                (ToDaemon::Accepted(accept), Some(socket))
+            }
+            other => (other, None),
+        };
         match message {
+            ToDaemon::AcceptedFast(_) => break,
             ToDaemon::Accepted(accept) => {
                 let _sending = shared.sending.lock().unwrap();
+                let _routing = shared.routing.lock().unwrap();
                 let mut st = shared.state.lock().unwrap();
                 // The answer for a client that has gone since: it was told so already.
                 if let Some(agent) = st.agents.get_mut(&id).filter(|a| a.owed > 0) {
@@ -673,6 +894,11 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     tell(&writer, ToAgent::Left);
                     continue;
                 }
+                let switching = st.waiting.as_ref().unwrap().reply.is_none();
+                let Some(link) = st.link.clone() else { break };
+                let agent = st.agents.get_mut(&id).unwrap();
+                let Ok(input) = InputPeer::start(agent, fast, &reader, link.clone(), switching) else { break };
+                agent.input = Some(input.clone());
                 match st.waiting.take().and_then(|w| w.reply) {
                     // The client arriving: the core tells it about its stream.
                     Some(reply) => {
@@ -682,26 +908,27 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     // A client moving over: this agent's picture replaces the other's, from
                     // exactly here.
                     None => {
-                        let old = st.current.replace(id).and_then(|o| st.agents.get(&o)).map(|a| a.writer.clone());
-                        let link = st.link.clone();
+                        let old = st.current.replace(id).and_then(|o| st.agents.get_mut(&o)).map(|a| (a.writer.clone(), a.input.take()));
                         let (said, ceiling) = (st.said.clone(), st.ceiling);
                         drop(st);
-                        if let Some(link) = link {
-                            link.restart(accept);
-                        }
+                        // Drain the old desktop's input and refusals before
+                        // advancing the epoch. No input can enter during replay.
+                        let old = old.map(|(writer, peer)| {
+                            if let Some(peer) = peer { peer.fence(); }
+                            writer
+                        });
+                        link.restart(accept);
                         // What the client had switched on carries over, and its ceiling. (Its
                         // display and decoders came with the client.)
                         for message in said {
                             if !matches!(message, Message::Configure { .. }) {
-                                tell(&writer, ToAgent::Message(message));
+                                input.message(message);
                             }
                         }
                         if let Some(bitrate) = ceiling {
-                            tell(&writer, ToAgent::Message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None, adapt: None }));
+                            input.message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None, adapt: None });
                         }
-                        if let Some(old) = old {
-                            tell(&old, ToAgent::Left);
-                        }
+                        if let Some(old) = old { tell(&old, ToAgent::Left); }
                         tracing::info!(agent = id, "the client's picture now comes from this agent");
                     }
                 }
@@ -763,10 +990,16 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     link.cursor_shape(shape);
                 }
             }
-            ToDaemon::CursorAt { x, y, visible } => {
-                if let Some(link) = current_link(&shared, id) {
-                    link.cursor_at(x, y, visible);
+            ToDaemon::CursorAt { x, y, visible, motion, epoch } => {
+                if let Some(input) = main_input(&shared, id) {
+                    input.feedback(FastToDaemon::CursorAt { x, y, visible, motion, epoch });
                 }
+            }
+            ToDaemon::MotionRefused => {
+                if let Some(input) = main_input(&shared, id) { input.feedback(FastToDaemon::MotionRefused); }
+            }
+            ToDaemon::ClickReply { seq, sample } => {
+                if let Some(input) = main_input(&shared, id) { input.feedback(FastToDaemon::ClickReply { seq, sample }); }
             }
             ToDaemon::Message(message) => {
                 if let Some(link) = current_link(&shared, id) {
@@ -843,6 +1076,12 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
 fn current_link(shared: &Shared, id: u32) -> Option<Link> {
     let st = shared.state.lock().unwrap();
     if st.current == Some(id) { st.link.clone() } else { None }
+}
+
+fn main_input(shared: &Shared, id: u32) -> Option<Arc<InputPeer>> {
+    let st = shared.state.lock().unwrap();
+    if st.current != Some(id) { return None; }
+    st.agents.get(&id)?.input.clone().filter(|input| input.fast.is_none())
 }
 
 /// `remotemand ctl ...`, asked by `uid`. Root and the user the daemon runs as see and change
@@ -1069,11 +1308,15 @@ mod tests {
     /// An agent's end of the socket, attached as `uid` (which only the kernel can say for a
     /// real one). Reads from it give up after two seconds.
     fn attach(shared: &Arc<Shared>, uid: u32) -> UnixStream {
+        attach_with(shared, uid, vec![])
+    }
+
+    fn attach_with(shared: &Arc<Shared>, uid: u32, features: Vec<String>) -> UnixStream {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let before = shared.state.lock().unwrap().last_id;
         let s = shared.clone();
         std::thread::spawn(move || serve(s, ours, uid, 1));
-        ToDaemon::Hello { features: vec![] }.write(&mut &theirs).unwrap();
+        ToDaemon::Hello { features }.write(&mut &theirs).unwrap();
         until(|| shared.state.lock().unwrap().last_id > before);
         theirs.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         theirs
@@ -1115,6 +1358,159 @@ mod tests {
         assert_eq!(asked(agent), Some(format!("device {c}")));
         ToDaemon::Accepted(accept(1280)).write(&mut &*agent).unwrap();
         assert_eq!(arriving.join().unwrap().unwrap().width, 1280);
+    }
+
+    #[test]
+    fn a_positioned_click_returns_to_the_viewer_and_releases_before_the_desktop_leaves() {
+        use remoteman_core::host::{BUTTON_AT, RELATIVE_START};
+        use remoteman_core::{Client, Handler, InputMode, Options, StreamInfo};
+        const WAIT: Duration = Duration::from_secs(3);
+
+        #[derive(Clone)]
+        struct Desktop(mpsc::Sender<&'static str>, Option<Link>);
+        impl HostHandler for Desktop {
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                assert!(link.wants_pointer_curve() && link.input_config().button_at);
+                self.1 = Some(link);
+                Ok(accept(1280))
+            }
+            fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> { Some(Box::new(self.clone())) }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) { panic!("missed the input worker"); }
+            fn left(&mut self) {
+                self.1 = None;
+                let _ = self.0.send("left");
+            }
+        }
+        impl InputBackend for Desktop {
+            fn input(&mut self, _: Event) { panic!("lost the positioned edge"); }
+            fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+                assert_eq!((button, down, receipt.is_some()), (Button::Left, true, true));
+                assert_eq!(self.1.as_ref().unwrap().cursor_motion(), None);
+                Some(ClickSample { before: None, after: [x, y] })
+            }
+            fn pointer_moved(&mut self) {
+                let link = self.1.as_ref().unwrap();
+                link.cursor_at_motion(0.25, 0.5, true, link.cursor_motion());
+            }
+            fn release_input(&mut self, event: Event) {
+                assert_eq!(event, Event::Button { button: Button::Left, down: false });
+                self.0.send("up").unwrap();
+            }
+        }
+        struct Viewer(mpsc::Sender<&'static str>);
+        impl Handler for Viewer {
+            fn stream(&mut self, _: &StreamInfo) {}
+            fn frame(&mut self, _: &Frame, _: Option<i64>) {}
+            fn closed(&mut self, _: &str) {}
+            fn cursor_at_motion(&mut self, _: f32, _: f32, visible: bool, motion: Option<u64>) {
+                assert_eq!((visible, motion), (true, Some(1)));
+                self.0.send("cursor").unwrap();
+            }
+            fn message(&mut self, message: &Message) {
+                if matches!(message, Message::CursorClick { epoch: 1, click: 1, motion: 1, .. }) {
+                    self.0.send("click").unwrap();
+                }
+            }
+        }
+
+        let shared = Shared::new(None, None, None, vec![]);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let stop = ours.try_clone().unwrap();
+        let s = shared.clone();
+        let broker = std::thread::spawn(move || serve(s, ours, ALICE, 1));
+        let (tx, seen) = mpsc::channel();
+        let agent = std::thread::spawn(move || relay::run_agent(theirs, vec!["input".into()], Desktop(tx, None)));
+        until(|| shared.agent_of(ALICE).is_some());
+        let state = std::env::temp_dir().join(format!("remotemand-click-{}", std::process::id()));
+        let host = Host::start(HostOptions {
+            listen: "127.0.0.1:0".parse().unwrap(), state: state.join("server"), name: "test".into(), os: "linux".into(),
+            features: ["video", "input", "cursor", BUTTON_AT, RELATIVE_START].map(String::from).to_vec(),
+            pair: true, input_mode: InputMode::Clicks, test_drop_one_in: None, wan_relay: None,
+        }, Broker(shared.clone())).unwrap();
+        let (tx, replies) = mpsc::channel();
+        let client = Client::connect(Options {
+            input_mode: InputMode::Clicks, host: host.address.to_string(), state: state.join("viewer"),
+            name: "test".into(), pair: true, display: device('a').display, decoders: vec![accept(1280).mode],
+            cursor: true, unlock: None, attach_only: false, wan_relay: None, test_drop_one_in: None, test_delay_lost_ms: None,
+        }, Viewer(tx)).unwrap();
+        assert!(shared.input().unwrap().fast.is_some());
+        assert_eq!(client.button_at(0.25, 0.5, Button::Left, true), (1, 1));
+        let mut got = [replies.recv_timeout(WAIT).unwrap(), replies.recv_timeout(WAIT).unwrap()];
+        got.sort();
+        assert_eq!(got, ["click", "cursor"]);
+        client.close();
+        assert_eq!(seen.recv_timeout(WAIT).unwrap(), "up");
+        assert_eq!(seen.recv_timeout(WAIT).unwrap(), "left");
+        host.stop();
+        stop.shutdown(Shutdown::Both).unwrap();
+        agent.join().unwrap().unwrap();
+        broker.join().unwrap();
+        let _ = std::fs::remove_dir_all(state);
+    }
+
+    #[test]
+    fn input_for_an_old_agent_uses_ordinary_events_and_releases() {
+        let shared = Shared::new(None, None, None, vec![]);
+        let mut agent = attach(&shared, ALICE);
+        served(&shared, 'a', &agent);
+        let mut input = Broker(shared).input_backend().unwrap();
+        assert_eq!(input.button_at_motion(0.25, 0.5, Button::Right, true, 4, Some(false)), None);
+        input.release_input(Event::Button { button: Button::Right, down: false });
+        for expected in [
+            Event::PointerTo { x: 0.25, y: 0.5 },
+            Event::Button { button: Button::Right, down: true },
+            Event::Button { button: Button::Right, down: false },
+        ] {
+            assert!(matches!(ToAgent::read(&mut agent).unwrap(), Some(ToAgent::Input(event)) if event == expected));
+        }
+    }
+
+    #[test]
+    fn late_click_replies_cannot_answer_a_new_click_or_a_layout_fence() {
+        let shared = Shared::new(None, None, None, vec![]);
+        let mut main = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into()]);
+        let arriving = arrive(&shared, 'a');
+        assert!(matches!(ToAgent::read(&mut main).unwrap(), Some(ToAgent::ClientV2 { .. })));
+        let (mut fast, peer) = UnixStream::pair().unwrap();
+        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ToDaemon::AcceptedFast(accept(640)).write(&mut main).unwrap();
+        relay::send_fast_channel(&main, &peer).unwrap();
+        drop(peer);
+        arriving.join().unwrap().unwrap();
+
+        let sample = ClickSample { before: None, after: [0.25, 0.5] };
+        let worker = std::thread::spawn(move || {
+            let mut broker = Broker(shared);
+            let mut input = broker.input_backend().unwrap();
+            input.input_motion(Event::PointerBy { dx: 1., dy: 2. }, 8);
+            // Deliberately leave this click unanswered until the next one.
+            assert_eq!(input.click(Button::Left, false), None);
+            assert_eq!(input.button_at_motion(0.25, 0.5, Button::Right, true, 13, Some(false)), Some(sample));
+            input.release_input(Event::Button { button: Button::Right, down: false });
+            broker.message(&Message::Configure { display: None, bitrate: Some(17), decoders: None, adapt: None });
+            broker.left();
+        });
+        let next = |fast: &mut UnixStream| FastToAgent::read(fast).unwrap().unwrap();
+        assert!(matches!(next(&mut fast), FastToAgent::Input { motion_id: Some(8), .. }));
+        let FastToAgent::Click { seq: first, .. } = next(&mut fast) else { panic!("no click") };
+        let FastToAgent::ButtonAt { seq, motion_id: 13, receipt: Some(false), .. } = next(&mut fast) else { panic!("no positioned click") };
+        assert_ne!(seq, first);
+        FastToDaemon::ClickReply { seq: first, sample: None }.write(&mut fast).unwrap();
+        FastToDaemon::FenceAck { seq }.write(&mut fast).unwrap();
+        FastToDaemon::ClickReply { seq, sample: Some(sample) }.write(&mut fast).unwrap();
+        assert!(matches!(next(&mut fast), FastToAgent::ReleaseInput(Event::Button { down: false, .. })));
+        let FastToAgent::Fence { seq } = next(&mut fast) else { panic!("no layout fence") };
+        FastToDaemon::ClickReply { seq, sample: None }.write(&mut fast).unwrap();
+        main.set_read_timeout(Some(Duration::from_millis(25))).unwrap();
+        assert!(matches!(ToAgent::read(&mut main), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)));
+        main.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        FastToDaemon::FenceAck { seq }.write(&mut fast).unwrap();
+        assert!(matches!(ToAgent::read(&mut main).unwrap(), Some(ToAgent::Message(Message::Configure { bitrate: Some(17), .. }))));
+        let FastToAgent::Fence { seq } = next(&mut fast) else { panic!("no teardown fence") };
+        FastToDaemon::FenceAck { seq }.write(&mut fast).unwrap();
+        told_left(&main);
+        worker.join().unwrap();
     }
 
     #[test]
