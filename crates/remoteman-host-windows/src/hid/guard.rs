@@ -6,12 +6,19 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::RemoteDesktop::{
-    ProcessIdToSessionId, WTS_SESSIONSTATE_UNLOCK, WTSActive, WTSClientProtocolType, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+    NOTIFY_FOR_ALL_SESSIONS, ProcessIdToSessionId, WTS_SESSIONSTATE_UNLOCK, WTSActive,
+    WTSClientProtocolType, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
+    WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::StationsAndDesktops::{
     GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationW, UOI_IO, UOI_NAME,
@@ -98,12 +105,139 @@ pub(crate) fn local_session(pid: u32) -> bool {
     console_session(Some(pid)).is_some()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct ConsoleSession {
-    id: u32,
-    logon_time: i64,
-    connect_time: i64,
-    signed_in: bool,
+    pub(super) id: u32,
+    pub(super) logon_time: i64,
+    pub(super) connect_time: i64,
+    pub(super) signed_in: bool,
+}
+
+// Process-wide WTS session change watcher on a dedicated HWND_MESSAGE thread.
+// Any WM_WTSSESSION_CHANGE (lock, logoff, console/remote disconnect, remote
+// control, session switch) bumps SESSION_EPOCH immediately so active scopes
+// fail closed without paying synchronous WTS RPCs on every input event.
+static SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
+static SESSION_ALIVE: AtomicBool = AtomicBool::new(false);
+static SESSION_WATCHER: OnceLock<bool> = OnceLock::new();
+
+unsafe extern "system" fn session_watch_proc(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_WTSSESSION_CHANGE => {
+            SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+            return LRESULT(0);
+        }
+        WM_DESTROY | WM_ENDSESSION => {
+            SESSION_ALIVE.store(false, Ordering::Release);
+            SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
+fn start_session_watcher() -> bool {
+    let (tx, rx) = mpsc::sync_channel::<bool>(1);
+    let spawned = std::thread::Builder::new()
+        .name("rm-session-watch".into())
+        .spawn(move || {
+            let class_name = w!("RemotemanSessionWatch.v1");
+            // SAFETY: thread-owned message-only window registered with WTS.
+            let hwnd = unsafe {
+                let Ok(module) = GetModuleHandleW(None) else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(session_watch_proc),
+                    hInstance: module.into(),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&class);
+                match CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    Some(class.hInstance),
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        let _ = tx.send(false);
+                        return;
+                    }
+                }
+            };
+            // SAFETY: hwnd is live on this thread; register for all session transitions.
+            let registered =
+                unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_ALL_SESSIONS) }.is_ok();
+            if !registered {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                let _ = tx.send(false);
+                return;
+            }
+            SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+            SESSION_ALIVE.store(true, Ordering::Release);
+            let _ = tx.send(true);
+            let mut msg = MSG::default();
+            // SAFETY: own thread queue for the message-only window.
+            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
+            SESSION_ALIVE.store(false, Ordering::Release);
+            SESSION_EPOCH.fetch_add(1, Ordering::AcqRel);
+            unsafe {
+                let _ = WTSUnRegisterSessionNotification(hwnd);
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
+}
+
+/// Returns the current session-change epoch if the WTS notification watcher
+/// is running. Returns `None` if unavailable (callers must fail closed to
+/// synchronous WTS queries).
+pub(super) fn session_epoch() -> Option<u64> {
+    let started = *SESSION_WATCHER.get_or_init(start_session_watcher);
+    (started && SESSION_ALIVE.load(Ordering::Acquire))
+        .then(|| SESSION_EPOCH.load(Ordering::Acquire))
+}
+
+/// Fast, RPC-free console session check for the hot input path.
+/// Verifies that the active console session in KUSER_SHARED_DATA still matches
+/// `expected_session` and that neither remote session nor remote control is active.
+/// Must always be paired with `session_epoch()` and `input_desktop()`.
+pub(super) fn console_session_fast(expected_session: u32) -> bool {
+    if matches!(expected_session, 0 | u32::MAX) {
+        return false;
+    }
+    // SAFETY: read-only system metrics and active console session ID.
+    unsafe {
+        WTSGetActiveConsoleSessionId() == expected_session
+            && GetSystemMetrics(SM_REMOTESESSION) == 0
+            && GetSystemMetrics(SM_REMOTECONTROL) == 0
+    }
 }
 
 // Require a user on the normal desktop. The lab separately checks its

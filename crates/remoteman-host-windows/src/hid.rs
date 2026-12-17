@@ -14,7 +14,7 @@ use crate::input::coordinates;
 #[path = "input/coordinates.rs"]
 mod coordinates;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
 mod desktop;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod device;
@@ -494,7 +494,7 @@ impl Desktop {
             if matches!(self.connection, Connection::Closed) {
                 return false;
             }
-            if !self.scope.valid() || !self.permission.as_ref().is_some_and(|live| live()) {
+            if !self.scope.maintain_valid() || !self.permission.as_ref().is_some_and(|live| live()) {
                 self.close("authorization");
                 return false;
             }
@@ -520,7 +520,8 @@ impl Desktop {
             // Permission is checked both on dequeue and after potentially slow
             // setup. A spectator never opens the device or consumes a lease.
             if matches!(self.connection, Connection::Pending) {
-                if !self.maintain(false) {
+                if !self.scope.valid_full() || !self.maintain(false) {
+                    self.close("authorization");
                     return Action::Refused;
                 }
                 self.connection = match device::Device::open_desktop() {
