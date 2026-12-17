@@ -122,6 +122,8 @@ mod d3d12test;
 mod mftest;
 #[cfg(all(windows, test))]
 mod enctest;
+#[cfg(all(windows, test))]
+mod splittest;
 #[cfg(windows)]
 mod hdr;
 #[cfg(windows)]
@@ -347,6 +349,19 @@ mod windows_main {
                     anyhow::ensure!(n <= 240, "--rate-buffer-fps {n}: from 0 to 240");
                     remoteman_encode::RATE_BUFFER_FPS.store(n, Ordering::Relaxed);
                 }
+                // NVENC: how many of the card's encoder engines share a picture, each taking a
+                // strip of it (`encode::SPLIT`; by the picture unless said). auto: as the driver likes.
+                "--split-encode" => crate::encode::SPLIT.store(
+                    match value()?.as_str() {
+                        "auto" => 0,
+                        "off" => 1,
+                        "2" => 2,
+                        "3" => 3,
+                        "4" => 4,
+                        other => anyhow::bail!("--split-encode {other}: auto, off, 2, 3 or 4"),
+                    },
+                    Ordering::Relaxed,
+                ),
                 "--allow" => {
                     for what in value()?.split(',') {
                         match what.trim() {

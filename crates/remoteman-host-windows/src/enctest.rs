@@ -22,7 +22,11 @@ const W: u32 = 1280;
 const H: u32 = 720;
 const WHITE: f32 = 203.0;
 
-fn nvidia() -> Option<Gpu> {
+pub(crate) fn nvidia() -> Option<Gpu> {
+    // `REMOTEMAN_TEST_SPLIT=N`: these tests with NVENC's split encoding that way (`encode::SPLIT`).
+    if let Some(split) = std::env::var("REMOTEMAN_TEST_SPLIT").ok().and_then(|v| v.parse().ok()) {
+        crate::encode::SPLIT.store(split, std::sync::atomic::Ordering::Relaxed);
+    }
     let _ = HMODULE::default();
     // SAFETY: plain DXGI enumeration.
     let luid = unsafe {
@@ -392,6 +396,15 @@ fn bench_gpu_pipeline() {
         if sorted.is_empty() { 0.0 } else { sorted[((sorted.len() - 1) as f64 * p) as usize] }
     };
 
+    // `REMOTEMAN_BENCH_NOISE=AMPLITUDE` (1..255): pictures of noise, a new one each frame, so
+    // frames are as large as the bitrate lets them be; without it flat bands, which cost almost
+    // no bits. `REMOTEMAN_BENCH_CASES=WxH:av1|hevc|h444:MBIT:FPS,...`: those in place of the table.
+    // `REMOTEMAN_BENCH_SPLIT=N`: NVENC's split encoding, as `--split-encode` counts it (0 the driver's choice, 1 none).
+    if let Some(split) = std::env::var("REMOTEMAN_BENCH_SPLIT").ok().and_then(|v| v.parse().ok()) {
+        crate::encode::SPLIT.store(split, std::sync::atomic::Ordering::Relaxed);
+    }
+    let noise: u32 = std::env::var("REMOTEMAN_BENCH_NOISE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let bitrate = std::cell::Cell::new(150_000_000u32);
     let bench_one = |gpu: &Gpu, label: &str, mode: Mode, w: u32, h: u32, hdr: bool, fps: u32| {
         let (fmt, input, output) = if hdr {
             (DXGI_FORMAT_R16G16B16A16_FLOAT, Input::Linear { white: 3.0 }, Output::Pq { sdr_white: 203.0 })
@@ -400,12 +413,19 @@ fn bench_gpu_pipeline() {
         };
         let bpp = if hdr { 8usize } else { 4usize };
         let mut views = Vec::new();
-        for f in 0..4u32 {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        for f in 0..if noise > 0 && !hdr { 8u32 } else { 4 } {
             let mut raw = vec![0u8; (w as usize) * (h as usize) * bpp];
             for y in 0..h as usize {
                 let val = (((y + f as usize * 31) * 5) & 0xff) as u8;
                 let row = &mut raw[y * w as usize * bpp..(y + 1) * w as usize * bpp];
                 row.fill(val);
+                if noise > 0 && !hdr {
+                    for px in row.iter_mut() {
+                        seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                        *px = (128 + ((seed >> 32) as u32 % (2 * noise.min(127) + 1)) as i32 - noise.min(127) as i32) as u8;
+                    }
+                }
             }
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: fmt,
@@ -425,7 +445,7 @@ fn bench_gpu_pipeline() {
             Ok(c) => c,
             Err(e) => { eprintln!("{label}: converter failed: {e:#}"); return; }
         };
-        let mut encoder = match encode::open(gpu, &converter.output, &Settings { mode, width: w, height: h, fps, bitrate: 150_000_000, hdr, light: None }) {
+        let mut encoder = match encode::open(gpu, &converter.output, &Settings { mode, width: w, height: h, fps, bitrate: bitrate.get(), hdr, light: None }) {
             Ok(e) => e,
             Err(e) => { eprintln!("{label}: encoder failed: {e:#}"); return; }
         };
@@ -456,14 +476,25 @@ fn bench_gpu_pipeline() {
         let mut submit_ms = Vec::new();
         let mut enc_ms = Vec::new();
         let mut tot_ms = Vec::new();
-        for n in 0..120u64 {
+        let (mut bytes, mut qp) = (0usize, 0usize);
+        // `REMOTEMAN_BENCH_PACE=1`: a frame every 1/fps seconds, as a stream has them, with the
+        // GPU left alone in between; without it one after another.
+        let pace = std::env::var("REMOTEMAN_BENCH_PACE").is_ok_and(|v| v == "1");
+        let began = Instant::now();
+        for n in 0..if pace { 360u64 } else { 120 } {
+            if pace {
+                let due = began + std::time::Duration::from_secs_f64(n as f64 / fps as f64);
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            }
             let t0 = Instant::now();
             converter.convert(gpu, &views[(n as usize) % views.len()]);
             unsafe { gpu.context.Flush(); }
             let t1 = Instant::now();
-            let _made = encoder.encode_how(0, n, How { idr: n == 0, first: n == 0, ..How::default() }).unwrap();
+            let made = encoder.encode_how(0, n, How { idr: n == 0, first: n == 0, ..How::default() }).unwrap();
             let t2 = Instant::now();
             if n >= 20 {
+                bytes += made.data.len();
+                qp += made.qp as usize;
                 submit_ms.push((t1 - t0).as_secs_f64() * 1000.0);
                 enc_ms.push((t2 - t1).as_secs_f64() * 1000.0);
                 tot_ms.push((t2 - t0).as_secs_f64() * 1000.0);
@@ -473,13 +504,32 @@ fn bench_gpu_pipeline() {
         enc_ms.sort_by(f64::total_cmp);
         tot_ms.sort_by(f64::total_cmp);
         eprintln!(
-            "{label:<36} | conv_gpu p50={:5.2} p99={:5.2} | submit={:4.2} | enc p50={:5.2} p99={:5.2} | total p50={:5.2} p99={:5.2} ms",
+            "{label:<36} | conv_gpu p50={:5.2} p99={:5.2} | submit={:4.2} | enc p50={:5.2} p99={:5.2} | total p50={:5.2} p99={:5.2} ms | {:4} KB a frame, quantiser {:.1}",
             pct(&conv_gpu, 0.5), pct(&conv_gpu, 0.99),
             pct(&submit_ms, 0.5),
             pct(&enc_ms, 0.5), pct(&enc_ms, 0.99),
             pct(&tot_ms, 0.5), pct(&tot_ms, 0.99),
+            bytes / tot_ms.len().max(1) / 1000,
+            qp as f64 / tot_ms.len().max(1) as f64,
         );
     };
+
+    if let Ok(cases) = std::env::var("REMOTEMAN_BENCH_CASES") {
+        let gpu = nvidia().expect("an NVIDIA GPU with NVENC");
+        for case in cases.split(',') {
+            let part: Vec<&str> = case.split(':').collect();
+            let (w, h) = part[0].split_once('x').expect("WxH");
+            let mode = match part[1] {
+                "av1" => Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+                "hevc" => Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+                "h444" => Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
+                other => panic!("codec {other}"),
+            };
+            bitrate.set(part[2].parse::<u32>().expect("Mbit/s") * 1_000_000);
+            bench_one(&gpu, &format!("{case}"), mode, w.parse().unwrap(), h.parse().unwrap(), false, part[3].parse().expect("fps"));
+        }
+        return;
+    }
 
     if let Some(gpu) = nvidia() {
         eprintln!("=== NVIDIA ({}) ===", gpu.adapter);

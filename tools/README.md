@@ -60,3 +60,12 @@ Capture the previous scene first. Record the Mac host-clock time in nanoseconds 
 ## Mac viewer
 
 - `tools/test-macos-gaming.sh` checks live Gaming Mode transitions, decoder restoration and fullscreen exit fitting without starting the app or connecting to a host.
+
+## What NVENC's split encoding costs the picture
+
+The Windows host cuts a picture into strips for the card's encoder engines (`--split-encode`; the default is in `crates/remoteman-host-windows/src/encode.rs`). To measure what that costs:
+
+1. On a Windows PC with an NVIDIA card, run the host's `split_quality` test with `REMOTEMAN_TEST_OUT` set to an empty directory (`cargo test --release -p remoteman-host-windows --bins split_quality -- --ignored --nocapture`). It encodes moving pictures at several bitrates with each split and writes the streams, the pictures that went into the encoder and `streams.tsv`. `crates/remoteman-host-windows/src/splittest.rs` lists its settings.
+2. On a Mac with `dav1d` and `vmaf` (Homebrew's `dav1d` and `libvmaf`), build the HEVC decoder with `swiftc -O tools/hevc-to-yuv.swift -o hevc-to-yuv`, copy the directory over and run `python3 tools/split-quality.py DIR --hevc-decoder ./hevc-to-yuv`. It prints PSNR and VMAF for each stream and how many more bits each split needs for the same quality as the driver's own choice.
+
+A 3840×2160 run of 90 pictures takes about 3 GB for each kind of picture.
