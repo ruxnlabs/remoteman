@@ -456,6 +456,9 @@ final class ViewerSession: ObservableObject {
     private(set) var cursorMotion: UInt64?
     private(set) var cursorStreamSize: CGSize?
     private(set) var canPredictCursor = false
+    /// White-box Windows OS pointer acceleration curve parameters sent by the host.
+    private(set) var pointerCurve: CursorPrediction.PointerCurve?
+    var pointerCurveChanged: ((CursorPrediction.PointerCurve?) -> Void)?
     var resetCursorPrediction: (() -> Void)?
     var cursorClicked: ((CursorClick) -> Void)?
     #endif
@@ -939,6 +942,13 @@ final class ViewerSession: ObservableObject {
                 guard let self, self.generation == gen else { return }
                 self.cursorClicked?(click)
             }
+        case "pointer_curve":
+            let curve = CursorPrediction.PointerCurve(m)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.generation == gen else { return }
+                self.pointerCurve = curve
+                self.pointerCurveChanged?(curve)
+            }
         #endif
         case "output_volume_state":
             guard let id = (m["id"] as? NSNumber)?.uint32Value else { return }
@@ -1323,7 +1333,6 @@ final class ViewerSession: ObservableObject {
                     self.client = client
                     #if os(macOS)
                     self.canPredictCursor = self.pointerHere && features.contains("cursor_motion_v1")
-                        && client.host.os == "windows"
                     #endif
                     self.features = features
                     if let reason = self.earlyClose {
@@ -1549,6 +1558,8 @@ final class ViewerSession: ObservableObject {
         cursorMotion = nil
         cursorStreamSize = nil
         canPredictCursor = false
+        pointerCurve = nil
+        pointerCurveChanged?(nil)
         resetCursorPrediction?()
         #endif
         cursorShapeChanged?()

@@ -12,7 +12,8 @@ struct CursorGain {
         mutating func observe(gain: Float, counts: Float, speed: Float) {
             // A pixel of rounding matters more on a short stroke. Weight longer
             // strokes more, but never let a single long stroke dominate forever.
-            let tolerance = max(0.10 * candidate, 1.25 / counts)
+            // Allow enough room for steep acceleration curves spanning an octave band.
+            let tolerance = max(0.22 * candidate, 1.5 / counts)
             if abs(gain - candidate) > tolerance {
                 matches = 0
                 weight = 0
@@ -24,7 +25,7 @@ struct CursorGain {
             matches = min(matches + 1, 4)
 
             if matches == 4 {
-                scale = min(2.5, max(0.5, candidate))
+                scale = min(8.0, max(0.03, candidate))
                 center = candidateSpeed
                 weight *= 0.75
                 unconfirmed = 0
@@ -46,6 +47,7 @@ struct CursorGain {
     init() {}
 
     var calibrated: Bool { bands.contains { $0.center > 0 } }
+    func calibrated(at speed: Float) -> Bool { bands[Self.band(speed)].center > 0 }
 
     static func band(_ speed: Float) -> Int {
         if speed < 3 {
@@ -56,18 +58,24 @@ struct CursorGain {
         return speed < 24 ? 6 : 7
     }
 
-    mutating func observe(dx: Float, dy: Float, actualX: Float, actualY: Float, speed: Float) {
-        guard speed.isFinite, speed > 0 else { return }
-        let counts = (dx * dx + dy * dy).squareRoot()
-        guard counts.isFinite, counts >= 4 else { return }
-
+    static func displacement(dx: Float, dy: Float, counts: Float, actualX: Float, actualY: Float) -> Float? {
+        guard counts.isFinite, counts >= 4 else { return nil }
         // Project onto the local direction. Sideways motion must not inflate
         // the gain, even on a diagonal. Allow for quantized host endpoints.
         let along = (dx * actualX + dy * actualY) / counts
         let across = abs(dx * actualY - dy * actualX) / counts
-        guard along.isFinite, along >= 0.5 * counts - 1, along <= 2.5 * counts + 1,
-              across <= max(1.5, 0.12 * along), across <= 0.3 * along else { return }
+        guard along.isFinite, along >= 0.03 * counts - 1, along <= 8.0 * counts + 1,
+              across <= max(1.5, 0.12 * along), across <= 0.3 * along else { return nil }
+        return along
+    }
+
+    @discardableResult
+    mutating func observe(dx: Float, dy: Float, actualX: Float, actualY: Float, speed: Float) -> Float? {
+        let counts = (dx * dx + dy * dy).squareRoot()
+        guard speed.isFinite, speed > 0,
+              let along = Self.displacement(dx: dx, dy: dy, counts: counts, actualX: actualX, actualY: actualY) else { return nil }
         bands[Self.band(speed)].observe(gain: along / counts, counts: counts, speed: speed)
+        return along
     }
 
     func scale(speed: Float) -> Float {
@@ -87,6 +95,8 @@ struct CursorGain {
             }
             lower = band
         }
-        return bands[index].scale
+        if bands[index].center > 0 { return bands[index].scale }
+        if let lower, speed <= 2.5 * lower.center { return lower.scale }
+        return 1
     }
 }

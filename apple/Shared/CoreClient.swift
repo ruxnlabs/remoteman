@@ -252,6 +252,21 @@ final class CoreClient: SharingLink {
     /// Which display the pointer and touch events after this are on: 0 the first, 1 the second.
     func pointerOn(_ index: UInt8) { with { rm_client_pointer_on($0, index) } }
     func pointerTo(x: Float, y: Float) { with { rm_client_pointer_to($0, x, y) } }
+    #if os(macOS)
+    func trackedPointerTo(_ point: SIMD2<Float>) -> UInt64 {
+        var id: UInt64 = 0
+        with { id = rm_client_pointer_to_tracked($0, point.x, point.y) }
+        return id
+    }
+    /// One critical section through the send queue, even with no click receipts.
+    func buttonAt(_ point: SIMD2<Float>, button: UInt8, down: Bool) -> (motion: UInt64, click: UInt64, sequence: UInt64) {
+        var motion: UInt64 = 0, click: UInt64 = 0, sequence: UInt64 = 0
+        with { handle in
+            click = rm_client_button_at_tracked(handle, point.x, point.y, button, down ? 1 : 0, &motion, &sequence)
+        }
+        return (motion, click, sequence)
+    }
+    #endif
     func pointerBy(dx: Float, dy: Float) { with { rm_client_pointer_by($0, dx, dy) } }
     #if os(macOS)
     func trackedPointerBy(dx: Float, dy: Float) -> UInt64 {

@@ -82,7 +82,11 @@ fragment float4 rm_fragment_cursor_hdr(VOut in [[stage_in]], texture2d<float> te
     if (a <= 0.0001) { return float4(0.0); }
     float3 srgb = saturate(c.rgb / a);
     float3 lin = select(pow((srgb + 0.055) / 1.055, float3(2.4)), srgb / 12.92, srgb <= 0.04045);
-    return float4(lin * a, a);
+    // Convert linear sRGB primaries into the Display P3 linear HDR render target.
+    const float3x3 srgbToP3 = float3x3(float3(0.8224621, 0.0331941, 0.0170827),
+                                       float3(0.1775380, 0.9668058, 0.0723974),
+                                       float3(0.0000000, 0.0000000, 0.9105199));
+    return float4(srgbToP3 * lin * a, a);
 }
 """
 
@@ -187,6 +191,10 @@ final class VideoRenderer {
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d) else { return nil }
         let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000, overlays: false)
+        lock.lock()
+        inFlightDrawables += 1
+        lastDrawCommitTime = CACurrentMediaTime()
+        lock.unlock()
         cb.commit()
         cb.waitUntilCompleted()
         _ = keep
@@ -309,10 +317,68 @@ final class VideoRenderer {
         return true
     }
 
+    private var refreshTarget: Double = 0
+    private var refreshDuration: Double = 0
+    private var lastDrawCommitTime: Double = 0
+    private var inFlightDrawables = 0
+    private var cursorDeadlineScheduled = false
+
+    /// Records display refresh timing from CADisplayLink so cursor-only redraws can latch
+    /// just before the scanout deadline instead of exhausting the 2-drawable pool at 1000+ Hz.
+    func noteDisplayRefresh(target: Double, duration: Double) {
+        guard target.isFinite, target > 0, duration.isFinite, duration >= 0.001, duration <= 0.1 else { return }
+        lock.lock()
+        refreshTarget = target
+        refreshDuration = duration
+        lock.unlock()
+    }
+
     // Called with lock held. Share the queued draw with incoming video.
     private func endCursorUpdate(changed: Bool) {
         if changed { needsRedraw = true }
-        let startDraw = changed && Self.onArrival && !drawQueued
+        guard changed && Self.onArrival else {
+            lock.unlock()
+            return
+        }
+        let cursorOnly = pending == nil
+        if cursorOnly && refreshDuration > 0 {
+            let now = CACurrentMediaTime()
+            let duration = refreshDuration
+            var target = refreshTarget
+            if target <= now {
+                let steps = floor((now - target) / duration) + 1
+                target += steps * duration
+            }
+            let lead = min(0.0020, 0.45 * duration)
+            let fireAt = target - lead
+            let busy = inFlightDrawables >= 1 || (now - lastDrawCommitTime) < duration * 0.6
+            if busy && fireAt > now + 0.00025 {
+                let schedule = !cursorDeadlineScheduled
+                if schedule { cursorDeadlineScheduled = true }
+                lock.unlock()
+                if schedule {
+                    presentQueue.asyncAfter(deadline: .now() + (fireAt - now)) { [weak self] in
+                        guard let self else { return }
+                        self.lock.lock()
+                        self.cursorDeadlineScheduled = false
+                        let start = (self.pending != nil || self.needsRedraw) && Self.onArrival && !self.drawQueued
+                        if start { self.drawQueued = true }
+                        self.lock.unlock()
+                        if start {
+                            self.presentQueue.async { [weak self] in
+                                guard let self else { return }
+                                self.lock.lock()
+                                self.drawQueued = false
+                                self.lock.unlock()
+                                self.draw(sized: false)
+                            }
+                        }
+                    }
+                }
+                return
+            }
+        }
+        let startDraw = !drawQueued
         if startDraw { drawQueued = true }
         lock.unlock()
         if startDraw {
@@ -402,20 +468,28 @@ final class VideoRenderer {
         return l
     }
 
-    /// Main thread: keep the layer's size and, when frames are drawn as they come, draw what needs
-    /// drawing again (a zoom, a new size, the end of a picture). Call at each display refresh.
-    func tick() {
-        guard Self.onArrival else { return draw() }
+    /// Main thread: sync `CAMetalLayer.drawableSize` immediately after a view resize or unhide
+    /// so arrival-driven draws never render into a stale drawable size.
+    func syncLayerSize() {
         lock.lock()
-        let frame = pending ?? current
-        let redraw = needsRedraw
+        let hasFrame = (pending ?? current) != nil
         lock.unlock()
-        let size = frame == nil ? CGSize(width: 16, height: 16) : drawableSize
+        let size = hasFrame ? drawableSize : CGSize(width: 16, height: 16)
         if size.width >= 1, size.height >= 1, layer.drawableSize != size {
             layer.drawableSize = size
             setNeedsRedraw()
         }
         layerSize = layer.drawableSize
+    }
+
+    /// Main thread: keep the layer's size and, when frames are drawn as they come, draw what needs
+    /// drawing again (a zoom, a new size, the end of a picture). Call at each display refresh.
+    func tick() {
+        guard Self.onArrival else { return draw() }
+        syncLayerSize()
+        lock.lock()
+        let redraw = needsRedraw
+        lock.unlock()
         if redraw { presentQueue.async { [weak self] in self?.draw(sized: false) } }
     }
 
@@ -726,6 +800,13 @@ final class VideoRenderer {
         cb.addCompletedHandler { [weak self] done in
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
+            #if os(macOS)
+            if let self {
+                self.lock.lock()
+                self.inFlightDrawables = max(0, self.inFlightDrawables - 1)
+                self.lock.unlock()
+            }
+            #endif
             // When the GPU had finished drawing it, against when it came.
             #if REMOTEMAN_METAL_STATS
                 if let ticket, !keep.isEmpty, done.status == .completed {
@@ -742,6 +823,12 @@ final class VideoRenderer {
                 self.lock.unlock()
             }
         }
+        #if os(macOS)
+        lock.lock()
+        inFlightDrawables += 1
+        lastDrawCommitTime = CACurrentMediaTime()
+        lock.unlock()
+        #endif
         cb.commit()
         if let came {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - came) / 1e6

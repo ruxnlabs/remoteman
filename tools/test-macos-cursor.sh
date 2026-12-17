@@ -7,3 +7,10 @@ trap 'rm -rf "$tmp"' EXIT
 xcrun --sdk macosx swiftc Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback}.swift \
     Tests/cursor-prediction/main.swift -o "$tmp/cursor-prediction"
 "$tmp/cursor-prediction"
+xcrun --sdk macosx swiftc Shared/HIDKeys.swift \
+    Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback,FastDesktopInput}.swift \
+    Tests/cursor-fast-input/main.swift -o "$tmp/cursor-fast-input"
+"$tmp/cursor-fast-input"
+xcrun --sdk macosx swiftc Mac/AbsoluteCursor.swift \
+    Tests/cursor-absolute/main.swift -o "$tmp/cursor-absolute"
+"$tmp/cursor-absolute"

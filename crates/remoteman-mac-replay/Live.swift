@@ -686,7 +686,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
         keyboard.suspend()
         activeMenu?.cancelTracking()
         volumePopover?.close()
-        if !clip.isHidden { hostView?.window?.makeFirstResponder(hostView); clip.isHidden = true }
+        if !clip.isHidden { hostView?.window?.makeFirstResponder(hostView); clip.isHidden = true; picture.setDisplayLinkPaused(true) }
         resetHover()
         restorePresentation()
         if let chrome, let window = picture.window { chrome.apply(to: window, session: false) }
@@ -873,6 +873,7 @@ private final class LiveWindow: NSObject, NSPopoverDelegate {
             if clip.isHidden, let window = picture.window {
                 chrome = SessionChrome(window)
                 clip.isHidden = false
+                picture.setDisplayLinkPaused(false)
                 modeChanged()
                 window.makeFirstResponder(picture)
             }
