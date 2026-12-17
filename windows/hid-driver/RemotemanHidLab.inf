@@ -1,0 +1,59 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Provider%
+CatalogFile = RemotemanHidLab.cat
+DriverVer   = 12/17/2026,0.1.0.5
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Remoteman,NTamd64.10.0...22000
+
+[Remoteman.NTamd64.10.0...22000]
+%DeviceName% = Lab,Root\RemotemanHidLab
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+RemotemanHidLab.sys = 1
+
+[DestinationDirs]
+Lab.Copy = 13
+
+[Lab.NT]
+CopyFiles = Lab.Copy
+
+[Lab.Copy]
+RemotemanHidLab.sys
+
+[Lab.NT.HW]
+AddReg = Lab.Properties
+
+[Lab.Properties]
+HKR,,FriendlyName,0x00000000,%DeviceName%
+HKR,,LowerFilters,0x00010000,"vhf"
+HKR,,Security,0x00000000,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR,,Exclusive,0x00010001,1
+
+[Lab.NT.Services]
+AddService = RemotemanHidLab,0x00000002,Lab.Service
+
+[Lab.Service]
+DisplayName   = %DeviceName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\RemotemanHidLab.sys
+
+[Lab.NT.Wdf]
+KmdfService = RemotemanHidLab,Lab.KmdfSettings
+
+[Lab.KmdfSettings]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Provider = "Remoteman"
+DeviceName = "Remoteman HID"
+DiskName = "Remoteman HID Driver"
