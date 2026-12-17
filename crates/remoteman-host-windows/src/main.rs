@@ -11,6 +11,11 @@
 //!     remoteman-host ctl [--port PORT] WORDS
 //!     remoteman-host fingerprint [--state DIR]
 //!
+//! SendInput is the default. On Windows x64, RM_INPUT_HID=desktop enables
+//! the absolute mouse, keyboard and (with v3/v4) relative mouse on the unlocked
+//! local console. RM_INPUT_HID=lab requires a locally armed hid-receiver.exe.
+//! See windows/hid-driver/README.md.
+//!
 //! `fingerprint` prints this host's fingerprint (the SHA-256 of its certificate, in lower-case
 //! hex: what a viewer checks it against) and nothing else, making its identity first if the
 //! state folder has none. Its `--state` is the host's: the installed service's is
@@ -98,6 +103,7 @@ mod sound;
 mod convert;
 #[cfg(windows)]
 mod cursor;
+mod pointer_curve;
 #[cfg(windows)]
 mod desk;
 #[cfg(windows)]
@@ -128,8 +134,12 @@ mod splittest;
 mod hdr;
 #[cfg(windows)]
 mod gamepad;
+#[cfg(any(windows, test))]
+mod hid;
 #[cfg(windows)]
 mod input;
+#[cfg(windows)]
+mod input_timing;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]

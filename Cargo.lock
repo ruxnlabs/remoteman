@@ -5066,6 +5066,7 @@ dependencies = [
  "remoteman-audio",
  "remoteman-core",
  "remoteman-encode",
+ "remoteman-proto",
  "remoteman-vcam-windows",
  "serde_json",
  "tracing",

@@ -7,19 +7,21 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use remoteman_core::host::{Accept, ClientInfo, HostHandler, Link};
+use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, InputStamp, Link};
 use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader};
-use remoteman_core::{BlobEvent, Chroma, Codec, Display, Event, Message, Mode, Packet, Placement, Side};
+use remoteman_core::{BlobEvent, Button, Chroma, Codec, Display, Event, Message, Mode, Packet, Placement, Side};
 
 use crate::clipboard::Clipboard;
 use crate::control::{Allowed, Now};
 use crate::files::Files;
+use crate::hid;
 use crate::sound::{self, Microphone, Speaker};
 
-use crate::cursor::Cursor;
+use crate::cursor::{ClickProbe, Cursor};
 use crate::display::{self, Area, Fit, Place, Screen};
 use crate::encode;
 use crate::input::Injector;
+use crate::input_timing::{Timing, measure};
 use crate::pipeline::{self, Pipeline};
 
 /// The lowest and highest bitrate a client may ask for, in bits a second. A client's ceiling
@@ -32,9 +34,6 @@ const BITRATE: std::ops::RangeInclusive<u32> = 1_000_000..=300_000_000;
 struct Live {
     mixer: remoteman_core::host::OutputMixer,
     pipeline: Pipeline,
-    /// Reporting the cursor, if the client draws it itself.
-    cursor: Option<Cursor>,
-    injector: Injector,
     monitor: u32,
     /// An in-place resize keeps the negotiated source and stream rates. If the monitor
     /// didn't give us the requested rate, negotiate it again at the new size.
@@ -55,16 +54,14 @@ struct Live {
     files: Files,
     /// The clipboard shared with the client, while it is.
     clipboard: Option<Clipboard>,
-    /// Highest clipboard sequence number accepted from the client (drops stale out-of-order blobs).
-    clipboard_seq: Option<u32>,
+    /// Last clipboard sequence number applied from the client (monotonic).
+    clipboard_seq: Option<u64>,
     /// What the client copied, on its way in: its seq, type and the content so far.
-    copied: BTreeMap<u32, (u32, String, Vec<u8>)>,
+    copied: BTreeMap<u32, (u64, String, Vec<u8>)>,
     /// What the picture is encoded as: a second display's picture is the same.
     mode: Mode,
-    /// The client's second display, while it has one: its picture, and its pointer's way in.
+    /// The client's second picture, while it has one.
     second: Option<Second>,
-    /// Which of its displays the client's pointer is on (0, or 1 for the second).
-    target: u8,
     /// HDR switched on for the client's monitor, put back as it was when this goes (held for
     /// that alone).
     _hdr: Option<crate::hdr::Switched>,
@@ -72,10 +69,76 @@ struct Live {
 
 struct Second {
     pipeline: Pipeline,
-    injector: Injector,
-    _cursor: Option<Cursor>,
     screen: Display,
     side: Side,
+}
+
+struct DisplayInput {
+    injector: Injector,
+    cursor: Option<Cursor>,
+}
+
+struct Devices {
+    primary: DisplayInput,
+    second: Option<DisplayInput>,
+    target: u8,
+    click_probe: Option<ClickProbe>,
+    link: Link,
+}
+
+/// One recorder per connection, including across picture restarts.
+#[derive(Default)]
+struct Inputs {
+    timing: Timing,
+    hid: Option<crate::hid::Backend>,
+    desktop: Option<hid::Desktop>,
+    devices: Option<Devices>,
+    retired: Option<crate::desk::RetiredDesktop>,
+}
+
+/// The normal handler owns the devices directly. With a worker, only display
+/// changes and teardown need the handler to touch them, at a core barrier.
+/// Picture, sound, camera and file callbacks never take this lock.
+enum InputPath {
+    Local(Box<Inputs>),
+    Shared(Arc<Mutex<Inputs>>),
+}
+
+impl InputPath {
+    fn with<T>(&mut self, f: impl FnOnce(&mut Inputs) -> T) -> T {
+        match self {
+            Self::Local(state) => f(state),
+            // After a worker panic the handler must still release held inputs.
+            Self::Shared(state) => f(&mut state.lock().unwrap_or_else(|e| e.into_inner())),
+        }
+    }
+
+    fn worker(&mut self) -> InputWorker {
+        // Never retarget a handle held by an earlier connection.
+        let state = Arc::new(Mutex::new(self.with(std::mem::take)));
+        *self = Self::Shared(state.clone());
+        InputWorker { input: Self::Shared(state), creator: std::thread::current().id() }
+    }
+
+    fn devices<T>(&mut self, f: impl FnOnce(&mut Devices) -> T) -> T {
+        self.with(|s| f(s.devices.as_mut().expect("a running picture has input devices")))
+    }
+}
+
+struct InputWorker {
+    input: InputPath,
+    creator: std::thread::ThreadId,
+}
+
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        self.input.with(Inputs::revoke_hid);
+        // A failed spawn drops the closure on the handler itself. That thread
+        // is still in use and must keep its own desktop binding.
+        if std::thread::current().id() != self.creator {
+            self.input.with(|s| s.retired = crate::desk::retire_worker());
+        }
+    }
 }
 
 fn input_to<'a>(primary: &'a mut Injector, second: Option<&'a mut Injector>, target: u8, event: &Event) -> &'a mut Injector {
@@ -83,10 +146,22 @@ fn input_to<'a>(primary: &'a mut Injector, second: Option<&'a mut Injector>, tar
     let on_second = match event {
         // A button is global to the desktop. Its release may arrive on another display.
         Event::Button { button, .. } => !primary.holds_button(*button) && (target == 1 || second.holds_button(*button)),
-        Event::PointerTo { .. } | Event::PointerBy { .. } | Event::Scroll { .. } | Event::Touch { .. } => target == 1,
+        Event::PointerTo { .. } | Event::ButtonAt { .. } | Event::PointerBy { .. } | Event::Scroll { .. } | Event::Touch { .. } => target == 1,
         _ => false,
     };
-    if on_second { second } else { primary }
+    let (device, other) = if on_second { (second, primary) } else { (primary, second) };
+    // A positioned release needs the destination's coordinate system even
+    // if the drag started on the other display. Move only this button.
+    if let Event::ButtonAt { button, .. } = event {
+        device.take_button_from(other, *button);
+    }
+    if matches!(event, Event::PointerTo { .. } | Event::ButtonAt { .. }) {
+        other.clear_relative_remainder();
+    }
+    if matches!(event, Event::PointerTo { .. } | Event::ButtonAt { .. } | Event::PointerBy { .. } | Event::Button { .. }) {
+        device.take_absolute_from(other);
+    }
+    device
 }
 
 /// Give the device's own monitor a faster mode than the device asked for (`fast_refresh`), and
@@ -120,6 +195,7 @@ fn size_only(old: Display, new: Display) -> bool {
 }
 
 pub struct Host {
+    input: InputPath,
     screen: Screen,
     bitrate: u32,
     fit: Fit,
@@ -155,7 +231,11 @@ const WRONG_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 
 impl Host {
     pub fn new(screen: Screen, bitrate: u32, fit: Fit, allowed: Allowed) -> Self {
-        Self { screen, bitrate, fit, allowed, clipboard_wanted: false, copies: Arc::default(), sound: None, microphone: None, mic_count: (0, 0, None), camera: Default::default(), live: None, unlocked_for_client: false, wrong: (0, None), awake: None, switched: None }
+        // The tagged timing format measures SendInput. HID has no per-event
+        // tag, so only the consent window can measure its actual delivery.
+        let timing = if hid::supervised() { Timing::default() } else { Timing::from_env() };
+        let input = InputPath::Local(Box::new(Inputs { timing, ..Default::default() }));
+        Self { input, screen, bitrate, fit, allowed, clipboard_wanted: false, copies: Arc::default(), sound: None, microphone: None, mic_count: (0, 0, None), camera: Default::default(), live: None, unlocked_for_client: false, wrong: (0, None), awake: None, switched: None }
     }
 
     /// A device has come to a locked PC (or one at its sign-in screen), which Windows shows on
@@ -343,6 +423,7 @@ impl Host {
             tracing::info!("this client doesn't draw the pointer: it is drawn into the picture");
         }
         let rumble_link = link.clone();
+        let click_probe = (cursor_apart && !hid::supervised()).then(|| ClickProbe::new(area.clone()));
         let injector = Injector::with_rumble(
             area,
             Some(Arc::new(move |pad, large, small| rumble_link.rumble(pad, large, small))),
@@ -350,7 +431,10 @@ impl Host {
         let wanted_refresh = if own.is_some() { given.refresh } else { want.refresh };
         let refresh = started.fps;
         let resize_refresh = (!started.desktop_copy && got.refresh == wanted_refresh).then_some(got.refresh);
-        self.live = Some(Live { mixer: Default::default(), pipeline, cursor, injector, monitor, resize_refresh, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, clipboard_seq: None, copied: BTreeMap::new(), mode: started.mode, second: None, target: 0, _hdr: hdr });
+        self.input.with(|s| s.devices = Some(Devices {
+            primary: DisplayInput { injector, cursor }, second: None, target: 0, click_probe, link: link.clone(),
+        }));
+        self.live = Some(Live { mixer: Default::default(), pipeline, monitor, resize_refresh, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, clipboard_seq: None, copied: BTreeMap::new(), mode: started.mode, second: None, _hdr: hdr });
         // A new picture shares the clipboard anew.
         self.share_clipboard(self.clipboard_wanted);
         {
@@ -378,14 +462,16 @@ impl Host {
     /// Stop the picture, let go of the client's keys, and put the monitor back.
     fn stop(&mut self) -> Option<Live> {
         let mut l = self.live.take()?;
+        let mut devices = self.input.with(|s| s.devices.take()).expect("live input devices");
         // The second display goes with the first.
-        if let Some(mut second) = l.second.take() {
+        if let Some(mut second) = devices.second.take() {
             second.injector.release_all();
             drop(second);
+            drop(l.second.take());
             self.screen.take_second();
         }
-        l.injector.release_all();
-        l.cursor = None;
+        devices.primary.injector.release_all();
+        drop(devices);
         if l.clipboard.take().is_some() {
             tracing::info!("the clipboard is no longer shared with the device");
         }
@@ -396,17 +482,25 @@ impl Host {
     /// monitor of its own (the driver's third) and a picture of its own in the codec of the
     /// first, with the pointer drawn into it, as the protocol asks.
     fn second_display(&mut self, on: bool, display: Option<Display>, side: Side) {
+        if hid::lab() { return; }
         let Some(l) = self.live.as_mut() else { return };
-        let target = l.target;
         let mut pressed = None;
-        if let Some(mut second) = l.second.take() {
+        if let Some(second) = l.second.take() {
+            let (mut device, target) = self.input.devices(|d| {
+                let mut second = d.second.take().expect("second display input");
+                d.primary.injector.take_absolute_from(&mut second.injector);
+                // Keep the missing destination until the next Display
+                // record, so delayed input cannot land on the primary.
+                let target = if hid::desktop_enabled() { d.target } else { std::mem::take(&mut d.target) };
+                (second, target)
+            });
             if on && side == second.side && display.is_some_and(|screen| resolution_changed(second.screen, screen)) {
-                pressed = Some(second.injector.take_pressed());
+                pressed = Some((device.injector.take_pressed(), target));
             }
-            second.injector.release_all();
+            device.injector.release_all();
+            drop(device);
             drop(second);
             self.screen.take_second();
-            l.target = 0;
         }
         let (true, Some(screen)) = (on, display) else { return };
         let link = l.link.clone();
@@ -457,11 +551,14 @@ impl Host {
             Ok((pipeline, _)) => {
                 let cursor = Cursor::start(None, area.clone(), Some(drawn)).inspect_err(|e| tracing::warn!("couldn't follow the cursor for the second display: {e}")).ok();
                 let mut injector = Injector::new(area);
-                if let Some(mut pressed) = pressed {
-                    injector.move_pressed_from(&mut pressed);
-                    l.target = target;
-                }
-                l.second = Some(Second { pipeline, injector, _cursor: cursor, screen, side });
+                self.input.devices(|d| {
+                    if let Some((mut pressed, target)) = pressed {
+                        injector.move_pressed_from(&mut pressed);
+                        d.target = target;
+                    }
+                    d.second = Some(DisplayInput { injector, cursor });
+                });
+                l.second = Some(Second { pipeline, screen, side });
             }
             Err(e) => {
                 self.screen.take_second();
@@ -594,6 +691,9 @@ impl Host {
             return;
         }
         tracing::info!(?screen, ?decoders, "the client asked for another picture");
+        // The lab window loses its grant when its picture changes. The
+        // desktop router validates the actual new geometry on each record.
+        self.input.with(|s| { if let Some(lab) = &mut s.hid { lab.revoke(); } });
         if same_modes && l.second.is_none() && self.fit != Fit::Keep && size_only(l.screen, screen) && let Some(refresh) = l.resize_refresh {
             let target = display::Mode { width: screen.width, height: screen.height, refresh };
             let resized = l.pipeline.follow_resize(|| {
@@ -620,13 +720,13 @@ impl Host {
         // The old picture goes first; then the monitor changes, the client is told, and the
         // new picture starts. A resolution change keeps the desktop's pressed inputs live
         // through either restart attempt, even if the second picture also goes away.
-        let mut pressed = resolution_changed(l.screen, screen).then(|| {
-            let mut pressed = l.injector.take_pressed();
-            if let Some(second) = &mut l.second {
+        let mut pressed = resolution_changed(l.screen, screen).then(|| self.input.devices(|d| {
+            let mut pressed = d.primary.injector.take_pressed();
+            if let Some(second) = &mut d.second {
                 pressed.move_pressed_from(&mut second.injector);
             }
             pressed
-        });
+        }));
         let Some(old) = self.stop() else { return };
         let (link, cursor_apart, ceiling, name) = (old.link.clone(), old.cursor_apart, old.ceiling, old.name.clone());
         let (was_screen, was_decoders) = (old.screen, old.decoders.clone());
@@ -653,10 +753,14 @@ impl Host {
             return Ok(());
         }
         if let Some(l) = &mut self.live {
-            if let Some(mut pressed) = pressed.take() {
-                l.injector.move_pressed_from(&mut pressed);
-            }
-            l.injector.wake_pointer();
+            self.input.devices(|d| {
+                if let Some(mut pressed) = pressed.take() {
+                    d.primary.injector.move_pressed_from(&mut pressed);
+                }
+                if !hid::supervised() {
+                    d.primary.injector.wake_pointer();
+                }
+            });
             l.pipeline.release();
         }
         Ok(())
@@ -682,14 +786,21 @@ impl HostHandler for Host {
             tracing::info!(name = %client.name, "a device came while sharing is off: turned away");
             return Err("sharing is switched off on this computer".into());
         }
-        self.unlock_for(client)?;
+        hid::status::reset();
+        let hid = hid::Backend::open().inspect_err(|_| hid::status::set("error", None, Some("lab-unavailable")))?;
+        let desktop = hid::Desktop::start()?;
+        if !hid::supervised() {
+            self.unlock_for(client)?;
+        }
         let screen = client.display;
         tracing::info!(name = %client.name, ?screen, decoders = ?client.decoders, cursor_apart = client.cursor, "client");
         // The PC and its screens kept awake from now, not from when the picture has started:
         // a picture needs the desktop drawn. And screens that have already gone dark for want
         // of input are woken, which a request to keep them on doesn't do (seen 2026-11-28: after
         // the PC's 5 minutes, every device that came failed for want of a first frame).
-        let asleep = crate::awake::displays_asleep();
+        // wake_displays synthesizes a pointer event. An unattended lab
+        // connection must not wake or move anything through SendInput.
+        let asleep = if !hid::supervised() { crate::awake::displays_asleep() } else { None };
         self.awake = crate::awake::Awake::new();
         if let Some((idle, timeout)) = asleep {
             tracing::info!(idle_s = idle, timeout_s = timeout, "the PC's displays are asleep (no input for longer than their timeout): waking them");
@@ -705,9 +816,23 @@ impl HostHandler for Host {
             tracing::error!("couldn't start the picture: {e}");
             self.awake = None;
         })?;
-        if let Some(l) = &mut self.live {
-            l.injector.wake_pointer();
+        if let Some(live) = self.live.as_ref() {
+            if live.link.wants_pointer_curve() {
+                let dpi = (screen.scale.max(1.0) * 96.0).round() as u32;
+                live.link.send_message(crate::pointer_curve::read(dpi, accepted.refresh));
+            }
         }
+        if !hid::supervised() {
+            self.input.devices(|d| d.primary.injector.wake_pointer());
+            hid::status::set("active", Some("sendinput"), None);
+        } else if desktop.is_some() {
+            hid::status::set("waiting", None, Some("first-input"));
+        }
+        self.input.with(|s| {
+            s.hid = hid;
+            s.desktop = desktop;
+            s.timing.connected();
+        });
         Ok(accepted)
     }
 
@@ -803,41 +928,259 @@ impl HostHandler for Host {
         }
     }
 
+    fn supervised_input(&self) -> bool { hid::supervised() }
+
+    fn input_clock(&self) -> Option<fn() -> i64> {
+        if hid::lab() { return Some(crate::input_timing::qpc); }
+        match &self.input {
+            InputPath::Local(s) => s.timing.clock(),
+            InputPath::Shared(_) => None, // Only queried once, before the first connection.
+        }
+    }
+
+    fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+        if !crate::input::default_on(std::env::var("RM_INPUT_WORKER").ok().as_deref()) {
+            return None;
+        }
+        Some(Box::new(self.input.worker()))
+    }
+
+    fn begin_input(&mut self, stamp: InputStamp) { self.input.with(|s| s.timing.begin(stamp, false)); }
+    fn end_input(&mut self) { self.input.with(Inputs::end_timing); }
+    fn release_input(&mut self, up: Event) { self.input.with(|s| s.release_input(&up)); }
+    fn input(&mut self, event: Event) { self.input.with(|s| s.input(event)); }
+    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> { self.input.with(|s| s.click(button, probe)) }
+    fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        self.input.with(|s| s.button_at(x, y, button, down, receipt))
+    }
+    fn pointer_moved(&mut self) { self.input.with(|s| s.pointer_moved()); }
+
+    fn left(&mut self) {
+        self.end(true);
+        // Only left() guarantees that the worker has been joined. A failed
+        // picture restart can also call end() while the worker is paused.
+        if matches!(self.input, InputPath::Shared(_)) {
+            self.input = InputPath::Local(Box::default());
+        }
+    }
+}
+
+impl InputBackend for InputWorker {
+    fn bind_permission(&mut self, live: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.input.with(|s| {
+            if let Some(desktop) = &mut s.desktop { desktop.bind(live); }
+        });
+    }
+
+    fn maintenance_interval(&self) -> Option<std::time::Duration> {
+        hid::supervised().then_some(std::time::Duration::from_millis(100))
+    }
+
+    fn maintain_fenced(&mut self, authorized: bool, held: bool) {
+        // The picture can be absent while the handler changes displays.
+        // Only maintain the existing lease. Native cleanup resumes afterwards.
+        self.input.with(|s| {
+            if let Some(desktop) = &mut s.desktop {
+                if authorized { desktop.maintain(held); } else { desktop.close("session"); }
+            }
+        });
+    }
+
+    fn maintain_input(&mut self, live: bool) {
+        self.input.with(|s| {
+            if let Some(desktop) = &mut s.desktop {
+                if !desktop.maintain(live) { s.release_native(); }
+                return;
+            }
+            let area = s.single_area();
+            if let Some(hid) = &mut s.hid { hid.maintain(area, live); }
+        });
+    }
+
+    fn release_input(&mut self, up: Event) { self.input.with(|s| s.release_input(&up)); }
+    fn finish_input(&mut self) { self.input.with(Inputs::revoke_hid); }
+    fn revoke_input(&mut self) { self.input.with(Inputs::revoke_hid); }
+    fn begin_input(&mut self, stamp: InputStamp) {
+        self.input.with(|s| match &mut s.hid {
+            Some(hid) => hid.begin(stamp.recv),
+            None => s.timing.begin(stamp, true),
+        });
+    }
+    fn end_input(&mut self) { self.input.with(Inputs::end_timing); }
+    fn input(&mut self, event: Event) { self.input.with(|s| s.input(event)); }
+    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> { self.input.with(|s| s.click(button, probe)) }
+    fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        self.input.with(|s| s.button_at(x, y, button, down, receipt))
+    }
+    fn pointer_moved(&mut self) { self.input.with(|s| s.pointer_moved()); }
+}
+
+impl Inputs {
+    fn single_area(&self) -> Option<display::Area> {
+        self.devices.as_ref().filter(|d| d.target == 0 && d.second.is_none()).map(|d| d.primary.injector.area())
+    }
+
+    fn revoke_hid(&mut self) {
+        if let Some(hid) = &mut self.hid { hid.revoke(); }
+        if let Some(desktop) = &mut self.desktop {
+            desktop.close("session");
+            self.release_native();
+        }
+    }
+
+    // A native drag or overflow key can outlive a *different* failing HID
+    // report. Only release what the two native injectors actually own.
+    fn release_native(&mut self) {
+        if let Some(devices) = &mut self.devices {
+            devices.primary.injector.release_all();
+            if let Some(second) = &mut devices.second { second.injector.release_all(); }
+        }
+    }
+
+    // A selected lab backend owns *all* input, even while waiting for
+    // consent or after a failure. Never retry a report through SendInput.
+    fn route_hid(&mut self, event: &Event) -> bool {
+        let action = if self.hid.is_none() && self.desktop.is_none() {
+            hid::Action::Native
+        } else {
+            let area = self.single_area();
+            if let Some(desktop) = &mut self.desktop {
+                let display = self.devices.as_ref().is_some_and(|d| d.target == 0 || (d.target == 1 && d.second.is_some()));
+                if !display && hid::needs_display(event) {
+                    hid::Action::Refused
+                } else {
+                    desktop.route(area, event)
+                }
+            } else if self.hid.as_mut().is_some_and(|lab| lab.send(area, event)) {
+                hid::Action::Handled
+            } else {
+                hid::Action::Refused
+            }
+        };
+        if matches!(action, hid::Action::Native) {
+            hid::status::native();
+            return false;
+        }
+        if self.desktop.as_ref().is_some_and(hid::Desktop::closed) {
+            self.release_native();
+        }
+        if matches!(action, hid::Action::Refused)
+            && matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. } | Event::ButtonAt { .. })
+            && let Some(d) = &self.devices
+        {
+            d.link.motion_refused();
+        }
+        if matches!(action, hid::Action::Handled) && matches!(event, Event::PointerTo { .. } | Event::ButtonAt { .. })
+            && let Some(d) = &mut self.devices
+        {
+            d.primary.injector.clear_relative_remainder();
+        }
+        true
+    }
+
+    fn release_input(&mut self, up: &Event) {
+        if self.hid.is_some() || self.desktop.is_some() {
+            self.revoke_hid();
+            return;
+        }
+        let Some(devices) = self.devices.as_mut() else { return };
+        devices.primary.injector.release_held(up);
+        if let Some(second) = &mut devices.second { second.injector.release_held(up); }
+    }
+
+    fn end_timing(&mut self) {
+        self.timing.end_with_clock(|| self.devices.as_ref().map(|d| d.link.now_us()));
+    }
+
     fn input(&mut self, event: Event) {
-        let Some(l) = self.live.as_mut() else { return };
+        if let Event::ButtonAt { x, y, button, down } = event {
+            self.button_at(x, y, button, down, None);
+            return;
+        }
+        if self.route_hid(&event) { return; }
+        if let Event::Text(text) = &event
+            && let Some(desktop) = &mut self.desktop
+            && let Some(devices) = self.devices.as_mut()
+        {
+            // Text injection can last seconds. Interrupt it on loss of
+            // authorization and maintain a held chord between characters.
+            devices.primary.injector.text(text, || desktop.maintain(true));
+            if desktop.closed() { self.release_native(); }
+            return;
+        }
+        let Some(l) = self.devices.as_mut() else { return };
         // Which of its displays the pointer is on from here on.
         if let Event::Display(index) = event {
             l.target = index;
             return;
         }
         let second = l.second.as_mut().map(|second| &mut second.injector);
-        let injector = input_to(&mut l.injector, second, l.target, &event);
-        let refused = injector.refused_count();
-        injector.inject(&event);
-        if matches!(event, Event::PointerBy { .. }) && injector.refused_count() != refused {
+        let injector = input_to(&mut l.primary.injector, second, l.target, &event);
+        let before = injector.refused_count();
+        injector.inject_with_timing(&event, self.timing.current());
+        if let Event::Button { button, .. } = event && let Some(desktop) = &mut self.desktop {
+            desktop.native_button(button, injector.holds_button(button));
+        }
+        if matches!(event, Event::PointerBy { .. } | Event::PointerTo { .. }) && injector.refused_count() != before {
             l.link.motion_refused();
         }
     }
 
-    fn click(&mut self, button: remoteman_core::Button) -> Option<[f32; 2]> {
-        let l = self.live.as_mut()?;
+    fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
+        self.button(Event::Button { button, down: true }, Some(probe))
+    }
+
+    fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        self.button(Event::ButtonAt { x, y, button, down }, receipt)
+    }
+
+    fn button(&mut self, event: Event, receipt: Option<bool>) -> Option<ClickSample> {
+        // VHF acceptance cannot attest to the window's click position.
+        if self.route_hid(&event) { return None; }
+        let l = self.devices.as_mut()?;
+        let display = l.target == 0 || (l.target == 1 && l.second.is_some());
         let second = l.second.as_mut().map(|second| &mut second.injector);
-        let injector = input_to(&mut l.injector, second, l.target, &Event::Button { button, down: true });
-        injector.click(button, l.target == 0 && l.cursor_apart)
+        let injector = input_to(&mut l.primary.injector, second, l.target, &event);
+        let sampler = l.click_probe.as_mut().filter(|_| l.target == 0 && receipt.is_some());
+        let mut before = None;
+        let mut timing = self.timing.current();
+        let probe = |timing: Option<&mut crate::input_timing::Injection>| {
+            if receipt == Some(true) && let Some(s) = sampler.as_ref() {
+                before = measure(timing.map(|t| &mut t.before), || s.before());
+            }
+        };
+        let (button, accepted) = match event {
+            Event::Button { button, down: true } => (button, injector.press(button, timing.as_deref_mut(), probe)),
+            Event::ButtonAt { x, y, button, down } => {
+                let result = injector.button_at(display.then_some((x, y)), button, down, timing.as_deref_mut(), probe);
+                if !result.positioned {
+                    l.link.motion_refused();
+                }
+                (button, result.fresh)
+            }
+            _ => unreachable!(),
+        };
+        if let Some(desktop) = &mut self.desktop {
+            desktop.native_button(button, injector.holds_button(button));
+        }
+        if !accepted {
+            return None;
+        }
+        let sampler = sampler?;
+        let after = measure(timing.map(|t| &mut t.after), || sampler.after())?;
+        Some(ClickSample { before, after })
     }
 
-    fn pointer_moved(&mut self) {
-        let Some(l) = &self.live else { return };
-        if let Some(c) = &l.cursor {
+    fn pointer_moved(&self) {
+        let Some(l) = self.devices.as_ref() else { return };
+        if let Some(c) = &l.primary.cursor {
             c.wake();
         }
-        if let Some(s) = &l.second && let Some(c) = &s._cursor {
+        if let Some(s) = &l.second
+            && let Some(c) = &s.cursor
+        {
             c.wake();
         }
-    }
-
-    fn left(&mut self) {
-        self.end(true);
     }
 }
 
@@ -845,6 +1188,8 @@ impl Host {
     /// The session ends. `last`: no other device is about to take its place (then the setting
     /// "lock when a device disconnects" applies).
     fn end(&mut self, last: bool) {
+        self.input.with(|s| { s.hid.take(); s.desktop.take(); });
+        hid::status::set("idle", None, None);
         *self.allowed.now.lock().unwrap() = None;
         self.clipboard_wanted = false;
         self.take_microphone(false);
@@ -872,13 +1217,13 @@ impl Host {
             let locked = crate::desk::lock_now();
             tracing::info!(locked, "the device has gone: this computer is locked (the owner's setting)");
         }
+        self.input.with(|s| s.timing.disconnect());
     }
 }
 
 #[cfg(test)]
 mod resize_tests {
     use super::*;
-    use remoteman_core::Button;
 
     #[test]
     fn only_a_valid_size_change_on_a_virtual_display_qualifies() {
@@ -914,6 +1259,56 @@ mod resize_tests {
         primary.release_all();
         second.release_all();
         assert_eq!(main_packets.lock().unwrap().len(), 2);
+        assert_eq!(second_packets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn positioned_release_uses_destination_and_clears_both_displays_fractions() {
+        let area = Area { left: 0, top: 0, width: 1280, height: 720 };
+        let (mut primary, main_packets) = Injector::recording(area);
+        let (mut second, second_packets) = Injector::recording(Area { left: -1280, ..area });
+        let half = Event::PointerBy { dx: 0.5, dy: 0.0 };
+        let down = Event::ButtonAt { x: 0.2, y: 0.3, button: Button::Back, down: true };
+        let up = Event::ButtonAt { x: 0.9, y: 0.7, button: Button::Back, down: false };
+        input_to(&mut primary, Some(&mut second), 0, &down).inject(&down);
+        for target in [0, 1] {
+            input_to(&mut primary, Some(&mut second), target, &half).inject(&half);
+        }
+        let destination = input_to(&mut primary, Some(&mut second), 1, &up);
+        assert!(destination.holds_button(Button::Back));
+        destination.inject(&up);
+        assert!(!primary.holds_button(Button::Back) && !second.holds_button(Button::Back));
+        for target in [0, 1] {
+            input_to(&mut primary, Some(&mut second), target, &half).inject(&half);
+        }
+        primary.release_all();
+        second.release_all();
+        assert_eq!(main_packets.lock().unwrap().len(), 2);
+        assert_eq!(second_packets.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_refused_move_blocks_a_repeated_press_owned_by_the_other_display() {
+        let area = Area { left: 0, top: 0, width: 1280, height: 720 };
+        let (mut primary, main_packets) = Injector::recording(area);
+        let (mut second, second_packets) = Injector::recording(Area { left: -1280, ..area });
+        let down = Event::Button { button: Button::Left, down: true };
+        let up = Event::Button { button: Button::Left, down: false };
+        let target = Event::PointerTo { x: 0.5, y: 0.5 };
+        let half = Event::PointerBy { dx: 0.5, dy: 0.0 };
+        input_to(&mut primary, Some(&mut second), 0, &half).inject(&half);
+        input_to(&mut primary, Some(&mut second), 0, &down).inject(&down);
+        second.recorded_result = (true, false);
+        input_to(&mut primary, Some(&mut second), 1, &target).inject(&target);
+        input_to(&mut primary, Some(&mut second), 1, &down).inject(&down);
+        input_to(&mut primary, Some(&mut second), 1, &up).inject(&up);
+        assert_eq!(main_packets.lock().unwrap().len(), 2);
+        assert!(!primary.holds_button(Button::Left));
+        second.recorded_result = (true, true);
+        input_to(&mut primary, Some(&mut second), 1, &target).inject(&target);
+        assert!(input_to(&mut primary, Some(&mut second), 0, &down).press(Button::Left, None, |_| {}));
+        input_to(&mut primary, Some(&mut second), 0, &half).inject(&half);
+        assert_eq!(main_packets.lock().unwrap().len(), 3);
         assert_eq!(second_packets.lock().unwrap().len(), 2);
     }
 

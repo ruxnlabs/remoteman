@@ -88,13 +88,25 @@ pub struct Allowed {
 /// second one, where the driver has a third monitor.
 pub fn features(allowed: &Allowed) -> Vec<String> {
     let mut features: Vec<String> = ["video", "input", "cursor", "configure", "mirror", "sound", "output_volume", "pen"].map(String::from).to_vec();
-    if allowed.own_monitor.load(Ordering::Relaxed) {
+    let lab = crate::hid::lab();
+    if lab {
+        features.retain(|name| name != "pen");
+    }
+    if lab || crate::input::supports_button_at() {
+        features.push("input_button_at_v1".into());
+    }
+    if crate::hid::desktop_enabled() {
+        // A capture hint is understood even on a v2 or native fallback.
+        // Only ctl status can say which driver actually opened.
+        features.push("input_relative_start_v1".into());
+    }
+    if !lab && allowed.own_monitor.load(Ordering::Relaxed) {
         features.push("placement".into());
         if allowed.second.load(Ordering::Relaxed) {
             features.push("displays".into());
         }
     }
-    if crate::gamepad::available() {
+    if !lab && crate::gamepad::available() {
         features.push("gamepad".into());
     }
     if allowed.hdr.load(Ordering::Relaxed) {
@@ -461,6 +473,7 @@ fn answer(host: &Host, allowed: &Allowed, state: &Path, line: &str) -> String {
                 "speakers_follow": allowed.speakers_follow.load(Ordering::Relaxed),
                 "microphone": allowed.microphone.load(Ordering::Relaxed),
                 "client": client,
+                "input": crate::hid::status::json(),
                 "sent": sent,
                 "update": crate::updater::status(),
             });

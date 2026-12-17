@@ -99,6 +99,21 @@ fn is_zero_f32(v: &f32) -> bool {
     *v == 0.0
 }
 
+fn valid_probe(pair: &[f32; 2]) -> bool {
+    pair.iter().all(|v| (0.0..1.0).contains(v))
+}
+
+fn omit_probe(before: &Option<[f32; 2]>) -> bool {
+    !before.as_ref().is_some_and(valid_probe)
+}
+
+fn read_probe<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<[f32; 2]>, D::Error> {
+    // Consume the entire optional field even if its type or length is wrong.
+    // A bad diagnostic must not cost us a valid click or the control stream.
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok().filter(valid_probe))
+}
+
 fn is_zero32(v: &u32) -> bool {
     *v == 0
 }
@@ -135,9 +150,15 @@ pub enum Message {
         /// Accept cursor positions tagged with the last applied input record.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cursor_motion: bool,
+        /// Include absolute moves in the same motion sequence as relative moves.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cursor_absolute: bool,
         /// Accept reliable cursor samples taken immediately after a button down.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cursor_click: bool,
+        /// Accept Windows OS pointer speed and acceleration curve parameters.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pointer_curve: bool,
         /// The client accepts optional host timings for the primary picture (kind 10).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         frame_timing: bool,
@@ -220,6 +241,28 @@ pub enum Message {
         motion: u64,
         x: f32,
         y: f32,
+        /// Optional diagnostic sample just before the down. x and y remain the sample after it.
+        #[serde(default, skip_serializing_if = "omit_probe", deserialize_with = "read_probe")]
+        before: Option<[f32; 2]>,
+    },
+    /// Host to client: Windows OS relative pointer speed and acceleration curve parameters
+    /// so the viewer can simulate host relative motion directly without black-box guessing.
+    PointerCurve {
+        /// Windows SPI_GETMOUSESPEED (1..=20, 10 is 1:1).
+        speed: u8,
+        /// Windows SPI_GETMOUSE[0..3]: threshold1, threshold2, accel (0=off, 1=EPP/2x, 2=4x).
+        threshold1: i32,
+        threshold2: i32,
+        accel: i32,
+        /// Effective display DPI (e.g. 96, 120, 144, 192).
+        dpi: u32,
+        /// Effective display refresh rate in Hz.
+        refresh: u32,
+        /// Five 16.16 fixed-point SmoothMouseXCurve / SmoothMouseYCurve points when present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        smooth_x: Option<[f32; 5]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        smooth_y: Option<[f32; 5]>,
     },
     /// The client needs a keyframe.
     Keyframe,
@@ -409,10 +452,12 @@ mod tests {
     fn hello_matches_the_spec() {
         let json = r#"{"t":"client_hello","proto":0,"name":"Anna's iPad","display":{"width":2752,"height":2064,"scale":2.0,"refresh":120},"decoders":[{"codec":"av1","chroma":"420","depth":10},{"codec":"hevc","chroma":"444","depth":10}]}"#;
         let m = Message::parse(json.as_bytes()).unwrap();
-        let Message::ClientHello { display, decoders, cursor, frame_timing, input_preview, cursor_motion, cursor_click, .. } = &m else { panic!("{m:?}") };
+        let Message::ClientHello { display, decoders, cursor, frame_timing, input_preview, cursor_motion, cursor_absolute, cursor_click, pointer_curve, .. } = &m else { panic!("{m:?}") };
         assert!(!input_preview);
         assert!(!cursor_motion);
+        assert!(!cursor_absolute);
         assert!(!cursor_click);
+        assert!(!pointer_curve);
         assert!(!cursor);
         assert!(!frame_timing);
         assert_eq!((display.width, display.refresh, display.placement), (2752, 120, Placement::Extend));
@@ -431,7 +476,37 @@ mod tests {
     fn cursor_click_preserves_stream_positions() {
         let wire = br#"{"t":"cursor_click","epoch":23,"click":9007199254740993,"motion":9007199254740992,"x":0.5,"y":0.25}"#;
         let parsed = Message::parse(wire).unwrap();
+        assert!(matches!(parsed, Message::CursorClick { before: None, .. }));
         assert_eq!(serde_json::to_vec(&parsed).unwrap(), wire);
+        let extended = br#"{"t":"cursor_click","epoch":23,"click":9007199254740993,"motion":9007199254740992,"x":0.5,"y":0.25,"before":[0.0,0.875]}"#;
+        let sample = Message::parse(extended).unwrap();
+        assert!(matches!(sample, Message::CursorClick { before: Some([0.0, 0.875]), .. }));
+        assert_eq!(serde_json::to_vec(&sample).unwrap(), extended);
+
+        // A v1 reader with only the original fields ignores the extension.
+        #[derive(Deserialize, PartialEq, Debug)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum Legacy {
+            CursorClick { epoch: u16, click: u64, motion: u64, x: f32, y: f32 },
+        }
+        assert_eq!(serde_json::from_slice::<Legacy>(extended).unwrap(), serde_json::from_slice::<Legacy>(wire).unwrap());
+    }
+
+    #[test]
+    fn bad_probe_does_not_invalidate_the_receipt() {
+        let wire = br#"{"t":"cursor_click","epoch":1,"click":3,"motion":2,"x":0.5,"y":0.25}"#;
+        let original = Message::parse(wire).unwrap();
+        for bad in ["null", "false", "{}", "[]", "[0]", "[0,0,0]", "[0,null]", r#"["0",0]"#, "[-0.1,0]", "[0,1]", "[1e40,0]"] {
+            let json = format!(r#"{{"t":"cursor_click","before":{bad},"epoch":1,"click":3,"motion":2,"x":0.5,"y":0.25}}"#);
+            assert_eq!(Message::parse(json.as_bytes()).unwrap(), original);
+        }
+        for pair in [[f32::NAN, 0.], [0., f32::INFINITY], [-0.1, 0.], [0., 1.]] {
+            let mut message = original.clone();
+            if let Message::CursorClick { before, .. } = &mut message {
+                *before = Some(pair);
+            }
+            assert_eq!(serde_json::to_vec(&message).unwrap(), wire);
+        }
     }
 
     #[test]

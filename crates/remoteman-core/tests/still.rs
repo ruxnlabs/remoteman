@@ -4,7 +4,7 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
-use remoteman_core::host::{Accept, ClientInfo, Host, HostHandler, HostOptions, Link};
+use remoteman_core::host::{Accept, ClickSample, ClientInfo, Host, HostHandler, HostOptions, Link};
 use remoteman_core::{Button, Chroma, Client, Codec, Display, Event, Frame, Handler, InputMode, Message, Mode, Options, StreamInfo};
 
 const MODE: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
@@ -53,9 +53,9 @@ impl HostHandler for Desk {
             _ => {}
         }
     }
-    fn click(&mut self, button: Button) -> Option<[f32; 2]> {
+    fn click(&mut self, button: Button, _probe: bool) -> Option<ClickSample> {
         self.input(Event::Button { button, down: true });
-        Some([self.position / 640., 0.5])
+        Some(ClickSample { before: None, after: [self.position / 640., 0.5] })
     }
     fn pointer_moved(&mut self) {
         let link = self.motion.as_ref().unwrap();
@@ -206,7 +206,7 @@ fn cursor_click_receipts() {
 
     // Queue invalid messages on the same reliable stream before the valid ones.
     for (sample, click, motion, x) in [(epoch.wrapping_sub(1), 3, 2, 0.3), (epoch, 2, 2, 0.4), (epoch, 3, 2, 1.)] {
-        p.link.send_message(Message::CursorClick { epoch: sample, click, motion, x, y: 0.5 });
+        p.link.send_message(Message::CursorClick { epoch: sample, click, motion, x, y: 0.5, before: None });
     }
     // Reverse before the release, without waiting for any cursor samples or receipts.
     p.client.send(Event::Key { usage: 4, down: true });
@@ -233,7 +233,7 @@ fn cursor_click_receipts() {
     }
     for (click, motion, x) in [(3, 2, 340.), (7, 4, 320.), (9, 4, 320.)] {
         assert_eq!(p.receipts.recv_timeout(timeout).unwrap(), Message::CursorClick {
-            epoch, click, motion, x: x / 640., y: 0.5,
+            epoch, click, motion, x: x / 640., y: 0.5, before: None,
         });
     }
     assert_eq!(p.receipts.recv_timeout(Duration::from_millis(50)), Err(mpsc::RecvTimeoutError::Timeout));
@@ -301,7 +301,7 @@ fn feedback_survives_feature_changes_and_click_follows_restart() {
     let next = first.wrapping_add(1);
     assert_eq!(p.seen.recv_timeout(timeout).unwrap(), Seen::Stream(next));
     assert_eq!(p.receipts.recv_timeout(timeout).unwrap(),
-        Message::CursorClick { epoch: next, click, motion: 0, x: 0.5, y: 0.5 });
+        Message::CursorClick { epoch: next, click, motion: 0, x: 0.5, y: 0.5, before: None });
     p.end();
 }
 

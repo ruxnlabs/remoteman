@@ -444,7 +444,7 @@ impl Input {
                 }
             }
             Event::Text(text) => self.type_text(text)?,
-            Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => {}
+            Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } | Event::ButtonAt { .. } => {}
         }
         self.conn.flush().context("talk to the compositor")?;
         Ok(())
