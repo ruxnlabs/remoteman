@@ -198,6 +198,29 @@ fn uniform(rgba: &[u8]) -> bool {
     px.all(|p| p == first)
 }
 
+/// Update stored cursor RGBA from a captured frame and report whether a cursor shape event should
+/// be emitted.
+///
+/// Hyprland 0.57.2 (NVIDIA) hands back the cursor's image as one colour throughout, all black or
+/// all clear, whatever the cursor looks like, and paints the cursor into the picture anyway. A
+/// cursor is never one colour, so such an image is not passed on: instead emit an empty shape once
+/// (and whenever clearing a prior real shape) so viewers hide their local pointer and show only
+/// the cursor in the picture rather than two cursors.
+fn apply_cursor_rgba(stored: &mut Option<(u32, u32, Vec<u8>)>, told_uniform: &mut bool, size: (u32, u32), rgba: Vec<u8>) -> bool {
+    if uniform(&rgba) {
+        let had_shape = stored.take().is_some();
+        let first = !*told_uniform;
+        if first {
+            *told_uniform = true;
+            eprintln!("the compositor's cursor image is one colour throughout: not passed on");
+        }
+        first || had_shape
+    } else {
+        *stored = Some((size.0, size.1, rgba));
+        true
+    }
+}
+
 /// The cursor, reported apart from the picture: where it is (its own session) and what it looks
 /// like (a capture session of its image).
 struct Cur {
@@ -541,18 +564,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, (Kind, u32, usize)> for St {
                     c.in_flight = false;
                     if let Some(b) = &c.buf {
                         let rgba = b.rgba();
-                        // Hyprland 0.57.2 (NVIDIA) hands back the cursor's image as one colour
-                        // throughout, all black or all clear, whatever the cursor looks like, and
-                        // paints the cursor into the picture anyway. A cursor is never one
-                        // colour, so such an image is not passed on: the device shows the cursor
-                        // in the picture, not a black square drawn over it.
-                        if uniform(&rgba) {
-                            if !c.told_uniform {
-                                c.told_uniform = true;
-                                eprintln!("the compositor's cursor image is one colour throughout: not passed on");
-                            }
-                        } else {
-                            c.rgba = Some((b.size.0, b.size.1, rgba));
+                        if apply_cursor_rgba(&mut c.rgba, &mut c.told_uniform, b.size, rgba) {
                             let report = c.report(true);
                             (st.on_event)(report);
                         }
@@ -652,3 +664,30 @@ delegate_noop!(St: ignore WlShm);
 delegate_noop!(St: ignore WlShmPool);
 delegate_noop!(St: ignore ExtImageCaptureSourceV1);
 delegate_noop!(St: ignore ExtImageCopyCaptureManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uniform_cursor_emits_empty_shape_once_and_on_clear() {
+        let mut stored = None;
+        let mut told = false;
+        let black = vec![0, 0, 0, 255, 0, 0, 0, 255];
+        // First uniform frame emits an empty shape so viewers hide their local pointer.
+        assert!(apply_cursor_rgba(&mut stored, &mut told, (2, 1), black.clone()));
+        assert!(stored.is_none());
+        assert!(told);
+        // Repeated uniform frames do not spam empty shapes.
+        assert!(!apply_cursor_rgba(&mut stored, &mut told, (2, 1), black.clone()));
+        assert!(stored.is_none());
+        // A real cursor image is stored and emitted.
+        let real = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        assert!(apply_cursor_rgba(&mut stored, &mut told, (2, 1), real.clone()));
+        assert_eq!(stored, Some((2, 1, real)));
+        // Returning to a uniform frame clears the stored shape and emits an empty shape once.
+        assert!(apply_cursor_rgba(&mut stored, &mut told, (2, 1), black.clone()));
+        assert!(stored.is_none());
+        assert!(!apply_cursor_rgba(&mut stored, &mut told, (2, 1), black));
+    }
+}
