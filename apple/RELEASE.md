@@ -87,7 +87,7 @@ EXPORT=1 apple/package-ios.sh
 
 ## App Review notes (draft — Guideline 2.1)
 
-> remoteman is a direct, peer-to-peer remote desktop viewer with no user accounts or cloud login. To stream a live desktop, install the free companion host app on any Mac, Windows, or Linux computer from https://remoteman.ruxn.com (open source: https://github.com/ruxnlabs/remoteman).
+> remoteman is a direct, peer-to-peer remote desktop viewer with no user accounts or cloud login. To stream a live desktop, install the free companion host app on any Mac, Windows, or Linux computer from https://remoteman.ruxn.com (source: https://github.com/ruxnlabs/remoteman).
 >
 > **How to test:**
 > 1. Open remoteman host on a Mac, Windows, or Linux computer on the same local network and click "Pair a Device".
