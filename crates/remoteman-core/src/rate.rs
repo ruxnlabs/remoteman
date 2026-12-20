@@ -31,23 +31,35 @@ pub const WAN_AUTO_DETECT_RTT_US: u64 = 5_000;
 pub const WAN_GENTLE_START_RTT_US: u64 = 6_000;
 /// Maximum initial bitrate on a fresh WAN connection before fast-probing (30 Mbps).
 pub const WAN_GENTLE_START_BPS: u32 = 30_000_000;
-/// Upper bound on the WAN minimum bitrate floor (4 Mbps).
-pub const WAN_FLOOR_CAP_BPS: u32 = 4_000_000;
+/// Lower bound on the WAN minimum bitrate floor (4 Mbps, unless the configured ceiling is lower).
+pub const WAN_FLOOR_MIN_BPS: u32 = 4_000_000;
+/// Upper bound on the WAN minimum bitrate floor (6 Mbps).
+pub const WAN_FLOOR_CAP_BPS: u32 = 6_000_000;
 
 /// Proactive cut factor (12% cut) on sustained queuing delay, pacer stall, or ECN CE.
 pub const PROACTIVE_CUT_PERCENT: u64 = 88;
 /// Minimum spacing between proactive cuts.
 pub const PROACTIVE_CUT_DEBOUNCE: Duration = Duration::from_millis(350);
-/// Sustained EWMA queuing delay threshold for a proactive cut (12 ms).
-pub const QDELAY_CUT_US: u64 = 12_000;
-/// EWMA queuing delay threshold above which transport bandwidth capping engages (8 ms).
-pub const QDELAY_CAP_US: u64 = 8_000;
-/// Maximum EWMA queuing delay allowed during WAN fast-probe (6 ms).
-pub const QDELAY_FAST_PROBE_MAX_US: u64 = 6_000;
-/// Maximum EWMA queuing delay considered clean for normal recovery climbs (4 ms).
-pub const QDELAY_CLEAN_US: u64 = 4_000;
-/// Pacer dwell time threshold indicating outgoing queue buildup (15 ms).
-pub const PACER_DWELL_CUT_US: u64 = 15_000;
+/// Sustained EWMA queuing delay threshold for a proactive cut while actively streaming (22 ms).
+pub const QDELAY_CUT_US: u64 = 22_000;
+/// EWMA queuing delay threshold above which transport bandwidth capping engages (16 ms).
+pub const QDELAY_CAP_US: u64 = 16_000;
+/// Maximum EWMA queuing delay allowed during WAN fast-probe (12 ms).
+pub const QDELAY_FAST_PROBE_MAX_US: u64 = 12_000;
+/// Maximum EWMA queuing delay considered clean for normal recovery climbs (10 ms, tolerating
+/// normal 4-9 ms Wi-Fi and QUIC `max_ack_delay` baseline jitter on WAN links).
+pub const QDELAY_CLEAN_US: u64 = 10_000;
+/// Pacer dwell time threshold indicating real outgoing queue buildup (20 ms).
+pub const PACER_DWELL_CUT_US: u64 = 20_000;
+/// Maximum pacer dwell time considered clean for recovery climbs and fast-probe (15 ms, leaving
+/// headroom above 60 Hz sub-frame pacing spread and OS timer slack).
+pub const PACER_DWELL_CLEAN_US: u64 = 15_000;
+/// Minimum fraction of `target` (%) the sender must actually be emitting before delay-only or
+/// transport-cap cuts engage (below this, the encoder is app-limited on idle/low-motion frames).
+pub const APP_LIMITED_SEND_PERCENT: u64 = 45;
+/// Minimum video packets sent in an observation window before delay-only or transport-cap cuts
+/// engage.
+pub const APP_LIMITED_MIN_PACKETS: u32 = 8;
 /// Fast-probe climb cadence and step during WAN gentle start (+12% every 350 ms).
 pub const FAST_PROBE_EVERY: Duration = Duration::from_millis(350);
 pub const FAST_PROBE_PERCENT: u64 = 112;
@@ -71,6 +83,12 @@ pub struct NetworkSignal {
     pub pacer_dwell_us: u64,
     pub fec_repaired_delta: u32,
     pub packets_sent_delta: u32,
+    /// Measured outgoing video send bitrate over the observation window in bits/sec
+    /// (`0` when idle or not measured).
+    pub actual_bps: u64,
+    /// True when the transport congestion controller reports the sender is application-limited
+    /// (not filling CWND, so `estimated_bps` is not a hard bottleneck cap).
+    pub app_limited: bool,
 }
 
 /// High-level adaptation phase of [`RateController`].
@@ -162,7 +180,7 @@ impl RateController {
     }
 
     /// Explicitly enable or disable WAN mode (lowers the minimum bitrate floor from 15% of ceiling
-    /// down to `min(ceiling, clamp(ceiling / 20, 2 Mbps, 4 Mbps))`).
+    /// down to `min(ceiling, clamp(ceiling / 10, 4 Mbps, 6 Mbps))`).
     pub fn set_wan_mode(&mut self, enabled: bool) {
         self.wan_mode = enabled;
     }
@@ -180,13 +198,13 @@ impl RateController {
     }
 
     /// Minimum allowed bitrate target. In LAN mode this is `max(2 Mbps, 15% * ceiling)` capped at
-    /// `ceiling`. In WAN mode it is `min(ceiling, clamp(ceiling / 20, 2 Mbps, 4 Mbps))`, so a
-    /// 150 Mbps Automatic ceiling can gracefully drop all the way down to 4 Mbps on constrained
-    /// Internet links.
+    /// `ceiling`. In WAN mode it is `min(ceiling, clamp(ceiling / 10, 4 Mbps, 6 Mbps))`, so a
+    /// 150 Mbps Automatic ceiling can gracefully drop down to 6 Mbps on constrained Internet links
+    /// while a 25 Mbps Gaming ceiling never collapses below 4 Mbps.
     pub fn floor(&self) -> u32 {
         if self.wan_mode {
             self.ceiling
-                .min((self.ceiling / 20).clamp(FLOOR_BPS, WAN_FLOOR_CAP_BPS))
+                .min((self.ceiling / 10).clamp(WAN_FLOOR_MIN_BPS, WAN_FLOOR_CAP_BPS))
         } else {
             ((self.ceiling as u64 * FLOOR_PERCENT / 100) as u32)
                 .max(FLOOR_BPS)
@@ -272,14 +290,16 @@ impl RateController {
             }
         }
 
-        // Update EWMA queuing delay (alpha = 0.25). Single-sample Wi-Fi jitter spikes are absorbed
-        // without crossing the 12 ms sustained cut threshold.
-        let inferred_qdelay = if sig.min_rtt_us > 0 {
+        // Update EWMA queuing delay (alpha = 0.25). Prefer the transport's direct `queuing_delay_us`
+        // (`latest_rtt - min_rtt`) when present rather than blindly taking `.max(smoothed_rtt - min_rtt)`,
+        // which biases upward from EWMA lag and QUIC `max_ack_delay` variance on Wi-Fi/WAN links.
+        let sample_qdelay = if sig.queuing_delay_us > 0 {
+            sig.queuing_delay_us
+        } else if sig.min_rtt_us > 0 {
             sig.smoothed_rtt_us.saturating_sub(sig.min_rtt_us)
         } else {
             0
         };
-        let sample_qdelay = sig.queuing_delay_us.max(inferred_qdelay);
         self.ewma_qdelay_us =
             (self.ewma_qdelay_us.saturating_mul(3).saturating_add(sample_qdelay)) / 4;
 
@@ -303,14 +323,25 @@ impl RateController {
             sig.pacer_dwell_us
         };
 
-        // 1. Proactive congestion triggers: sustained queuing delay, pacer buildup, or ECN CE.
-        let proactive_congested = self.ewma_qdelay_us > QDELAY_CUT_US
-            || pacer_dwell_us > PACER_DWELL_CUT_US
-            || sig.ecn_ce_delta > 0;
+        // App-limited guard: when the encoder is only emitting idle/low-motion traffic (< 45% of
+        // target or < 8 packets in the window), cutting `target` does not drain the path; ignore
+        // delay-only Wi-Fi jitter and `estimated_bps` caps while still reacting immediately to
+        // real ECN CE marks, pacer queue buildup (> 20 ms), or frame `loss()`.
+        let low_send_rate = sig.packets_sent_delta < APP_LIMITED_MIN_PACKETS
+            || (sig.actual_bps > 0
+                && sig.actual_bps.saturating_mul(100)
+                    < (self.target as u64).saturating_mul(APP_LIMITED_SEND_PERCENT));
+        let transport_app_limited = low_send_rate || sig.app_limited;
 
-        // 2. Transport bandwidth cap: target exceeds 1.15x estimated bandwidth while queuing delay
-        //    is elevated (> 8 ms).
-        let transport_exceeded = sig.estimated_bps > 0
+        // 1. Proactive congestion triggers: sustained active queuing delay, pacer buildup, or ECN CE.
+        let delay_congested = !low_send_rate && self.ewma_qdelay_us > QDELAY_CUT_US;
+        let proactive_congested =
+            delay_congested || pacer_dwell_us > PACER_DWELL_CUT_US || sig.ecn_ce_delta > 0;
+
+        // 2. Transport bandwidth cap: target exceeds 1.15x estimated bandwidth while actively
+        //    streaming (not app-limited) and queuing delay is elevated (> 16 ms).
+        let transport_exceeded = !transport_app_limited
+            && sig.estimated_bps > 0
             && (self.target as u64).saturating_mul(100) > sig.estimated_bps.saturating_mul(115)
             && self.ewma_qdelay_us > QDELAY_CAP_US;
 
@@ -358,6 +389,7 @@ impl RateController {
         // Exit Draining/Hold once the queue settles cleanly.
         if matches!(self.state, RateState::Draining | RateState::Hold)
             && self.ewma_qdelay_us < QDELAY_CLEAN_US
+            && pacer_dwell_us <= PACER_DWELL_CLEAN_US
             && !fec_warning
         {
             self.state = RateState::Steady;
@@ -368,11 +400,11 @@ impl RateController {
             return None;
         }
 
-        // 4. Fast-probe climb during WAN gentle start (+12% every 350 ms while delay stays < 6 ms).
+        // 4. Fast-probe climb during WAN gentle start (+12% every 350 ms while delay stays clean).
         if self.state == RateState::FastProbe {
             if self.ewma_qdelay_us >= QDELAY_FAST_PROBE_MAX_US
                 || sample_qdelay >= QDELAY_CUT_US
-                || pacer_dwell_us > 10_000
+                || pacer_dwell_us > PACER_DWELL_CLEAN_US
                 || fec_warning
             {
                 self.state = RateState::Hold;
@@ -399,8 +431,13 @@ impl RateController {
             return Some(self.target);
         }
 
-        // 5. Smooth recovery climb (+5% every 400 ms when clean & EWMA queuing delay < 4 ms).
-        if self.ewma_qdelay_us >= QDELAY_CLEAN_US || pacer_dwell_us > 10_000 || fec_warning {
+        // 5. Smooth recovery climb (+5% every 400 ms when clean & EWMA queuing delay < 10 ms).
+        //    Do not probe upward on a tick carrying a transient >= 16 ms queuing spike.
+        if self.ewma_qdelay_us >= QDELAY_CLEAN_US
+            || sample_qdelay >= QDELAY_CAP_US
+            || pacer_dwell_us > PACER_DWELL_CLEAN_US
+            || fec_warning
+        {
             return None;
         }
         if self
@@ -529,32 +566,37 @@ mod tests {
     }
 
     #[test]
-    fn wan_floor_drops_to_4_mbps_instead_of_22_5_mbps() {
+    fn wan_floor_keeps_usable_4_to_6_mbps_band_instead_of_legacy_22_5_or_2_mbps() {
         let mut auto_150 = RateController::new(150_000_000);
         // LAN mode preserves legacy 15% floor (22.5 Mbps).
         assert_eq!(auto_150.floor(), 22_500_000);
-        // WAN mode drops floor to 4 Mbps.
+        // WAN mode drops floor to 6 Mbps (150M / 10 clamped to [4M, 6M]).
         auto_150.set_wan_mode(true);
-        assert_eq!(auto_150.floor(), 4_000_000);
+        assert_eq!(auto_150.floor(), 6_000_000);
         let mut t = 0;
         for _ in 0..80 {
             t += 600;
             auto_150.loss(t);
         }
-        assert_eq!(auto_150.target(), 4_000_000);
+        assert_eq!(auto_150.target(), 6_000_000);
 
         let mut gaming_80 = RateController::new(80_000_000);
         gaming_80.set_wan_mode(true);
-        assert_eq!(gaming_80.floor(), 4_000_000);
+        assert_eq!(gaming_80.floor(), 6_000_000);
 
         let mut mid_50 = RateController::new(50_000_000);
         mid_50.set_wan_mode(true);
-        assert_eq!(mid_50.floor(), 2_500_000);
+        assert_eq!(mid_50.floor(), 5_000_000);
+
+        let mut gaming_25 = RateController::new(25_000_000);
+        gaming_25.set_wan_mode(true);
+        assert_eq!(gaming_25.floor(), 4_000_000);
 
         let mut low_20 = RateController::new(20_000_000);
         low_20.set_wan_mode(true);
-        assert_eq!(low_20.floor(), 2_000_000);
+        assert_eq!(low_20.floor(), 4_000_000);
 
+        // Explicit tiny ceiling below 4 Mbps is still respected.
         let mut tiny = RateController::new(1_500_000);
         tiny.set_wan_mode(true);
         assert_eq!(tiny.floor(), 1_500_000);
@@ -599,6 +641,8 @@ mod tests {
                 pacer_dwell_us: 8_000,
                 fec_repaired_delta: 0,
                 packets_sent_delta: 200,
+                actual_bps: c.target() as u64,
+                app_limited: false,
             };
             c.observe_network(sig, now);
             targets.push(c.target());
@@ -634,6 +678,8 @@ mod tests {
                 pacer_dwell_us: 8_000,
                 fec_repaired_delta: 0,
                 packets_sent_delta: 250,
+                actual_bps: c.target() as u64,
+                app_limited: false,
             };
             c.observe_network(sig, now);
             now += Duration::from_millis(100);
@@ -659,6 +705,8 @@ mod tests {
                 smoothed_rtt_us: 29_000,
                 queuing_delay_us: 1_000,
                 estimated_bps: 60_000_000,
+                packets_sent_delta: 300,
+                actual_bps: 58_000_000,
                 ..Default::default()
             };
             assert_eq!(c.observe_network(sig, now), None);
@@ -676,6 +724,9 @@ mod tests {
                 estimated_bps: 25_000_000,
                 ecn_ce_delta: if step % 4 == 0 { 1 } else { 0 },
                 pacer_dwell_us: 18_000,
+                packets_sent_delta: 200,
+                actual_bps: c.target() as u64,
+                app_limited: false,
                 ..Default::default()
             };
             if c.observe_network(sig, now).is_some() {
@@ -699,7 +750,7 @@ mod tests {
         c.set_wan_mode(true);
         let mut now = Instant::now();
 
-        // Establish steady 1 ms baseline queuing delay.
+        // Establish steady 1 ms baseline queuing delay while actively streaming at 50 Mbps.
         for _ in 0..10 {
             let sig = NetworkSignal {
                 min_rtt_us: 18_000,
@@ -707,19 +758,23 @@ mod tests {
                 queuing_delay_us: 1_000,
                 estimated_bps: 55_000_000,
                 pacer_dwell_us: 6_000,
+                packets_sent_delta: 200,
+                actual_bps: 48_000_000,
                 ..Default::default()
             };
             assert_eq!(c.observe_network(sig, now), None);
             now += Duration::from_millis(100);
         }
 
-        // Single 20 ms Wi-Fi jitter spike: EWMA rises only to ~5.75 ms (< 12 ms threshold).
+        // Single 20 ms Wi-Fi jitter spike: EWMA rises only to ~5.75 ms (< 22 ms threshold).
         let spike = NetworkSignal {
             min_rtt_us: 18_000,
             smoothed_rtt_us: 20_000,
             queuing_delay_us: 20_000,
             estimated_bps: 55_000_000,
             pacer_dwell_us: 9_000,
+            packets_sent_delta: 200,
+            actual_bps: 48_000_000,
             ..Default::default()
         };
         assert_eq!(c.observe_network(spike, now), None);
@@ -735,6 +790,8 @@ mod tests {
                 queuing_delay_us: 1_000,
                 estimated_bps: 55_000_000,
                 pacer_dwell_us: 6_000,
+                packets_sent_delta: 200,
+                actual_bps: 48_000_000,
                 ..Default::default()
             };
             assert_eq!(c.observe_network(clean, now), None);
@@ -827,5 +884,177 @@ mod tests {
         };
         assert_eq!(c.observe_network(active_stall, now), Some(52_800_000));
         assert_eq!(c.state(), RateState::Draining);
+    }
+
+    #[test]
+    fn wifi_wan_jitter_and_app_limited_idle_never_collapses_gaming_bitrate() {
+        // Reproduces live 32 ms Tailnet Wi-Fi Gaming Mode at 25 Mbps during idle/low-motion
+        // desktop (0.2-1.2 Mbps actual send rate, 0 packet loss, smoothed RTT 38-41 ms from
+        // normal Wi-Fi jitter + QUIC max_ack_delay, and low app-limited `estimated_bps`).
+        let mut c = RateController::new(25_000_000);
+        assert_eq!(c.apply_wan_gentle_start(32_000), None);
+        assert!(c.is_wan_mode());
+        assert_eq!(c.target(), 25_000_000);
+
+        let mut now = Instant::now();
+        for step in 0..300u32 {
+            // Oscillating 6-9 ms Wi-Fi baseline jitter, plus occasional 26 ms Wi-Fi blip while idle.
+            let qdelay_us = if step % 40 == 20 {
+                26_000
+            } else {
+                6_000 + (step as u64 % 4) * 1_000
+            };
+            let actual_bps = 200_000 + (step as u64 % 6) * 200_000; // 0.2 - 1.2 Mbps
+            let pkts = if step % 5 == 0 { 4 } else { 18 };
+            let sig = NetworkSignal {
+                min_rtt_us: 32_000,
+                smoothed_rtt_us: 32_000 + qdelay_us.min(9_000),
+                queuing_delay_us: qdelay_us,
+                estimated_bps: actual_bps,
+                ecn_ce_delta: 0,
+                pacer_dwell_us: 10_500,
+                fec_repaired_delta: 0,
+                packets_sent_delta: pkts,
+                actual_bps,
+                app_limited: true,
+            };
+            assert_eq!(
+                c.observe_network(sig, now),
+                None,
+                "app-limited idle traffic cut bitrate at step {step}"
+            );
+            assert_eq!(c.target(), 25_000_000);
+            now += Duration::from_millis(200);
+        }
+
+        // Also test inferred queuing delay path (`queuing_delay_us == 0`, `smoothed_rtt = 38.5 ms`).
+        for _ in 0..50 {
+            let sig = NetworkSignal {
+                min_rtt_us: 32_000,
+                smoothed_rtt_us: 38_547,
+                queuing_delay_us: 0,
+                estimated_bps: 800_000,
+                pacer_dwell_us: 9_000,
+                packets_sent_delta: 12,
+                actual_bps: 800_000,
+                app_limited: true,
+                ..Default::default()
+            };
+            assert_eq!(c.observe_network(sig, now), None);
+            assert_eq!(c.target(), 25_000_000);
+            now += Duration::from_millis(200);
+        }
+    }
+
+    #[test]
+    fn loss_cut_cleanly_recovers_to_ceiling_under_steady_wifi_jitter() {
+        let mut c = RateController::new(25_000_000);
+        c.set_wan_mode(true);
+        assert_eq!(c.floor(), 4_000_000);
+
+        // Multiple real losses drop target down toward the 4 Mbps floor (never 2 Mbps).
+        let mut t_ms = 0u64;
+        for _ in 0..10 {
+            c.loss(t_ms);
+            t_ms += 600;
+        }
+        assert_eq!(c.target(), 4_000_000);
+
+        // Now run with 0 loss, 0 ECN, normal 60 Hz pacer dwell (11 ms), and steady 7 ms Wi-Fi
+        // RTT jitter (`min_rtt = 32 ms`, `smoothed_rtt = 39 ms`). Must recover all the way back
+        // to the 25 Mbps ceiling instead of getting trapped at the floor.
+        let mut now = Instant::now();
+        for _ in 0..150 {
+            let sig = NetworkSignal {
+                min_rtt_us: 32_000,
+                smoothed_rtt_us: 39_000,
+                queuing_delay_us: 7_000,
+                estimated_bps: 30_000_000,
+                ecn_ce_delta: 0,
+                pacer_dwell_us: 11_000,
+                fec_repaired_delta: 0,
+                packets_sent_delta: 80,
+                actual_bps: c.target() as u64,
+                app_limited: false,
+            };
+            c.observe_network(sig, now);
+            now += Duration::from_millis(200);
+        }
+        assert_eq!(
+            c.target(),
+            25_000_000,
+            "failed to recover to 25 Mbps under steady 7 ms Wi-Fi jitter: target={}, state={:?}, ewma={}",
+            c.target(),
+            c.state(),
+            c.ewma_queuing_delay_us()
+        );
+        assert_eq!(c.state(), RateState::Steady);
+    }
+
+    #[test]
+    fn active_congestion_cuts_reliably_on_sustained_delay_ecn_or_pacer_buildup() {
+        // 1. Active streaming near target + sustained >25 ms queuing delay cuts reliably and fast.
+        let mut c = RateController::new(25_000_000);
+        c.set_wan_mode(true);
+        let mut now = Instant::now();
+        let mut cuts = 0u32;
+        for _ in 0..15 {
+            let sig = NetworkSignal {
+                min_rtt_us: 32_000,
+                smoothed_rtt_us: 60_000,
+                queuing_delay_us: 28_000,
+                estimated_bps: 14_000_000,
+                ecn_ce_delta: 0,
+                pacer_dwell_us: 11_000,
+                fec_repaired_delta: 0,
+                packets_sent_delta: 250,
+                actual_bps: (c.target() as u64 * 90) / 100,
+                app_limited: false,
+            };
+            if c.observe_network(sig, now).is_some() {
+                cuts += 1;
+            }
+            now += Duration::from_millis(200);
+        }
+        assert!(cuts >= 3, "expected fast proactive cuts on sustained active delay, got {cuts}");
+        assert!(
+            c.target() <= 15_000_000,
+            "expected convergence toward ~12.6-14 Mbps bottleneck, got {}",
+            c.target()
+        );
+
+        // 2. Real ECN CE and real pacer buildup (> 20 ms) STILL cut immediately even when
+        //    actual send rate is below 45% of target.
+        let mut c_ecn = RateController::new(25_000_000);
+        c_ecn.set_wan_mode(true);
+        let ecn_sig = NetworkSignal {
+            min_rtt_us: 32_000,
+            smoothed_rtt_us: 39_000,
+            queuing_delay_us: 7_000,
+            estimated_bps: 1_000_000,
+            ecn_ce_delta: 1,
+            pacer_dwell_us: 8_000,
+            packets_sent_delta: 10,
+            actual_bps: 1_000_000,
+            app_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(c_ecn.observe_network(ecn_sig, now), Some(22_000_000));
+
+        let mut c_pacer = RateController::new(25_000_000);
+        c_pacer.set_wan_mode(true);
+        let pacer_sig = NetworkSignal {
+            min_rtt_us: 32_000,
+            smoothed_rtt_us: 39_000,
+            queuing_delay_us: 7_000,
+            estimated_bps: 5_000_000,
+            ecn_ce_delta: 0,
+            pacer_dwell_us: 25_000,
+            packets_sent_delta: 40,
+            actual_bps: 5_000_000,
+            app_limited: true,
+            ..Default::default()
+        };
+        assert_eq!(c_pacer.observe_network(pacer_sig, now), Some(22_000_000));
     }
 }

@@ -531,9 +531,10 @@ mod tests {
     #[test]
     fn wan_gaming_tuning_applies_quality_vbv_and_respects_split_override() {
         let t_wan = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 60, 25_000_000, WanContext { gaming: true, rtt_us: 32_000 });
-        assert_eq!(t_wan.preset, 4);
-        assert_eq!(t_wan.multi_pass, 1);
+        assert_eq!(t_wan.preset, 3);
+        assert_eq!(t_wan.multi_pass, 0);
         assert!(t_wan.spatial_aq);
+        assert_eq!(t_wan.aq_strength, 5);
         assert_eq!(t_wan.split_mode, 3);
         assert!(t_wan.bitstream_restriction_vui);
         assert_eq!(t_wan.vbv_fps, 60);
@@ -541,8 +542,16 @@ mod tests {
         assert!(!t_wan.allow_refine);
 
         let t_4k = tuning_for_split(u32::MAX, HEVC, 3840, 2160, 120, 40_000_000, WanContext { gaming: true, rtt_us: 20_000 });
-        assert_eq!(t_4k.preset, 3);
+        assert_eq!(t_4k.preset, 2);
+        assert_eq!(t_4k.multi_pass, 0);
+        assert_eq!(t_4k.aq_strength, 5);
         assert_eq!(t_4k.vbv_fps, 120);
+
+        let t_wan_desktop = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 60, 25_000_000, WanContext { gaming: false, rtt_us: 32_000 });
+        assert_eq!(t_wan_desktop.preset, 4);
+        assert_eq!(t_wan_desktop.multi_pass, 1);
+        assert!(t_wan_desktop.spatial_aq);
+        assert_eq!(t_wan_desktop.aq_strength, 7);
 
         let t_lan = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 120, 150_000_000, WanContext { gaming: false, rtt_us: 1_000 });
         assert_eq!(t_lan.preset, 1);
@@ -559,10 +568,14 @@ mod tests {
         let t_hevc8 = tuning_for_split(u32::MAX, HEVC_8, 2560, 1440, 120, 25_000_000, WanContext { gaming: true, rtt_us: 20_000 });
         assert_eq!(t_hevc8.depth, 8);
         assert_eq!(t_hevc8.split_mode, 3);
+        assert_eq!(t_hevc8.preset, 2);
+        assert_eq!(t_hevc8.multi_pass, 0);
 
         let t_av1_8 = tuning_for_split(u32::MAX, AV1_8, 1920, 1080, 120, 20_000_000, WanContext { gaming: true, rtt_us: 20_000 });
         assert_eq!(t_av1_8.depth, 8);
         assert_eq!(t_av1_8.split_mode, 0);
+        assert_eq!(t_av1_8.preset, 2);
+        assert_eq!(t_av1_8.multi_pass, 0);
     }
 
     #[test]

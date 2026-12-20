@@ -59,7 +59,7 @@ pub struct EncodeTuningInput {
 /// Quality and rate-control tuning for NVENC across WAN gaming and LAN desktop sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WanEncodeTuning {
-    /// NVENC preset (`1` = P1, `3` = P3, `4` = P4).
+    /// NVENC preset (`1` = P1, `2` = P2, `3` = P3, `4` = P4).
     pub preset: u32,
     /// Multi-pass mode (`0` = disabled, `1` = quarter-resolution 2-pass).
     pub multi_pass: u32,
@@ -119,8 +119,17 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
     let quality_boost = (input.gaming || input.wan_rtt_us >= 8_000 || input.bitrate_bps <= 80_000_000) && !input.is_444;
     let tight_wan = quality_boost || wan_or_constrained;
 
-    let (preset, multi_pass, spatial_aq, aq_strength) = if quality_boost {
-        // P3 for >= 1440p@120 (>= 400 Mpx/s) or 4K (>= 8 Mpx); P4 for <= 1440p@60 or <= 1080p@120.
+    let (preset, multi_pass, spatial_aq, aq_strength) = if input.gaming && !input.is_444 {
+        // Interactive gaming: always 1-pass for deterministic low encode latency without
+        // second-pass p99 spikes on Ampere/Ada under 10-bit HDR and >= 60 fps motion.
+        // P3 for normal loads (< 8 Mpx, < 400 Mpx/s, <= 90 fps) and P2 for heavy loads
+        // (>= 8 Mpx, >= 400 Mpx/s, or > 90 fps), with moderate Spatial AQ (5).
+        let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000 || fps > 90;
+        let preset = if heavy { 2 } else { 3 };
+        (preset, 0, true, 5)
+    } else if quality_boost {
+        // Non-gaming WAN / constrained desktop & video: looser latency budget permits
+        // quarter-res 2-pass + P3/P4 + Spatial AQ 7.
         let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000;
         let preset = if heavy { 3 } else { 4 };
         (preset, 1, true, 7)
@@ -840,7 +849,29 @@ mod tests {
 
     #[test]
     fn wan_gaming_quality_tuning_presets_and_aq() {
-        // WAN Gaming 1080p60 HEVC 4:2:0 -> P4, quarter-res 2-pass, Spatial AQ 7, 3-strip, no refine.
+        // WAN Gaming 1728x1080@60 HEVC 4:2:0 -> P3, 1-pass (zero 2-pass p99 spikes), Spatial AQ 5,
+        // 3-strip, no refine.
+        let t_live = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 1728,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 25_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t_live.preset, 3);
+        assert_eq!(t_live.multi_pass, 0);
+        assert!(t_live.spatial_aq);
+        assert_eq!(t_live.aq_strength, 5);
+        assert_eq!(t_live.split_mode, 3);
+        assert!(!t_live.allow_refine);
+        assert_eq!(t_live.vbv_fps, 60);
+        assert!(t_live.bitstream_restriction_vui);
+        assert_eq!(t_live.first_key_scale, 2);
+
+        // WAN Gaming 1080p60 HEVC 4:2:0 -> P3, 1-pass, Spatial AQ 5, 3-strip, no refine.
         let t = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: false,
@@ -851,17 +882,17 @@ mod tests {
             gaming: true,
             wan_rtt_us: 32_000,
         });
-        assert_eq!(t.preset, 4);
-        assert_eq!(t.multi_pass, 1);
+        assert_eq!(t.preset, 3);
+        assert_eq!(t.multi_pass, 0);
         assert!(t.spatial_aq);
-        assert_eq!(t.aq_strength, 7);
+        assert_eq!(t.aq_strength, 5);
         assert_eq!(t.split_mode, 3);
         assert!(!t.allow_refine);
         assert_eq!(t.vbv_fps, 60);
         assert!(t.bitstream_restriction_vui);
         assert_eq!(t.first_key_scale, 2);
 
-        // WAN Gaming 1080p120 HEVC 4:2:0 -> P4, tight 120-fps VBV.
+        // WAN Gaming 1080p120 HEVC 4:2:0 -> P2 (fps > 90), 1-pass, AQ 5, tight 120-fps VBV.
         let t1080_120 = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: false,
@@ -872,12 +903,14 @@ mod tests {
             gaming: true,
             wan_rtt_us: 32_000,
         });
-        assert_eq!(t1080_120.preset, 4);
-        assert_eq!(t1080_120.multi_pass, 1);
+        assert_eq!(t1080_120.preset, 2);
+        assert_eq!(t1080_120.multi_pass, 0);
+        assert!(t1080_120.spatial_aq);
+        assert_eq!(t1080_120.aq_strength, 5);
         assert_eq!(t1080_120.vbv_fps, 120);
         assert_eq!(t1080_120.split_mode, 3);
 
-        // WAN Gaming 1440p60 AV1 -> P4, AV1 < 4K keeps auto split (0), no HEVC VUI flag.
+        // WAN Gaming 1440p60 AV1 -> P3, 1-pass, AQ 5, AV1 < 4K keeps auto split (0), no HEVC VUI.
         let t1440_60 = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: true,
             is_444: false,
@@ -888,15 +921,16 @@ mod tests {
             gaming: true,
             wan_rtt_us: 32_000,
         });
-        assert_eq!(t1440_60.preset, 4);
-        assert_eq!(t1440_60.multi_pass, 1);
+        assert_eq!(t1440_60.preset, 3);
+        assert_eq!(t1440_60.multi_pass, 0);
         assert!(t1440_60.spatial_aq);
+        assert_eq!(t1440_60.aq_strength, 5);
         assert_eq!(t1440_60.split_mode, 0);
         assert!(!t1440_60.bitstream_restriction_vui);
         assert!(!t1440_60.allow_refine);
         assert_eq!(t1440_60.first_key_scale, 2);
 
-        // WAN Gaming 1440p120 HEVC -> P3 (high pixel throughput), 3-strip, tight 120-fps VBV.
+        // WAN Gaming 1440p120 HEVC -> P2 (heavy pixel throughput + fps > 90), 1-pass, AQ 5, 3-strip.
         let t1440_120 = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: false,
@@ -907,16 +941,16 @@ mod tests {
             gaming: true,
             wan_rtt_us: 32_000,
         });
-        assert_eq!(t1440_120.preset, 3);
-        assert_eq!(t1440_120.multi_pass, 1);
+        assert_eq!(t1440_120.preset, 2);
+        assert_eq!(t1440_120.multi_pass, 0);
         assert!(t1440_120.spatial_aq);
-        assert_eq!(t1440_120.aq_strength, 7);
+        assert_eq!(t1440_120.aq_strength, 5);
         assert_eq!(t1440_120.split_mode, 3);
         assert_eq!(t1440_120.vbv_fps, 120);
         assert!(!t1440_120.allow_refine);
         assert_eq!(t1440_120.first_key_scale, 2);
 
-        // WAN Gaming 4K60 AV1 -> P3, 3-strip split enabled for AV1 >= 4K!
+        // WAN Gaming 4K60 AV1 -> P2 (>= 8 Mpx), 1-pass, AQ 5, 3-strip split enabled for AV1 >= 4K.
         let t4k_60 = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: true,
             is_444: false,
@@ -927,13 +961,48 @@ mod tests {
             gaming: true,
             wan_rtt_us: 32_000,
         });
-        assert_eq!(t4k_60.preset, 3);
-        assert_eq!(t4k_60.multi_pass, 1);
+        assert_eq!(t4k_60.preset, 2);
+        assert_eq!(t4k_60.multi_pass, 0);
         assert!(t4k_60.spatial_aq);
+        assert_eq!(t4k_60.aq_strength, 5);
         assert_eq!(t4k_60.split_mode, 3);
         assert!(!t4k_60.bitstream_restriction_vui);
         assert_eq!(t4k_60.vbv_fps, 60);
         assert_eq!(t4k_60.first_key_scale, 2);
+
+        // Non-gaming WAN desktop/video keeps P4/P3 + quarter-res 2-pass + Spatial AQ 7.
+        let wan_desk_1080 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 25_000_000,
+            gaming: false,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(wan_desk_1080.preset, 4);
+        assert_eq!(wan_desk_1080.multi_pass, 1);
+        assert!(wan_desk_1080.spatial_aq);
+        assert_eq!(wan_desk_1080.aq_strength, 7);
+        assert!(!wan_desk_1080.allow_refine);
+        assert_eq!(wan_desk_1080.vbv_fps, 60);
+        assert_eq!(wan_desk_1080.first_key_scale, 2);
+
+        let wan_desk_4k = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_bps: 40_000_000,
+            gaming: false,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(wan_desk_4k.preset, 3);
+        assert_eq!(wan_desk_4k.multi_pass, 1);
+        assert!(wan_desk_4k.spatial_aq);
+        assert_eq!(wan_desk_4k.aq_strength, 7);
     }
 
     #[test]
@@ -1013,7 +1082,9 @@ mod tests {
             wan_rtt_us: 1_000,
         });
         assert!(!gaming_lan.allow_refine);
-        assert_eq!(gaming_lan.preset, 3);
+        assert_eq!(gaming_lan.preset, 2);
+        assert_eq!(gaming_lan.multi_pass, 0);
+        assert_eq!(gaming_lan.aq_strength, 5);
         assert_eq!(gaming_lan.vbv_fps, 120);
 
         // WAN RTT >= 8 ms disables refine even at high bitrate.
@@ -1058,13 +1129,13 @@ mod tests {
             split: 0,
         };
         let raw = cfg.raw_with_tuning(&gaming_lan);
-        assert_eq!(raw.preset, 3);
+        assert_eq!(raw.preset, 2);
         assert_eq!(raw.split, 3);
         assert_eq!(raw.rate_buffer_div, 120);
         let raw_t = gaming_lan.raw();
-        assert_eq!(raw_t.multi_pass, 1);
+        assert_eq!(raw_t.multi_pass, 0);
         assert_eq!(raw_t.spatial_aq, 1);
-        assert_eq!(raw_t.aq_strength, 7);
+        assert_eq!(raw_t.aq_strength, 5);
         assert_eq!(raw_t.bitstream_restriction_vui, 1);
         assert_eq!(raw_t.first_key_scale, 2);
         assert_eq!(raw_t.vbv_div, 120);

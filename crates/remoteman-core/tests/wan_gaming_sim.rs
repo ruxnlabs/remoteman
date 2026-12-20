@@ -739,7 +739,7 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     // LAN floor would be 22.5 Mbps (15% of 150 Mbps).
     assert_eq!(rc.floor(), 22_500_000);
     // WAN gentle start on 32 ms RTT caps initial rate at 30 Mbps, enters FastProbe, and lowers
-    // floor to 4 Mbps (escaping the legacy 22.5 Mbps floor trap).
+    // floor to 6 Mbps (escaping the legacy 22.5 Mbps floor trap).
     assert_eq!(rc.apply_wan_gentle_start(32_000), Some(WAN_GENTLE_START_BPS));
     assert_eq!(rc.state(), RateState::FastProbe);
     assert!(rc.is_wan_mode());
@@ -798,6 +798,8 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
             pacer_dwell_us: loop_pacer.avg_dwell_us(),
             fec_repaired_delta: 0,
             packets_sent_delta: (pkt_count * 6) as u32,
+            actual_bps: target_bps as u64,
+            app_limited: false,
         };
         rc.observe_network(sig, sim_now);
         history_bps.push(rc.target());
@@ -866,6 +868,9 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
             estimated_bps: 12_000_000,
             ecn_ce_delta: 1,
             pacer_dwell_us: 18_000,
+            packets_sent_delta: 120,
+            actual_bps: rc.target() as u64,
+            app_limited: false,
             ..Default::default()
         };
         rc.observe_network(tight, sim_now);

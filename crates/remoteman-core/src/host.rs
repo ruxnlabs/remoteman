@@ -2151,6 +2151,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
     let gaming_mode = Arc::new(AtomicBool::new(false));
     let pacer_dwell_us = Arc::new(AtomicU64::new(0));
     let packets_sent = Arc::new(AtomicU64::new(0));
+    let bytes_sent = Arc::new(AtomicU64::new(0));
     let loss_ppm = Arc::new(AtomicU32::new(0));
     let repair_ppm = Arc::new(AtomicU32::new(0));
     let feedback_acc = Arc::new(Mutex::new(FeedbackAccumulator::default()));
@@ -2299,6 +2300,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
             let action = pacer.poll_next(Instant::now(), quinn_queued);
             let incoming_out = match action {
                 PaceAction::Send(pkt) => {
+                    let pkt_len = pkt.len() as u64;
                     if let Err(e) = conn.send_datagram(pkt.into()) {
                         if let Some(reason) = conn.close_reason() {
                             bail!("{reason}");
@@ -2309,6 +2311,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     }
                     if pacer.video_packets_queued() < video_pkts_before {
                         packets_sent.fetch_add(1, Ordering::Relaxed);
+                        bytes_sent.fetch_add(pkt_len, Ordering::Relaxed);
                     }
                     if video_frames_before > 0 && pacer.video_frames_queued() == 0 {
                         pacer_dwell_us.store(pacer.avg_dwell_us(), Ordering::Relaxed);
@@ -2630,10 +2633,14 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
         let mut prev_ecn_ce = 0u64;
         let mut prev_loss_events = 0u64;
         let mut prev_packets_sent = 0u64;
+        let mut prev_bytes_sent = 0u64;
+        let mut last_tick = Instant::now();
         let mut fec_window = FecWindow::default();
         let mut last_rtt_report: Option<(u64, Instant)> = None;
         loop {
             interval.tick().await;
+            let elapsed_us = last_tick.elapsed().as_micros().max(1) as u64;
+            last_tick = Instant::now();
             let snap = telemetry.snapshot();
             let ecn_ce_delta = snap.ecn_ce_events.saturating_sub(prev_ecn_ce);
             prev_ecn_ce = snap.ecn_ce_events;
@@ -2642,6 +2649,12 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
             let sent_now = packets_sent.load(Ordering::Relaxed);
             let packets_sent_delta = sent_now.saturating_sub(prev_packets_sent).min(u32::MAX as u64) as u32;
             prev_packets_sent = sent_now;
+            let bytes_now = bytes_sent.load(Ordering::Relaxed);
+            let bytes_sent_delta = bytes_now.saturating_sub(prev_bytes_sent);
+            prev_bytes_sent = bytes_now;
+            let actual_bps = ((u128::from(bytes_sent_delta).saturating_mul(8_000_000))
+                / u128::from(elapsed_us))
+                .min(u128::from(u64::MAX)) as u64;
             let fb = feedback_acc.lock().unwrap().take();
             let dwell_us = if packets_sent_delta == 0 {
                 pacer_dwell_us.store(0, Ordering::Relaxed);
@@ -2668,6 +2681,8 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     pacer_dwell_us: dwell_us,
                     fec_repaired_delta: fb.repaired_delta,
                     packets_sent_delta,
+                    actual_bps,
+                    app_limited: snap.app_limited,
                 };
                 let _ = calls.send(Call::Network(sig));
             }

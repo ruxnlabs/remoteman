@@ -22,7 +22,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use quinn::congestion::{Controller, ControllerFactory, ControllerMetrics};
@@ -121,6 +121,10 @@ pub struct TelemetrySnapshot {
     pub acked_bytes: u64,
     /// Current QUIC path MTU (max UDP payload size in bytes).
     pub current_mtu: u32,
+    /// True when the latest ACK batch was marked application-limited by QUIC (sender is not
+    /// saturating the congestion window, so `estimated_bps` reflects send rate rather than link
+    /// capacity).
+    pub app_limited: bool,
 }
 
 /// Lock-free congestion and path telemetry shared between [`GamingCc`] and higher layers.
@@ -135,6 +139,7 @@ pub struct TransportTelemetry {
     loss_events: AtomicU64,
     acked_bytes: AtomicU64,
     current_mtu: AtomicU32,
+    app_limited: AtomicBool,
 }
 
 impl TransportTelemetry {
@@ -155,6 +160,7 @@ impl TransportTelemetry {
             loss_events: self.loss_events.load(Ordering::Relaxed),
             acked_bytes: self.acked_bytes.load(Ordering::Relaxed),
             current_mtu: self.current_mtu.load(Ordering::Relaxed),
+            app_limited: self.app_limited.load(Ordering::Relaxed),
         }
     }
 
@@ -169,6 +175,7 @@ impl TransportTelemetry {
         self.loss_events.store(0, Ordering::Relaxed);
         self.acked_bytes.store(0, Ordering::Relaxed);
         self.current_mtu.store(0, Ordering::Relaxed);
+        self.app_limited.store(false, Ordering::Relaxed);
     }
 
     fn seed_initial_if_unset(&self, cwnd: u64, mtu: u16) {
@@ -428,6 +435,7 @@ pub struct GamingCc {
     // Congestion reaction debouncing.
     last_congestion_reaction: Option<Instant>,
     last_queue_trim: Option<Instant>,
+    last_app_limited: bool,
 
     // Per-batch ACK accumulators (flushed on `on_end_acks`).
     batch_acked_bytes: u64,
@@ -481,6 +489,7 @@ impl GamingCc {
             ack_batches: 0,
             last_congestion_reaction: None,
             last_queue_trim: None,
+            last_app_limited: false,
             batch_acked_bytes: 0,
             batch_min_sample_rtt: None,
             batch_earliest_sent: None,
@@ -535,6 +544,8 @@ impl GamingCc {
         t.cwnd_bytes.store(self.cwnd, Ordering::Relaxed);
         t.current_mtu
             .store(self.current_mtu as u32, Ordering::Relaxed);
+        t.app_limited
+            .store(self.last_app_limited, Ordering::Relaxed);
     }
 
     /// Internal ACK accumulator used by [`Controller::on_ack`] and deterministic unit tests.
@@ -667,11 +678,14 @@ impl GamingCc {
                     let sample_bw = rate_bytes_per_sec(self.epoch_acked_bytes, interval);
                     let cur_max = self.bw_window.max_bytes_per_sec();
                     // Always record samples when network-limited, when queuing indicates we are
-                    // saturating the bottleneck, or when an app-limited burst proves higher
-                    // capacity than our previous peak.
-                    let accept_sample = !batch.app_limited
-                        || sample_bw >= cur_max
-                        || batch.queuing_delay >= QUEUE_TRIM_THRESHOLD;
+                    // actively saturating the bottleneck (at least half of CWND in flight), or
+                    // when an app-limited burst proves higher capacity than our previous peak.
+                    // Never allow idle/app-limited traffic experiencing Wi-Fi or peer max_ack_delay
+                    // jitter to overwrite and expire a higher measured capacity.
+                    let saturating_queue = batch.queuing_delay >= QUEUE_TRIM_THRESHOLD
+                        && batch.in_flight >= self.cwnd / 2;
+                    let accept_sample =
+                        !batch.app_limited || sample_bw >= cur_max || saturating_queue;
                     if accept_sample && sample_bw > 0 {
                         self.bw_window
                             .update(self.round_count, batch.now, sample_bw);
@@ -710,10 +724,11 @@ impl GamingCc {
         let bdp = self.compute_bdp(batch.min_rtt);
         let debounce = self.debounce_rtt();
 
+        let active_pipe = !batch.app_limited || batch.in_flight >= self.cwnd / 2;
         let sustained_queue =
             self.high_qdelay_streak >= 2 || self.smoothed_queuing_delay > QUEUE_TRIM_THRESHOLD;
 
-        if sustained_queue && batch.queuing_delay > QUEUE_TRIM_THRESHOLD {
+        if active_pipe && sustained_queue && batch.queuing_delay > QUEUE_TRIM_THRESHOLD {
             self.in_startup = false;
             let can_trim = self
                 .last_queue_trim
@@ -758,8 +773,6 @@ impl GamingCc {
         } else {
             MAX_WINDOW
         };
-
-        let active_pipe = !batch.app_limited || batch.in_flight >= self.cwnd / 2;
 
         if self.in_startup {
             if active_pipe && batch.queuing_delay <= QUEUE_TRIM_THRESHOLD {
@@ -861,6 +874,7 @@ impl Controller for GamingCc {
         if let (Some(sample_rtt), Some(earliest_sent), Some(latest_sent)) =
             (sample_rtt, earliest_sent, latest_sent)
         {
+            self.last_app_limited = app_limited;
             let (min_rtt, queuing_delay, qdelay_rising) =
                 self.update_rtt_and_queuing(now, sample_rtt);
             let batch = AckBatchSummary {
@@ -1309,5 +1323,45 @@ mod tests {
         // Past BW_WINDOW_DURATION (2 s), even with only 2 rounds elapsed, the old peak expires.
         bw.update(3, t0 + Duration::from_millis(2100), 1_000_000);
         assert_eq!(bw.max_bytes_per_sec(), 1_000_000);
+    }
+
+    #[test]
+    fn app_limited_idle_with_wifi_jitter_preserves_bandwidth_and_cwnd() {
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let factory = Arc::new(GamingCcFactory::new(Arc::clone(&telemetry)));
+        let t0 = Instant::now();
+        let mut cc = GamingCc::new(factory, t0, 1200);
+        let mut pn = 0u64;
+        let mut now = t0;
+        let base_rtt = Duration::from_millis(32);
+
+        // Phase 1: Active 25 Mbps stream (~100 KB per 32 ms round) establishes baseline capacity.
+        for _ in 0..8 {
+            drive_round(&mut cc, &mut pn, &mut now, base_rtt, base_rtt, 100_000, false);
+        }
+        let active_snap = telemetry.snapshot();
+        assert!(!active_snap.app_limited);
+        let active_bw = active_snap.estimated_bps;
+        let active_cwnd = cc.window();
+        assert!(active_bw >= 20_000_000, "expected ~25 Mbps active estimate, got {active_bw}");
+
+        // Phase 2: Screen goes mostly still (~300 kbps = 1200 B per 32 ms) with 12 ms Wi-Fi +
+        // peer max_ack_delay jitter for > 3 seconds (past BW_WINDOW_DURATION). Neither estimated
+        // bandwidth nor CWND should collapse from app-limited jitter.
+        let jitter_rtt = Duration::from_millis(44);
+        for _ in 0..100 {
+            drive_round(&mut cc, &mut pn, &mut now, base_rtt, jitter_rtt, 1_200, true);
+        }
+        let idle_snap = telemetry.snapshot();
+        assert!(idle_snap.app_limited, "expected app_limited telemetry flag during idle phase");
+        assert_eq!(
+            idle_snap.estimated_bps, active_bw,
+            "app-limited jitter must not overwrite estimated_bps with idle send rate"
+        );
+        assert_eq!(
+            cc.window(),
+            active_cwnd,
+            "app-limited jitter must not collapse cwnd"
+        );
     }
 }
