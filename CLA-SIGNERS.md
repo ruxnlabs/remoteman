@@ -8,4 +8,4 @@ Add your own line at the end, in a pull request from your own account, in this f
 
 Signers marked `version 1` remain under [CLA version 1](CLA-v1.md) unless they sign version 2.
 
-- Sebastian Kopp, @s3k000, 2026-11-26, version 1
+- Sebastian Kopp, @s3k000, 2026-12-20, version 2
