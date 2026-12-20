@@ -2,7 +2,7 @@
 name = "remoteman-viewer-mac"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 
 # The Mac viewer's window, drawn by remoteman-viewer-app as on Windows and Linux, for the Swift

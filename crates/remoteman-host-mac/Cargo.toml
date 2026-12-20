@@ -2,6 +2,7 @@
 name = "remoteman-host-mac"
 version.workspace = true
 edition = "2024"
+license-file.workspace = true
 publish = false
 
 # The Mac host's window, drawn by remoteman-host-ui as on Windows and Linux, for the Swift host

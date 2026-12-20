@@ -579,7 +579,7 @@ let assets: [PlayAsset] = [
               <div class="spec-grid">
                 <div class="spec-card"><div class="spec-val">0</div><div class="spec-lbl">Data Collected</div></div>
                 <div class="spec-card"><div class="spec-val">AV1</div><div class="spec-lbl">Low-Latency HW</div></div>
-                <div class="spec-card"><div class="spec-val">Open</div><div class="spec-lbl">Source GPLv3</div></div>
+                <div class="spec-card"><div class="spec-val">Personal</div><div class="spec-lbl">Use License</div></div>
               </div>
               <div class="pill-strip">
                 <div class="fpill">Pinned Certificates</div>

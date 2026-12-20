@@ -109,17 +109,16 @@ Questions and chat happen on [Discord](https://discord.gg/rN3VARayZV), and bugs 
 
 Teams using remoteman for remote workstations, headless GPU hosts or embedded streaming can arrange paid pilots, SLA support, custom engineering and commercial licensing through [RUXN LLC Enterprise](https://ruxn.com/enterprise/). Reach us at [x@ruxn.com](mailto:x@ruxn.com).
 
+<!-- LICENSE-SUMMARY:START -->
 ## Licence
 
-Copyright (C) 2026 RUXN LLC
+Copyright (C) 2026 RUXN LLC.
 
-remoteman is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.
+Licensed under the **RUXN Personal Use License 1.0** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including a strict prohibition on any use by or with Anthropic or Claude products, models, tools or services).
 
-Some parts keep their own licences:
-
-- [windows/display-driver](windows/display-driver): MIT, a fork of zako-vdd, with what is left of Microsoft's indirect display sample under the Microsoft Public License ([its README](windows/display-driver/README.md)).
-- The optional [ropus codec](https://github.com/0x4D44/ropus) is distributed under the [BSD 3-Clause licence](https://github.com/0x4D44/ropus/blob/23a8b2885a01f1ce3e656249f3db0416fa904f30/ropus/LICENSE).
-- [vendor/](vendor): the vendored crates keep their own licences (windows-rs and windows-reactor: MIT or Apache-2.0; nv-codec-headers: MIT, in each header), in their folders.
-- Releases up to and including 0.1.2 were published under the MIT licence, and they stay under it.
+- **Commercial / business use:** requires a separate commercial license from RUXN LLC ([x@ruxn.com](mailto:x@ruxn.com)).
+- **Separate open-source components:** Separate components (windows/display-driver under MIT and MS-PL, vendor/nv-codec-headers under MIT, optional ropus under BSD-3-Clause, KWin patches under GPL-2.0-or-later, and dynamically linked FFmpeg under LGPL-2.1-or-later) keep their own licenses as listed in REUSE.toml and LICENSES/.
+- **Earlier releases:** Earlier versions remain under their original license (MIT through 0.1.2, GPL-3.0-or-later until the license switch).
+<!-- LICENSE-SUMMARY:END -->
 
 <sub>Microsoft and Windows are trademarks of the Microsoft group of companies. Apple, Mac, macOS, iPhone, iPad, App Store, and TestFlight are trademarks of Apple Inc. Google, Android, Android TV, and Google Play are trademarks of Google LLC. Intel and Arc are trademarks of Intel Corporation. Linux is the registered trademark of Linus Torvalds. remoteman is a RUXN LLC project and is not made, endorsed, or supported by any of those organizations.</sub>

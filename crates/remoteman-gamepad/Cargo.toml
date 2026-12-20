@@ -2,7 +2,7 @@
 name = "remoteman-gamepad"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Game controllers held at a viewer, as the protocol's states (docs/PROTOCOL.md, "Game
