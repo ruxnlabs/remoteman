@@ -4,7 +4,7 @@
 # Usage: cla-check.sh LOGIN [SIGNERS_FILE]
 set -eu
 
-VERSION=1
+VERSION=2
 # Accounts that sign nothing: the bots, and RUXN LLC's own.
 EXEMPT='dependabot[bot] github-actions[bot] xnixy'
 
