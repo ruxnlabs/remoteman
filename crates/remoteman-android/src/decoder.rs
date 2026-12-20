@@ -67,6 +67,11 @@ const BUFFER_FLAG_KEY_FRAME: u32 = 1;
 /// doesn't), and 8-bit streams may use a different hardware decoder than 10-bit.
 pub static CHOSEN: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
+/// Whether `Decoders.choose()` registered at least one 8-bit SDR MediaCodec decoder.
+pub fn has_8bit_decoder() -> bool {
+    CHOSEN.lock().unwrap().iter().any(|(k, _)| k.ends_with(":8"))
+}
+
 /// How long a frame may wait for room in the decoder before it is dropped: a moment in a
 /// session (a keyframe is then asked for), long in the benchmark (its recordings have one).
 pub static INPUT_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(4);
@@ -215,7 +220,13 @@ impl Decoder {
         }
         codec.start().map_err(|e| anyhow::anyhow!("start {mime}: {e:?}"))?;
         let name = codec.name().unwrap_or_default();
-        log::info!("decoding {mime} {}x{} with {name}", info.width, info.height);
+        log::info!(
+            "decoding {mime} {}-bit {}x{} ({}) with {name}",
+            info.mode.depth,
+            info.width,
+            info.height,
+            info.colour
+        );
         *self.stats.name.lock().unwrap() = name;
         let codec = Arc::new(Shared(codec));
         let stop = Arc::new(AtomicBool::new(false));

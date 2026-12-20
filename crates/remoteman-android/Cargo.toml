@@ -25,3 +25,6 @@ log = "0.4"
 serde_json = "1"
 # The QUIC library logs through tracing: with this, into logcat as well.
 tracing = { version = "0.1", features = ["log"] }
+
+[dev-dependencies]
+remoteman-core = { path = "../remoteman-core" }

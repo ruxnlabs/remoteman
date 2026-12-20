@@ -299,6 +299,9 @@ private fun Overlay(model: AppModel) {
                 if (session.soundOffered) {
                     toggleBtn(if (model.prefs.sound) "Sound" else "Muted", model.prefs.sound) { model.sound(!model.prefs.sound) }
                 }
+                if (session.configureOffered) {
+                    toggleBtn("Gaming", session.gamingOn) { model.gamingMode(!session.gamingOn) }
+                }
                 toggleBtn("Capture", model.prefs.pointerCapture) { model.pointerCapture(!model.prefs.pointerCapture) }
                 toggleBtn("Stats", model.prefs.showStats) { model.prefs.showStats(!model.prefs.showStats) }
                 val codecShort = when (model.prefs.codec) {

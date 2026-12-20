@@ -92,6 +92,8 @@ class Prefs(context: Context) {
         private set
     var pointerCapture by mutableStateOf(p.getBoolean("pointer_capture", false))
         private set
+    var gamingMode by mutableStateOf(p.getBoolean("gaming_mode", false))
+        private set
     var rumble by mutableStateOf(p.getBoolean("rumble", true))
         private set
     var theme by mutableStateOf(ThemeChoice.fromKey(p.getString("theme", null)))
@@ -107,6 +109,7 @@ class Prefs(context: Context) {
     fun touchMode(v: TouchMode) { touchMode = v; p.edit().putString("touch_mode", v.key).apply() }
     fun codec(v: CodecChoice) { codec = v; p.edit().putString("codec", v.key).apply() }
     fun pointerCapture(v: Boolean) { pointerCapture = v; p.edit().putBoolean("pointer_capture", v).apply() }
+    fun gamingMode(v: Boolean) { gamingMode = v; p.edit().putBoolean("gaming_mode", v).apply() }
     fun rumble(v: Boolean) { rumble = v; p.edit().putBoolean("rumble", v).apply() }
     fun theme(v: ThemeChoice) { theme = v; p.edit().putString("theme", v.key).apply() }
     fun accent(v: AccentChoice) { accent = v; p.edit().putString("accent", v.key).apply() }

@@ -58,12 +58,32 @@ data class StatsSnapshot(
     val hostUs: Int = 0,
     val soundHeldUs: Long = -1L,
     val soundOutUs: Long = -1L,
+    val soundRedRecovered: Long = 0L,
+    val wanRepaired: Long = 0L,
+    val wanNackRepaired: Long = 0L,
+    val wanReorderSaved: Long = 0L,
+    val wanMaxDatagram: Long = 0L,
+    val wanRttP95Us: Long = 0L,
+    val wanJitterUs: Long = 0L,
+    val wanFreezeMs: Long = 0L,
+    val wanEstimatedBps: Long = 0L,
+    val gamingActive: Boolean = false,
 ) {
     val fpsLabel: String get() = if (decoded > 0) "$fps" else "–"
     val ageLabel: String get() = if (ageUs >= 0) "%.1f ms".format(ageUs / 1000.0) else "–"
     val rttLabel: String get() = if (rttUs > 0) "%.1f ms".format(rttUs / 1000.0) else "–"
     val bitrateLabel: String get() = if (bitrateBps > 0) "%.1f Mb/s".format(bitrateBps / 1_000_000.0) else "–"
     val soundLabel: String get() = if (soundHeldUs >= 0) "%.0f ms".format(soundHeldUs / 1000.0) else "Off"
+    val wanRttP95Label: String get() = if (wanRttP95Us > 0L) "%.1f ms".format(wanRttP95Us / 1000.0) else "–"
+    val wanJitterLabel: String get() = if (wanJitterUs > 0L) "%.1f ms".format(wanJitterUs / 1000.0) else "–"
+    val wanP95JitterLabel: String
+        get() = if (wanRttP95Us > 0L) "%.1f/%.1f".format(wanRttP95Us / 1000.0, wanJitterUs / 1000.0) else "–"
+    val wanRecoveryLabel: String get() = "${wanRepaired + wanNackRepaired}/$wanReorderSaved"
+    val wanEstBpsLabel: String get() = if (wanEstimatedBps > 0L) "%.1f Mb/s".format(wanEstimatedBps / 1_000_000.0) else "–"
+    val wanFreezeLabel: String get() = "${wanFreezeMs} ms"
+    val hasWanTelemetry: Boolean
+        get() = wanRttP95Us > 0L || wanJitterUs > 0L || wanRepaired > 0L || wanNackRepaired > 0L ||
+            wanReorderSaved > 0L || wanEstimatedBps > 0L || wanFreezeMs > 0L || wanMaxDatagram > 0L
 }
 
 /**
@@ -83,6 +103,15 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         private set
     /** The computer connected to can send its sound (the switch shows only then). */
     var soundOffered by mutableStateOf(false)
+        private set
+    /** Whether Gaming Mode 2.0 is wanted (the setting); applied to the live connection. */
+    var gamingWanted = false
+        set(v) { field = v; applyGamingMode() }
+    /** Gaming Mode 2.0 is currently active on the live connection. */
+    var gamingOn by mutableStateOf(false)
+        private set
+    /** Whether the host supports live `configure` (Gaming Mode and in-place switches). */
+    var configureOffered by mutableStateOf(false)
         private set
     /** The controllers held here, as the computer's. */
     val gamepads = Gamepads()
@@ -129,7 +158,7 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         private set
 
     /** The live connection's handle (0 none); main thread only. */
-    var handle = 0L
+    var handle by mutableStateOf(0L)
         private set
     /** Bumped whenever a connection is started or left: callbacks of older ones are ignored. */
     private var generation = 0
@@ -194,6 +223,44 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         return ok
     }
 
+    /**
+     * Toggle Gaming Mode 2.0 live via `Core.setGamingMode` (AV1-first, 8-bit SDR when supported,
+     * WAN bitrate cap clamp, optional 1080p downscale on high-DPI displays over WAN; restores
+     * original settings cleanly on `on == false`).
+     */
+    fun setGamingMode(on: Boolean, displayOverride: DisplayRequest? = null, currentBitrate: Int = 0): Boolean {
+        val h = handle
+        if (h == 0L || !Core.hasConfigure(h)) return false
+        val d = displayOverride ?: sentDisplay
+        val ok = Core.setGamingMode(
+            h,
+            on,
+            d?.width ?: 0,
+            d?.height ?: 0,
+            d?.refresh ?: 0,
+            currentBitrate,
+        )
+        if (ok) {
+            gamingOn = on
+            if (displayOverride != null) sentDisplay = displayOverride
+            Log.i(TAG, "gaming mode ${if (on) "on" else "off"} (base=${d?.width ?: 0}x${d?.height ?: 0}@${d?.refresh ?: 0})")
+        }
+        return ok
+    }
+
+    private fun applyGamingMode() {
+        val h = handle
+        configureOffered = h != 0L && Core.hasConfigure(h)
+        if (h == 0L || !configureOffered) {
+            gamingOn = false
+            return
+        }
+        val want = gamingWanted
+        if (want != gamingOn) {
+            setGamingMode(want)
+        }
+    }
+
     private fun connected(gen: Int, h: Long) {
         if (h == 0L) return // onClosed has said why
         if (gen != generation || phase is Phase.Ended) {
@@ -228,6 +295,7 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         if (phase is Phase.Connecting) phase = Phase.Streaming
         gamepads.session(h)
         applySound()
+        applyGamingMode()
         tick(gen)
     }
 
@@ -260,6 +328,7 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         gamepads.release()
         handle = 0L
         applySound()
+        applyGamingMode()
         gamepads.session(0L)
         if (h != 0L) Thread { Core.close(h) }.start()
         phase = when {
@@ -293,11 +362,14 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         if (gen != generation || handle == 0L) return
         var soundHeld = -1L
         var soundOut = -1L
+        var soundRed = 0L
         val sSound = Core.soundStats(handle)
         if (sSound != null) {
             soundHeld = sSound[4]
             soundOut = sSound[5]
+            if (sSound.size > 12) soundRed = sSound[12]
         }
+        val wStats = Core.wanStats(handle)?.takeIf { it.size >= 8 }
         Core.stats(handle)?.let { s ->
             val decoded = s[3]
             val fps = (decoded - lastDecoded).coerceAtLeast(0)
@@ -316,13 +388,27 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
                 hostUs = hostUs,
                 soundHeldUs = soundHeld,
                 soundOutUs = soundOut,
+                soundRedRecovered = soundRed,
+                wanRepaired = wStats?.get(0) ?: 0L,
+                wanNackRepaired = wStats?.get(1) ?: 0L,
+                wanReorderSaved = wStats?.get(2) ?: 0L,
+                wanMaxDatagram = wStats?.get(3) ?: 0L,
+                wanRttP95Us = wStats?.get(4) ?: 0L,
+                wanJitterUs = wStats?.get(5) ?: 0L,
+                wanFreezeMs = wStats?.get(6) ?: 0L,
+                wanEstimatedBps = wStats?.get(7) ?: 0L,
+                gamingActive = gamingOn,
             )
             val age = if (s[5] >= 0) "%.1f ms".format(s[5] / 1000.0) else "–"
             stats = "shown $decoded · dropped ${s[4]} · lost ${s[0]} · keyframes ${s[1]} · round trip %.1f ms · age $age".format(s[2] / 1000.0)
         }
+        if (wStats != null && (wStats[4] > 0L || wStats[0] > 0L || wStats[1] > 0L || wStats[2] > 0L || wStats[6] > 0L)) {
+            stats += "\n" + "wan: p95 %.1f ms · jitter %.1f ms · fec ${wStats[0]} · nack ${wStats[1]} · ooo ${wStats[2]} · freeze ${wStats[6]} ms · mtu ${wStats[3]} B".format(wStats[4] / 1000.0, wStats[5] / 1000.0)
+        }
         if (sSound != null) {
             val out = if (sSound[5] >= 0) "%.0f ms".format(sSound[5] / 1000.0) else "–"
-            val line = "sound: buffer %.0f ms · out $out · concealed ${sSound[1]} of ${sSound[0] + sSound[1]} · late ${sSound[2]} · underruns ${sSound[6]}".format(sSound[4] / 1000.0)
+            val redPart = if (soundRed > 0L) " · red $soundRed" else ""
+            val line = "sound: buffer %.0f ms · out $out · concealed ${sSound[1]} of ${sSound[0] + sSound[1]} · late ${sSound[2]}$redPart · underruns ${sSound[6]}".format(sSound[4] / 1000.0)
             stats += "\n" + line
             if (++soundTicks % 5 == 0) Log.i(TAG, "$line · depth ${sSound[11]} · peak %.2f · AAudio ${sSound[7]} frames (burst ${sSound[8]}), ${if (sSound[9] == 1L) "exclusive low-latency" else "shared or not low-latency"}".format(sSound[10] / 1000.0))
         }
@@ -361,6 +447,7 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
             val code = if (h != 0L) Core.closeCode(h) else -1
             handle = 0L
             applySound()
+            applyGamingMode()
             gamepads.session(0L)
             generation++
             if (h != 0L) Thread { Core.close(h) }.start()

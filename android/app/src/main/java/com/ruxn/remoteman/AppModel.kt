@@ -78,6 +78,7 @@ class AppModel(
     init {
         nearby.changed = ::rememberCards
         session.soundWanted = prefs.sound
+        session.gamingWanted = prefs.gamingMode
         session.gamepads.rumbleEnabled = prefs.rumble
     }
 
@@ -101,6 +102,12 @@ class AppModel(
     /** Enable or disable relative mouse pointer capture (`PointerBy` over QUIC datagrams). */
     fun pointerCapture(on: Boolean) {
         prefs.pointerCapture(on)
+    }
+
+    /** Enable or disable live Gaming Mode 2.0 (AV1-first, 8-bit SDR, WAN bitrate cap & downscale). */
+    fun gamingMode(on: Boolean) {
+        prefs.gamingMode(on)
+        session.gamingWanted = on
     }
 
     /** Choose preferred codec and apply in place if a live session supports `configure`. */
@@ -141,7 +148,12 @@ class AppModel(
         val sent = session.sentDisplay
         if (sent != null && sent.width == want.width && sent.height == want.height && sent.refresh == want.refresh) return
         val placement = c.placement ?: prefs.placement
-        if (!session.reconfigure(want, placement, null)) {
+        val applied = if (session.gamingOn) {
+            session.setGamingMode(true, displayOverride = want)
+        } else {
+            session.reconfigure(want, placement, null)
+        }
+        if (!applied) {
             // Host doesn't support live `configure`: reconnect cleanly with the new size.
             val s = surface ?: return
             session.start(c, s, want, placement, prefs.codec)

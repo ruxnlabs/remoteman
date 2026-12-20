@@ -475,6 +475,62 @@ private fun Controls(model: AppModel) {
                     )
                 }
 
+                // Live Gaming Mode 2.0 toggle bar (AV1 / 8-bit SDR / WAN cap & 1080p downscale)
+                val gamingEnabled = session.configureOffered
+                val gamingActive = gamingEnabled && session.gamingOn
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            when {
+                                !gamingEnabled -> Color(0x0BFFFFFF)
+                                gamingActive -> p.glassAccentBg
+                                else -> p.glassTile
+                            },
+                        )
+                        .border(
+                            1.dp,
+                            if (gamingActive) p.glassAccent else Color(0x14FFFFFF),
+                            RoundedCornerShape(14.dp),
+                        )
+                        .clickable(enabled = gamingEnabled) { model.gamingMode(!gamingActive) }
+                        .padding(horizontal = 13.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            "Gaming Mode",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                !gamingEnabled -> p.glassMuted.copy(alpha = 0.55f)
+                                gamingActive -> p.glassAccent
+                                else -> p.glassText
+                            },
+                            maxLines = 1,
+                        )
+                        Text(
+                            if (!gamingEnabled) "Unavailable on this host" else "AV1 · 8-bit SDR · WAN tuned",
+                            fontSize = 10.sp,
+                            color = if (gamingActive) p.glassAccent.copy(alpha = 0.85f) else p.glassMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        when {
+                            !gamingEnabled -> "Off"
+                            gamingActive -> "On"
+                            else -> "Off"
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (gamingActive) p.glassAccent else p.glassMuted,
+                    )
+                }
+
                 // Quick desktop modifier/special key strip (matching iOS)
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

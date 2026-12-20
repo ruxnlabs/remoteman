@@ -1,7 +1,10 @@
 package com.ruxn.remoteman
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
+import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,8 +44,9 @@ import androidx.compose.ui.viewinterop.AndroidView
  * - Finger touches on phones/tablets follow [Prefs.touchMode]: [TouchMode.Trackpad] by default
  *   (drag moves cursor, tap clicks, two-finger tap right-clicks, two-finger drag scrolls), or
  *   [TouchMode.Direct] (multi-touch forwarded directly).
- * - External mice send absolute pointer/buttons/scroll normally, or relative `Core.pointerBy`
- *   deltas (over QUIC input datagrams) while [Prefs.pointerCapture] is on and controls are hidden.
+ * - External mice send absolute pointer/buttons/scroll normally, or relative `Core.pointerByFps`
+ *   deltas (coalesced via `WanPointerCoalescer` over QUIC input datagrams) while
+ *   [Prefs.pointerCapture] is on and controls are hidden.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
@@ -70,6 +75,43 @@ fun Picture(model: AppModel) {
                 if (model.isTv) {
                     v.isFocusable = false
                     v.isFocusableInTouchMode = false
+                }
+            }
+        }
+
+        // Report real Android Choreographer display Vsync timing onto the host session clock at
+        // ~4 Hz so hosts advertising `vsync_phase_v1` can phase-lock capture to scanout.
+        val sessionHandle = model.session.handle
+        val streaming = model.session.phase == Phase.Streaming
+        DisposableEffect(streaming, sessionHandle, view) {
+            if (!streaming || sessionHandle == 0L) {
+                onDispose {}
+            } else {
+                val choreographer = Choreographer.getInstance()
+                val mainHandler = Handler(Looper.getMainLooper())
+                var active = true
+                lateinit var frameCallback: Choreographer.FrameCallback
+                val rearm = Runnable {
+                    if (active && model.session.handle == sessionHandle) {
+                        choreographer.postFrameCallback(frameCallback)
+                    }
+                }
+                frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
+                    val live = model.session.handle
+                    if (!active || live == 0L || live != sessionHandle) return@FrameCallback
+                    val fallbackHz = model.session.sentDisplay?.refresh?.takeIf { it > 0 }?.toFloat() ?: 60f
+                    val displayHz = view?.display?.refreshRate?.takeIf { it > 0f } ?: fallbackHz
+                    val hz = displayHz.coerceIn(24f, 240f)
+                    val periodMicros = Math.round(1_000_000f / hz).coerceIn(1_000, 100_000)
+                    val nextVsyncNanos = frameTimeNanos + periodMicros.toLong() * 1_000L
+                    Core.sendVsyncPhase(live, nextVsyncNanos, periodMicros)
+                    mainHandler.postDelayed(rearm, 250L)
+                }
+                choreographer.postFrameCallback(frameCallback)
+                onDispose {
+                    active = false
+                    mainHandler.removeCallbacks(rearm)
+                    choreographer.removeFrameCallback(frameCallback)
                 }
             }
         }
@@ -159,7 +201,7 @@ private fun mouse(model: AppModel, v: View, e: MotionEvent): Boolean {
 
 /**
  * Relative mouse while Android Pointer Capture is active: `e.x` and `e.y` are raw relative deltas
- * (in pixels) sent over QUIC input datagrams via `Core.pointerBy`.
+ * (in pixels) routed through `WanPointerCoalescer` -> `Core.pointerByFps` over QUIC datagrams.
  */
 private fun capturedMouse(model: AppModel, e: MotionEvent): Boolean {
     val h = model.session.handle
@@ -168,7 +210,7 @@ private fun capturedMouse(model: AppModel, e: MotionEvent): Boolean {
         MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
             val dx = e.x
             val dy = e.y
-            if (dx != 0f || dy != 0f) Core.pointerBy(h, dx, dy)
+            if (dx != 0f || dy != 0f) Core.pointerByFps(h, dx, dy)
         }
         else -> mouseButtonsAndWheel(h, e)
     }

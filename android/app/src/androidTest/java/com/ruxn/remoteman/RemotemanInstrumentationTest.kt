@@ -10,6 +10,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -37,7 +38,11 @@ class RemotemanInstrumentationTest {
         // New JNI exports must resolve cleanly and safely guard handle == 0L.
         assertFalse(Core.hasConfigure(0L))
         assertFalse(Core.configure(0L, 1280, 720, 1f, 60, 3, "av1,hevc-8"))
+        assertFalse(Core.setGamingMode(0L, true, 1920, 1080, 60, 0))
+        assertFalse(Core.sendVsyncPhase(0L, 1_000_000L, 16_667))
+        assertNull(Core.wanStats(0L))
         Core.pointerBy(0L, 4f, -3f)
+        Core.pointerByFps(0L, 4f, -3f)
         Core.useDecoderDepth("video/hevc", 8, "c2.android.hevc.decoder")
     }
 

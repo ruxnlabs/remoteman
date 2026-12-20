@@ -38,6 +38,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -322,16 +323,51 @@ fun StatsHudCard(snapshot: StatsSnapshot, stream: String, compact: Boolean, modi
             HudMetric("LOST / DROP", "${snapshot.lost} / ${snapshot.dropped}", if (snapshot.lost > 0 || snapshot.dropped > 0) Color(0xFFF9E2AF) else p.glassText, Modifier.weight(1f))
             HudMetric("SOUND BUF", snapshot.soundLabel, p.glassText, Modifier.weight(1f))
         }
-        if (stream.isNotEmpty()) {
+        if (snapshot.hasWanTelemetry) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                HudMetric("P95 / JIT", snapshot.wanP95JitterLabel, p.glassText, Modifier.weight(1f))
+                val recColor = if (snapshot.wanRepaired + snapshot.wanNackRepaired + snapshot.wanReorderSaved > 0L) p.glassGreen else p.glassText
+                HudMetric("FEC / OOO", snapshot.wanRecoveryLabel, recColor, Modifier.weight(1f))
+                val thirdLabel = if (snapshot.wanFreezeMs > 0L) "FREEZE" else "EST BW"
+                val thirdVal = if (snapshot.wanFreezeMs > 0L) snapshot.wanFreezeLabel else snapshot.wanEstBpsLabel
+                val thirdColor = if (snapshot.wanFreezeMs > 0L) Color(0xFFF9E2AF) else p.glassText
+                HudMetric(thirdLabel, thirdVal, thirdColor, Modifier.weight(1f))
+            }
+        }
+        if (stream.isNotEmpty() || snapshot.gamingActive) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1AFFFFFF)))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     stream,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = Color(0xFFC8CCD8),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
+                if (snapshot.gamingActive) {
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(p.glassAccentBg)
+                            .border(1.dp, p.glassAccent, CircleShape)
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            "GAME",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            color = p.glassAccent,
+                            maxLines = 1,
+                        )
+                    }
+                }
             }
         }
     }

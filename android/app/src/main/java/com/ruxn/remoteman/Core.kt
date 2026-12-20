@@ -49,6 +49,13 @@ object Core {
      */
     external fun stats(handle: Long): IntArray?
 
+    /**
+     * Null when not connected, else
+     * [repaired, nack_repaired, reorder_saved, max_datagram_size, rtt_p95_us, rtt_jitter_us,
+     * freeze_ms_total, estimated_bps].
+     */
+    external fun wanStats(handle: Long): LongArray?
+
     /** "name\tos\tfingerprint". */
     external fun host(handle: Long): String?
 
@@ -57,6 +64,8 @@ object Core {
     external fun pointerTo(handle: Long, x: Float, y: Float)
     /** Relative pointer movement in display pixels (captured mouse; uses QUIC input datagrams). */
     external fun pointerBy(handle: Long, dx: Float, dy: Float)
+    /** Captured 3D FPS relative mouse motion routed through `WanPointerCoalescer` -> `pointer_by_fps`. */
+    external fun pointerByFps(handle: Long, dx: Float, dy: Float)
     /** 0 left, 1 right, 2 middle. */
     external fun button(handle: Long, button: Int, down: Boolean)
     /** A USB HID usage, page 7. */
@@ -85,6 +94,26 @@ object Core {
         decoders: String,
     ): Boolean
 
+    /**
+     * Toggle Gaming Mode 2.0 live via `Message::Configure`: prefers AV1 4:2:0 and 8-bit SDR when
+     * supported, clamps WAN bitrate, and optionally downscales high-DPI screens to 1080p on WAN;
+     * restores original display, decoders, and bitrate cap cleanly when [on] is false.
+     */
+    external fun setGamingMode(
+        handle: Long,
+        on: Boolean,
+        width: Int,
+        height: Int,
+        refresh: Int,
+        currentBitrate: Int,
+    ): Boolean
+
+    /**
+     * Report Android `Choreographer` display Vsync timing (`System.nanoTime()` nanoseconds) onto
+     * the host session clock so the host capture loop can phase-lock to scanout (`vsync_phase_v1`).
+     */
+    external fun sendVsyncPhase(handle: Long, nextVsyncNanos: Long, periodMicros: Int): Boolean
+
     /** Typed text (the on-screen keyboard). */
     external fun text(handle: Long, text: String)
 
@@ -111,7 +140,7 @@ object Core {
      * Null when no sound plays, else [played, concealed, late, skipped, µs held in the playout
      * buffer, µs from AAudio to the ear (-1 not known), underruns, AAudio buffer frames, burst
      * frames, 1 if exclusive and low-latency, loudest sample since the last call in thousandths,
-     * playout depth in frames of 10 ms].
+     * playout depth in frames of 10 ms, packets recovered via RED].
      */
     external fun soundStats(handle: Long): LongArray?
 
