@@ -2,6 +2,7 @@
 //! control stream, the input stream and video datagrams, with each side recognised by the
 //! fingerprint of its certificate.
 
+pub mod gaming_cc;
 mod identity;
 mod magic;
 mod peer_table;
@@ -11,11 +12,12 @@ mod relay_tls;
 pub mod relay_wire;
 mod tls;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+pub use gaming_cc::{GamingCcFactory, TelemetrySnapshot, TransportTelemetry};
 pub use identity::{Identity, Trust, fingerprint, pair_code, parse_fingerprint};
 pub use magic::{MagicSocket, PeerPath, WanRelay};
 pub use quinn::{Connection, Endpoint, RecvStream, SendStream};
@@ -25,20 +27,143 @@ use remoteman_proto::control::{Message, body_len};
 /// `remoteman_core::host::wait_to_send`), so sound and the cursor never push video out of it.
 pub const DATAGRAM_SEND_BUFFER: usize = 32 << 20;
 
-fn transport(relayed: bool) -> Result<quinn::TransportConfig> {
+/// Returns `true` when `ip` belongs to a Tailscale / WireGuard / CGNAT VPN address range where
+/// path MTU is typically 1280 B and QUIC DPLPMTUD black-hole fallback must be disabled:
+/// - IPv4 RFC 6598 CGNAT `100.64.0.0/10` (also matched when IPv4-mapped in IPv6),
+/// - Tailscale IPv6 ULA `fd7a:115c:a1e0::/48`.
+pub fn is_tailnet_or_vpn_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_cgnat_v4(v4.octets()),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_cgnat_v4(v4.octets());
+            }
+            let seg = v6.segments();
+            seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+        }
+    }
+}
+
+fn is_cgnat_v4(octets: [u8; 4]) -> bool {
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+/// Safe maximum application datagram payload size (bytes) for a path class so video fragments stay
+/// below the effective IP/tunnel MTU without triggering fragmentation or `BlackHoleDetector` drops:
+/// - Relayed (`RMR0` 37 B header + IPv6 1280 B minimum MTU safety): `1140` B,
+/// - Tailnet / WireGuard (`fixed_mtu_1200` over 1280 B tunnel MTU): `1156` B,
+/// - Direct LAN / Ethernet (1500 B MTU): `1400` B.
+pub fn safe_max_datagram_payload(relayed: bool, tailnet: bool) -> usize {
+    if relayed {
+        1140
+    } else if tailnet {
+        1156
+    } else {
+        1400
+    }
+}
+
+/// Build a Quinn [`quinn::TransportConfig`] tuned for low-latency game streaming.
+///
+/// Uses [`GamingCcFactory`] by default. For Tailnet MTU pinning or lock-free telemetry wiring, use
+/// [`transport_config_with_options`].
+pub fn transport_config(relayed: bool) -> quinn::TransportConfig {
+    transport_config_with_options(relayed, relayed, None)
+}
+
+/// Build a Quinn [`quinn::TransportConfig`] tuned for low-latency game streaming with explicit
+/// relay, Tailnet fixed-1200 MTU, and shared [`TransportTelemetry`] options.
+pub fn transport_config_with_options(
+    relayed: bool,
+    fixed_mtu_1200: bool,
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> quinn::TransportConfig {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(1)));
-    t.max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
+    // 10_000 ms fits unconditionally in VarInt (< 2^62).
+    t.max_idle_timeout(Some(quinn::VarInt::from_u32(10_000).into()));
     // Room for a few large frames in flight in either direction.
     t.datagram_receive_buffer_size(Some(32 << 20));
     t.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
-    t.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-    if relayed {
-        // Keep QUIC UDP payloads <= 1200 B so adding the 37 B RMR0 DATA header stays under 1280 B.
-        t.initial_mtu(1160);
+
+    let cc_factory = match telemetry {
+        Some(tel) => GamingCcFactory::new(tel),
+        None => GamingCcFactory::default(),
+    };
+    t.congestion_controller_factory(Arc::new(cc_factory));
+
+    // Cut upstream ACK packet rate by ~4x on high-bitrate WAN streams while tightening tail ACK
+    // delay from the 25 ms RFC default down to 8 ms.
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq
+        .ack_eliciting_threshold(8u32.into())
+        .max_ack_delay(Some(Duration::from_millis(8)))
+        .reordering_threshold(2u32.into());
+    t.ack_frequency_config(Some(ack_freq));
+
+    if fixed_mtu_1200 || relayed {
+        // Pin QUIC UDP payload size to 1200 B and disable DPLPMTUD + BlackHoleDetector so
+        // 1280 B Tailscale/WireGuard tunnels and RMR0 relays never drop in-flight video frames on
+        // sporadic WAN packet loss.
+        t.initial_mtu(1200);
         t.mtu_discovery_config(None);
     }
-    Ok(t)
+    t
+}
+
+/// Build a Quinn [`quinn::TransportConfig`] tuned for direct non-Tailnet Internet / [`MagicSocket`]
+/// `DirectUdp` connections.
+///
+/// Starts at RFC 9000's safe `1200` B initial MTU and runs DPLPMTUD up to `1452` B UDP payload
+/// (carrying up to `1400` B video datagrams without IP fragmentation when `may_fragment() == false`,
+/// while still fitting inside `MAX_RMR_PACKET` = 1500 B if a path falls back to relay).
+/// Relayed connections should continue using [`transport_config`]`(true)` (`<= 1140` B payload),
+/// and Tailnet / WireGuard paths should stay pinned at 1200 B via
+/// [`transport_config_with_options`]`(false, true, ...)`.
+pub fn transport_config_for_direct_wan(
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> quinn::TransportConfig {
+    let mut t = transport_config_with_options(false, false, telemetry);
+    t.initial_mtu(1200);
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(1452);
+    t.mtu_discovery_config(Some(mtud));
+    t
+}
+
+/// Build a [`quinn::ServerConfig`] using [`transport_config_with_options`], suitable for passing
+/// to [`quinn::Incoming::accept_with`] for per-connection telemetry or per-peer Tailnet detection.
+pub fn server_config_with_options(
+    identity: &Identity,
+    trust: Arc<Trust>,
+    relayed: bool,
+    fixed_mtu_1200: bool,
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> Result<quinn::ServerConfig> {
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls::server(identity, trust)?));
+    config.transport_config(Arc::new(transport_config_with_options(
+        relayed,
+        fixed_mtu_1200,
+        telemetry,
+    )));
+    Ok(config)
+}
+
+/// Build a [`quinn::ClientConfig`] using [`transport_config_with_options`].
+pub fn client_config_with_options(
+    identity: &Identity,
+    expect: Expect,
+    relayed: bool,
+    fixed_mtu_1200: bool,
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> Result<quinn::ClientConfig> {
+    let mut config = quinn::ClientConfig::new(Arc::new(tls::client(identity, expect)?));
+    config.transport_config(Arc::new(transport_config_with_options(
+        relayed,
+        fixed_mtu_1200,
+        telemetry,
+    )));
+    Ok(config)
 }
 
 fn endpoint_config(relayed: bool) -> Result<quinn::EndpointConfig> {
@@ -63,9 +188,21 @@ pub fn listen_with_relay(addr: SocketAddr, identity: &Identity, trust: Arc<Trust
 
 /// Like [`listen_with_relay`], also returning the underlying [`MagicSocket`] when `relay` is `Some`.
 pub fn listen_with_relay_socket(addr: SocketAddr, identity: &Identity, trust: Arc<Trust>, relay: Option<WanRelay>) -> Result<(Endpoint, Option<Arc<MagicSocket>>)> {
+    listen_with_options(addr, identity, trust, relay, is_tailnet_or_vpn_ip(addr.ip()), None)
+}
+
+/// Like [`listen_with_relay_socket`], exposing explicit fixed-1200 MTU pinning and shared
+/// [`TransportTelemetry`] for the endpoint's default [`quinn::ServerConfig`].
+pub fn listen_with_options(
+    addr: SocketAddr,
+    identity: &Identity,
+    trust: Arc<Trust>,
+    relay: Option<WanRelay>,
+    fixed_mtu_1200: bool,
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> Result<(Endpoint, Option<Arc<MagicSocket>>)> {
     let relayed = relay.is_some();
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls::server(identity, trust)?));
-    config.transport_config(Arc::new(transport(relayed)?));
+    let config = server_config_with_options(identity, trust, relayed, fixed_mtu_1200, telemetry)?;
     let socket = udp_socket(addr).with_context(|| format!("listen on {addr}"))?;
     let runtime = Arc::new(quinn::TokioRuntime);
     if let Some(relay) = relay {
@@ -104,8 +241,34 @@ fn udp_socket(addr: SocketAddr) -> Result<std::net::UdpSocket> {
     }
     // Mark interactive real-time video traffic (DSCP AF41 = 0x88 -> WMM AC_VI on Wi-Fi/routers).
     // Best-effort: never fail socket creation if the OS or sandbox refuses TOS/QoS markings.
+    //
+    // Note on `quinn-udp` Unix ECN cmsgs: `quinn-proto 0.11.19` unconditionally enables ECN on
+    // outgoing packets (`PathData::sending_ecn = true`, with no `TransportConfig` toggle) and
+    // `quinn-udp 0.5.16` attaches an `IP_TOS` / `IPV6_TCLASS` cmsg carrying only the 2-bit ECN
+    // codepoint on Unix `sendmsg`/`sendmsg_x`. Keeping `quinn-udp`'s `UdpSocketState` on direct
+    // endpoints and on `MagicSocket` `DirectUdp` paths preserves GSO/GRO batching and ECN CE
+    // feedback for `GamingCc`, while:
+    // - `MagicSocket` relayed UDP hops (`tokio::net::UdpSocket::try_send_to`) preserve socket-level
+    //   IPv4 `IP_TOS` and IPv6 `IPV6_TCLASS`, and
+    // - macOS/iOS `SO_NET_SERVICE_TYPE = NET_SERVICE_TYPE_VI` marks the Apple WMM AC_VI queue
+    //   independently of per-packet ECN cmsgs.
     if addr.is_ipv4() {
         let _ = socket.set_tos_v4(0x88);
+    }
+    #[cfg(any(
+        target_os = "android",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "illumos",
+    ))]
+    if addr.is_ipv6() {
+        let _ = socket.set_tclass_v6(0x88);
     }
     #[cfg(windows)]
     {
@@ -188,6 +351,17 @@ pub async fn connect(addr: SocketAddr, identity: &Identity, expect: Expect) -> R
     connect_any(&[addr], identity, expect).await
 }
 
+/// Like [`connect`], wiring the connection's [`GamingCc`](gaming_cc::GamingCc) controller to
+/// `telemetry` for lock-free RTT, bandwidth, and congestion visibility.
+pub async fn connect_with_telemetry(
+    addr: SocketAddr,
+    identity: &Identity,
+    expect: Expect,
+    telemetry: Arc<TransportTelemetry>,
+) -> Result<(Endpoint, Connection, String)> {
+    connect_any_with_telemetry(&[addr], identity, expect, telemetry).await
+}
+
 /// How long one address is given before the next is tried beside it.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 
@@ -195,7 +369,6 @@ const NEXT_ADDRESS: Duration = Duration::from_millis(250);
 /// IPv4, and a `.local` name lists a computer's VPN and virtual-switch addresses too, often
 /// before its LAN one), then other IPv4 (a VPN's), then IPv6, link-local last.
 pub fn connect_order(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
-    use std::net::IpAddr;
     let rank = |a: &SocketAddr| match a.ip() {
         IpAddr::V4(ip) if ip.is_loopback() || ip.is_private() => 0,
         IpAddr::V4(ip) if ip.is_link_local() => 2,
@@ -222,8 +395,28 @@ pub async fn connect_via_relay(relay: WanRelay, host_fp: [u8; 32], identity: &Id
 
 /// Like [`connect_via_relay`], also returning the underlying [`MagicSocket`] for path inspection.
 pub async fn connect_via_relay_socket(relay: WanRelay, host_fp: [u8; 32], identity: &Identity, expect: Expect) -> Result<(Endpoint, Connection, String, Arc<MagicSocket>)> {
-    let mut config = quinn::ClientConfig::new(Arc::new(tls::client(identity, expect)?));
-    config.transport_config(Arc::new(transport(true)?));
+    connect_via_relay_inner(relay, host_fp, identity, expect, None).await
+}
+
+/// Like [`connect_via_relay_socket`], publishing live congestion metrics into `telemetry`.
+pub async fn connect_via_relay_with_telemetry(
+    relay: WanRelay,
+    host_fp: [u8; 32],
+    identity: &Identity,
+    expect: Expect,
+    telemetry: Arc<TransportTelemetry>,
+) -> Result<(Endpoint, Connection, String, Arc<MagicSocket>)> {
+    connect_via_relay_inner(relay, host_fp, identity, expect, Some(telemetry)).await
+}
+
+async fn connect_via_relay_inner(
+    relay: WanRelay,
+    host_fp: [u8; 32],
+    identity: &Identity,
+    expect: Expect,
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> Result<(Endpoint, Connection, String, Arc<MagicSocket>)> {
+    let config = client_config_with_options(identity, expect, true, true, telemetry)?;
     let bind: SocketAddr = if relay.addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
     let socket = udp_socket(bind)?;
     let magic = MagicSocket::new(socket, Some(relay), identity, true)?;
@@ -241,9 +434,39 @@ pub async fn connect_via_relay_socket(relay: WanRelay, host_fp: [u8; 32], identi
 /// one has already failed), and the first that completes the handshake is kept. If none does,
 /// the error is a refusal or a wrong key if any address gave one, or else the first address's.
 pub async fn connect_any(addrs: &[SocketAddr], identity: &Identity, expect: Expect) -> Result<(Endpoint, Connection, String)> {
+    connect_any_inner(addrs, identity, expect, None).await
+}
+
+/// Like [`connect_any`], publishing live congestion metrics into `telemetry` and automatically
+/// pinning MTU to 1200 B for any Tailscale / WireGuard / CGNAT candidate address.
+pub async fn connect_any_with_telemetry(
+    addrs: &[SocketAddr],
+    identity: &Identity,
+    expect: Expect,
+    telemetry: Arc<TransportTelemetry>,
+) -> Result<(Endpoint, Connection, String)> {
+    connect_any_inner(addrs, identity, expect, Some(telemetry)).await
+}
+
+async fn connect_any_inner(
+    addrs: &[SocketAddr],
+    identity: &Identity,
+    expect: Expect,
+    telemetry: Option<Arc<TransportTelemetry>>,
+) -> Result<(Endpoint, Connection, String)> {
     anyhow::ensure!(!addrs.is_empty(), "no address to connect to");
-    let mut config = quinn::ClientConfig::new(Arc::new(tls::client(identity, expect)?));
-    config.transport_config(Arc::new(transport(false)?));
+    let crypto: Arc<dyn quinn::crypto::ClientConfig> = Arc::new(tls::client(identity, expect)?);
+    let direct_transport = Arc::new(transport_config_with_options(false, false, telemetry.clone()));
+    let tailnet_transport = Arc::new(transport_config_with_options(false, true, telemetry));
+    let config_for = |addr: SocketAddr| {
+        let mut config = quinn::ClientConfig::new(Arc::clone(&crypto));
+        if is_tailnet_or_vpn_ip(addr.ip()) {
+            config.transport_config(Arc::clone(&tailnet_transport));
+        } else {
+            config.transport_config(Arc::clone(&direct_transport));
+        }
+        config
+    };
     let attempt = |addr: SocketAddr, config: quinn::ClientConfig| async move {
         let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse()? } else { "0.0.0.0:0".parse()? };
         let socket = udp_socket(bind)?;
@@ -254,7 +477,7 @@ pub async fn connect_any(addrs: &[SocketAddr], identity: &Identity, expect: Expe
         anyhow::Ok((endpoint, conn, fp))
     };
     if let [addr] = addrs {
-        return attempt(*addr, config).await;
+        return attempt(*addr, config_for(*addr)).await;
     }
     let mut tries = tokio::task::JoinSet::new();
     let mut waiting = addrs.iter().copied().enumerate();
@@ -264,7 +487,7 @@ pub async fn connect_any(addrs: &[SocketAddr], identity: &Identity, expect: Expe
         tokio::select! {
             _ = tokio::time::sleep_until(next), if waiting.len() > 0 => {
                 let (i, addr) = waiting.next().unwrap();
-                let config = config.clone();
+                let config = config_for(addr);
                 tries.spawn(async move { (i, addr, attempt(addr, config).await) });
                 next = tokio::time::Instant::now() + NEXT_ADDRESS;
             }
@@ -325,4 +548,112 @@ pub async fn read_message(recv: &mut RecvStream) -> Result<Option<Message>> {
     let mut body = vec![0u8; body_len(prefix)?];
     recv.read_exact(&mut body).await?;
     Ok(Some(Message::parse(&body)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailnet_and_vpn_ip_detection() {
+        // IPv4 RFC 6598 CGNAT 100.64.0.0/10 (Tailscale / WireGuard VPN).
+        assert!(is_tailnet_or_vpn_ip("100.64.0.1".parse().unwrap()));
+        assert!(is_tailnet_or_vpn_ip("100.100.100.100".parse().unwrap()));
+        assert!(is_tailnet_or_vpn_ip("100.127.255.254".parse().unwrap()));
+        // Boundary checks immediately outside 100.64.0.0/10.
+        assert!(!is_tailnet_or_vpn_ip("100.63.255.255".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("100.128.0.0".parse().unwrap()));
+        // Non-CGNAT LAN / loopback / public IPv4.
+        assert!(!is_tailnet_or_vpn_ip("192.168.1.10".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("10.0.0.76".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("127.0.0.1".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("8.8.8.8".parse().unwrap()));
+
+        // Tailscale IPv6 ULA fd7a:115c:a1e0::/48.
+        assert!(is_tailnet_or_vpn_ip("fd7a:115c:a1e0::1".parse().unwrap()));
+        assert!(is_tailnet_or_vpn_ip(
+            "fd7a:115c:a1e0:ab12::42".parse().unwrap()
+        ));
+        // Non-Tailscale IPv6.
+        assert!(!is_tailnet_or_vpn_ip("fd7a:115c:a1e1::1".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("fe80::1".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("2600:8802:2900:9::1".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("::1".parse().unwrap()));
+
+        // IPv4-mapped IPv6 addresses.
+        assert!(is_tailnet_or_vpn_ip("::ffff:100.64.12.34".parse().unwrap()));
+        assert!(!is_tailnet_or_vpn_ip("::ffff:192.168.1.5".parse().unwrap()));
+    }
+
+    #[test]
+    fn safe_max_datagram_payload_values() {
+        assert_eq!(safe_max_datagram_payload(true, false), 1140);
+        assert_eq!(safe_max_datagram_payload(true, true), 1140);
+        assert_eq!(safe_max_datagram_payload(false, true), 1156);
+        assert_eq!(safe_max_datagram_payload(false, false), 1400);
+    }
+
+    #[test]
+    fn transport_config_modes_build_with_expected_mtu_and_ack_frequency() {
+        let telemetry = Arc::new(TransportTelemetry::new());
+
+        let direct = transport_config_with_options(false, false, Some(Arc::clone(&telemetry)));
+        let direct_dbg = format!("{direct:?}");
+        assert!(
+            direct_dbg.contains("mtu_discovery_config: Some("),
+            "direct LAN mode should keep MTU discovery enabled: {direct_dbg}"
+        );
+        assert!(
+            direct_dbg.contains("ack_frequency_config: Some("),
+            "ack frequency must be configured: {direct_dbg}"
+        );
+        assert!(direct_dbg.contains("ack_eliciting_threshold: 8"));
+        assert!(direct_dbg.contains("max_ack_delay: Some(8ms)"));
+        assert!(direct_dbg.contains("reordering_threshold: 2"));
+
+        let tailnet = transport_config_with_options(false, true, Some(Arc::clone(&telemetry)));
+        let tailnet_dbg = format!("{tailnet:?}");
+        assert!(
+            tailnet_dbg.contains("initial_mtu: 1200"),
+            "tailnet mode must pin initial_mtu=1200: {tailnet_dbg}"
+        );
+        assert!(
+            tailnet_dbg.contains("mtu_discovery_config: None"),
+            "tailnet mode must disable DPLPMTUD / BlackHoleDetector: {tailnet_dbg}"
+        );
+
+        let relayed = transport_config(true);
+        let relayed_dbg = format!("{relayed:?}");
+        assert!(
+            relayed_dbg.contains("initial_mtu: 1200"),
+            "relayed mode must pin initial_mtu=1200: {relayed_dbg}"
+        );
+        assert!(
+            relayed_dbg.contains("mtu_discovery_config: None"),
+            "relayed mode must disable DPLPMTUD / BlackHoleDetector: {relayed_dbg}"
+        );
+
+        let direct_wan = transport_config_for_direct_wan(Some(Arc::clone(&telemetry)));
+        let direct_wan_dbg = format!("{direct_wan:?}");
+        assert!(
+            direct_wan_dbg.contains("initial_mtu: 1200"),
+            "direct WAN mode must start at safe 1200 initial MTU: {direct_wan_dbg}"
+        );
+        assert!(
+            direct_wan_dbg.contains("mtu_discovery_config: Some(")
+                && direct_wan_dbg.contains("upper_bound: 1452"),
+            "direct WAN mode must enable DPLPMTUD up to 1452 B: {direct_wan_dbg}"
+        );
+        assert!(direct_wan_dbg.contains("ack_eliciting_threshold: 8"));
+    }
+
+    #[test]
+    fn udp_socket_binds_ipv4_and_ipv6_with_qos() {
+        let v4 = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert!(v4.local_addr().unwrap().is_ipv4());
+        // IPv6 loopback may be disabled in some CI sandboxes; if bind succeeds, verify family.
+        if let Ok(v6) = udp_socket("[::1]:0".parse().unwrap()) {
+            assert!(v6.local_addr().unwrap().is_ipv6());
+        }
+    }
 }
