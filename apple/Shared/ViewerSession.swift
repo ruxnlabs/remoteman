@@ -447,6 +447,15 @@ final class ViewerSession: ObservableObject {
         inputStateLock.withLock { flushRawBeforeKey = handler }
     }
 
+    /// Compute the viewer-side decode + present Vsync margin in microseconds from the live
+    /// decode median (`decodeMedianUs + 2_500`, clamped to `3_500..=10_000 µs`; defaults to
+    /// `4_500 µs` before decode timings have been observed).
+    static func vsyncMarginUs(decodeMedianMs: Double) -> UInt32 {
+        guard decodeMedianMs.isFinite, decodeMedianMs > 0 else { return 4_500 }
+        let decodeUs = (decodeMedianMs * 1_000.0).rounded()
+        return UInt32(min(max(decodeUs + 2_500.0, 3_500.0), 10_000.0))
+    }
+
     /// Report the viewer's next display Vsync target onto the host session clock (~4 Hz) so
     /// the host capture loop can phase-lock to scanout (`vsync_phase_v1`).
     func reportVsyncPhase(targetTimestamp: CFTimeInterval, duration: CFTimeInterval) {
@@ -464,7 +473,8 @@ final class ViewerSession: ObservableObject {
         guard deltaSec >= 0, deltaSec < 0.5 else { return }
         let nextVsyncHostUs = hostNowUs &+ UInt64((deltaSec * 1_000_000.0).rounded())
         let periodUs = UInt32(min(max((duration * 1_000_000.0).rounded(), 1_000.0), 100_000.0))
-        let marginUs: UInt32 = 2_500
+        let decodeMedianMs = statsLock.withLock { recentDecodeMedianMs }
+        let marginUs = Self.vsyncMarginUs(decodeMedianMs: decodeMedianMs)
         lastVsyncReportTime = now
         client.sendVsyncPhase(nextVsyncHostUs: nextVsyncHostUs, periodUs: periodUs, marginUs: marginUs)
     }
@@ -1269,6 +1279,8 @@ final class ViewerSession: ObservableObject {
     private var received = 0
     private var receivedBytes = 0
     private var decodeTimes: [Double] = []
+    /// Most recent measured decode median (ms), preserved across quiet intervals for Vsync margin.
+    private var recentDecodeMedianMs = Double.nan
     /// Frames' ages when they arrived (ms), since the last figures.
     private var arrivalAges: [Double] = []
     private var decodeErrors = 0
@@ -1720,6 +1732,7 @@ final class ViewerSession: ObservableObject {
         features = []
         syncInputState()
         wanRttUs = 0
+        statsLock.withLock { recentDecodeMedianMs = .nan }
         wanStats = CoreClient.WanStats()
         isGamingMode = false
         primarySize = nil
@@ -2095,6 +2108,7 @@ final class ViewerSession: ObservableObject {
         if !times.isEmpty {
             s.decodeMedianMs = times[times.count / 2] * 1000
             s.decodeMaxMs = times[times.count - 1] * 1000
+            statsLock.withLock { recentDecodeMedianMs = s.decodeMedianMs }
         }
         s.replaced = counters.1
         if counters.2 >= 0 { s.ageMs = Double(counters.2) / 1000 }

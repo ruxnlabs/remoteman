@@ -349,6 +349,7 @@ pub struct Link {
     motion: Option<Arc<AtomicU64>>,
     cursor_epoch: Option<Arc<AtomicU32>>,
     target_bps: Arc<AtomicU32>,
+    pacer_spread_us: Arc<AtomicU64>,
     vsync_phase: Arc<Mutex<Option<VsyncDatagram>>>,
     // Keep samples, refusals and click replies in order, separate from media.
     #[cfg(unix)]
@@ -397,6 +398,7 @@ impl Link {
         let link = Link {
             frames, cursor, clock, frame_timing: origin.is_some(), second: false, input, motion, cursor_epoch,
             target_bps: Arc::new(AtomicU32::new(0)),
+            pacer_spread_us: Arc::new(AtomicU64::new(u64::MAX)),
             vsync_phase: Arc::new(Mutex::new(None)),
             fast_media: input.fast_media,
             #[cfg(unix)]
@@ -408,6 +410,13 @@ impl Link {
     /// Latest display Vsync-phase feedback received from the client, if any.
     pub fn vsync_phase(&self) -> Option<VsyncDatagram> {
         *self.vsync_phase.lock().unwrap()
+    }
+
+    /// Active sub-frame datagram pacing spread in microseconds when directly backed by this
+    /// process's [`DatagramPacer`], or `None` when forwarding over an out-of-process pipe.
+    pub fn pacer_spread_us(&self) -> Option<u64> {
+        let v = self.pacer_spread_us.load(Ordering::Relaxed);
+        (v != u64::MAX).then_some(v)
     }
 
     pub(crate) fn set_target_bps(&self, bps: u32) {
@@ -2061,6 +2070,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
     let (cursor_tx, mut cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
     let cursor_epoch = motion.as_ref().map(|_| Arc::new(AtomicU32::new(1)));
     let target_bps = Arc::new(AtomicU32::new(0));
+    let pacer_spread_us = Arc::new(AtomicU64::new(0));
     let latest_vsync: Arc<Mutex<Option<VsyncDatagram>>> = Arc::new(Mutex::new(None));
     let preview = (input_mode >= InputMode::Ordered).then(|| Arc::new(OrderedInput {
         receiver: Mutex::default(),
@@ -2076,6 +2086,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
     let link = Link {
         frames: frame_tx, cursor: cursor_tx, clock, frame_timing, second: false, input, motion, cursor_epoch: cursor_epoch.clone(),
         target_bps: target_bps.clone(),
+        pacer_spread_us: pacer_spread_us.clone(),
         vsync_phase: latest_vsync.clone(),
         fast_media: false,
         #[cfg(unix)]
@@ -2152,6 +2163,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
     let pacer_dwell_us = Arc::new(AtomicU64::new(0));
     let packets_sent = Arc::new(AtomicU64::new(0));
     let bytes_sent = Arc::new(AtomicU64::new(0));
+    let queuing_delay_us = Arc::new(AtomicU64::new(0));
     let loss_ppm = Arc::new(AtomicU32::new(0));
     let repair_ppm = Arc::new(AtomicU32::new(0));
     let feedback_acc = Arc::new(Mutex::new(FeedbackAccumulator::default()));
@@ -2172,6 +2184,13 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                 pacer.set_min_rtt_us(rtt_us);
             }
         }
+        queuing_delay_us.store(init_snap.queuing_delay_us, Ordering::Relaxed);
+        pacer.set_link_health(
+            init_snap.queuing_delay_us,
+            loss_ppm.load(Ordering::Relaxed),
+            repair_ppm.load(Ordering::Relaxed),
+        );
+        pacer_spread_us.store(pacer.estimated_frame_spread_us(), Ordering::Relaxed);
         let mut number = 0u32;
         let mut sent = 0u32;
         // The second display's picture: how often it has started afresh, and its frame count.
@@ -2410,6 +2429,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     pacer.clear_video();
                     frag_ring.lock().unwrap().clear();
                     pacer.set_refresh_hz(a.refresh);
+                    pacer_spread_us.store(pacer.estimated_frame_spread_us(), Ordering::Relaxed);
                     refresh_hz = a.refresh.max(1);
                     pending_primary_capture = None;
                     number = 0;
@@ -2425,6 +2445,13 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     if snap.min_rtt_us > 0 {
                         pacer.set_min_rtt_us(snap.min_rtt_us);
                     }
+                    let qdelay = snap.queuing_delay_us.max(queuing_delay_us.load(Ordering::Relaxed));
+                    pacer.set_link_health(
+                        qdelay,
+                        loss_ppm.load(Ordering::Relaxed),
+                        repair_ppm.load(Ordering::Relaxed),
+                    );
+                    pacer_spread_us.store(pacer.estimated_frame_spread_us(), Ordering::Relaxed);
                     pacer.set_target_bps(target_bps.load(Ordering::Relaxed));
                     let frame_epoch = now();
                     let encode_us = f.encode_us;
@@ -2668,6 +2695,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                 loss_events_delta.saturating_add(fb.lost_delta as u64),
                 fb.repaired_delta as u64,
             );
+            queuing_delay_us.store(snap.queuing_delay_us, Ordering::Relaxed);
             loss_ppm.store(l_ppm, Ordering::Relaxed);
             repair_ppm.store(r_ppm, Ordering::Relaxed);
 

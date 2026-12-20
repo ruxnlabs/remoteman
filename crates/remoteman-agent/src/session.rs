@@ -443,6 +443,21 @@ impl InputBackend for AgentInputBackend {
     }
 }
 
+/// Higher virtual-monitor refresh rate for KDE KWin in gaming mode so `CapturePacer` can
+/// phase-lock capture onto the viewer's Vsync grid without beat skips (60 -> 180 Hz,
+/// 90 -> 180 Hz, 120 -> 240 Hz). Falls back safely to the requested refresh rate if KWin
+/// declines the custom mode.
+fn fast_kde_refresh(asked: u32) -> u32 {
+    let asked = asked.clamp(1, 240);
+    if asked <= 60 {
+        asked * 3
+    } else if asked <= 120 {
+        asked * 2
+    } else {
+        asked
+    }
+}
+
 /// A client being served.
 /// A second display in the same session: a monitor and a picture of its own.
 struct Second {
@@ -457,6 +472,10 @@ struct Live {
     second: Option<Second>,
     desktop: Arc<VirtualDisplay>,
     pipeline: Pipeline,
+    /// Actual refresh rate the virtual display runs at (`refresh` or `fast_kde_refresh`).
+    source_fps: u32,
+    /// Avoid repeating display restarts if KDE could not activate a faster refresh rate.
+    fast_attempted: bool,
     /// Putting the display where the client asked for it, which waits for the monitor to exist.
     placing: tokio::task::JoinHandle<()>,
     /// The client's name, for what is shown on the desktop (its speaker, its microphone).
@@ -729,7 +748,35 @@ impl Agent {
             tracing::info!(width = m.width, height = m.height, refresh, "mirroring this computer's main monitor");
         }
         // (KDE: before the stream connects, or it is held to the monitor's first 60 Hz.)
-        if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+        // In gaming mode on KDE virtual displays (non-mirrored), try a fast integer multiple
+        // refresh (e.g. 180 Hz for 60 Hz) so CapturePacer can slew onto the viewer's Vsync phase,
+        // falling back cleanly to `refresh` if KScreen/KWin rejects the faster mode.
+        let is_kde = matches!(desktop, VirtualDisplay::Kde(_));
+        let want_fast = if self.gaming && !mirror && is_kde {
+            fast_kde_refresh(refresh)
+        } else {
+            refresh
+        };
+        let mut source_fps = refresh;
+        let fast_attempted = want_fast > refresh;
+        if want_fast > refresh {
+            match self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, want_fast)) {
+                Ok(()) => {
+                    source_fps = want_fast;
+                    tracing::info!(refresh, source_fps, "KDE virtual display running at fast gaming refresh");
+                }
+                Err(e) => {
+                    tracing::warn!(refresh, want_fast, "KDE fast gaming refresh unavailable ({e:#}); falling back to {refresh} Hz");
+                    if let Err(e2) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+                        if strict {
+                            self.runtime.block_on(desktop.close());
+                            return Err(format!("the display couldn't be given its size, refresh rate and scale: {e2:#}"));
+                        }
+                        tracing::warn!("couldn't give the display its refresh rate and scale: {e2:#}");
+                    }
+                }
+            }
+        } else if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
             if strict {
                 self.runtime.block_on(desktop.close());
                 return Err(format!("the display couldn't be given its size, refresh rate and scale: {e:#}"));
@@ -749,6 +796,7 @@ impl Agent {
                 width: screen.width,
                 height: screen.height,
                 fps: refresh,
+                capture_fps: source_fps,
                 scale: clamped_scale,
                 mode,
                 bitrate,
@@ -797,7 +845,7 @@ impl Agent {
             input.last_cursor = last_cursor;
             input.link = Some(link.clone());
         }
-        self.live = Some(Live { mixer: Default::default(), second: None, desktop, pipeline, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
+        self.live = Some(Live { mixer: Default::default(), second: None, desktop, pipeline, source_fps, fast_attempted, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
         // The clipboard belongs to the display's session, so a new display shares it anew.
         self.share_clipboard(self.clipboard_wanted);
         *self.allowed.link.lock().unwrap() = self.live.as_ref().map(|l| l.link.clone());
@@ -940,6 +988,7 @@ impl Agent {
             width: screen.width,
             height: screen.height,
             fps: refresh,
+            capture_fps: refresh,
             scale: screen.scale.clamp(1.0, 4.0),
             mode: l.mode,
             bitrate: self.bitrate.min(40_000_000),
@@ -1275,14 +1324,20 @@ impl Agent {
         }
         let screen = display.unwrap_or(l.screen);
         let decoders = decoders.unwrap_or_else(|| l.decoders.clone());
+        let need_fast_upgrade = self.gaming
+            && !l.fast_attempted
+            && matches!(*l.desktop, VirtualDisplay::Kde(_))
+            && screen.placement != remoteman_core::Placement::Mirror
+            && l.second.is_none()
+            && fast_kde_refresh(screen.refresh.clamp(1, 240)) > l.source_fps;
         // The same modes in common give the same picture, and so does a client whose favourite
         // is the one it has. (Not merely the first in common: the encoder may have refused it.)
         let wanted = common(&decoders);
-        if screen == l.screen && (wanted.first() == Some(&l.mode) || wanted == common(&l.decoders)) {
+        if screen == l.screen && (wanted.first() == Some(&l.mode) || wanted == common(&l.decoders)) && !need_fast_upgrade {
             l.decoders = decoders;
             return;
         }
-        tracing::info!(?screen, ?decoders, "the client asked for another picture");
+        tracing::info!(?screen, ?decoders, need_fast_upgrade, "the client asked for another picture");
         // The old picture goes first, display and all; then the new one starts, and the client
         // is told of it before its first frame.
         let Some((old, mut gamepad)) = self.stop() else { return };
@@ -1535,7 +1590,11 @@ impl HostHandler for Agent {
     }
 
     fn gaming(&mut self, on: bool) {
-        self.set_gaming(on);
+        if self.gaming != on {
+            self.configure(None, None, None, Some(on));
+        } else {
+            self.set_gaming(on);
+        }
     }
 
     fn rtt_us(&mut self, rtt_us: u64) {
@@ -1793,5 +1852,15 @@ mod tests {
 
         // 8-bit 4:4:4 is never offered by the host, and duplicate client entries are deduplicated.
         assert_eq!(common_modes(&[hevc_444_8, hevc_444_10, hevc_444_10], &nvenc_host), vec![hevc_444_10]);
+    }
+
+    #[test]
+    fn fast_kde_refresh_picks_safe_integer_multiples_capped_at_240hz() {
+        assert_eq!(fast_kde_refresh(60), 180);
+        assert_eq!(fast_kde_refresh(50), 150);
+        assert_eq!(fast_kde_refresh(90), 180);
+        assert_eq!(fast_kde_refresh(120), 240);
+        assert_eq!(fast_kde_refresh(144), 144);
+        assert_eq!(fast_kde_refresh(240), 240);
     }
 }

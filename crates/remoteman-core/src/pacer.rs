@@ -8,9 +8,14 @@
 //! [`DatagramPacer`] is a pure, deterministic state machine with no direct QUIC coupling:
 //! - [`Lane::Urgent`] (audio, cursor, rumble, NACK/input) always preempts video with zero pacing
 //!   delay, bounded by a drop-oldest ring so stale real-time packets never accumulate.
-//! - [`Lane::Video`] spreads each frame across 60% of the frame interval (clamped to 2–12 ms) in
-//!   micro-batches of 2–4 datagrams, while gating against Quinn's outgoing datagram queue depth so
-//!   unreliable datagrams never starve reliable control streams (`Pong`, `CursorClick`, `Lost`).
+//! - [`Lane::Video`] adapts its sub-frame pacing profile to live WAN link health:
+//!   - On a clean WAN link (`queuing_delay_us < 8_000`, `loss_ppm < 1_000`, `repair_ppm < 5_000`),
+//!     each frame spreads tightly across 25% of the frame interval (clamped to 1.5–4.5 ms) in
+//!     micro-batches of 2–6 datagrams with a 19.2 KiB (`16 × 1200 B`) Quinn queue gate, saving
+//!     ~6 ms per frame at 60 fps while still avoiding single-syscall bursts.
+//!   - On a degraded or congested WAN link, pacing smoothly falls back to 60% of the frame
+//!     interval (clamped to 2–12 ms) in micro-batches of 2–4 datagrams with a shallow 9.6 KiB
+//!     (`8 × 1200 B`) Quinn queue gate so unreliable video never starves reliable control streams.
 //! - On low-latency LAN links (`min_rtt_us < 3_000`), pacing automatically bypasses with zero
 //!   added delay while still letting [`Lane::Urgent`] preempt queued video.
 
@@ -21,24 +26,71 @@ use std::time::{Duration, Instant};
 pub const URGENT_CAPACITY: usize = 128;
 /// Paths with minimum RTT below this threshold (3 ms) bypass sub-frame pacing.
 pub const LAN_RTT_THRESHOLD_US: u64 = 3_000;
-/// Default shallow Quinn outgoing datagram queue gate on WAN (~8 × 1200 B datagrams).
+/// Conservative shallow Quinn outgoing datagram queue gate on degraded/congested WAN (~8 × 1200 B).
 pub const DEFAULT_WAN_QUINN_QUEUE_CAP: usize = 8 * 1_200;
+/// Quinn outgoing datagram queue gate on a clean, uncongested WAN path (~16 × 1200 B).
+pub const CLEAN_WAN_QUINN_QUEUE_CAP: usize = 16 * 1_200;
 /// Default Quinn outgoing datagram queue gate on LAN (allows full high-bitrate frames without
 /// throttling Gigabit/loopback links while still bounding worst-case queue depth).
 pub const DEFAULT_LAN_QUINN_QUEUE_CAP: usize = 256 * 1_024;
-/// Portion of a frame interval over which a WAN video frame is paced (60%).
+/// Portion of a frame interval over which a degraded/congested WAN video frame is paced (60%).
 pub const SPREAD_PERCENT: u64 = 60;
-/// Minimum WAN pacing spread per frame (2 ms).
+/// Minimum degraded/congested WAN pacing spread per frame (2 ms).
 pub const MIN_SPREAD_US: u64 = 2_000;
-/// Maximum WAN pacing spread per frame (12 ms).
+/// Maximum degraded/congested WAN pacing spread per frame (12 ms).
 pub const MAX_SPREAD_US: u64 = 12_000;
+/// Portion of a frame interval over which a clean WAN video frame is paced (25%).
+pub const CLEAN_SPREAD_PERCENT: u64 = 25;
+/// Minimum clean WAN pacing spread per frame (1.5 ms).
+pub const CLEAN_MIN_SPREAD_US: u64 = 1_500;
+/// Maximum clean WAN pacing spread per frame (4.5 ms).
+pub const CLEAN_MAX_SPREAD_US: u64 = 4_500;
 /// Micro-batch size bounds for paced video sends.
 pub const MIN_BURST_PACKETS: usize = 2;
 pub const MAX_BURST_PACKETS: usize = 4;
+/// Upper micro-batch bound on a clean WAN path.
+pub const MAX_CLEAN_BURST_PACKETS: usize = 6;
+/// Queuing delay threshold (µs) at or above which WAN pacing switches to the conservative profile.
+pub const CONGESTED_QDELAY_US: u64 = 8_000;
+/// Packet loss threshold (ppm, `1_000` = 0.1%) at or above which conservative pacing engages.
+pub const CONGESTED_LOSS_PPM: u32 = 1_000;
+/// FEC repair rate threshold (ppm, `5_000` = 0.5%) at or above which conservative pacing engages.
+pub const CONGESTED_REPAIR_PPM: u32 = 5_000;
 
 const MIN_DRAIN_WAIT_US: u64 = 200;
 const MAX_DRAIN_WAIT_US: u64 = 2_000;
 const DEFAULT_DRAIN_WAIT_US: u64 = 500;
+
+/// Live WAN link-health metrics used by [`DatagramPacer`] to choose between tight clean-WAN
+/// pacing (25% spread, 1.5–4.5 ms) and conservative congestion-spreading (60% spread, 2–12 ms).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PacerLinkHealth {
+    pub queuing_delay_us: u64,
+    pub loss_ppm: u32,
+    pub repair_ppm: u32,
+}
+
+impl PacerLinkHealth {
+    /// True when queuing delay, loss, and FEC repair activity are all below congestion thresholds.
+    pub fn is_clean(&self) -> bool {
+        self.queuing_delay_us < CONGESTED_QDELAY_US
+            && self.loss_ppm < CONGESTED_LOSS_PPM
+            && self.repair_ppm < CONGESTED_REPAIR_PPM
+    }
+}
+
+/// Compute the active WAN sub-frame pacing spread in microseconds for a given stream refresh rate
+/// and link health (`clean == true`: 25% clamped to `1_500..=4_500 µs`; degraded/congested: 60%
+/// clamped to `2_000..=12_000 µs`).
+pub fn wan_frame_spread_us(refresh_hz: u32, clean: bool) -> u64 {
+    let frame_interval_us = 1_000_000u64 / refresh_hz.max(1) as u64;
+    if clean {
+        (frame_interval_us * CLEAN_SPREAD_PERCENT / 100)
+            .clamp(CLEAN_MIN_SPREAD_US, CLEAN_MAX_SPREAD_US)
+    } else {
+        (frame_interval_us * SPREAD_PERCENT / 100).clamp(MIN_SPREAD_US, MAX_SPREAD_US)
+    }
+}
 
 /// Priority lane for outgoing QUIC datagrams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,7 +189,7 @@ struct QueuedFrame {
 impl QueuedFrame {
     fn new(packets: VecDeque<Vec<u8>>, enqueued_at: Instant, spread: Duration, burst_size: usize) -> Self {
         let count = packets.len();
-        let burst_size = burst_size.clamp(MIN_BURST_PACKETS, MAX_BURST_PACKETS);
+        let burst_size = burst_size.clamp(MIN_BURST_PACKETS, MAX_CLEAN_BURST_PACKETS);
         let total_batches = count.div_ceil(burst_size).max(1);
         Self {
             packets,
@@ -190,6 +242,7 @@ pub struct DatagramPacer {
     video_bytes: usize,
     refresh_hz: u32,
     min_rtt_us: Option<u64>,
+    link_health: PacerLinkHealth,
     max_quinn_override: Option<usize>,
     burst_override: Option<usize>,
     target_bps: u32,
@@ -210,6 +263,7 @@ impl DatagramPacer {
             video_bytes: 0,
             refresh_hz: refresh_hz.max(1),
             min_rtt_us: None,
+            link_health: PacerLinkHealth::default(),
             max_quinn_override: None,
             burst_override: None,
             target_bps: 0,
@@ -219,7 +273,7 @@ impl DatagramPacer {
         }
     }
 
-    /// Update the stream refresh rate used to compute the 60% sub-frame pacing spread.
+    /// Update the stream refresh rate used to compute the sub-frame pacing spread.
     pub fn set_refresh_hz(&mut self, refresh_hz: u32) {
         self.refresh_hz = refresh_hz.max(1);
     }
@@ -230,9 +284,27 @@ impl DatagramPacer {
         self.min_rtt_us = Some(min_rtt_us);
     }
 
+    /// Update observed WAN link health (queuing delay in microseconds, loss and FEC repair rates
+    /// in parts per million) to switch smoothly between clean-WAN tight pacing and conservative
+    /// congestion spreading.
+    pub fn set_link_health(&mut self, queuing_delay_us: u64, loss_ppm: u32, repair_ppm: u32) {
+        self.link_health = PacerLinkHealth { queuing_delay_us, loss_ppm, repair_ppm };
+    }
+
+    /// Latest link-health metrics applied to this pacer.
+    pub fn link_health(&self) -> PacerLinkHealth {
+        self.link_health
+    }
+
     /// Whether sub-frame pacing is currently bypassed for a low-latency LAN path.
     pub fn is_lan_bypass(&self) -> bool {
         self.min_rtt_us.is_some_and(|rtt| rtt < LAN_RTT_THRESHOLD_US)
+    }
+
+    /// Whether the pacer is currently using the tight clean-WAN profile (non-LAN path with no
+    /// observed queuing congestion, loss, or elevated FEC repair activity).
+    pub fn is_clean_wan(&self) -> bool {
+        !self.is_lan_bypass() && self.link_health.is_clean()
     }
 
     /// Explicitly set the maximum Quinn outgoing datagram queue depth before pacing pauses video.
@@ -247,6 +319,8 @@ impl DatagramPacer {
         }
         if self.is_lan_bypass() {
             DEFAULT_LAN_QUINN_QUEUE_CAP
+        } else if self.link_health.is_clean() {
+            CLEAN_WAN_QUINN_QUEUE_CAP
         } else {
             DEFAULT_WAN_QUINN_QUEUE_CAP
         }
@@ -258,20 +332,24 @@ impl DatagramPacer {
         self.target_bps = bps;
     }
 
-    /// Override the micro-batch packet count (clamped to `2..=4`).
+    /// Override the micro-batch packet count (clamped to `2..=6`).
     pub fn set_burst_packets(&mut self, burst: usize) {
-        self.burst_override = Some(burst.clamp(MIN_BURST_PACKETS, MAX_BURST_PACKETS));
+        self.burst_override = Some(burst.clamp(MIN_BURST_PACKETS, MAX_CLEAN_BURST_PACKETS));
     }
 
-    /// Current sub-frame pacing spread (`Duration::ZERO` on LAN bypass; otherwise 60% of the frame
-    /// interval clamped to 2–12 ms).
+    /// Current sub-frame pacing spread (`Duration::ZERO` on LAN bypass; 25% clamped to
+    /// 1.5–4.5 ms on clean WAN; 60% clamped to 2–12 ms on degraded/congested WAN).
     pub fn frame_spread(&self) -> Duration {
         if self.is_lan_bypass() {
             return Duration::ZERO;
         }
-        let frame_interval_us = 1_000_000u64 / self.refresh_hz.max(1) as u64;
-        let spread_us = (frame_interval_us * SPREAD_PERCENT / 100).clamp(MIN_SPREAD_US, MAX_SPREAD_US);
-        Duration::from_micros(spread_us)
+        Duration::from_micros(wan_frame_spread_us(self.refresh_hz, self.link_health.is_clean()))
+    }
+
+    /// Estimated active sub-frame pacing spread in microseconds for host Vsync lead-time
+    /// alignment (`0` on LAN bypass).
+    pub fn estimated_frame_spread_us(&self) -> u64 {
+        self.frame_spread().as_micros() as u64
     }
 
     /// Enqueue a single datagram onto `lane`.
@@ -307,7 +385,8 @@ impl DatagramPacer {
             return;
         }
         let count = queue.len();
-        let burst = self.burst_override.unwrap_or_else(|| auto_burst_size(count));
+        let clean = self.link_health.is_clean();
+        let burst = self.burst_override.unwrap_or_else(|| auto_burst_size(count, clean));
         let spread = self.frame_spread();
         self.video_packets = self.video_packets.saturating_add(count);
         self.video_bytes = self.video_bytes.saturating_add(bytes);
@@ -421,13 +500,21 @@ impl DatagramPacer {
     }
 }
 
-fn auto_burst_size(packet_count: usize) -> usize {
-    if packet_count <= 24 {
+fn auto_burst_size(packet_count: usize, clean: bool) -> usize {
+    if clean {
+        if packet_count <= 24 {
+            2
+        } else if packet_count <= 64 {
+            4
+        } else {
+            MAX_CLEAN_BURST_PACKETS
+        }
+    } else if packet_count <= 24 {
         2
     } else if packet_count <= 96 {
         3
     } else {
-        4
+        MAX_BURST_PACKETS
     }
 }
 
@@ -487,22 +574,126 @@ mod tests {
 
         // Urgent packets pop immediately ahead of remaining video — even if Quinn queue is above
         // the video cap or between video micro-batch deadlines.
-        assert_eq!(pacer.poll_next(t0, DEFAULT_WAN_QUINN_QUEUE_CAP + 4_000), PaceAction::Send(vec![0x01; 64]));
-        assert_eq!(pacer.poll_next(t0, DEFAULT_WAN_QUINN_QUEUE_CAP + 4_000), PaceAction::Send(vec![0x02; 24]));
+        let over_cap = pacer.max_quinn_queued_bytes() + 4_000;
+        assert_eq!(pacer.poll_next(t0, over_cap), PaceAction::Send(vec![0x01; 64]));
+        assert_eq!(pacer.poll_next(t0, over_cap), PaceAction::Send(vec![0x02; 24]));
 
         // Video remains queued and gated when Quinn queue is full.
         assert_eq!(pacer.video_packets_queued(), 199);
-        assert!(matches!(
-            pacer.poll_next(t0, DEFAULT_WAN_QUINN_QUEUE_CAP + 4_000),
-            PaceAction::Wait(_)
-        ));
+        assert!(matches!(pacer.poll_next(t0, over_cap), PaceAction::Wait(_)));
     }
 
     #[test]
-    fn wan_sub_frame_pacing_spreads_200_packets_across_60_percent_of_frame_interval() {
+    fn clean_wan_pacing_uses_tight_25_percent_spread_and_switches_on_congestion() {
+        let mut pacer = DatagramPacer::new(60);
+        pacer.set_min_rtt_us(32_000);
+        assert!(!pacer.is_lan_bypass());
+        assert!(pacer.is_clean_wan());
+        assert_eq!(pacer.max_quinn_queued_bytes(), CLEAN_WAN_QUINN_QUEUE_CAP);
+
+        // 60 Hz => 16_666 us interval => 25% = 4_166 us (~4.17 ms, clamped 1.5-4.5 ms).
+        let expected_spread = pacer.frame_spread();
+        assert_eq!(expected_spread.as_micros() as u64, 4_166);
+        assert_eq!(pacer.estimated_frame_spread_us(), 4_166);
+
+        // Verify clean vs degraded clamps across 30/60/120/240 Hz.
+        assert_eq!(wan_frame_spread_us(30, true), CLEAN_MAX_SPREAD_US);
+        assert_eq!(wan_frame_spread_us(60, true), 4_166);
+        assert_eq!(wan_frame_spread_us(120, true), 2_083);
+        assert_eq!(wan_frame_spread_us(240, true), CLEAN_MIN_SPREAD_US);
+        assert_eq!(wan_frame_spread_us(30, false), MAX_SPREAD_US);
+        assert_eq!(wan_frame_spread_us(60, false), 9_999);
+        assert_eq!(wan_frame_spread_us(120, false), 4_999);
+        assert_eq!(wan_frame_spread_us(240, false), 2_499);
+
+        let t0 = Instant::now();
+        pacer.enqueue_video_frame(make_frame(200, 1_100), t0);
+
+        let mut now = t0;
+        let mut send_times_us = Vec::with_capacity(200);
+        let mut max_burst_at_same_instant = 0usize;
+        let mut current_burst = 0usize;
+        let mut last_send = None;
+
+        loop {
+            match pacer.poll_next(now, 0) {
+                PaceAction::Send(_) => {
+                    if last_send == Some(now) {
+                        current_burst += 1;
+                    } else {
+                        current_burst = 1;
+                        last_send = Some(now);
+                    }
+                    max_burst_at_same_instant = max_burst_at_same_instant.max(current_burst);
+                    send_times_us.push(now.duration_since(t0).as_micros() as u64);
+                }
+                PaceAction::Wait(d) => {
+                    assert!(!d.is_zero(), "wait duration must be non-zero");
+                    now += d;
+                }
+                PaceAction::Idle => break,
+            }
+        }
+
+        assert_eq!(send_times_us.len(), 200);
+        assert!(
+            max_burst_at_same_instant <= MAX_CLEAN_BURST_PACKETS,
+            "clean WAN burst {max_burst_at_same_instant} exceeded {MAX_CLEAN_BURST_PACKETS}"
+        );
+        assert_eq!(send_times_us[0], 0);
+        let total_us = *send_times_us.last().unwrap();
+        assert!(
+            total_us.abs_diff(expected_spread.as_micros() as u64) <= 50,
+            "clean WAN pacing spread {total_us} us differed from expected {} us",
+            expected_spread.as_micros()
+        );
+        let mid_us = send_times_us[100];
+        assert!(
+            (1_800..=2_400).contains(&mid_us),
+            "clean WAN midpoint packet sent at {mid_us} us, expected ~2083 us"
+        );
+
+        // Threshold boundaries: each individual degradation signal triggers conservative profile.
+        pacer.set_link_health(CONGESTED_QDELAY_US - 1, CONGESTED_LOSS_PPM - 1, CONGESTED_REPAIR_PPM - 1);
+        assert!(pacer.is_clean_wan());
+        assert_eq!(pacer.max_quinn_queued_bytes(), CLEAN_WAN_QUINN_QUEUE_CAP);
+        assert_eq!(pacer.estimated_frame_spread_us(), 4_166);
+
+        pacer.set_link_health(CONGESTED_QDELAY_US, 0, 0);
+        assert!(!pacer.is_clean_wan());
+        assert_eq!(pacer.max_quinn_queued_bytes(), DEFAULT_WAN_QUINN_QUEUE_CAP);
+        assert_eq!(pacer.estimated_frame_spread_us(), 9_999);
+
+        pacer.set_link_health(0, CONGESTED_LOSS_PPM, 0);
+        assert!(!pacer.is_clean_wan());
+        assert_eq!(pacer.max_quinn_queued_bytes(), DEFAULT_WAN_QUINN_QUEUE_CAP);
+
+        pacer.set_link_health(0, 0, CONGESTED_REPAIR_PPM);
+        assert!(!pacer.is_clean_wan());
+        assert_eq!(pacer.estimated_frame_spread_us(), 9_999);
+
+        // Recovery back to clean restores 25% spread and 19.2 KiB queue cap.
+        pacer.set_link_health(500, 0, 0);
+        assert!(pacer.is_clean_wan());
+        assert_eq!(pacer.max_quinn_queued_bytes(), CLEAN_WAN_QUINN_QUEUE_CAP);
+        assert_eq!(pacer.estimated_frame_spread_us(), 4_166);
+
+        // LAN bypass stays 0 us / LAN queue cap even when link health looks degraded.
+        pacer.set_link_health(20_000, 10_000, 20_000);
+        pacer.set_min_rtt_us(1_500);
+        assert!(pacer.is_lan_bypass());
+        assert_eq!(pacer.estimated_frame_spread_us(), 0);
+        assert_eq!(pacer.max_quinn_queued_bytes(), DEFAULT_LAN_QUINN_QUEUE_CAP);
+    }
+
+    #[test]
+    fn degraded_wan_sub_frame_pacing_spreads_200_packets_across_60_percent_of_frame_interval() {
         let mut pacer = DatagramPacer::new(60);
         pacer.set_min_rtt_us(30_000);
+        pacer.set_link_health(10_000, 0, 0);
         assert!(!pacer.is_lan_bypass());
+        assert!(!pacer.is_clean_wan());
+        assert_eq!(pacer.max_quinn_queued_bytes(), DEFAULT_WAN_QUINN_QUEUE_CAP);
         // 60 Hz => 16_666 us interval => 60% = 9_999 us (~10 ms).
         let expected_spread = pacer.frame_spread();
         assert!((9_900..=10_100).contains(&expected_spread.as_micros()));
@@ -587,12 +778,42 @@ mod tests {
 
     #[test]
     fn quinn_queue_cap_prevents_overflow_and_tracks_live_dwell() {
+        // Clean WAN profile: 16 x 1200 B = 19_200 B queue cap.
+        let mut clean_pacer = DatagramPacer::new(60);
+        clean_pacer.set_min_rtt_us(25_000);
+        clean_pacer.set_target_bps(25_000_000);
+        assert_eq!(clean_pacer.max_quinn_queued_bytes(), CLEAN_WAN_QUINN_QUEUE_CAP);
+
+        let t0 = Instant::now();
+        clean_pacer.enqueue_video_frame(make_frame(24, 1_200), t0);
+        let mut clean_queued = 0usize;
+        let mut clean_sent = 0usize;
+        let mut now = t0;
+        for _ in 0..48 {
+            match clean_pacer.poll_next(now, clean_queued) {
+                PaceAction::Send(pkt) => {
+                    clean_queued += pkt.len();
+                    clean_sent += 1;
+                }
+                PaceAction::Wait(d) => {
+                    if clean_queued >= CLEAN_WAN_QUINN_QUEUE_CAP {
+                        break;
+                    }
+                    now += d;
+                }
+                PaceAction::Idle => break,
+            }
+        }
+        assert_eq!(clean_sent, 16);
+        assert_eq!(clean_queued, CLEAN_WAN_QUINN_QUEUE_CAP);
+
+        // Degraded WAN profile: falls back to shallow 8 x 1200 B = 9_600 B queue cap.
         let mut pacer = DatagramPacer::new(60);
         pacer.set_min_rtt_us(25_000);
+        pacer.set_link_health(12_000, 0, 0);
         pacer.set_target_bps(20_000_000);
         assert_eq!(pacer.max_quinn_queued_bytes(), DEFAULT_WAN_QUINN_QUEUE_CAP);
 
-        let t0 = Instant::now();
         pacer.enqueue_video_frame(make_frame(20, 1_200), t0);
 
         // Simulate Quinn's queue filling up as we send: cap = 9_600 B (8 packets).

@@ -12,6 +12,7 @@ use anyhow::{Context, Result};
 use remoteman_capture::{self as capture, Event, QuitSender};
 use remoteman_core::host::Link;
 use remoteman_core::media::VsyncDatagram;
+use remoteman_core::pacer::{LAN_RTT_THRESHOLD_US, wan_frame_spread_us};
 use remoteman_core::{self as control, CursorShape, Message};
 use remoteman_encode::recovery::{Recovery, Sent, Tally, WAN_RTT_THRESHOLD_US, recommended_dpb};
 use remoteman_encode::{Codec, Config, EncodeTuningInput, WanEncodeTuning, choose_wan_encode_tuning_for_depth};
@@ -35,6 +36,9 @@ pub struct Settings {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Compositor capture refresh rate (`fps`, or a higher multiple such as 180 Hz on KDE gaming
+    /// fast-display so `CapturePacer` can slew phase onto the viewer's Vsync grid).
+    pub capture_fps: u32,
     /// The HiDPI scale the client wants the desktop drawn at.
     pub scale: f32,
     pub mode: control::Mode,
@@ -76,6 +80,25 @@ enum WaitOutcome {
     Closed,
 }
 
+/// Default host convert+encode lead-time estimate before the first frame is measured (4 ms).
+const DEFAULT_ENCODE_EWMA_US: u64 = 4_000;
+/// Minimum client decode+present headroom applied even for legacy viewers sending smaller margins.
+const MIN_VSYNC_MARGIN_US: u64 = 4_500;
+/// Maximum client decode+present headroom accepted from a viewer `VsyncDatagram`.
+const MAX_VSYNC_MARGIN_US: u64 = 20_000;
+/// Upper bound on total capture-to-present lead time (150 ms).
+const MAX_VSYNC_LEAD_US: u64 = 150_000;
+
+/// Compute total capture-to-present lead time in microseconds:
+/// `one_way (rtt/2) + encode_ewma + pacer_spread + max(margin, 4_500)`, clamped to `<= 150 ms`.
+fn vsync_lead_us(rtt_us: u64, encode_ewma_us: u64, pacer_spread_us: u64, margin_us: u32) -> u64 {
+    let one_way_us = rtt_us.min(300_000) / 2;
+    let encode_us = encode_ewma_us.min(20_000);
+    let spread_us = pacer_spread_us.min(15_000);
+    let decode_margin_us = (margin_us as u64).clamp(MIN_VSYNC_MARGIN_US, MAX_VSYNC_MARGIN_US);
+    (one_way_us + encode_us + spread_us + decode_margin_us).min(MAX_VSYNC_LEAD_US)
+}
+
 /// Shared wakeup and live-control channel between capture/handler threads and the encoder thread.
 struct EncoderSignal {
     inbox: Mutex<EncoderInbox>,
@@ -90,6 +113,8 @@ struct EncoderSignal {
     gaming: AtomicBool,
     /// Latest measured path RTT in microseconds.
     rtt_us: AtomicU64,
+    /// EWMA-smoothed host convert + encode time in microseconds.
+    encode_ewma_us: AtomicU64,
 }
 
 impl EncoderSignal {
@@ -102,7 +127,23 @@ impl EncoderSignal {
             bitrate: AtomicU32::new(bitrate),
             gaming: AtomicBool::new(gaming),
             rtt_us: AtomicU64::new(rtt_us),
+            encode_ewma_us: AtomicU64::new(DEFAULT_ENCODE_EWMA_US),
         }
+    }
+
+    fn rtt_us(&self) -> u64 {
+        self.rtt_us.load(Ordering::Acquire)
+    }
+
+    fn encode_ewma_us(&self) -> u64 {
+        self.encode_ewma_us.load(Ordering::Acquire)
+    }
+
+    fn record_encode_us(&self, sample_us: u64) {
+        let clamped = sample_us.clamp(500, 20_000);
+        let prev = self.encode_ewma_us.load(Ordering::Relaxed);
+        let next = (prev.saturating_mul(7).saturating_add(clamped) + 4) / 8;
+        self.encode_ewma_us.store(next, Ordering::Release);
     }
 
     fn push_frame(&self, frame: Converted) -> bool {
@@ -189,11 +230,12 @@ impl Drop for CloseOnDrop {
 /// Pre-convert FPS beat-pacer with gentle client Vsync-phase slewing.
 ///
 /// Checked BEFORE running `conv.convert()` so excess frames from a high-refresh compositor (e.g.
-/// 240 Hz output streaming to a 60 Hz viewer) never waste Vulkan/VA-API GPU passes or
+/// 180/240 Hz output streaming to a 60 Hz viewer) never waste Vulkan/VA-API GPU passes or
 /// `vkWaitForFences`. When the source delivers faster than the target `fps` and the viewer reports
 /// `VsyncDatagram`, gently slews the capture beat (±500 us/frame max) toward
-/// `(next_vsync_host_us - margin_us) mod period_us` while leaving matching-rate fixed displays
-/// untouched so clock skew never induces beat skips.
+/// `(next_vsync_host_us - lead_us) mod period_us` (where `lead_us` compensates one-way RTT,
+/// convert+encode EWMA, active sub-frame pacer spread, and viewer decode/present margin) while
+/// leaving matching-rate fixed displays untouched so clock skew never induces beat skips.
 #[derive(Debug, Clone)]
 struct CapturePacer {
     period_us: u64,
@@ -216,7 +258,14 @@ impl CapturePacer {
         }
     }
 
-    fn should_capture(&mut self, now_us: u64, vsync: Option<VsyncDatagram>) -> bool {
+    fn should_capture(
+        &mut self,
+        now_us: u64,
+        vsync: Option<VsyncDatagram>,
+        rtt_us: u64,
+        encode_ewma_us: u64,
+        pacer_spread_us: u64,
+    ) -> bool {
         if self.period_us == 0 {
             return true;
         }
@@ -229,8 +278,17 @@ impl CapturePacer {
         self.last_in_us = Some(now_us);
 
         let source_is_faster = self.source_interval_us < (self.period_us * 85) / 100;
+        let max_jitter = (self.period_us / 3).max(self.jitter_us);
+        // On a faster discrete source grid (e.g. 180/240 Hz -> 60 Hz), bias acceptance slightly
+        // early (up to 3/4 of a source tick) so frames land before the Vsync deadline rather than
+        // falling off the +16.67 ms scanout cliff.
+        let accept_jitter = if source_is_faster {
+            (self.source_interval_us * 3 / 4).clamp(self.jitter_us, max_jitter)
+        } else {
+            self.jitter_us
+        };
         if let Some(beat) = self.next_beat_us
-            && now_us.saturating_add(self.jitter_us) < beat
+            && now_us.saturating_add(accept_jitter) < beat
         {
             return false;
         }
@@ -245,9 +303,11 @@ impl CapturePacer {
         if source_is_faster
             && let Some(v) = vsync
             && (2_000..=100_000).contains(&v.period_us)
+            && (v.period_us as u64) <= self.period_us.saturating_mul(21) / 20
         {
             let align_p = v.period_us as i128;
-            let target = v.next_vsync_host_us as i128 - v.margin_us as i128;
+            let lead_us = vsync_lead_us(rtt_us, encode_ewma_us, pacer_spread_us, v.margin_us);
+            let target = v.next_vsync_host_us as i128 - lead_us as i128;
             let diff = (target - next as i128).rem_euclid(align_p);
             let err = if diff > align_p / 2 { diff - align_p } else { diff };
             if err.abs() > 250 {
@@ -311,6 +371,7 @@ impl Pipeline {
             width,
             height,
             fps,
+            capture_fps,
             scale,
             mode,
             bitrate,
@@ -468,7 +529,12 @@ impl Pipeline {
                 let start_us = measure.then(|| out.now_us());
                 match enc.encode_scaled(c.slot, n, plan.how, plan.vbv_scale) {
                     Ok(made) => {
-                        let encode_us = start_us.map(|start| start..out.now_us());
+                        let done_us = out.now_us();
+                        let encode_us = start_us.map(|start| start..done_us);
+                        let work_us = done_us
+                            .saturating_sub(c.capture_us)
+                            .max(started.elapsed().as_micros() as u64);
+                        signal_e.record_encode_us(work_us);
                         times.add(started);
                         if plan.how.refer != 0 {
                             tracing::debug!(n, asked = plan.how.refer, got = made.referred, key = made.key, "long-term answer");
@@ -569,7 +635,16 @@ impl Pipeline {
                         .unwrap()
                         .filter(|(_, at)| at.elapsed() < Duration::from_secs(2))
                         .map(|(v, _)| v);
-                    if !pacer.should_capture(capture_us, vsync) {
+                    let rtt_us = signal_c.rtt_us();
+                    let encode_ewma_us = signal_c.encode_ewma_us();
+                    let pacer_spread_us = link.pacer_spread_us().unwrap_or_else(|| {
+                        if rtt_us >= LAN_RTT_THRESHOLD_US {
+                            wan_frame_spread_us(fps, true)
+                        } else {
+                            0
+                        }
+                    });
+                    if !pacer.should_capture(capture_us, vsync, rtt_us, encode_ewma_us, pacer_spread_us) {
                         paced_w.set(paced_w.get().wrapping_add(1));
                         return;
                     }
@@ -589,7 +664,7 @@ impl Pipeline {
                 }
             });
             let ran = match &picture {
-                remoteman_desktop::Picture::Node(node) => capture::run(*node, (width, height), fps, Some(scale), cursor_meta, &modifiers, on_event, quit_rx),
+                remoteman_desktop::Picture::Node(node) => capture::run(*node, (width, height), capture_fps.max(fps), Some(scale), cursor_meta, &modifiers, on_event, quit_rx),
                 remoteman_desktop::Picture::Output(name) => capture::wayland::run_paced(name, fps, cursor_meta, &modifiers, on_event, quit_rx),
             };
             if let Err(e) = ran {
@@ -707,7 +782,7 @@ mod tests {
         let mut kept = 0u32;
         for i in 0..240u64 {
             let t = i * 4_167;
-            if p.should_capture(t, None) {
+            if p.should_capture(t, None, 0, 0, 0) {
                 kept += 1;
             }
         }
@@ -717,7 +792,10 @@ mod tests {
         let mut p60 = CapturePacer::new(60);
         let vsync_offset = Some(VsyncDatagram { next_vsync_host_us: 6_000, period_us: 16_667, margin_us: 0 });
         for i in 0..300u64 {
-            assert!(p60.should_capture(i * 16_653, vsync_offset), "spurious drop on 60.05 Hz source at frame {i}");
+            assert!(
+                p60.should_capture(i * 16_653, vsync_offset, 32_000, 4_000, 4_166),
+                "spurious drop on 60.05 Hz source at frame {i}"
+            );
         }
 
         // 240 Hz source with Vsync target phase at +8_333 us (half-frame offset) slews smoothly onto
@@ -727,14 +805,62 @@ mod tests {
         let mut last_kept_us = 0u64;
         for i in 0..480u64 {
             let t = i * 4_167;
-            if ps.should_capture(t, target_vsync) {
+            if ps.should_capture(t, target_vsync, 0, 0, 0) {
                 last_kept_us = t;
             }
         }
         // Ideal phase is (18_333 - 10_000) mod 16_667 = 8_333 us; on a 240 Hz grid (step 4_167 us)
-        // the selected sub-frame must land within half a source refresh + jitter (~2.5 ms).
+        // the selected sub-frame lands cleanly within the early-accept window.
         let phase_err = ((last_kept_us as i128 - 8_333).rem_euclid(16_667)).min((8_333 - last_kept_us as i128).rem_euclid(16_667));
-        assert!(phase_err <= 3_000, "capture phase failed to converge toward vsync: err={phase_err} us");
+        assert!(phase_err <= 3_200, "capture phase failed to converge toward vsync: err={phase_err} us");
+    }
+
+    #[test]
+    fn capture_pacer_compensates_wan_rtt_encode_and_pacer_lead_time() {
+        // Legacy viewer sends margin_us = 2_500 -> floored to 4_500 us.
+        // 32 ms RTT (16 ms one-way) + 4 ms encode + 4_166 us clean WAN pacer + 4_500 us margin = 28_666 us.
+        assert_eq!(vsync_lead_us(32_000, 4_000, 4_166, 2_500), 28_666);
+        // Live viewer margin 5_500 us is preserved verbatim.
+        assert_eq!(vsync_lead_us(32_000, 4_000, 4_166, 5_500), 29_666);
+        // Extreme RTT/encode/pacer inputs clamp cleanly to <= 150_000 us.
+        assert_eq!(vsync_lead_us(400_000, 50_000, 30_000, 30_000), MAX_VSYNC_LEAD_US);
+
+        // EncoderSignal encode EWMA starts at 4_000 us and tracks live encode times smoothly.
+        let sig = EncoderSignal::new(25_000_000, true, 32_000);
+        assert_eq!(sig.rtt_us(), 32_000);
+        assert_eq!(sig.encode_ewma_us(), DEFAULT_ENCODE_EWMA_US);
+        for _ in 0..32 {
+            sig.record_encode_us(2_800);
+        }
+        assert!((2_780..=2_850).contains(&sig.encode_ewma_us()), "ewma={}", sig.encode_ewma_us());
+
+        // Simulate 180 Hz KDE gaming virtual output (step = 5_556 us) -> 60 Hz viewer across
+        // 32 ms WAN (16 ms one-way) + 4 ms encode + 4.166 ms pacer spread + 5.5 ms viewer margin
+        // across every initial compositor phase offset: every settled frame arrives cleanly ahead
+        // of Vsync with >= 4 ms decode/present headroom (zero 16.67 ms Vsync misses!).
+        let vsync = Some(VsyncDatagram { next_vsync_host_us: 100_000, period_us: 16_667, margin_us: 5_500 });
+        for phase_offset in [0u64, 1_000, 2_000, 3_000, 4_000, 5_000] {
+            let mut p = CapturePacer::new(60);
+            let mut last_kept = 0u64;
+            let mut kept_in_second_half = 0u32;
+            for i in 0..360u64 {
+                let t = phase_offset + i * 5_556;
+                if p.should_capture(t, vsync, 32_000, 4_000, 4_166) {
+                    last_kept = t;
+                    if i >= 180 {
+                        kept_in_second_half += 1;
+                    }
+                }
+            }
+            assert!((59..=61).contains(&kept_in_second_half), "phase {phase_offset}: kept={kept_in_second_half}");
+            // Arrival time at viewer = capture + encode (4 ms) + pacer (4.166 ms) + one-way (16 ms).
+            let arrival_us = last_kept + 4_000 + 4_166 + 16_000;
+            let headroom_before_vsync = (100_000i128 - arrival_us as i128).rem_euclid(16_667);
+            assert!(
+                (3_500..=10_500).contains(&headroom_before_vsync),
+                "phase {phase_offset}: arrival headroom {headroom_before_vsync} us missed target Vsync window"
+            );
+        }
     }
 
     #[test]

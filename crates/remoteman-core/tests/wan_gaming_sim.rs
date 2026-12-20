@@ -38,8 +38,8 @@ use remoteman_core::host::{
     InputConfig, Link, RELATIVE_START,
 };
 use remoteman_core::pacer::{
-    DEFAULT_WAN_QUINN_QUEUE_CAP, DatagramPacer, FecPolicy, Lane, MAX_BURST_PACKETS, PaceAction,
-    recommend_fec,
+    CLEAN_WAN_QUINN_QUEUE_CAP, DEFAULT_WAN_QUINN_QUEUE_CAP, DatagramPacer, FecPolicy, Lane,
+    MAX_BURST_PACKETS, MAX_CLEAN_BURST_PACKETS, PaceAction, recommend_fec,
 };
 use remoteman_core::rate::{
     NetworkSignal, QDELAY_CUT_US, RateController, RateState, WAN_FLOOR_CAP_BPS,
@@ -606,12 +606,15 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     assert_eq!(tailnet_max, 1156);
 
     // Part A: 120 KB (~105+ fragments) video frame + urgent audio/cursor preemption in DatagramPacer.
+    // Clean WAN defaults to tight 25% spread (~4.17 ms at 60 Hz) and 19.2 KiB queue cap.
     let mut pacer = DatagramPacer::new(60);
     pacer.set_min_rtt_us(32_000);
     assert!(!pacer.is_lan_bypass());
-    let expected_spread = pacer.frame_spread();
-    // 60 Hz => 16_666 us interval => 60% spread = 9_999 us (~10 ms).
-    assert!((9_900..=10_100).contains(&expected_spread.as_micros()));
+    assert!(pacer.is_clean_wan());
+    assert_eq!(pacer.max_quinn_queued_bytes(), CLEAN_WAN_QUINN_QUEUE_CAP);
+    let expected_clean_spread = pacer.frame_spread();
+    // 60 Hz => 16_666 us interval => 25% spread = 4_166 us (~4.17 ms).
+    assert!((4_100..=4_250).contains(&expected_clean_spread.as_micros()));
 
     let big_frame = ProtoFrame {
         key: true,
@@ -627,7 +630,7 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     let total_video_packets = frags.len();
 
     let t0 = Instant::now();
-    pacer.enqueue_video_frame(frags, t0);
+    pacer.enqueue_video_frame(frags.clone(), t0);
 
     // Send first video packet at t0, then inject urgent audio, cursor, and rumble packets while
     // video packets remain and even while simulating a saturated Quinn outgoing queue.
@@ -651,21 +654,13 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
 
     // Urgent lane must preempt immediately at t0 with zero pacing delay even when Quinn's video
     // queue cap is exceeded.
-    assert_eq!(
-        pacer.poll_next(t0, DEFAULT_WAN_QUINN_QUEUE_CAP + 2_400),
-        PaceAction::Send(audio_pkt)
-    );
-    assert_eq!(
-        pacer.poll_next(t0, DEFAULT_WAN_QUINN_QUEUE_CAP + 2_400),
-        PaceAction::Send(cursor_pkt)
-    );
-    assert_eq!(
-        pacer.poll_next(t0, DEFAULT_WAN_QUINN_QUEUE_CAP + 2_400),
-        PaceAction::Send(rumble_pkt)
-    );
+    let over_clean_cap = CLEAN_WAN_QUINN_QUEUE_CAP + 2_400;
+    assert_eq!(pacer.poll_next(t0, over_clean_cap), PaceAction::Send(audio_pkt));
+    assert_eq!(pacer.poll_next(t0, over_clean_cap), PaceAction::Send(cursor_pkt));
+    assert_eq!(pacer.poll_next(t0, over_clean_cap), PaceAction::Send(rumble_pkt));
     assert_eq!(pacer.video_packets_queued(), total_video_packets - 1);
 
-    // Drain remaining video fragments and inject a mid-frame urgent audio packet at ~5 ms.
+    // Drain remaining video fragments on clean WAN and inject a mid-frame urgent audio packet at ~2 ms.
     let mut now = t0;
     let mut video_times_us = vec![0u64];
     let mut max_burst = 1usize;
@@ -683,7 +678,7 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     .write();
 
     loop {
-        if !injected_mid_audio && now.duration_since(t0) >= Duration::from_millis(5) {
+        if !injected_mid_audio && now.duration_since(t0) >= Duration::from_millis(2) {
             injected_mid_audio = true;
             let injected_at = now;
             pacer.enqueue(Lane::Urgent, mid_audio_pkt.clone(), injected_at);
@@ -718,19 +713,61 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     assert_eq!(video_times_us.len(), total_video_packets);
     assert_eq!(mid_audio_delay_us, Some(0), "mid-frame urgent audio must have 0 us pacing delay");
     assert!(
-        max_burst <= MAX_BURST_PACKETS,
-        "video micro-burst {max_burst} exceeded {MAX_BURST_PACKETS}"
+        max_burst <= MAX_CLEAN_BURST_PACKETS,
+        "clean WAN video micro-burst {max_burst} exceeded {MAX_CLEAN_BURST_PACKETS}"
     );
     let total_spread_us = *video_times_us.last().unwrap();
     assert!(
-        total_spread_us.abs_diff(expected_spread.as_micros() as u64) <= 100,
-        "video spread {total_spread_us} us differed from 60% frame spread {} us",
-        expected_spread.as_micros()
+        total_spread_us.abs_diff(expected_clean_spread.as_micros() as u64) <= 100,
+        "clean WAN video spread {total_spread_us} us differed from 25% frame spread {} us",
+        expected_clean_spread.as_micros()
     );
     let mid_us = video_times_us[total_video_packets / 2];
     assert!(
-        (4_200..=5_800).contains(&mid_us),
-        "midpoint video fragment left at {mid_us} us (expected ~5000 us)"
+        (1_700..=2_500).contains(&mid_us),
+        "clean WAN midpoint video fragment left at {mid_us} us (expected ~2083 us)"
+    );
+
+    // Under WAN congestion (>= 8 ms queuing), pacer falls back smoothly to 60% spread (~10 ms),
+    // shallow 9.6 KiB queue cap, and conservative 2..=4 micro-bursts.
+    pacer.set_link_health(10_000, 0, 0);
+    assert!(!pacer.is_clean_wan());
+    assert_eq!(pacer.max_quinn_queued_bytes(), DEFAULT_WAN_QUINN_QUEUE_CAP);
+    let expected_degraded_spread = pacer.frame_spread();
+    assert!((9_900..=10_100).contains(&expected_degraded_spread.as_micros()));
+
+    let t1 = now + Duration::from_millis(20);
+    pacer.enqueue_video_frame(frags, t1);
+    let mut now = t1;
+    let mut degraded_times_us = Vec::with_capacity(total_video_packets);
+    let mut degraded_max_burst = 0usize;
+    let mut burst_now = 0usize;
+    let mut last_ts = None;
+    loop {
+        match pacer.poll_next(now, 0) {
+            PaceAction::Send(_) => {
+                if last_ts == Some(now) {
+                    burst_now += 1;
+                } else {
+                    burst_now = 1;
+                    last_ts = Some(now);
+                }
+                degraded_max_burst = degraded_max_burst.max(burst_now);
+                degraded_times_us.push(now.duration_since(t1).as_micros() as u64);
+            }
+            PaceAction::Wait(d) => now += d,
+            PaceAction::Idle => break,
+        }
+    }
+    assert!(
+        degraded_max_burst <= MAX_BURST_PACKETS,
+        "degraded WAN micro-burst {degraded_max_burst} exceeded {MAX_BURST_PACKETS}"
+    );
+    let degraded_total_us = *degraded_times_us.last().unwrap();
+    assert!(
+        degraded_total_us.abs_diff(expected_degraded_spread.as_micros() as u64) <= 100,
+        "degraded WAN spread {degraded_total_us} us differed from 60% frame spread {} us",
+        expected_degraded_spread.as_micros()
     );
 
     // Part B: Closed-loop DatagramPacer + RateController on a 32 ms RTT, 35 Mbps WAN bottleneck
@@ -785,6 +822,7 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
             queue_bits = router_buffer_bits;
         }
         let qdelay_us = (queue_bits / link_bps * 1_000_000.0) as u64;
+        loop_pacer.set_link_health(qdelay_us, 0, 0);
         // Inject an ECN CE mark whenever bottleneck queuing crosses 14 ms (RFC 3168 / FQ-CoDel).
         let ecn_ce = u64::from(qdelay_us > 14_000);
         ecn_marks_seen += ecn_ce;
