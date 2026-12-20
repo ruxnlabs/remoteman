@@ -595,7 +595,7 @@ pub extern "system" fn Java_com_ruxn_remoteman_Core_configure<'l>(
         if display.is_none() && modes.is_none() {
             return 0;
         }
-        handle.client.send_message(Message::Configure { display, bitrate: None, decoders: modes, adapt: None });
+        handle.client.send_message(Message::Configure { display, bitrate: None, decoders: modes, adapt: None, gaming: None });
         1
     })
 }

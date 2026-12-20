@@ -73,9 +73,14 @@ fn run(follows: bool) -> (Vec<u32>, Vec<u32>) {
     )
     .unwrap();
     let link = link.recv_timeout(Duration::from_secs(5)).unwrap();
-    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    // Alternate unrecoverable large frames (> 22 fragments so 1-in-3 drops > 6 fragments,
+    // exceeding both interleaved FEC and selective NACK) with small frames that complete
+    // and report the earlier loss.
+    let small: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+    let large: Vec<u8> = (0..25_000u32).map(|i| (i % 251) as u8).collect();
     for n in 0..40 {
-        link.send_frame(&data, n == 0, n);
+        let data = if n % 2 == 1 { &large } else { &small };
+        link.send_frame(data, n == 0, n);
         std::thread::sleep(Duration::from_millis(25));
     }
     std::thread::sleep(Duration::from_millis(300));

@@ -926,7 +926,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                             }
                         }
                         if let Some(bitrate) = ceiling {
-                            input.message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None, adapt: None });
+                            input.message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None, adapt: None, gaming: None });
                         }
                         if let Some(old) = old { tell(&old, ToAgent::Left); }
                         tracing::info!(agent = id, "the client's picture now comes from this agent");
@@ -1488,7 +1488,7 @@ mod tests {
             assert_eq!(input.click(Button::Left, false), None);
             assert_eq!(input.button_at_motion(0.25, 0.5, Button::Right, true, 13, Some(false)), Some(sample));
             input.release_input(Event::Button { button: Button::Right, down: false });
-            broker.message(&Message::Configure { display: None, bitrate: Some(17), decoders: None, adapt: None });
+            broker.message(&Message::Configure { display: None, bitrate: Some(17), decoders: None, adapt: None, gaming: None });
             broker.left();
         });
         let next = |fast: &mut UnixStream| FastToAgent::read(fast).unwrap().unwrap();
@@ -1648,8 +1648,8 @@ mod tests {
         let hevc = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
         // A ceiling, then other decoders by themselves: both hold.
         let mut broker = Broker(shared.clone());
-        broker.message(&Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None, adapt: None });
-        broker.message(&Message::Configure { display: None, bitrate: None, decoders: Some(vec![hevc]), adapt: None });
+        broker.message(&Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None, adapt: None, gaming: None });
+        broker.message(&Message::Configure { display: None, bitrate: None, decoders: Some(vec![hevc]), adapt: None, gaming: None });
         for _ in 0..2 {
             assert!(matches!(ToAgent::read(&mut &first), Ok(Some(ToAgent::Message(Message::Configure { .. })))));
         }
@@ -1661,7 +1661,7 @@ mod tests {
         }
         ToDaemon::Accepted(accept(1280)).write(&mut &second).unwrap();
         match ToAgent::read(&mut &second) {
-            Ok(Some(ToAgent::Message(Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None, adapt: None }))) => {}
+            Ok(Some(ToAgent::Message(Message::Configure { display: None, bitrate: Some(20_000_000), decoders: None, adapt: None, gaming: None }))) => {}
             other => panic!("the next agent was told {other:?}"),
         }
         told_left(&first);

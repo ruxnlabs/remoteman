@@ -69,7 +69,23 @@ pub extern "C" fn rm_current_cursor_motion() -> u64 {
 
 thread_local! {
     static CURRENT_FRAME: std::cell::Cell<(Option<FrameTiming>, u64)> = const { std::cell::Cell::new((None, 0)) };
+    static CURRENT_SOUND_FLAGS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+
+/// During `on_sound` only: raw sound header flags byte (bit 0 = `FLAG_START`, bit 1 = `FLAG_RED`).
+/// Returns 0 outside `on_sound`.
+#[unsafe(no_mangle)]
+pub extern "C" fn rm_current_sound_flags() -> u8 {
+    CURRENT_SOUND_FLAGS.get()
+}
+
+/// Sendable wrapper for the app's opaque callback pointer when sound/blob callbacks are
+/// dispatched on dedicated core worker threads (joined cleanly before `on_closed`).
+#[derive(Clone, Copy)]
+struct CallbackCtx(*mut c_void);
+// SAFETY: `RmCallbacks` already promises `ctx` may be accessed from core threads and stays alive
+// until `on_closed` is invoked; `Client` joins all decoupled workers before calling `closed`.
+unsafe impl Send for CallbackCtx {}
 
 /// During `on_frame`, return 1 for matching host timestamps. The clock sample's round trip
 /// is available independently. Missing values are zero.
@@ -118,10 +134,10 @@ impl RmCallbacks {
     /// nits, through `on_message` as `{"t":"stream_light","index":0,"sdr_white":203,"peak":1000}`
     /// (`on_stream` keeps its arguments).
     fn light(&mut self, index: u8, s: &StreamInfo) {
-        if let (Some(f), true) = (self.on_message, s.colour == "bt2020-pq") {
-            if let Ok(json) = CString::new(format!(r#"{{"t":"stream_light","index":{index},"sdr_white":{},"peak":{}}}"#, s.sdr_white, s.peak)) {
-                f(self.ctx, json.as_ptr());
-            }
+        if let (Some(f), true) = (self.on_message, s.colour == "bt2020-pq")
+            && let Ok(json) = CString::new(format!(r#"{{"t":"stream_light","index":{index},"sdr_white":{},"peak":{}}}"#, s.sdr_white, s.peak))
+        {
+            f(self.ctx, json.as_ptr());
         }
     }
 }
@@ -182,15 +198,45 @@ impl Handler for RmCallbacks {
     }
 
     fn sound(&mut self, p: &Packet) {
+        self.sound_with_flags(p, if p.start { crate::media::FLAG_START } else { 0 });
+    }
+
+    fn supports_sound_red(&self) -> bool {
+        cfg!(target_vendor = "apple")
+    }
+
+    fn sound_with_flags(&mut self, p: &Packet, flags: u8) {
         if let Some(f) = self.on_sound {
+            let previous = CURRENT_SOUND_FLAGS.replace(flags);
             f(self.ctx, p.data.as_ptr(), p.data.len(), p.start as u8, p.seq, p.time_us);
+            CURRENT_SOUND_FLAGS.set(previous);
         }
+    }
+
+    fn take_sound_sink(&mut self) -> Option<crate::SoundSink> {
+        let f = self.on_sound?;
+        let ctx = CallbackCtx(self.ctx);
+        Some(Box::new(move |p, flags| {
+            let ctx = &ctx;
+            let previous = CURRENT_SOUND_FLAGS.replace(flags);
+            f(ctx.0, p.data.as_ptr(), p.data.len(), p.start as u8, p.seq, p.time_us);
+            CURRENT_SOUND_FLAGS.set(previous);
+        }))
     }
 
     fn blob(&mut self, event: &BlobEvent) {
         if let Some(f) = self.on_blob {
             give_blob(f, self.ctx, event);
         }
+    }
+
+    fn take_blob_sink(&mut self) -> Option<crate::BlobSink> {
+        let f = self.on_blob?;
+        let ctx = CallbackCtx(self.ctx);
+        Some(Box::new(move |event| {
+            let ctx = &ctx;
+            give_blob(f, ctx.0, event);
+        }))
     }
 
     fn stage(&mut self, stage: crate::Stage) {
@@ -321,6 +367,21 @@ pub unsafe extern "C" fn rm_connect_attempt_free(attempt: *mut ConnectAttempt) {
     drop(unsafe { Box::from_raw(attempt) });
 }
 
+fn parse_decoders(decoders: &str) -> Result<Vec<Mode>, String> {
+    let mut modes = Vec::new();
+    for d in decoders.split(',').map(str::trim).filter(|d| !d.is_empty()) {
+        modes.push(match d {
+            "av1" => Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+            "av1_8" => Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 },
+            "hevc444" => Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
+            "hevc" => Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+            "hevc_8" => Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 },
+            other => return Err(format!("unknown decoder {other}")),
+        });
+    }
+    Ok(modes)
+}
+
 /// # Safety
 /// As rm_client_connect. A non-null attempt lives until this function returns.
 #[unsafe(no_mangle)]
@@ -377,24 +438,19 @@ pub unsafe extern "C" fn rm_client_connect_with_attempt(
             }
         }
     }
-    let mut modes = Vec::new();
-    for d in decoders.split(',').map(str::trim).filter(|d| !d.is_empty()) {
-        modes.push(match d {
-            "av1" => Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
-            "hevc444" => Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
-            "hevc" => Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
-            other => {
-                report(err, err_len, &format!("unknown decoder {other}"));
-                return std::ptr::null_mut();
-            }
-        });
-    }
-    HEADROOM.store(if headroom > 1.0 { headroom.to_bits() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-    if let Some(pin) = &unlock_pin {
-        if stored_pin(&state, &host).as_ref() != Some(pin) {
-            report(err, err_len, "The paired host changed before unlock.");
+    let modes = match parse_decoders(&decoders) {
+        Ok(modes) => modes,
+        Err(message) => {
+            report(err, err_len, &message);
             return std::ptr::null_mut();
         }
+    };
+    HEADROOM.store(if headroom > 1.0 { headroom.to_bits() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    if let Some(pin) = &unlock_pin
+        && stored_pin(&state, &host).as_ref() != Some(pin)
+    {
+        report(err, err_len, "The paired host changed before unlock.");
+        return std::ptr::null_mut();
     }
     // Keep this exact certificate requirement through TLS, even if the pin file changes again.
     let given = crate::Given { expect: unlock_pin, ..Default::default() };
@@ -474,6 +530,83 @@ pub unsafe extern "C" fn rm_client_latest_round_trip_us(client: *const Client) -
     unsafe { &*client }.latest_round_trip_us().unwrap_or(0)
 }
 
+/// Extended WAN transport, reassembly, RTT percentile, and freeze telemetry.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RmWanStats {
+    pub repaired: u64,
+    pub reorder_saved: u64,
+    pub reorder_evicted: u64,
+    pub ooo_packets: u64,
+    pub last_fragment_spread_us: u64,
+    pub max_datagram_size: u32,
+    pub rtt_min_us: u64,
+    pub rtt_p50_us: u64,
+    pub rtt_p95_us: u64,
+    pub rtt_jitter_us: u64,
+    pub freeze_ms_total: u64,
+    pub freeze_ms_max: u64,
+    pub estimated_bps: u64,
+    pub queuing_delay_us: u64,
+    pub ecn_ce_events: u64,
+    pub nack_sent: u64,
+    pub nack_repaired: u64,
+}
+
+/// Snapshot extended WAN transport, reassembly, RTT percentile, and freeze statistics into `out`.
+/// Returns 1 on success, or 0 if `client` or `out` is null.
+///
+/// # Safety
+/// `client` must come from `rm_client_connect`; `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_wan_stats(client: *const Client, out: *mut RmWanStats) -> i32 {
+    if client.is_null() || out.is_null() {
+        return 0;
+    }
+    let s = unsafe { &*client }.wan_stats();
+    unsafe {
+        *out = RmWanStats {
+            repaired: s.repaired,
+            reorder_saved: s.reorder_saved,
+            reorder_evicted: s.reorder_evicted,
+            ooo_packets: s.ooo_packets,
+            last_fragment_spread_us: s.last_fragment_spread_us,
+            max_datagram_size: s.max_datagram_size,
+            rtt_min_us: s.rtt_min_us,
+            rtt_p50_us: s.rtt_p50_us,
+            rtt_p95_us: s.rtt_p95_us,
+            rtt_jitter_us: s.rtt_jitter_us,
+            freeze_ms_total: s.freeze_ms_total,
+            freeze_ms_max: s.freeze_ms_max,
+            estimated_bps: s.estimated_bps,
+            queuing_delay_us: s.queuing_delay_us,
+            ecn_ce_events: s.ecn_ce_events,
+            nack_sent: s.nack_sent,
+            nack_repaired: s.nack_repaired,
+        };
+    }
+    1
+}
+
+/// Send display Vsync-phase feedback (next viewer Vsync timestamp on the host session clock,
+/// refresh period, and decode/present margin in microseconds) to a host supporting
+/// `vsync_phase_v1`. Returns 1 if sent, 0 if unsupported or unavailable. Never blocks.
+///
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_send_vsync(
+    client: *const Client,
+    next_vsync_host_us: u64,
+    period_us: u32,
+    margin_us: u32,
+) -> i32 {
+    if client.is_null() {
+        return 0;
+    }
+    unsafe { &*client }.send_vsync_phase(next_vsync_host_us, period_us, margin_us) as i32
+}
+
 /// Send one feature message, as JSON (docs/PROTOCOL.md, "Features": `sound`, `mic`, `camera`,
 /// `configure`, `clipboard`, `file_result`). Returns 1, or 0 if it isn't a message the core knows.
 ///
@@ -490,10 +623,6 @@ pub unsafe extern "C" fn rm_client_send_message(client: *const Client, json: *co
     }
 }
 
-/// Send one packet of this device's microphone (Opus). Never blocks.
-///
-/// # Safety
-/// `client` must come from `rm_client_connect`; `data` must be readable for `len` bytes.
 #[inline]
 unsafe fn raw_slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
     if len == 0 || data.is_null() {
@@ -504,6 +633,10 @@ unsafe fn raw_slice<'a>(data: *const u8, len: usize) -> &'a [u8] {
     }
 }
 
+/// Send one packet of this device's microphone (Opus). Never blocks.
+///
+/// # Safety
+/// `client` must come from `rm_client_connect`; `data` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_client_send_mic(client: *const Client, data: *const u8, len: usize, start: u8, seq: u32, time_us: u64) {
     if client.is_null() {
@@ -603,6 +736,20 @@ pub unsafe extern "C" fn rm_client_pointer_by_tracked(client: *const Client, dx:
         return 0;
     }
     unsafe { &*client }.pointer_by_tracked(dx, dy)
+}
+
+/// Captured FPS mouselook relative pointer motion: sends cumulative unreliable `PointerBy`
+/// datagrams even when ordered input preview is enabled (falls back to reliable input on legacy
+/// hosts). Never blocks.
+///
+/// # Safety
+/// `client` must come from `rm_client_connect`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_client_pointer_by_fps(client: *const Client, dx: f32, dy: f32) {
+    if client.is_null() {
+        return;
+    }
+    unsafe { &*client }.pointer_by_fps(dx, dy);
 }
 fn mouse_button(button: u8) -> Button {
     match button { 1 => Button::Right, 2 => Button::Middle, 3 => Button::Back, 4 => Button::Forward, _ => Button::Left }
@@ -959,11 +1106,17 @@ pub struct RmHostCallbacks {
 unsafe impl Send for RmHostCallbacks {}
 
 fn mode_name(m: &Mode) -> &'static str {
-    match (m.codec, m.chroma) {
-        (Codec::Av1, _) => "av1",
-        (Codec::Hevc, Chroma::C444) => "hevc444",
-        (Codec::Hevc, Chroma::C420) => "hevc",
+    match (m.codec, m.chroma, m.depth) {
+        (Codec::Av1, _, 8) => "av1_8",
+        (Codec::Av1, _, _) => "av1",
+        (Codec::Hevc, Chroma::C444, _) => "hevc444",
+        (Codec::Hevc, Chroma::C420, 8) => "hevc_8",
+        (Codec::Hevc, Chroma::C420, _) => "hevc",
     }
+}
+
+fn format_decoders(modes: &[Mode]) -> String {
+    modes.iter().map(mode_name).collect::<Vec<_>>().join(",")
 }
 
 impl HostHandler for RmHostCallbacks {
@@ -971,7 +1124,7 @@ impl HostHandler for RmHostCallbacks {
         let Some(f) = self.on_client else { return Err("this host takes no clients".into()) };
         let c = |s: &str| CString::new(s.replace('\0', " ")).unwrap_or_default();
         let (name, fingerprint) = (c(&client.name), c(&client.fingerprint));
-        let decoders = c(&client.decoders.iter().map(mode_name).collect::<Vec<_>>().join(","));
+        let decoders = c(&format_decoders(&client.decoders));
         let info = RmClientInfo {
             name: name.as_ptr(),
             fingerprint: fingerprint.as_ptr(),
@@ -1070,8 +1223,13 @@ impl HostHandler for RmHostCallbacks {
 }
 
 fn accepted(a: &RmAccept) -> Accept {
+    let depth = match a.depth {
+        8 => 8,
+        0 => 10,
+        d => d,
+    };
     Accept {
-        mode: Mode { codec: if a.codec == 1 { Codec::Av1 } else { Codec::Hevc }, chroma: if a.chroma == 444 { Chroma::C444 } else { Chroma::C420 }, depth: a.depth },
+        mode: Mode { codec: if a.codec == 1 { Codec::Av1 } else { Codec::Hevc }, chroma: if a.chroma == 444 { Chroma::C444 } else { Chroma::C420 }, depth },
         width: a.width,
         height: a.height,
         refresh: a.refresh,
@@ -1311,6 +1469,56 @@ pub unsafe extern "C" fn rm_host_set_bitrate_callback(host: *const Host, default
         let ctx = &ctx;
         f(ctx.0, bps);
     });
+}
+
+/// The host program's own context for [`rm_host_set_wan_callbacks`], invoked on the core's
+/// handler thread.
+struct WanCtx(*mut c_void);
+// SAFETY: the host program promises its context may be used from the core's handler thread
+// (as with `RmHostCallbacks` and `BitrateCtx`).
+unsafe impl Send for WanCtx {}
+
+/// Register optional WAN gaming callbacks on `host`: interactive gaming mode changes
+/// (`on_gaming`), live path RTT updates in microseconds (`on_rtt_us`), and viewer display
+/// Vsync-phase feedback (`on_vsync`). Each function pointer may independently be null; passing
+/// all nulls removes the callbacks. Invoked on the core's handler thread in turn with all other
+/// host callbacks; takes effect immediately.
+///
+/// # Safety
+/// `host` must come from `rm_host_start` (or be null); `ctx` is passed back to each non-null callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_host_set_wan_callbacks(
+    host: *const Host,
+    on_gaming: Option<extern "C" fn(ctx: *mut c_void, on: u8)>,
+    on_rtt_us: Option<extern "C" fn(ctx: *mut c_void, rtt_us: u64)>,
+    on_vsync: Option<extern "C" fn(ctx: *mut c_void, next_vsync_host_us: u64, period_us: u32, margin_us: u32)>,
+    ctx: *mut c_void,
+) {
+    if host.is_null() {
+        return;
+    }
+    let gaming: Option<Box<dyn FnMut(bool) + Send>> = on_gaming.map(|f| {
+        let ctx = WanCtx(ctx);
+        Box::new(move |on: bool| {
+            let ctx = &ctx;
+            f(ctx.0, on as u8);
+        }) as Box<dyn FnMut(bool) + Send>
+    });
+    let rtt_us: Option<Box<dyn FnMut(u64) + Send>> = on_rtt_us.map(|f| {
+        let ctx = WanCtx(ctx);
+        Box::new(move |us: u64| {
+            let ctx = &ctx;
+            f(ctx.0, us);
+        }) as Box<dyn FnMut(u64) + Send>
+    });
+    let vsync: Option<Box<dyn FnMut(crate::media::VsyncDatagram) + Send>> = on_vsync.map(|f| {
+        let ctx = WanCtx(ctx);
+        Box::new(move |phase: crate::media::VsyncDatagram| {
+            let ctx = &ctx;
+            f(ctx.0, phase.next_vsync_host_us, phase.period_us, phase.margin_us);
+        }) as Box<dyn FnMut(crate::media::VsyncDatagram) + Send>
+    });
+    unsafe { &*host }.set_wan_hooks(gaming, rtt_us, vsync);
 }
 
 /// What one device may do: each field 1 allowed, 0 not (`input` 0 is view-only).
@@ -1630,4 +1838,260 @@ pub unsafe extern "C" fn rm_host_set_second_device(host: *const Host, mode: u8) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rm_host_second_device(host: *const Host) -> u8 {
     unsafe { &*host }.second_device() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn decoder_tokens_roundtrip_8bit_and_10bit_and_accept_depth_8() {
+        let input = "av1_8,hevc_8,av1,hevc444,hevc";
+        let modes = parse_decoders(input).expect("valid decoder tokens");
+        assert_eq!(
+            modes,
+            vec![
+                Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 },
+                Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 },
+                Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+                Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
+                Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+            ]
+        );
+        assert_eq!(format_decoders(&modes), input);
+        assert!(parse_decoders("av1_8,bogus").is_err());
+
+        let base = RmAccept {
+            codec: 0,
+            depth: 8,
+            chroma: 420,
+            width: 1920,
+            height: 1080,
+            refresh: 120,
+            hdr: 0,
+            refuse: [0; 200],
+            sdr_white: 0,
+            peak: 0,
+        };
+        assert_eq!(accepted(&base).mode, Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 });
+
+        let d10 = RmAccept { codec: 1, depth: 10, ..base };
+        assert_eq!(accepted(&d10).mode, Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 });
+
+        let d0 = RmAccept { depth: 0, ..base };
+        assert_eq!(accepted(&d0).mode.depth, 10);
+    }
+
+    #[test]
+    fn rm_host_set_wan_callbacks_delivers_gaming_rtt_and_vsync_over_ffi() {
+        struct FfiTestCtx {
+            seen_decoders: Mutex<Option<String>>,
+            gaming: Mutex<Vec<u8>>,
+            rtt_us: Mutex<Vec<u64>>,
+            vsync: Mutex<Vec<(u64, u32, u32)>>,
+        }
+
+        extern "C" fn on_client(
+            ctx: *mut c_void,
+            client: *const RmClientInfo,
+            accept: *mut RmAccept,
+        ) -> i32 {
+            let state = unsafe { &*ctx.cast::<FfiTestCtx>() };
+            let info = unsafe { &*client };
+            let dec = unsafe { text(info.decoders) };
+            *state.seen_decoders.lock().unwrap() = Some(dec);
+            let acc = unsafe { &mut *accept };
+            acc.codec = 0;
+            acc.depth = 8;
+            acc.chroma = 420;
+            acc.width = info.width;
+            acc.height = info.height;
+            acc.refresh = info.refresh;
+            acc.hdr = 0;
+            1
+        }
+        extern "C" fn on_gaming(ctx: *mut c_void, on: u8) {
+            let state = unsafe { &*ctx.cast::<FfiTestCtx>() };
+            state.gaming.lock().unwrap().push(on);
+        }
+        extern "C" fn on_rtt_us(ctx: *mut c_void, rtt_us: u64) {
+            let state = unsafe { &*ctx.cast::<FfiTestCtx>() };
+            state.rtt_us.lock().unwrap().push(rtt_us);
+        }
+        extern "C" fn on_vsync(
+            ctx: *mut c_void,
+            next_vsync_host_us: u64,
+            period_us: u32,
+            margin_us: u32,
+        ) {
+            let state = unsafe { &*ctx.cast::<FfiTestCtx>() };
+            state.vsync.lock().unwrap().push((next_vsync_host_us, period_us, margin_us));
+        }
+
+        struct ClientWatcher(mpsc::Sender<StreamInfo>);
+        impl Handler for ClientWatcher {
+            fn stream(&mut self, info: &StreamInfo) {
+                let _ = self.0.send(info.clone());
+            }
+            fn frame(&mut self, _: &Frame, _: Option<i64>) {}
+            fn closed(&mut self, _: &str) {}
+        }
+
+        // Null host pointer is safely ignored.
+        unsafe {
+            rm_host_set_wan_callbacks(
+                std::ptr::null(),
+                Some(on_gaming),
+                Some(on_rtt_us),
+                Some(on_vsync),
+                std::ptr::null_mut(),
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_dir = CString::new(dir.path().join("host").to_str().unwrap()).unwrap();
+        let listen = CString::new("127.0.0.1:0").unwrap();
+        let name = CString::new("ffi-wan-host").unwrap();
+        let os = CString::new("macos").unwrap();
+        let features = CString::new("video,input,configure").unwrap();
+        let mut err = [0 as c_char; 256];
+
+        let state = Arc::new(FfiTestCtx {
+            seen_decoders: Mutex::new(None),
+            gaming: Mutex::new(Vec::new()),
+            rtt_us: Mutex::new(Vec::new()),
+            vsync: Mutex::new(Vec::new()),
+        });
+        let ctx_ptr = Arc::as_ptr(&state) as *mut c_void;
+
+        let callbacks = RmHostCallbacks {
+            ctx: ctx_ptr,
+            on_client: Some(on_client),
+            on_keyframe: None,
+            on_input: None,
+            on_client_left: None,
+            on_message: None,
+            on_mic: None,
+            on_camera: None,
+            on_blob: None,
+        };
+
+        let host = unsafe {
+            rm_host_start(
+                listen.as_ptr(),
+                host_dir.as_ptr(),
+                name.as_ptr(),
+                os.as_ptr(),
+                features.as_ptr(),
+                1,
+                callbacks,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!host.is_null(), "rm_host_start failed");
+
+        unsafe {
+            rm_host_set_wan_callbacks(
+                host,
+                Some(on_gaming),
+                Some(on_rtt_us),
+                Some(on_vsync),
+                ctx_ptr,
+            );
+        }
+
+        let mut info_buf = [0 as c_char; 256];
+        unsafe { rm_host_info(host, info_buf.as_mut_ptr(), info_buf.len()) };
+        let info = unsafe { CStr::from_ptr(info_buf.as_ptr()) }.to_str().unwrap();
+        let addr = info.split('\t').next().unwrap().to_owned();
+
+        let decoders = parse_decoders("av1_8,hevc_8,av1,hevc444,hevc").unwrap();
+        let (stream_tx, stream_rx) = mpsc::channel();
+        let client = Client::connect(
+            Options {
+                host: addr,
+                state: dir.path().join("client"),
+                name: "ffi-wan-client".into(),
+                pair: true,
+                display: Display {
+                    width: 1920,
+                    height: 1080,
+                    scale: 1.0,
+                    refresh: 120,
+                    placement: Default::default(),
+                    hdr: false,
+                    headroom: 0.0,
+                },
+                decoders,
+                input_mode: crate::InputMode::Legacy,
+                test_drop_one_in: None,
+                test_delay_lost_ms: None,
+                cursor: false,
+                unlock: None,
+                attach_only: false,
+                wan_relay: None,
+            },
+            ClientWatcher(stream_tx),
+        )
+        .unwrap();
+
+        let stream_info = stream_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(stream_info.mode.depth, 8, "rm_accept depth=8 must propagate to StreamInfo");
+        assert_eq!(
+            state.seen_decoders.lock().unwrap().as_deref(),
+            Some("av1_8,hevc_8,av1,hevc444,hevc")
+        );
+
+        client.send_message(Message::Configure {
+            display: None,
+            bitrate: None,
+            decoders: None,
+            adapt: None,
+            gaming: Some(true),
+        });
+        client.send_message(Message::Configure {
+            display: None,
+            bitrate: None,
+            decoders: None,
+            adapt: None,
+            gaming: Some(false),
+        });
+        assert!(client.send_vsync_phase(424_242, 8_333, 1_200));
+
+        // Send a frame from the host so transport RTT samples populate promptly.
+        let frame_data = [0x11u8; 64];
+        let now_us = unsafe { rm_host_now_us(host) };
+        assert_eq!(
+            unsafe { rm_host_send_frame(host, frame_data.as_ptr(), frame_data.len(), 1, now_us) },
+            1
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let g_ok = *state.gaming.lock().unwrap() == [1, 0];
+            let v_ok = state.vsync.lock().unwrap().contains(&(424_242, 8_333, 1_200));
+            let r_ok = state.rtt_us.lock().unwrap().iter().any(|&us| us > 0);
+            if g_ok && v_ok && r_ok {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(*state.gaming.lock().unwrap(), [1, 0]);
+        assert!(state.vsync.lock().unwrap().contains(&(424_242, 8_333, 1_200)));
+        assert!(
+            state.rtt_us.lock().unwrap().iter().any(|&us| us > 0),
+            "expected on_rtt_us > 0 callback"
+        );
+
+        // Clearing callbacks with nulls succeeds cleanly before teardown.
+        unsafe {
+            rm_host_set_wan_callbacks(host, None, None, None, std::ptr::null_mut());
+        }
+        client.close();
+        unsafe { rm_host_stop(host) };
+    }
 }

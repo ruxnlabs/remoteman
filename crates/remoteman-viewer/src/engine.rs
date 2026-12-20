@@ -635,11 +635,11 @@ impl Engine {
         // The bitrate ceiling chosen for this computer, if one was.
         let bitrate = self.store.find(&target.address).map_or(0, |c| c.bitrate);
         if bitrate > 0 && session.offers("configure") {
-            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None });
+            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None, gaming: None });
         }
         // A computer that makes the picture smaller by itself is told if that isn't wanted.
         if session.offers("adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
-            session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+            session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false), gaming: None });
         }
         let mut live = Live {
             session,
@@ -915,7 +915,7 @@ impl Engine {
         }
         self.say(&format!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom));
         if let Some(live) = self.live.as_ref() {
-            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
         }
     }
 
@@ -969,7 +969,7 @@ impl Engine {
             self.asked = Some(now);
             self.say(&format!("asking for a display of {} x {}", now.0, now.1));
             if let Some(live) = self.live.as_ref() {
-                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
             }
         }
     }
@@ -1171,7 +1171,7 @@ impl Engine {
         let Some(live) = self.live.as_mut() else { return };
         live.bitrate = megabits;
         if live.offers("configure") {
-            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
+            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None, gaming: None });
         }
         let address = live.target.address.clone();
         self.store.update(&address, |c| c.bitrate = megabits);
@@ -1479,7 +1479,7 @@ impl Engine {
                 let a = live.target.address.clone();
                 let on = !self.store.find(&a).is_none_or(|c| c.adapt);
                 if live.offers("adapt") {
-                    live.session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                    live.session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on), gaming: None });
                 }
                 self.store.update(&a, |c| c.adapt = on);
                 self.say(&format!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" }));

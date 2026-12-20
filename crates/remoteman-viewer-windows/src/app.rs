@@ -639,7 +639,7 @@ impl App {
             s.asked = Some(now);
             if let Some(client) = &s.client {
                 say!("display: asked for {} x {}", now.0, now.1);
-                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
             }
         }
     }
@@ -671,7 +671,7 @@ impl App {
             (display.width, display.height) = (w, h);
         }
         say!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom);
-        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
     }
 
     /// How fast this PC's processor is taken to decode 4:4:4: as measured, or the guess.
@@ -996,7 +996,7 @@ impl App {
         });
         // The computer makes the picture smaller while it can't keep up unless told not to.
         if features.iter().any(|f| f == "adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
-            client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+            client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false), gaming: None });
         }
         self.session = Some(Session::new(Some(Arc::new(client)), shared, target, features, display, quality, bitrate, os));
     }
@@ -1313,7 +1313,7 @@ impl App {
         if let Some(client) = &s.client {
             self.store.used(&address, &client.host_name, &client.host_os);
             if s.bitrate > 0 && s.offers("configure") {
-                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None, adapt: None });
+                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None, adapt: None, gaming: None });
             }
         }
         // A placement given on the command line is that connection's, not the one last used.
@@ -1638,7 +1638,7 @@ impl App {
                 self.store.update(&address, |c| c.adapt = on);
                 if let (true, Some(client)) = (s.offers("adapt"), &s.client) {
                     say!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" });
-                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on), gaming: None });
                 }
             }
             Msg::ToggleFullscreen => {
@@ -1683,7 +1683,7 @@ impl App {
         s.bitrate = megabits;
         if let (Some(client), true) = (&s.client, s.offers("configure")) {
             // 0 gives the choice back to the computer.
-            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
+            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None, gaming: None });
             say!("bitrate limit: {megabits} Mb/s asked for");
         }
         let address = s.target.address.clone();

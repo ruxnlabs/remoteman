@@ -27,10 +27,29 @@ impl Sender {
         self.resume.is_none_or(|t| now >= t)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn interrupt(&mut self, now: Instant) {
         // Longer than the viewer's 80 ms horizon. Even a lost reset packet
         // should leave no trainable movement spanning a refused injection.
-        self.resume = Some(now + Duration::from_millis(100));
+        self.interrupt_for(now, Duration::from_millis(100));
+    }
+
+    pub(crate) fn interrupt_for(&mut self, now: Instant, duration: Duration) {
+        self.resume = Some(now + duration);
+        self.repeat = None;
+    }
+
+    pub(crate) fn next_repeat_at(&self) -> Option<Instant> {
+        self.repeat
+    }
+
+    pub(crate) fn poll_repeat(&mut self, now: Instant) -> Option<Vec<u8>> {
+        if !self.numbered || !self.repeat.is_some_and(|due| now >= due) {
+            return None;
+        }
+        self.repeat = None;
+        let (at, motion) = self.last?;
+        Some(at.write_feedback(self.sequence, motion))
     }
 
     pub(crate) fn sample(&mut self, at: CursorAt, now: Instant, motion: Option<u64>) -> Option<Vec<u8>> {
@@ -213,5 +232,52 @@ mod tests {
         assert!(rx.receive(&d, Some(1)).is_none());
         assert_eq!(rx.receive(&POS.write_numbered(0), Some(1)), Some((POS, None)));
         assert!(rx.receive(&numbered, Some(1)).is_none());
+    }
+
+    #[test]
+    fn poll_repeat_fires_8ms_repair_without_follow_up_sample() {
+        let mut tx = Sender::new(true);
+        let mut rx = Receiver::default();
+        let now = Instant::now();
+        assert_eq!(tx.next_repeat_at(), None);
+        assert_eq!(tx.poll_repeat(now), None);
+
+        let initial = tx.sample(POS, now, Some(42)).unwrap();
+        let due = tx.next_repeat_at().expect("repeat timer must be armed");
+        assert_eq!(due, now + Duration::from_millis(8));
+        assert_eq!(tx.poll_repeat(now + Duration::from_millis(7)), None);
+        assert_eq!(tx.next_repeat_at(), Some(due));
+
+        let repair = tx.poll_repeat(now + Duration::from_millis(8)).expect("repair copy must fire");
+        assert_eq!(repair, initial);
+        assert_eq!(tx.next_repeat_at(), None);
+        assert_eq!(tx.poll_repeat(now + Duration::from_secs(1)), None);
+        assert_eq!(rx.receive(&repair, Some(1)), Some((POS, Some(42))));
+        // Duplicate original arriving later is ignored.
+        assert_eq!(rx.receive(&initial, Some(1)), None);
+
+        // Legacy unnumbered sender never arms a repeat timer.
+        let mut legacy = Sender::new(false);
+        assert!(legacy.sample(POS, now, Some(1)).is_some());
+        assert_eq!(legacy.next_repeat_at(), None);
+        assert_eq!(legacy.poll_repeat(now + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn interrupt_for_scales_pause_window_and_clears_pending_repeat() {
+        let mut tx = Sender::new(true);
+        let now = Instant::now();
+        tx.sample(POS, now, Some(10)).unwrap();
+        assert!(tx.next_repeat_at().is_some());
+
+        tx.interrupt_for(now, Duration::from_millis(320));
+        assert_eq!(tx.next_repeat_at(), None);
+        assert!(!tx.motion_valid(now + Duration::from_millis(319)));
+        assert!(tx.motion_valid(now + Duration::from_millis(320)));
+
+        let during = tx.sample(CursorAt { x: 0.4, ..POS }, now + Duration::from_millis(200), Some(11)).unwrap();
+        assert_eq!(CursorAt::parse_feedback(&during).unwrap().2, None);
+        let after = tx.sample(CursorAt { x: 0.4, ..POS }, now + Duration::from_millis(320), Some(11)).unwrap();
+        assert_eq!(CursorAt::parse_feedback(&after).unwrap().2, Some(11));
     }
 }

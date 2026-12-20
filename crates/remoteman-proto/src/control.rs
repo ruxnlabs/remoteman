@@ -7,6 +7,16 @@ use crate::Error;
 /// The longest control message accepted.
 pub const MAX_MESSAGE: usize = 1 << 20;
 
+/// Host capability constants announced in `HostHello.features` and `Message::Features`
+/// for backward-compatible WAN gaming feature negotiation.
+pub const CAP_FEC_INTERLEAVED: &str = "fec_interleaved_v1";
+pub const CAP_LOST_DGRAM: &str = "lost_dgram_v1";
+pub const CAP_VSYNC_PHASE: &str = "vsync_phase_v1";
+pub const CAP_SOUND_RED: &str = "sound_red_v1";
+pub const CAP_WAN_FEEDBACK: &str = "wan_feedback_v1";
+pub const CAP_GAMING_HINT: &str = "gaming_hint_v1";
+pub const CAP_FRAG_NACK: &str = "frag_nack_v1";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Codec {
@@ -369,6 +379,10 @@ pub enum Message {
         /// picture at the display's size, true lets the host choose again.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         adapt: Option<bool>,
+        /// Client hint that an interactive gaming session is active (negotiated via
+        /// [`CAP_GAMING_HINT`]). Omitted on the wire when `None` for backward compatibility.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gaming: Option<bool>,
     },
     /// Host to client: what the host can do changed while connected (its owner switched
     /// something on or off). It replaces the list in the hello.
@@ -537,11 +551,44 @@ mod tests {
         let off = Message::Mic { on: false, codec: String::new(), rate: 0, channels: 0, frame_us: 0 };
         assert_eq!(serde_json::to_string(&off).unwrap(), r#"{"t":"mic","on":false}"#);
         assert_eq!(Message::parse(br#"{"t":"mic","on":false}"#).unwrap(), off);
-        let c = Message::Configure { display: None, bitrate: Some(25_000_000), decoders: None, adapt: None };
+        let c = Message::Configure { display: None, bitrate: Some(25_000_000), decoders: None, adapt: None, gaming: None };
         assert_eq!(serde_json::to_string(&c).unwrap(), r#"{"t":"configure","bitrate":25000000}"#);
         assert_eq!(Message::parse(br#"{"t":"configure","bitrate":25000000}"#).unwrap(), c);
         assert_eq!(Message::parse(br#"{"t":"camera_keyframe"}"#).unwrap(), Message::CameraKeyframe);
         assert_eq!(serde_json::to_string(&Message::FileResult { id: 4, ok: true, message: String::new() }).unwrap(), r#"{"t":"file_result","id":4,"ok":true}"#);
+    }
+
+    #[test]
+    fn configure_gaming_hint_and_legacy_compat() {
+        // Legacy JSON without `gaming` deserializes cleanly with `gaming: None`.
+        let legacy = br#"{"t":"configure","bitrate":15000000,"adapt":false}"#;
+        let parsed = Message::parse(legacy).unwrap();
+        assert_eq!(
+            parsed,
+            Message::Configure { display: None, bitrate: Some(15_000_000), decoders: None, adapt: Some(false), gaming: None }
+        );
+        assert_eq!(serde_json::to_vec(&parsed).unwrap(), legacy);
+
+        // With `gaming: Some(true)` / `Some(false)`, round-trips and stays readable by legacy peers.
+        for flag in [true, false] {
+            let msg = Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: Some(flag) };
+            let wire = serde_json::to_string(&msg).unwrap();
+            assert_eq!(wire, format!(r#"{{"t":"configure","gaming":{flag}}}"#));
+            assert_eq!(Message::parse(wire.as_bytes()).unwrap(), msg);
+        }
+
+        // Verify capability constants are unique and non-empty.
+        let caps = [
+            CAP_FEC_INTERLEAVED,
+            CAP_LOST_DGRAM,
+            CAP_VSYNC_PHASE,
+            CAP_SOUND_RED,
+            CAP_WAN_FEEDBACK,
+            CAP_GAMING_HINT,
+            CAP_FRAG_NACK,
+        ];
+        assert_eq!(caps.iter().collect::<std::collections::HashSet<_>>().len(), caps.len());
+        assert!(caps.iter().all(|c| !c.is_empty()));
     }
 
     #[test]

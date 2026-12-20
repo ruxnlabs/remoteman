@@ -46,6 +46,11 @@ const LIMIT: usize = 64 << 20;
 /// queued input and cursor samples from crossing a desktop handoff.
 pub const DIRECTWIRE: &str = "relay_directwire_v1";
 
+/// An agent offering this in Hello understands WAN IPC extensions (`ToAgent::{Bitrate, Gaming,
+/// RttUs, VsyncPhase}` and `FastToDaemon::{Sound, Rumble}` on the fast channel when bit 6 of
+/// `ClientV2`'s flags byte is set by the daemon).
+pub const WAN_IPC: &str = "relay_wan_v1";
+
 /// Bound writes as well as waits for click receipts and layout barriers.
 pub const INPUT_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -129,6 +134,14 @@ pub enum ToAgent {
     Camera(Frame),
     /// A blob from the client.
     Blob(BlobEvent),
+    /// Live encoder target bitrate from the daemon's rate controller (bits/sec).
+    Bitrate(u32),
+    /// Interactive gaming mode hint from the client.
+    Gaming(bool),
+    /// Live path RTT update in microseconds.
+    RttUs(u64),
+    /// Client display Vsync phase feedback for capture-phase locking.
+    VsyncPhase { next_vsync_host_us: u64, period_us: u32, margin_us: u32 },
 }
 
 /// Agent to daemon.
@@ -235,6 +248,10 @@ pub enum FastToDaemon {
     MotionRefused,
     ClickReply { seq: u64, sample: Option<ClickSample> },
     FenceAck { seq: u64 },
+    /// Desktop audio packet routed over the fast socket so video backpressure never stalls sound.
+    Sound(Packet),
+    /// Virtual controller rumble routed over the fast socket.
+    Rumble { pad: u8, large: u8, small: u8 },
 }
 
 fn read_fast<T>(r: &mut impl Read, max: usize, parse: fn(u8, &[u8]) -> io::Result<T>) -> io::Result<Option<T>> {
@@ -331,7 +348,15 @@ impl FastToAgent {
 
 impl FastToDaemon {
     pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
-        // Largest reply: a sequence number and two pairs of coordinates.
+        if let Self::Sound(packet) = self {
+            let payload = packet.write();
+            let mut buf = Vec::with_capacity(5 + payload.len());
+            buf.extend_from_slice(&((1 + payload.len()) as u32).to_le_bytes());
+            buf.push(0x08);
+            buf.extend_from_slice(&payload);
+            return w.write_all(&buf);
+        }
+        // Largest fixed reply: a sequence number and two pairs of coordinates.
         let mut b = [0u8; 5 + 24];
         let mut n = 5;
         let mut append = |bytes: &[u8]| {
@@ -358,6 +383,8 @@ impl FastToDaemon {
                 0x22
             }
             Self::FenceAck { seq } => { append(&seq.to_le_bytes()); 0x23 }
+            Self::Rumble { pad, large, small } => { append(&[pad, large, small]); 0x0D }
+            Self::Sound(_) => unreachable!(),
         };
         b[..4].copy_from_slice(&((n - 4) as u32).to_le_bytes());
         b[4] = kind;
@@ -365,7 +392,7 @@ impl FastToDaemon {
     }
 
     pub fn read(r: &mut impl Read) -> io::Result<Option<Self>> {
-        read_fast(r, 24, Self::parse)
+        read_fast(r, 16 * 1024, Self::parse)
     }
 
     fn parse(kind: u8, b: &[u8]) -> io::Result<Self> {
@@ -381,6 +408,8 @@ impl FastToDaemon {
                     epoch: epoch.then(|| u16::from_le_bytes(b[at..].try_into().unwrap())),
                 }
             }
+            0x08 => Self::Sound(Packet::parse(b).map_err(|_| bad("sound packet"))?),
+            0x0D if b.len() == 3 => Self::Rumble { pad: b[0], large: b[1], small: b[2] },
             0x21 if b.is_empty() => Self::MotionRefused,
             0x22 if matches!(b.len(), 8 | 16 | 24) => Self::ClickReply {
                 seq: number(b),
@@ -406,7 +435,8 @@ impl ToAgent {
                     InputMode::Legacy => 0, InputMode::Ordered => 1, InputMode::Motion => 2, InputMode::Clicks => 3,
                 };
                 let flags = mode | (input.absolute_motion as u8) << 2 | (input.button_at as u8) << 3
-                    | (input.pointer_curve as u8) << 4 | (input.click_feedback as u8) << 5;
+                    | (input.pointer_curve as u8) << 4 | (input.click_feedback as u8) << 5
+                    | (input.fast_media as u8) << 6;
                 put(w, 0x1A, &[&elapsed_us.to_le_bytes(), &[flags], &serde_json::to_vec(info)?])
             }
             ToAgent::Direct(input) => input.write(w),
@@ -422,6 +452,12 @@ impl ToAgent {
             ToAgent::Mic(p) => put(w, 0x17, &[&p.write()]),
             ToAgent::Camera(f) => put(w, 0x18, &[&[f.key as u8], &f.epoch.to_le_bytes(), &f.number.to_le_bytes(), &f.capture_us.to_le_bytes(), &f.data]),
             ToAgent::Blob(event) => put_blob(w, 0x19, event),
+            ToAgent::Bitrate(bps) => put(w, 0x1B, &[&bps.to_le_bytes()]),
+            ToAgent::Gaming(on) => put(w, 0x1C, &[&[*on as u8]]),
+            ToAgent::RttUs(rtt_us) => put(w, 0x1D, &[&rtt_us.to_le_bytes()]),
+            ToAgent::VsyncPhase { next_vsync_host_us, period_us, margin_us } => {
+                put(w, 0x1E, &[&next_vsync_host_us.to_le_bytes(), &period_us.to_le_bytes(), &margin_us.to_le_bytes()])
+            }
         }
     }
 
@@ -437,6 +473,7 @@ impl ToAgent {
                 let input = InputConfig {
                     input_mode, absolute_motion: flags & 4 != 0, button_at: flags & 8 != 0,
                     pointer_curve: flags & 16 != 0, click_feedback: flags & 32 != 0,
+                    fast_media: flags & 64 != 0,
                 };
                 ToAgent::ClientV2 { info: serde_json::from_slice(&b[9..])?, elapsed_us: number(&b), input }
             }
@@ -459,6 +496,14 @@ impl ToAgent {
                 data: b[15..].to_vec(),
             }),
             0x19 => ToAgent::Blob(get_blob(&b)?),
+            0x1B if b.len() == 4 => ToAgent::Bitrate(u32::from_le_bytes(b[..4].try_into().unwrap())),
+            0x1C if b.len() == 1 && b[0] <= 1 => ToAgent::Gaming(b[0] != 0),
+            0x1D if b.len() == 8 => ToAgent::RttUs(number(&b)),
+            0x1E if b.len() == 16 => ToAgent::VsyncPhase {
+                next_vsync_host_us: number(&b),
+                period_us: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                margin_us: u32::from_le_bytes(b[12..16].try_into().unwrap()),
+            },
             _ => return Err(bad("unknown message for an agent")),
         }))
     }
@@ -512,7 +557,7 @@ impl ToDaemon {
                 FastToDaemon::CursorAt { x, y, visible, motion, epoch } => ToDaemon::CursorAt { x, y, visible, motion, epoch },
                 FastToDaemon::MotionRefused => ToDaemon::MotionRefused,
                 FastToDaemon::ClickReply { seq, sample } => ToDaemon::ClickReply { seq, sample },
-                FastToDaemon::FenceAck { .. } => unreachable!(),
+                FastToDaemon::FenceAck { .. } | FastToDaemon::Sound(_) | FastToDaemon::Rumble { .. } => unreachable!(),
             },
             0x20 => ToDaemon::Control(text(b)?),
             0x07 => ToDaemon::Message(serde_json::from_slice(&b)?),
@@ -828,6 +873,12 @@ impl Session {
                 ToAgent::Mic(packet) if serving => handler.mic(&packet),
                 ToAgent::Camera(frame) if serving => handler.camera(&frame),
                 ToAgent::Blob(event) if serving => handler.blob(&event),
+                ToAgent::Bitrate(bps) if serving => handler.bitrate(bps),
+                ToAgent::Gaming(on) if serving => handler.gaming(on),
+                ToAgent::RttUs(rtt_us) if serving => handler.rtt_us(rtt_us),
+                ToAgent::VsyncPhase { next_vsync_host_us, period_us, margin_us } if serving => {
+                    handler.vsync_phase(remoteman_proto::media::VsyncDatagram { next_vsync_host_us, period_us, margin_us });
+                }
                 ToAgent::Left => self.stop(handler),
                 _ => {}
             }
@@ -843,6 +894,9 @@ pub fn run_agent(socket: UnixStream, mut features: Vec<String>, mut handler: imp
     let writer = Arc::new(Mutex::new(socket));
     if features.iter().any(|f| f == "input") && !features.iter().any(|f| f == DIRECTWIRE) {
         features.push(DIRECTWIRE.into());
+    }
+    if !features.iter().any(|f| f == WAN_IPC) {
+        features.push(WAN_IPC.into());
     }
     ToDaemon::Hello { features }.write(&mut *writer.lock().unwrap()).context("say hello to the daemon")?;
     let mut session = Session { writer, blobs: Arc::default(), input: None, worker: None, carrying: Vec::new() };
@@ -966,7 +1020,7 @@ mod tests {
         let inputs = Arc::new(Mutex::new(Vec::new()));
         let handler = Counting { stop: Arc::default(), thread: None, inputs: inputs.clone() };
         let running = std::thread::spawn(move || run_agent(agent, vec!["video".into()], handler));
-        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { features }) if features == ["video"]));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { features }) if features == ["video", WAN_IPC]));
 
         // A refusal comes back as one, and nothing else.
         client("unwelcome", 2).write(&mut daemon).unwrap();
@@ -1001,5 +1055,172 @@ mod tests {
         daemon.shutdown(std::net::Shutdown::Write).unwrap();
         while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
         running.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn wan_to_agent_and_fast_media_variants_roundtrip() {
+        let mut wire = Vec::new();
+        ToAgent::Bitrate(24_500_000).write(&mut wire).unwrap();
+        ToAgent::Gaming(true).write(&mut wire).unwrap();
+        ToAgent::Gaming(false).write(&mut wire).unwrap();
+        ToAgent::RttUs(31_250).write(&mut wire).unwrap();
+        ToAgent::VsyncPhase { next_vsync_host_us: 987_654_321, period_us: 8333, margin_us: 1500 }
+            .write(&mut wire)
+            .unwrap();
+        let mut r = &wire[..];
+        assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::Bitrate(24_500_000))));
+        assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::Gaming(true))));
+        assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::Gaming(false))));
+        assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::RttUs(31_250))));
+        assert!(matches!(
+            ToAgent::read(&mut r).unwrap(),
+            Some(ToAgent::VsyncPhase { next_vsync_host_us: 987_654_321, period_us: 8333, margin_us: 1500 })
+        ));
+        assert!(ToAgent::read(&mut r).unwrap().is_none());
+
+        // Malformed Gaming value (> 1) is rejected.
+        let bad_gaming = [2u8, 0, 0, 0, 0x1C, 2];
+        assert!(ToAgent::read(&mut &bad_gaming[..]).is_err());
+
+        // FastToDaemon::Sound and FastToDaemon::Rumble roundtrip over both FastToDaemon and legacy ToDaemon readers.
+        let pkt = Packet { kind: remoteman_proto::media::KIND_SOUND, start: true, seq: 77, time_us: 55_000, data: vec![0xAA; 180] };
+        let mut fast_wire = Vec::new();
+        FastToDaemon::Sound(pkt.clone()).write(&mut fast_wire).unwrap();
+        FastToDaemon::Rumble { pad: 1, large: 220, small: 45 }.write(&mut fast_wire).unwrap();
+
+        let mut rf = &fast_wire[..];
+        assert_eq!(FastToDaemon::read(&mut rf).unwrap(), Some(FastToDaemon::Sound(pkt.clone())));
+        assert_eq!(FastToDaemon::read(&mut rf).unwrap(), Some(FastToDaemon::Rumble { pad: 1, large: 220, small: 45 }));
+        assert_eq!(FastToDaemon::read(&mut rf).unwrap(), None);
+
+        let mut rd = &fast_wire[..];
+        assert!(matches!(ToDaemon::read(&mut rd).unwrap(), Some(ToDaemon::Sound(got)) if got == pkt));
+        assert!(matches!(ToDaemon::read(&mut rd).unwrap(), Some(ToDaemon::Rumble { pad: 1, large: 220, small: 45 })));
+        assert!(ToDaemon::read(&mut rd).unwrap().is_none());
+    }
+
+    #[test]
+    fn fast_socket_routes_sound_and_rumble_past_blocked_video_and_delivers_wan_callbacks() {
+        struct WanAgent {
+            link: Option<Link>,
+            events: mpsc::Sender<String>,
+        }
+        struct NoopBackend;
+        impl InputBackend for NoopBackend {
+            fn input(&mut self, _: Event) {}
+        }
+        impl HostHandler for WanAgent {
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                self.link = Some(link);
+                Ok(Accept { mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 }, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> { Some(Box::new(NoopBackend)) }
+            fn keyframe(&mut self) {
+                self.link.as_ref().unwrap().send_frame(&vec![7u8; 2 << 20], true, 1);
+            }
+            fn bitrate(&mut self, bps: u32) { let _ = self.events.send(format!("bitrate:{bps}")); }
+            fn gaming(&mut self, on: bool) {
+                let _ = self.events.send(format!("gaming:{on}"));
+                let link = self.link.as_ref().unwrap();
+                link.send_sound(true, 1, 100, &[1, 2, 3, 4]);
+                link.rumble(0, 128, 64);
+            }
+            fn rtt_us(&mut self, rtt: u64) { let _ = self.events.send(format!("rtt:{rtt}")); }
+            fn vsync_phase(&mut self, p: remoteman_proto::media::VsyncDatagram) {
+                let _ = self.events.send(format!("vsync:{}:{}:{}", p.next_vsync_host_us, p.period_us, p.margin_us));
+            }
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) { self.link = None; }
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || run_agent(agent_sock, vec!["input".into()], WanAgent { link: None, events: tx }));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { features }) if features.iter().any(|f| f == DIRECTWIRE) && features.iter().any(|f| f == WAN_IPC)));
+
+        let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
+        let info = ClientInfo { name: "v".into(), fingerprint: "f".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
+        ToAgent::ClientV2 { info, elapsed_us: 0, input: InputConfig { fast_media: true, ..InputConfig::default() } }.write(&mut daemon).unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::AcceptedFast(_))));
+        let mut fast = recv_fast_channel(&daemon).unwrap();
+        fast.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        // Trigger a large keyframe on main and read only its 5-byte header so main writer stays blocked.
+        ToAgent::Keyframe.write(&mut daemon).unwrap();
+        let mut head = [0u8; 5];
+        daemon.read_exact(&mut head).unwrap();
+        assert_eq!(head[4], 0x04);
+
+        // Send all 4 new ToAgent commands; Gaming also emits Sound + Rumble which MUST bypass blocked main via fast socket!
+        ToAgent::Bitrate(18_000_000).write(&mut daemon).unwrap();
+        ToAgent::RttUs(25_000).write(&mut daemon).unwrap();
+        ToAgent::VsyncPhase { next_vsync_host_us: 1000, period_us: 16666, margin_us: 2000 }.write(&mut daemon).unwrap();
+        ToAgent::Gaming(true).write(&mut daemon).unwrap();
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "bitrate:18000000");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "rtt:25000");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "vsync:1000:16666:2000");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "gaming:true");
+
+        assert!(matches!(FastToDaemon::read(&mut fast).unwrap(), Some(FastToDaemon::Sound(p)) if p.seq == 1 && p.data == [1, 2, 3, 4]));
+        assert_eq!(FastToDaemon::read(&mut fast).unwrap(), Some(FastToDaemon::Rumble { pad: 0, large: 128, small: 64 }));
+
+        let _ = daemon.shutdown(Shutdown::Write);
+        let mut sink = [0u8; 65536];
+        while let Ok(n) = daemon.read(&mut sink) {
+            if n == 0 { break; }
+        }
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn legacy_daemon_without_fast_media_receives_sound_and_rumble_on_main_socket() {
+        struct LegacyCompatAgent {
+            link: Option<Link>,
+        }
+        struct NoopBackend;
+        impl InputBackend for NoopBackend {
+            fn input(&mut self, _: Event) {}
+        }
+        impl HostHandler for LegacyCompatAgent {
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                assert!(!link.input_config().fast_media);
+                self.link = Some(link);
+                Ok(Accept { mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 }, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> { Some(Box::new(NoopBackend)) }
+            fn keyframe(&mut self) {
+                let link = self.link.as_ref().unwrap();
+                link.send_sound(true, 9, 200, &[9, 8, 7]);
+                link.rumble(1, 200, 100);
+            }
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) { self.link = None; }
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let handle = thread::spawn(move || run_agent(agent_sock, vec!["input".into()], LegacyCompatAgent { link: None }));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { .. })));
+
+        // Older daemon sends ClientV2 with bit 6 == 0 (`fast_media: false`).
+        let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
+        let info = ClientInfo { name: "old".into(), fingerprint: "f".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
+        ToAgent::ClientV2 { info, elapsed_us: 0, input: InputConfig::default() }.write(&mut daemon).unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::AcceptedFast(_))));
+        let mut fast = recv_fast_channel(&daemon).unwrap();
+        fast.set_read_timeout(Some(Duration::from_millis(80))).unwrap();
+
+        ToAgent::Keyframe.write(&mut daemon).unwrap();
+        // Both Sound and Rumble must arrive on `main`, NOT on `fast` (where an older daemon would fail!).
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Sound(p)) if p.seq == 9 && p.data == [9, 8, 7]));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Rumble { pad: 1, large: 200, small: 100 })));
+        let mut probe = [0u8; 1];
+        assert!(fast.read(&mut probe).is_err(), "legacy daemon fast socket must not receive Sound/Rumble");
+
+        let _ = daemon.shutdown(Shutdown::Write);
+        while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
+        handle.join().unwrap().unwrap();
     }
 }
