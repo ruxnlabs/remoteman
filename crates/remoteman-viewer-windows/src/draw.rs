@@ -598,15 +598,87 @@ fn qpc() -> i64 {
     now
 }
 
-/// QPC ticks a second.
-fn qpc_frequency() -> f64 {
-    static F: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+/// QPC ticks a second, as an integer.
+fn qpc_frequency_i64() -> i64 {
+    static F: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
         let mut f = 0i64;
         // SAFETY: a plain query into a value that lives through it.
         let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
-        f.max(1) as f64
+        f.max(1)
     })
+}
+
+/// Current QPC counter and frequency in ticks/second, for Vsync-phase projection.
+pub(crate) fn qpc_now_and_freq() -> (i64, i64) {
+    (qpc(), qpc_frequency_i64())
+}
+
+/// Query DWM composition timing for `(qpc_vblank, refresh_period_us)` as a fallback when DXGI
+/// `GetFrameStatistics` has not yet produced a `SyncQPCTime` (or to refine fractional refresh
+/// periods such as 59.94 Hz).
+pub(crate) fn dwm_vblank_timing() -> Option<(i64, u32)> {
+    use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+    let mut info = DWM_TIMING_INFO { cbSize: size_of::<DWM_TIMING_INFO>() as u32, ..Default::default() };
+    // SAFETY: `info` has `cbSize` set and lives through the call; a null HWND queries desktop composition.
+    unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut info).ok()? };
+    let freq = qpc_frequency_i64();
+    if info.qpcVBlank == 0 || freq <= 0 {
+        return None;
+    }
+    let period_us = if info.qpcRefreshPeriod > 0 {
+        let us = (u128::from(info.qpcRefreshPeriod) * 1_000_000) / (freq as u128);
+        u32::try_from(us).ok().filter(|&p| (1_000..=100_000).contains(&p)).unwrap_or(0)
+    } else {
+        0
+    };
+    Some((info.qpcVBlank as i64, period_us))
+}
+
+/// Project a measured display Vsync timestamp (`sync_qpc`, from DXGI `GetFrameStatistics` or DWM)
+/// onto the next upcoming display Vsync strictly after `now_qpc`, mapped onto the host's session
+/// clock (`host_now_us`).
+///
+/// Returns `None` if inputs are uninitialized or `sync_qpc` is stale (> 2 s from `now_qpc`).
+pub(crate) fn compute_next_vsync_host_us(
+    sync_qpc: i64,
+    now_qpc: i64,
+    qpc_freq: i64,
+    host_now_us: u64,
+    period_us: u32,
+) -> Option<u64> {
+    const MAX_STALE_US: u128 = 2_000_000;
+    if sync_qpc <= 0 || qpc_freq <= 0 || period_us == 0 || host_now_us == 0 {
+        return None;
+    }
+    let period = u64::from(period_us);
+    let freq = qpc_freq as u128;
+    let rem_us = if sync_qpc <= now_qpc {
+        let elapsed_ticks = (now_qpc as i128 - sync_qpc as i128) as u128;
+        let elapsed_us = (elapsed_ticks * 1_000_000) / freq;
+        if elapsed_us > MAX_STALE_US {
+            return None;
+        }
+        period - ((elapsed_us as u64) % period)
+    } else {
+        let ahead_ticks = (sync_qpc as i128 - now_qpc as i128) as u128;
+        let ahead_us = (ahead_ticks * 1_000_000) / freq;
+        if ahead_us > MAX_STALE_US {
+            return None;
+        }
+        let ahead = ahead_us as u64;
+        if ahead == 0 {
+            period
+        } else {
+            ((ahead - 1) % period) + 1
+        }
+    };
+    Some(host_now_us.saturating_add(rem_us))
+}
+
+/// QPC ticks a second.
+fn qpc_frequency() -> f64 {
+    qpc_frequency_i64() as f64
 }
 
 /// An `Instant` of the past as QPC ticks (what `Instant` is made of on Windows, but not given out).
@@ -649,14 +721,12 @@ impl Cadence {
         }
     }
 
-    /// After a present: note what the swap chain says was last shown.
-    fn note(&mut self, swap: &IDXGISwapChain1) {
+    /// After a present: record the already-queried swap chain frame statistics.
+    fn note_result(&mut self, result: windows::core::Result<DXGI_FRAME_STATISTICS>) {
         self.presents += 1;
         self.since.get_or_insert_with(Instant::now);
-        let mut stats = DXGI_FRAME_STATISTICS::default();
-        // SAFETY: a call on the swap chain into a structure that lives through it.
-        match unsafe { swap.GetFrameStatistics(&mut stats) } {
-            Ok(()) if stats.SyncQPCTime != 0 => {
+        match result {
+            Ok(stats) if stats.SyncQPCTime != 0 => {
                 if self.shown.last().is_none_or(|l| l.0 != stats.PresentCount) {
                     self.shown.push((stats.PresentCount, stats.SyncQPCTime));
                     if let Some(sent) = self.sent.iter().find(|s| s.count == stats.PresentCount) {
@@ -668,7 +738,7 @@ impl Cadence {
                     }
                 }
             }
-            Ok(()) => {}
+            Ok(_) => {}
             // The figures start again (the first present, a mode change): no gap across it.
             Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => self.shown.clear(),
             Err(e) => {
@@ -1509,6 +1579,7 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
             of = now_of;
             drawer.shown = None;
             drawer.views.clear();
+            scene.last_sync_qpc.store(0, Ordering::Relaxed);
             changed = true;
         }
         let fresh = session.as_ref().and_then(|s| s.picture.lock().unwrap().take());
@@ -1576,24 +1647,42 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
         // all. Not when the wait was under a millisecond (a picture that close to a refresh
         // can't make it anyway), nor more than four times a second (a stream's jitter would
         // otherwise cost a picture each time).
+        let vrr = scene.variable_refresh.load(Ordering::Relaxed);
+        let gaming = scene.gaming_mode.load(Ordering::Relaxed);
+        let tear = drawer.tears && (vrr || gaming);
         if draws && !drawer.fifo && !room {
             // SAFETY: the handle is the swap chain's and lives as long as it.
             let free = drawer.room.is_invalid() || unsafe { WaitForSingleObject(drawer.room, 0) } == WAIT_OBJECT_0;
             let mut waited = Duration::ZERO;
+            let mut got_newer = false;
             if !free {
                 let began = Instant::now();
-                // SAFETY: as above. Not for ever: a covered window may never be given room.
-                let _ = unsafe { WaitForSingleObject(drawer.room, 100) };
+                // Tearing / low-latency Gaming flips never stall for a full display refresh;
+                // non-tearing paths bound the wait so a covered window cannot hang forever.
+                let timeout_ms = if tear { 1 } else { 100 };
+                // SAFETY: as above.
+                let _ = unsafe { WaitForSingleObject(drawer.room, timeout_ms) };
                 timed(&mut phases[0], began);
                 waited = began.elapsed();
+                // Newest-wins: if a fresher decoded picture arrived while waiting for swap chain
+                // room, swap it in immediately so we never draw and present a stale frame.
+                if let Some(ref s) = session
+                    && let Some(newer) = s.picture.lock().unwrap().take()
+                {
+                    got_newer = true;
+                    if drawer.shown.replace(newer).is_some() {
+                        s.replaced.fetch_add(1, Ordering::Relaxed);
+                        s.replaced_total.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
             room = true;
             if arrived {
                 waited_in_a_row = if free { 0 } else { waited_in_a_row + 1 };
             }
-            let tearing = drawer.tears && scene.variable_refresh.load(Ordering::Relaxed);
-            let locked = waited_in_a_row >= 3 && last_hold.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250));
-            if !free && arrived && locked && waited >= Duration::from_millis(1) && !tearing && !painted && !wanted {
+            let lock_threshold = if gaming { 2 } else { 3 };
+            let locked = waited_in_a_row >= lock_threshold && last_hold.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(250));
+            if !free && !got_newer && arrived && locked && waited >= Duration::from_millis(1) && !tear && !painted && !wanted {
                 held = Some(Instant::now());
                 last_hold = held;
                 waited_in_a_row = 0;
@@ -1649,9 +1738,22 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
             // composition ones aren't, `chain_flags`): measured with `--watch-vblank` on a 240 Hz
             // monitor, 100 pictures a second, its vertical blanks followed them 10.00 ms apart
             // in 8-bit, 10-bit and PQ.
-            let tear = drawer.tears && scene.variable_refresh.load(Ordering::Relaxed);
+            let vrr = scene.variable_refresh.load(Ordering::Relaxed);
+            let gaming = scene.gaming_mode.load(Ordering::Relaxed);
+            let tear = drawer.tears && (vrr || gaming);
             if scene.tearing.swap(tear, Ordering::Relaxed) != tear {
-                say!("presenting: {}", if tear { "each picture as it arrives, tearing allowed (variable refresh)" } else { "at the display's refresh" });
+                say!(
+                    "presenting: {}",
+                    if tear {
+                        if vrr {
+                            "each picture as it arrives, tearing allowed (variable refresh)"
+                        } else {
+                            "each picture as it arrives, tearing allowed (gaming mode low-latency)"
+                        }
+                    } else {
+                        "at the display's refresh"
+                    }
+                );
             }
             // SAFETY: a call on the swap chain.
             if let Some(p) = &drawer.presenter {
@@ -1660,14 +1762,10 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
                 timed(&mut phases[3], began);
             }
             // A flip that may tear comes no sooner after the last than the monitor's fastest
-            // refresh, or it would tear (`monitor::flip_wait`).
-            // Never two in a row: a flip that was held has put this thread behind, and holding
-            // the next for it as well never catches up (measured at 240 pictures a second on a
-            // 240 Hz monitor: one held flip, then every one after it, 221 a second shown and
-            // each 7 ms late). And the held flip counts as made when it was due, not when the
-            // sleep returned, which on Windows is a few tenths of a millisecond later.
+            // refresh on VRR, or it would tear (`monitor::flip_wait`). In fixed-refresh Gaming
+            // Mode (`!vrr`), flip immediately without pacing delay.
             let mut due = None::<Instant>;
-            if tear {
+            if tear && vrr {
                 let fastest = scene.vrr_range.lock().unwrap().map_or(0, |r| r.1);
                 let wait = match last_flip {
                     Some(at) if !held_last => crate::monitor::flip_wait(at.elapsed(), fastest),
@@ -1696,9 +1794,19 @@ fn run(gpu: Gpu, scene: &Scene, surface: Surface, mut shot: Option<PathBuf>) -> 
             }
             room = false;
             presented.ok().context("present")?;
+            // Sample DXGI frame statistics unconditionally so `Scene::last_sync_qpc` stays fresh
+            // for periodic host Vsync-phase locking, sharing the query with `Cadence` when enabled.
+            let mut stats = DXGI_FRAME_STATISTICS::default();
+            // SAFETY: a plain query on the live swap chain into a stack structure.
+            let stats_res = unsafe { drawer.swap.GetFrameStatistics(&mut stats) }.map(|()| stats);
+            match &stats_res {
+                Ok(s) if s.SyncQPCTime != 0 => scene.last_sync_qpc.store(s.SyncQPCTime, Ordering::Relaxed),
+                Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => scene.last_sync_qpc.store(0, Ordering::Relaxed),
+                _ => {}
+            }
             // For tests: how the pictures reach the screen, in the log every few seconds.
             if new && scene.measure.load(Ordering::Relaxed) {
-                drawer.cadence.note(&drawer.swap);
+                drawer.cadence.note_result(stats_res);
                 if let Some(line) = drawer.cadence.report(&drawer.swap, drawer.size, scene.refresh_hz.load(Ordering::Relaxed), tear) {
                     let ms = |us: u64| us as f64 / 1000.0;
                     say!(
@@ -1814,6 +1922,34 @@ mod tests {
         assert!(near(texels(cx, 777), 776.5) && near(texels(cy, 395), 394.5));
         let [_, _, cx, cy] = sample_limits((1555, 791), (1555, 791), (2, 2));
         assert!(near(texels(cx, 778), 777.5) && near(texels(cy, 396), 395.5));
+    }
+
+    #[test]
+    fn vsync_phase_projection_handles_past_future_and_stale_qpc() {
+        let freq = 10_000_000i64; // 10 MHz standard Windows QPC
+        let period = 16_667u32; // 60 Hz
+        let host_now = 5_000_000u64;
+
+        // Past SyncQPCTime 5 ms ago -> next vsync is 11.667 ms ahead.
+        let now_qpc = 100_000_000i64;
+        let sync_5ms_ago = now_qpc - 50_000;
+        assert_eq!(compute_next_vsync_host_us(sync_5ms_ago, now_qpc, freq, host_now, period), Some(host_now + 11_667));
+
+        // Past SyncQPCTime 1 full period + 5 ms ago -> identical phase.
+        let sync_21ms_ago = now_qpc - 216_670;
+        assert_eq!(compute_next_vsync_host_us(sync_21ms_ago, now_qpc, freq, host_now, period), Some(host_now + 11_667));
+
+        // Exact boundary (elapsed % period == 0) -> strictly one full period ahead.
+        assert_eq!(compute_next_vsync_host_us(now_qpc, now_qpc, freq, host_now, period), Some(host_now + 16_667));
+
+        // Slightly in the future (e.g. DWM upcoming qpcVBlank 4 ms ahead).
+        assert_eq!(compute_next_vsync_host_us(now_qpc + 40_000, now_qpc, freq, host_now, period), Some(host_now + 4_000));
+
+        // Stale (> 2 s) or invalid inputs -> None.
+        assert_eq!(compute_next_vsync_host_us(now_qpc - 30_000_000, now_qpc, freq, host_now, period), None);
+        assert_eq!(compute_next_vsync_host_us(0, now_qpc, freq, host_now, period), None);
+        assert_eq!(compute_next_vsync_host_us(sync_5ms_ago, now_qpc, freq, 0, period), None);
+        assert_eq!(compute_next_vsync_host_us(sync_5ms_ago, now_qpc, freq, host_now, 0), None);
     }
 
     #[test]

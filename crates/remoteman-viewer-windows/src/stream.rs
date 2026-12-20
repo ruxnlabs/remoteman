@@ -4,7 +4,7 @@
 //! viewer's `stream.rs`.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
@@ -51,6 +51,14 @@ pub struct Scene {
     pub hdr_shown: AtomicU8,
     /// The display's refresh rate, for the draw thread's figures (0: not known).
     pub refresh_hz: AtomicU32,
+    /// Gaming Mode 2.0 is active: enables low-latency presentation (tearing on supported HWND
+    /// swap chains, aggressive newest-wins phase unlock on fixed-refresh displays).
+    pub gaming_mode: AtomicBool,
+    /// Last completed scanout timestamp from `IDXGISwapChain::GetFrameStatistics::SyncQPCTime`
+    /// (0 until available or after a disjoint reset), for periodic Vsync-phase feedback.
+    pub last_sync_qpc: AtomicI64,
+    /// Display refresh period in microseconds (0: derive from `refresh_hz`).
+    pub vsync_period_us: AtomicU32,
     /// For tests (`--watch-vblank`): the draw thread logs how its pictures reach the screen.
     pub measure: AtomicBool,
     /// A panel's scale, x in the high half, each an f32's bits (0: none, a window's own).
@@ -277,6 +285,8 @@ pub struct Feed {
     arriving: std::collections::HashMap<u32, (u32, String, Vec<u8>)>,
     last_copy_seq: u32,
     files: remoteman_core::receive::Receiver,
+    /// Monotonic origin for audio packet arrival timestamps fed to `JitterBuffer`.
+    sound_origin: std::time::Instant,
 }
 
 impl Feed {
@@ -367,10 +377,21 @@ impl Handler for Feed {
         self.wake_window();
     }
 
-    fn sound(&mut self, packet: &Packet) {
+    fn supports_sound_red(&self) -> bool {
+        true
+    }
+
+    fn sound_with_flags(&mut self, packet: &Packet, flags: u8) {
         if let Some(player) = self.shared.sound.lock().unwrap().as_ref() {
-            player.push(packet);
+            let is_red = (flags & remoteman_core::media::FLAG_RED) != 0;
+            let arrival_us = self.sound_origin.elapsed().as_micros() as u64;
+            player.push_packet(packet.seq, packet.start, &packet.data, is_red, arrival_us);
         }
+    }
+
+    fn sound(&mut self, packet: &Packet) {
+        let flags = if packet.start { remoteman_core::media::FLAG_START } else { 0 };
+        self.sound_with_flags(packet, flags);
     }
 
     fn rumble(&mut self, pad: u8, large: u8, small: u8) {
@@ -465,7 +486,18 @@ pub fn start(gpu: &Gpu, scene: &Arc<Scene>) -> Result<(Arc<Shared>, Feed)> {
             }
         })?;
     }
-    Ok((shared.clone(), Feed { tx, tx2, shared, arriving: Default::default(), last_copy_seq: 0, files: Default::default() }))
+    Ok((
+        shared.clone(),
+        Feed {
+            tx,
+            tx2,
+            shared,
+            arriving: Default::default(),
+            last_copy_seq: 0,
+            files: Default::default(),
+            sound_origin: std::time::Instant::now(),
+        },
+    ))
 }
 
 fn decode_loop(s: &Shared, gpu: &Gpu, rx: mpsc::Receiver<Msg>) -> Result<()> {

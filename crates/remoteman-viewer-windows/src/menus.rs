@@ -330,6 +330,12 @@ pub fn view(app: &App, ui: &mut Ui, menu: &Menu) {
                         en: can,
                     },
                     Line::Rule,
+                    item("picture.gaming", "Gaming mode", Msg::ToggleGaming)
+                        .caption("4:2:0, AV1 first, adaptive LAN/WAN bitrate cap, and 1080p WAN scale")
+                        .toggle(s.is_some_and(|s| s.gaming_on))
+                        .en(can)
+                        .line(),
+                    Line::Rule,
                     item("picture.adapt", "Smaller while the computer can't keep up", Msg::ToggleAdapt)
                         .caption("The picture, not the display, gets smaller while the computer is too slow for the rate")
                         .toggle(s.is_none_or(|s| app.store.find(&s.target.address).is_none_or(|c| c.adapt)))

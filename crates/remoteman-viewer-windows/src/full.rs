@@ -57,12 +57,16 @@ pub(crate) struct Full {
     vrr_overlay_shown: Cell<bool>,
 }
 
-/// Whether full screen presents so that a monitor that varies its refresh follows the frames.
+/// Whether full screen presents on a dedicated tearing-capable HWND flip swap chain
+/// (hardware VRR on a VRR monitor, or low-latency tearing flip when Gaming Mode is active).
 pub(crate) fn varies(e: &Engine) -> bool {
     let Ok(app) = e.app.try_borrow() else { return false };
+    let tearing = app.scene.tearing_allowed.load(Ordering::Relaxed);
     let range = *app.scene.vrr_range.lock().unwrap();
     let on = crate::features::FEATURES.variable_refresh && app.store.settings.variable_refresh;
-    crate::monitor::variable_refresh(on, true, range, app.scene.tearing_allowed.load(Ordering::Relaxed)).0
+    let vrr = crate::monitor::variable_refresh(on, true, range, tearing).0;
+    let gaming_tear = app.scene.gaming_mode.load(Ordering::Relaxed) && tearing;
+    vrr || gaming_tear
 }
 
 fn draw_into(e: &Engine, hwnd: isize, varies: bool) -> Result<std::thread::JoinHandle<()>> {

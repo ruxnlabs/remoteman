@@ -148,7 +148,19 @@ fn lay(ui: &mut Ui, mut list: Vec<Piece>, x: f32, y: f32, room: f32) {
 /// The figures: what the stream is doing, over the picture's top right corner.
 fn figures(app: &App, ui: &mut Ui, top: f32) {
     let f = &app.figures;
+    let t = &f.telemetry;
     let or = |v: f64, unit: &str| if v == 0.0 { "–".to_owned() } else { format!("{v:.1} {unit}") };
+    let rtt_wan = if t.rtt_p95_us == 0 && t.rtt_jitter_us == 0 {
+        "–".to_owned()
+    } else {
+        format!("{:.1} / {:.1} ms", t.rtt_p95_ms(), t.jitter_ms())
+    };
+    let mtu_freeze = if t.max_datagram_size == 0 && t.freeze_ms_total == 0 {
+        "–".to_owned()
+    } else {
+        format!("{} B / {} ms", t.max_datagram_size, t.freeze_ms_total)
+    };
+    let recovery = format!("{} / {} / {}", t.repaired, t.nack_repaired, t.reorder_saved);
     let cells = [
         ("FRAMES PER SECOND", f.shown.to_string()),
         ("DECODED PER SECOND", f.decoded.to_string()),
@@ -161,9 +173,13 @@ fn figures(app: &App, ui: &mut Ui, top: f32) {
         ("LOST FRAMES", f.lost.to_string()),
         ("REPLACED UNSEEN", f.replaced.to_string()),
         ("DECODE TIME, AT MOST", or(f.decode_ms, "ms")),
+        ("RTT P95 / JITTER", rtt_wan),
+        ("MTU / FREEZE", mtu_freeze),
+        ("FEC / NACK / OOO", recovery),
+        ("AUDIO JITTER", t.audio_summary()),
     ];
     let rows = cells.len().div_ceil(2) + 1;
-    let w = 288.0;
+    let w = 320.0;
     let r = rect(ui.w - 16.0 - w, top + 16.0, w, 28.0 + rows as f32 * 34.0 + (rows - 1) as f32 * 12.0);
     ui.fill(r, 8.0, theme::FIGURES_FILL);
     ui.stroke(r, 8.0, theme::FIGURES_LINE);
@@ -176,7 +192,9 @@ fn figures(app: &App, ui: &mut Ui, top: f32) {
         cell(ui, r.x + 16.0 + (i % 2) as f32 * (column + 16.0), r.y + 14.0 + (i / 2) as f32 * 46.0, column, key, value);
     }
     let decoder = if f.decoder.is_empty() { "–" } else { &f.decoder };
-    cell(ui, r.x + 16.0, r.y + 14.0 + (rows - 1) as f32 * 46.0, w - 32.0, "DECODER", decoder);
+    let gaming_tag = if app.session.as_ref().is_some_and(|s| s.gaming_on) { " · Gaming" } else { "" };
+    let decoder_line = format!("{decoder}{gaming_tag}");
+    cell(ui, r.x + 16.0, r.y + 14.0 + (rows - 1) as f32 * 46.0, w - 32.0, "DECODER", &decoder_line);
 }
 
 /// A line of news (a file sent, sound that can't be played) at the bottom of the picture.
