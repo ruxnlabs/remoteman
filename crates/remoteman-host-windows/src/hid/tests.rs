@@ -260,7 +260,7 @@ fn switching_capture_mid_drag_releases_only_the_original_mouse() {
 
 #[test]
 fn recapture_and_display_changes_discard_fractional_input() {
-    for boundary in [MOVE, Event::Display(0), by(0., 0.)] {
+    for boundary in [MOVE, Event::Display(1), by(0., 0.)] {
         let (log, mut router, now) = desktop_with_driver(true);
         let half = by(0.5, -0.5);
         let scroll = Event::Scroll { dx: 0., dy: -25. };
@@ -268,6 +268,9 @@ fn recapture_and_display_changes_discard_fractional_input() {
             assert_eq!(router.send(e, None, now), Route::Ignore);
         }
         router.send(&boundary, Some(HD), now);
+        if matches!(boundary, Event::Display(1)) {
+            assert_eq!(router.send(&Event::Display(0), Some(HD), now), Route::Native);
+        }
         for e in [&half, &scroll] {
             assert_eq!(router.send(e, None, now), Route::Ignore);
         }
@@ -279,6 +282,44 @@ fn recapture_and_display_changes_discard_fractional_input() {
             Some(&[4, 0, 0, 0, 0, 0, 0, 0, 0])
         );
     }
+}
+
+#[test]
+fn redundant_display_zero_preserves_pointer_mode_and_scroll_remainder() {
+    // Absolute v4 pointer + fractional abs_scroll must survive redundant Event::Display(0).
+    let (log, mut router, now) = desktop_v4();
+    assert_eq!(router.send(&MOVE, Some(HD), now), Route::Report(1));
+    assert_eq!(
+        router.send(&Event::Scroll { dx: 25., dy: -25. }, None, now),
+        Route::Ignore
+    );
+    assert_eq!(router.send(&Event::Display(0), Some(HD), now), Route::Native);
+    // Second half of the scroll completes on HID Report 3 (did NOT reset to Native or wipe abs_scroll).
+    assert_eq!(
+        router.send(&Event::Scroll { dx: 25., dy: -25. }, None, now),
+        Route::Report(3)
+    );
+    assert_eq!(
+        log.reports.borrow().last(),
+        Some(&[3, 0, 0, 0, 0, 0, 1, 1, 0])
+    );
+
+    // Relative pointer + fractional motion also survives redundant Event::Display(0).
+    assert_eq!(router.send(&by(0.5, -0.5), None, now), Route::Ignore);
+    assert_eq!(router.send(&Event::Display(0), Some(HD), now), Route::Native);
+    assert_eq!(router.send(&by(0.5, -0.5), None, now), Route::Report(4));
+    assert_eq!(
+        log.reports.borrow().last(),
+        Some(&[4, 0, 1, 0, 255, 255, 0, 0, 0])
+    );
+
+    // Switching away to display 1 and back to display 0 still resets pointer state.
+    assert_eq!(router.send(&Event::Display(1), None, now), Route::Native);
+    assert_eq!(router.send(&Event::Display(0), Some(HD), now), Route::Native);
+    assert_eq!(
+        router.send(&Event::Scroll { dx: 25., dy: -25. }, None, now),
+        Route::Native
+    );
 }
 
 #[test]

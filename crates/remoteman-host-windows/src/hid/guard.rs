@@ -71,7 +71,10 @@ fn named(handle: HANDLE, expected: &str) -> bool {
         .is_ok()
             && bytes as usize == (expected.len() + 1) * 2
             && name[expected.len()] == 0
-            && String::from_utf16_lossy(&name[..expected.len()]).eq_ignore_ascii_case(expected)
+            && expected
+                .bytes()
+                .enumerate()
+                .all(|(i, b)| name[i] <= 0x7f && (name[i] as u8).eq_ignore_ascii_case(&b))
     }
 }
 

@@ -149,6 +149,8 @@ mod desktop_copy;
 #[cfg(windows)]
 mod pipeline;
 #[cfg(windows)]
+mod priority;
+#[cfg(windows)]
 mod probe;
 #[cfg(windows)]
 mod session;
@@ -406,8 +408,8 @@ mod windows_main {
                 // The device's own monitor at a multiple of the rate the device asked for, up to
                 // 240 Hz, with the stream still capped at the device's rate (`session::fast_refresh`).
                 "--fast-display" => match value()?.as_str() {
-                    "yes" => crate::session::FAST_DISPLAY.store(true, Ordering::Relaxed),
-                    "no" => crate::session::FAST_DISPLAY.store(false, Ordering::Relaxed),
+                    "yes" => crate::session::set_fast_display_override(true),
+                    "no" => crate::session::set_fast_display_override(false),
                     other => anyhow::bail!("--fast-display {other}: yes or no"),
                 },
                 // AV1 through Direct3D 12 (`d3d12av1.rs`), off until seen working on a card.

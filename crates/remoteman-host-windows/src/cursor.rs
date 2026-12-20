@@ -161,8 +161,9 @@ impl Cursor {
                     }
                 }
                 // The cursor of the desktop that takes input (the sign-in screen's too, for a
-                // host the service started).
-                crate::desk::follow();
+                // host the service started). Fast thread-desktop check avoids OpenInputDesktop +
+                // CloseDesktop churn at up to 2000 Hz during mouse movement.
+                let _ = crate::desk::follow_for_input();
                 let mut info = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
                 let before = link.as_ref().and_then(Link::cursor_motion);
                 // SAFETY: `info` is sized as the call wants.

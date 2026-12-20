@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, InputStamp, Link};
-use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader};
+use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, VsyncDatagram};
 use remoteman_core::{BlobEvent, Button, Chroma, Codec, Display, Event, Message, Mode, Packet, Placement, Side};
 
 use crate::clipboard::Clipboard;
@@ -38,6 +38,12 @@ struct Live {
     /// An in-place resize keeps the negotiated source and stream rates. If the monitor
     /// didn't give us the requested rate, negotiate it again at the new size.
     resize_refresh: Option<u32>,
+    /// Actual refresh rate the captured monitor runs at.
+    source_fps: u32,
+    /// Whether this picture was opened with `--fast-display` pacing enabled.
+    fast_display: bool,
+    /// Avoid repeating display restarts if VDD could not offer a faster refresh rate.
+    fast_attempted: bool,
     /// What the client asked for, to start the picture afresh from when it changes its mind.
     link: Link,
     screen: Display,
@@ -172,6 +178,30 @@ fn input_to<'a>(primary: &'a mut Injector, second: Option<&'a mut Injector>, tar
 /// the capture time) then shows as drawn. The driver hands over a frame only when something
 /// changed, so a still desktop costs nothing more. Off until measured on a PC (`--fast-display`).
 pub static FAST_DISPLAY: AtomicBool = AtomicBool::new(false);
+static FAST_DISPLAY_EXPLICIT: AtomicBool = AtomicBool::new(false);
+
+/// Record an explicit `--fast-display yes|no` CLI override so gaming auto-enable respects `--fast-display no`.
+pub fn set_fast_display_override(on: bool) {
+    FAST_DISPLAY.store(on, Ordering::Relaxed);
+    FAST_DISPLAY_EXPLICIT.store(true, Ordering::Relaxed);
+}
+
+fn fast_display_policy(flag: bool, explicit: bool, gaming: bool, vdd_supports: bool) -> bool {
+    if explicit {
+        flag
+    } else {
+        flag || (gaming && vdd_supports)
+    }
+}
+
+fn fast_display_for(gaming: bool, vdd_supports: bool) -> bool {
+    fast_display_policy(
+        FAST_DISPLAY.load(Ordering::Relaxed),
+        FAST_DISPLAY_EXPLICIT.load(Ordering::Relaxed),
+        gaming,
+        vdd_supports,
+    )
+}
 
 /// The fastest multiple of the rate asked for that is at most 240 Hz: 60 becomes 240, 90 180,
 /// 120 240, and 144 stays 144. A multiple, so that each frame the stream sends at the device's
@@ -222,6 +252,12 @@ pub struct Host {
     awake: Option<crate::awake::Awake>,
     /// The PC's speakers are switched to Steam's while the device listens (`speakers.rs`).
     switched: Option<crate::speakers::Switched>,
+    /// Interactive gaming mode hint for the current client (`Message::Configure { gaming }`).
+    gaming: bool,
+    /// Latest measured path RTT in microseconds for the current client.
+    rtt_us: u64,
+    /// Latest client display Vsync phase for capture-phase locking.
+    vsync_phase: Option<VsyncDatagram>,
 }
 
 /// How many wrong passwords in a row before none are taken for a while (Windows' own limit on
@@ -235,7 +271,7 @@ impl Host {
         // tag, so only the consent window can measure its actual delivery.
         let timing = if hid::supervised() { Timing::default() } else { Timing::from_env() };
         let input = InputPath::Local(Box::new(Inputs { timing, ..Default::default() }));
-        Self { input, screen, bitrate, fit, allowed, clipboard_wanted: false, copies: Arc::default(), sound: None, microphone: None, mic_count: (0, 0, None), camera: Default::default(), live: None, unlocked_for_client: false, wrong: (0, None), awake: None, switched: None }
+        Self { input, screen, bitrate, fit, allowed, clipboard_wanted: false, copies: Arc::default(), sound: None, microphone: None, mic_count: (0, 0, None), camera: Default::default(), live: None, unlocked_for_client: false, wrong: (0, None), awake: None, switched: None, gaming: false, rtt_us: 0, vsync_phase: None }
     }
 
     /// A device has come to a locked PC (or one at its sign-in screen), which Windows shows on
@@ -289,6 +325,12 @@ impl Host {
         decoders.iter().copied().filter(|m| encode::MODES.contains(m)).collect()
     }
 
+    /// Whether HDR should be engaged for this picture: requires the client to ask for HDR,
+    /// the host owner to allow it, and at least one common 10-bit mode (HDR10 is never 8-bit).
+    fn hdr_wanted(screen_hdr: bool, allowed_hdr: bool, modes: &[Mode]) -> bool {
+        screen_hdr && allowed_hdr && modes.iter().any(|m| m.depth == 10)
+    }
+
     /// Bring the monitor to the client's display and start its picture. `held`: nothing is
     /// sent until the pipeline is released (see [`Self::restart`]).
     fn start(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor_apart: bool, ceiling: u32, link: Link, held: bool) -> Result<Accept, String> {
@@ -319,10 +361,11 @@ impl Host {
             Placement::Only => Place::Only,
             _ => Place::Beside,
         };
-        let fast = FAST_DISPLAY.load(Ordering::Relaxed) && !mirror;
+        let vdd_fast = !mirror && self.fit != Fit::Keep && self.allowed.own_monitor.load(Ordering::Relaxed);
+        let fast = fast_display_for(self.gaming, vdd_fast) && !mirror;
         let given = if fast { display::Mode { refresh: fast_refresh(want.refresh), ..want } } else { want };
         if given != want {
-            tracing::info!(asked = want.refresh, monitor = given.refresh, "the device's monitor runs faster than the stream (--fast-display)");
+            tracing::info!(asked = want.refresh, monitor = given.refresh, gaming = self.gaming, "the device's monitor runs faster than the stream (fast-display)");
         }
         let own = if mirror || self.fit == Fit::Keep { None } else { self.screen.give(given, place).inspect_err(|e| tracing::warn!("couldn't give the device a monitor of its own: {e:#}")).ok().flatten() };
         // The PC's screen that is mirrored: its Windows name, mode and place. (A device's monitor
@@ -352,9 +395,10 @@ impl Host {
         };
         // The output the picture, the pointer and the input are of.
         let output = mirrored.as_ref().map_or_else(|| self.screen.device().to_owned(), |m| m.0.clone());
-        // A display that asked for HDR: the monitor shows it (if the encoder can say so), and
-        // its picture is BT.2020 PQ. A mirrored monitor is left as its owner has it.
-        let hdr_wanted = screen.hdr && self.allowed.hdr.load(Ordering::Relaxed);
+        // A display that asked for HDR: the monitor shows it (if the encoder can say so and the
+        // client offered a 10-bit mode), and its picture is BT.2020 PQ. A mirrored monitor is left
+        // as its owner has it.
+        let hdr_wanted = Self::hdr_wanted(screen.hdr, self.allowed.hdr.load(Ordering::Relaxed), &modes);
         // A device's own monitor is brought to what the device asked, either way (a host stopped
         // in the middle of a session may have left it in HDR), and left with HDR off; the PC's
         // own monitor, used when there is no monitor to give, is switched only for a device
@@ -398,6 +442,9 @@ impl Host {
             hdr: hdr_wanted,
             pointer: (!cursor_apart).then(|| drawn.clone()),
             sdr_white,
+            gaming: self.gaming,
+            rtt_us: self.rtt_us,
+            vsync_phase: self.vsync_phase,
             // The monitor changed under the stream: input and the cursor follow it.
             resized: Box::new(move |width, height| {
                 let now = display::current(&device).map(|(_, a)| a).unwrap_or(Area { width, height, ..*shared.lock().unwrap() });
@@ -434,7 +481,7 @@ impl Host {
         self.input.with(|s| s.devices = Some(Devices {
             primary: DisplayInput { injector, cursor }, second: None, target: 0, click_probe, link: link.clone(),
         }));
-        self.live = Some(Live { mixer: Default::default(), pipeline, monitor, resize_refresh, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, clipboard_seq: None, copied: BTreeMap::new(), mode: started.mode, second: None, _hdr: hdr });
+        self.live = Some(Live { mixer: Default::default(), pipeline, monitor, resize_refresh, source_fps: got.refresh, fast_display: fast && own.is_some() && got.refresh > want.refresh, fast_attempted: fast, link, screen, decoders, cursor_apart, common: modes, ceiling, name: name.clone(), files: Files::default(), clipboard: None, clipboard_seq: None, copied: BTreeMap::new(), mode: started.mode, second: None, _hdr: hdr });
         // A new picture shares the clipboard anew.
         self.share_clipboard(self.clipboard_wanted);
         {
@@ -545,6 +592,9 @@ impl Host {
             // The protocol has no cursor channel for a second display: it is drawn in.
             pointer: Some(drawn.clone()),
             sdr_white: crate::hdr::USUAL_SDR_WHITE,
+            gaming: self.gaming,
+            rtt_us: self.rtt_us,
+            vsync_phase: None,
             resized: Box::new(|_, _| {}),
         };
         match Pipeline::start(settings, second) {
@@ -673,28 +723,52 @@ impl Host {
         }
     }
 
-    /// The client changed what it wants: a new ceiling for the bitrate takes effect in the
-    /// running picture; another display or other decoders start the picture afresh.
-    fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>) {
+    /// The client changed what it wants: a new ceiling for the bitrate or gaming hint takes effect
+    /// in the running picture; another display, other decoders, or auto-enabling fast-display for
+    /// gaming starts the picture afresh.
+    fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>, gaming: Option<bool>) {
+        if let Some(on) = gaming {
+            if self.gaming != on {
+                tracing::info!(gaming = on, "interactive gaming mode");
+            }
+            self.gaming = on;
+        }
         let own = self.bitrate;
+        let vdd_own = self.allowed.own_monitor.load(Ordering::Relaxed);
         let Some(l) = self.live.as_mut() else { return };
+        if let Some(on) = gaming {
+            l.pipeline.set_gaming(on);
+            if let Some(second) = &l.second {
+                second.pipeline.set_gaming(on);
+            }
+        }
         if let Some(b) = bitrate {
             l.ceiling = b;
             l.pipeline.set_bitrate(if b == 0 { own } else { b.clamp(*BITRATE.start(), *BITRATE.end()) });
         }
         let screen = display.unwrap_or(l.screen);
         let decoders = decoders.unwrap_or_else(|| l.decoders.clone());
-        // Another picture only if the display differs, or the modes to choose from do.
+        let need_fast_upgrade = self.gaming
+            && !l.fast_attempted
+            && !l.fast_display
+            && screen.placement != Placement::Mirror
+            && self.fit != Fit::Keep
+            && vdd_own
+            && l.second.is_none()
+            && fast_display_for(true, true)
+            && fast_refresh(screen.refresh.clamp(1, 240)) > l.source_fps;
+        // Another picture only if the display differs, the modes to choose from do, or gaming
+        // auto-enables fast-display pacing on VDD.
         let same_modes = Self::common(&decoders) == l.common;
-        if screen == l.screen && same_modes {
+        if screen == l.screen && same_modes && !need_fast_upgrade {
             l.decoders = decoders;
             return;
         }
-        tracing::info!(?screen, ?decoders, "the client asked for another picture");
+        tracing::info!(?screen, ?decoders, need_fast_upgrade, "the client asked for another picture");
         // The lab window loses its grant when its picture changes. The
         // desktop router validates the actual new geometry on each record.
         self.input.with(|s| { if let Some(lab) = &mut s.hid { lab.revoke(); } });
-        if same_modes && l.second.is_none() && self.fit != Fit::Keep && size_only(l.screen, screen) && let Some(refresh) = l.resize_refresh {
+        if !need_fast_upgrade && same_modes && l.second.is_none() && self.fit != Fit::Keep && size_only(l.screen, screen) && let Some(refresh) = l.resize_refresh {
             let target = display::Mode { width: screen.width, height: screen.height, refresh };
             let resized = l.pipeline.follow_resize(|| {
                 let area = self.screen.resize_listed(l.monitor, target, screen.placement == Placement::Main)?;
@@ -720,7 +794,7 @@ impl Host {
         // The old picture goes first; then the monitor changes, the client is told, and the
         // new picture starts. A resolution change keeps the desktop's pressed inputs live
         // through either restart attempt, even if the second picture also goes away.
-        let mut pressed = resolution_changed(l.screen, screen).then(|| self.input.devices(|d| {
+        let mut pressed = (resolution_changed(l.screen, screen) || need_fast_upgrade).then(|| self.input.devices(|d| {
             let mut pressed = d.primary.injector.take_pressed();
             if let Some(second) = &mut d.second {
                 pressed.move_pressed_from(&mut second.injector);
@@ -842,7 +916,7 @@ impl HostHandler for Host {
 
     fn message(&mut self, message: &Message) {
         match message {
-            Message::Configure { display, bitrate, decoders, .. } => self.configure(*display, *bitrate, decoders.clone()),
+            Message::Configure { display, bitrate, decoders, gaming, .. } => self.configure(*display, *bitrate, decoders.clone(), *gaming),
             Message::Clipboard { on } => {
                 self.clipboard_wanted = *on;
                 self.share_clipboard(*on);
@@ -932,6 +1006,34 @@ impl HostHandler for Host {
         }
     }
 
+    fn gaming(&mut self, on: bool) {
+        if self.gaming != on {
+            self.configure(None, None, None, Some(on));
+        } else if let Some(l) = &self.live {
+            l.pipeline.set_gaming(on);
+            if let Some(second) = &l.second {
+                second.pipeline.set_gaming(on);
+            }
+        }
+    }
+
+    fn rtt_us(&mut self, rtt_us: u64) {
+        self.rtt_us = rtt_us;
+        if let Some(l) = &self.live {
+            l.pipeline.set_rtt_us(rtt_us);
+            if let Some(second) = &l.second {
+                second.pipeline.set_rtt_us(rtt_us);
+            }
+        }
+    }
+
+    fn vsync_phase(&mut self, phase: VsyncDatagram) {
+        self.vsync_phase = Some(phase);
+        if let Some(l) = &self.live {
+            l.pipeline.set_vsync_phase(phase);
+        }
+    }
+
     fn supervised_input(&self) -> bool { hid::supervised() }
 
     fn input_clock(&self) -> Option<fn() -> i64> {
@@ -1007,6 +1109,7 @@ impl InputBackend for InputWorker {
     fn finish_input(&mut self) { self.input.with(Inputs::revoke_hid); }
     fn revoke_input(&mut self) { self.input.with(Inputs::revoke_hid); }
     fn begin_input(&mut self, stamp: InputStamp) {
+        crate::priority::boost_input_thread_once();
         self.input.with(|s| match &mut s.hid {
             Some(hid) => hid.begin(stamp.recv),
             None => s.timing.begin(stamp, true),
@@ -1109,6 +1212,7 @@ impl Inputs {
     }
 
     fn input(&mut self, event: Event) {
+        crate::priority::boost_input_thread_once();
         if let Event::ButtonAt { x, y, button, down } = event {
             self.button_at(x, y, button, down, None);
             return;
@@ -1151,6 +1255,7 @@ impl Inputs {
     }
 
     fn button(&mut self, event: Event, receipt: Option<bool>) -> Option<ClickSample> {
+        crate::priority::boost_input_thread_once();
         // VHF acceptance cannot attest to the window's click position.
         if self.route_hid(&event) { return None; }
         let l = self.devices.as_mut()?;
@@ -1204,6 +1309,9 @@ impl Host {
     /// The session ends. `last`: no other device is about to take its place (then the setting
     /// "lock when a device disconnects" applies).
     fn end(&mut self, last: bool) {
+        self.gaming = false;
+        self.rtt_us = 0;
+        self.vsync_phase = None;
         self.input.with(|s| { s.hid.take(); s.desktop.take(); });
         hid::status::set("idle", None, None);
         *self.allowed.now.lock().unwrap() = None;
@@ -1357,12 +1465,40 @@ mod resize_tests {
 
 #[cfg(test)]
 mod fast_display_tests {
-    use super::fast_refresh;
+    use super::{fast_display_policy, fast_refresh};
 
     #[test]
     fn the_fastest_multiple_up_to_240() {
         for (asked, monitor) in [(30, 240), (60, 240), (75, 225), (90, 180), (100, 200), (120, 240), (144, 144), (165, 165), (240, 240), (500, 240), (0, 240)] {
             assert_eq!(fast_refresh(asked), monitor, "asked {asked}");
         }
+    }
+
+    #[test]
+    fn gaming_auto_enables_fast_display_unless_explicitly_overridden() {
+        // Default (no CLI override): off in desktop, on in gaming when VDD supports own monitor.
+        assert!(!fast_display_policy(false, false, false, true));
+        assert!(fast_display_policy(false, false, true, true));
+        assert!(!fast_display_policy(false, false, true, false));
+        // Explicit `--fast-display no`: stays off even in gaming mode.
+        assert!(!fast_display_policy(false, true, true, true));
+        // Explicit `--fast-display yes`: stays on even outside gaming mode.
+        assert!(fast_display_policy(true, true, false, true));
+    }
+
+    #[test]
+    fn common_modes_preserve_client_depth_preference_and_hdr_requires_ten_bit() {
+        use super::{Chroma, Codec, Host, Mode};
+        let hevc8 = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
+        let av1_8 = Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 };
+        let hevc10 = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
+        let av1_10 = Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 };
+
+        assert_eq!(Host::common(&[hevc8, av1_8, av1_10, hevc10]), vec![hevc8, av1_8, av1_10, hevc10]);
+        assert_eq!(Host::common(&[av1_10, hevc10, hevc8]), vec![av1_10, hevc10, hevc8]);
+        assert!(Host::hdr_wanted(true, true, &[hevc8, hevc10]));
+        assert!(!Host::hdr_wanted(true, true, &[hevc8, av1_8]));
+        assert!(!Host::hdr_wanted(false, true, &[hevc10]));
+        assert!(!Host::hdr_wanted(true, false, &[hevc10]));
     }
 }
