@@ -129,7 +129,8 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         && w.as_u64().is_some_and(|w| w > 0)
     {
         let hdr = if s.o("figures").b("hdr") { " · HDR" } else { "" };
-        name = name.child(div().text_size(px(10.5)).text_color(p.subtext).whitespace_nowrap().child(format!("{w} × {h} at {r} Hz{hdr}")));
+        let gaming = if s.b("gaming_mode") { " · Gaming" } else { "" };
+        name = name.child(div().text_size(px(10.5)).text_color(p.subtext).whitespace_nowrap().child(format!("{w} × {h} at {r} Hz{hdr}{gaming}")));
     }
     bar = bar.child(moves_window(div().h_full().px(px(6.0)).flex().items_center().gap(px(7.0))).child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(p.green)).child(name));
     bar = bar.child(divider());
@@ -149,7 +150,10 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     // The picture's quality: each choice needs a decoder for it.
     let quality = s.s("quality").to_owned();
     let decodes = v.state.o("decodes");
+    let gaming = s.b("gaming_mode");
+    let gaming_label = if gaming { "Gaming Mode (4:2:0)" } else { "Gaming Mode (4:2:0, low latency)" };
     let mut items = vec![
+        MenuItem::new(gaming_label, Viewer::act(cx, "gaming-mode", Value::Null)).checked(gaming).enabled(s.b("gaming_can")),
         MenuItem::note("Picture quality"),
         MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "auto"}))).checked(quality == "auto"),
         MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(decodes.b("hevc444")),
@@ -221,6 +225,12 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         top = top.child(
             div().max_w_full().px(px(10.0)).py(px(3.0)).rounded(px(8.0)).bg(gpui::Rgba { a: 0.8, ..p.modal_bg }).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(text),
         );
+        let wan_line = f.s("wan_line");
+        if !wan_line.is_empty() {
+            top = top.child(
+                div().max_w_full().px(px(10.0)).py(px(3.0)).rounded(px(8.0)).bg(gpui::Rgba { a: 0.8, ..p.modal_bg }).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(wan_line.to_owned()),
+            );
+        }
     }
     root.child(top).into_any_element()
 }
