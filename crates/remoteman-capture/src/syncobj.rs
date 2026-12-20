@@ -238,7 +238,8 @@ impl Syncobjs {
         }
         let ino = fd_ino(fd).context("stat the syncobj")?;
         let key = SyncobjKey { dev: self.dev, fd, ino };
-        let (handle, from_cache) = match self.cache.borrow_mut().get(key) {
+        let cached = self.cache.borrow_mut().get(key);
+        let (handle, from_cache) = match cached {
             Some(h) => (h, true),
             None => {
                 let h = self.import_fd(fd)?;
@@ -253,7 +254,8 @@ impl Syncobjs {
             Ok(r) => Ok(r),
             Err(e) if from_cache && matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINVAL)) => {
                 // Defensive recovery if a compositor replaced a syncobj fd without `remove_buffer`.
-                if let Some(old) = self.cache.borrow_mut().remove(key) {
+                let removed = self.cache.borrow_mut().remove(key);
+                if let Some(old) = removed {
                     self.destroy_handle(old);
                 }
                 let ino = fd_ino(fd).context("stat the syncobj")?;
