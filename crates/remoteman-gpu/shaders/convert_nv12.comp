@@ -1,0 +1,57 @@
+#version 450
+// RGB (as the compositor painted it, BT.709 primaries, gamma-encoded) to 8-bit limited-range
+// BT.709 Y'CbCr (NV12), written straight into the encoder's input buffer.
+//
+// One invocation handles a 4x2 block of pixels (two adjacent 2x2 blocks). Four 8-bit samples
+// are packed into each 32-bit word so no 8-bit storage extension is needed (widths are even,
+// pitch is a multiple of 4 bytes).
+//   Y plane:  width x height, packed [Y0, Y1, Y2, Y3] per u32 word.
+//   UV plane: interleaved [Cb0, Cr0, Cb1, Cr1] per u32 word at half height, immediately
+//             following the Y plane at offset height * pitch_words.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(std430, set = 0, binding = 1) writeonly buffer Out { uint d[]; } o;
+layout(push_constant) uniform Params { uint width; uint height; uint pitch_words; uint mode; } pc;
+
+vec3 ycc(vec3 rgb) {
+    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    return vec3(y, (rgb.b - y) / 1.8556, (rgb.r - y) / 1.5748);
+}
+uint qy(float y) { return uint(clamp(16.0 + 219.0 * y + 0.5, 0.0, 255.0)); }
+uint qc(float c) { return uint(clamp(128.0 + 224.0 * c + 0.5, 0.0, 255.0)); }
+
+void main() {
+    uint px = gl_GlobalInvocationID.x * 4u;
+    uint py = gl_GlobalInvocationID.y * 2u;
+    if (px >= pc.width || py >= pc.height) return;
+    int max_x = int(pc.width) - 1;
+    int max_y = int(pc.height) - 1;
+    int x0 = int(px);
+    int x1 = min(x0 + 1, max_x);
+    int x2 = min(x0 + 2, max_x);
+    int x3 = min(x0 + 3, max_x);
+    int y0 = int(py);
+    int y1 = min(y0 + 1, max_y);
+
+    vec3 a0 = ycc(texelFetch(src, ivec2(x0, y0), 0).rgb);
+    vec3 b0 = ycc(texelFetch(src, ivec2(x1, y0), 0).rgb);
+    vec3 c0 = ycc(texelFetch(src, ivec2(x0, y1), 0).rgb);
+    vec3 d0 = ycc(texelFetch(src, ivec2(x1, y1), 0).rgb);
+
+    vec3 a1 = ycc(texelFetch(src, ivec2(x2, y0), 0).rgb);
+    vec3 b1 = ycc(texelFetch(src, ivec2(x3, y0), 0).rgb);
+    vec3 c1 = ycc(texelFetch(src, ivec2(x2, y1), 0).rgb);
+    vec3 d1 = ycc(texelFetch(src, ivec2(x3, y1), 0).rgb);
+
+    uint col = gl_GlobalInvocationID.x;
+    uint row0 = py * pc.pitch_words + col;
+    uint row1 = row0 + pc.pitch_words;
+    o.d[row0] = qy(a0.x) | (qy(b0.x) << 8u) | (qy(a1.x) << 16u) | (qy(b1.x) << 24u);
+    o.d[row1] = qy(c0.x) | (qy(d0.x) << 8u) | (qy(c1.x) << 16u) | (qy(d1.x) << 24u);
+
+    uint plane = pc.height * pc.pitch_words;
+    vec2 m0 = (a0.yz + b0.yz + c0.yz + d0.yz) * 0.25;
+    vec2 m1 = (a1.yz + b1.yz + c1.yz + d1.yz) * 0.25;
+    o.d[plane + gl_GlobalInvocationID.y * pc.pitch_words + col] =
+        qc(m0.x) | (qc(m0.y) << 8u) | (qc(m1.x) << 16u) | (qc(m1.y) << 24u);
+}

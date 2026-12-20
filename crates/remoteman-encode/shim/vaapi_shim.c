@@ -8,6 +8,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -24,15 +25,30 @@
 #include <va/va_drm.h>
 #include <va/va_drmcommon.h>
 
+// FFmpeg 6.x used FF_PROFILE_*; FFmpeg 7+ introduced AV_PROFILE_*.
+#ifndef AV_PROFILE_HEVC_MAIN
+#define AV_PROFILE_HEVC_MAIN FF_PROFILE_HEVC_MAIN
+#endif
+#ifndef AV_PROFILE_HEVC_MAIN_10
+#define AV_PROFILE_HEVC_MAIN_10 FF_PROFILE_HEVC_MAIN_10
+#endif
+#ifndef AV_PROFILE_AV1_MAIN
+#define AV_PROFILE_AV1_MAIN FF_PROFILE_AV1_MAIN
+#endif
+
 #define RM_VA_MAX_SLOTS 8
 #define RM_DRM_FORMAT_XRGB8888 0x34325258u  // 'XR24': B, G, R, X in memory
 
 typedef struct rm_va_cfg {
-    uint32_t codec;    // 0 = HEVC, 1 = AV1
-    uint32_t depth;    // 8 or 10
+    uint32_t codec;       // 0 = HEVC, 1 = AV1
+    uint32_t depth;       // 8 (NV12) or 10 (P010)
     uint32_t width, height, fps, bitrate;
-    uint32_t slots;    // pictures the converter writes into and the encoder reads from
+    uint32_t slots;       // pictures the converter writes into and the encoder reads from
+    uint32_t low_latency; // 0 = LAN default (2-frame VBV), 1 = tight WAN/gaming (1-frame VBV)
+    uint32_t vbv_div;     // 0 = fps, else VBV divisor in frames per second
 } rm_va_cfg;
+
+uint32_t rm_va_cfg_size(void) { return (uint32_t)sizeof(rm_va_cfg); }
 
 typedef struct rm_va {
     rm_va_cfg cfg;
@@ -119,12 +135,13 @@ int rm_va_probe(const char *node, uint32_t *caps, char *vendor, int vendorlen) {
                 if (eps[j] == VAEntrypointVideoProc) *caps |= 16;
                 if (eps[j] != VAEntrypointEncSlice && eps[j] != VAEntrypointEncSliceLP) continue;
                 VAConfigAttrib rt = {VAConfigAttribRTFormat, 0};
-                vaGetConfigAttributes(d, profiles[i], eps[j], &rt, 1);
-                if (profiles[i] == VAProfileHEVCMain) *caps |= 1;
-                if (profiles[i] == VAProfileHEVCMain10) *caps |= 2;
+                VAStatus ast = vaGetConfigAttributes(d, profiles[i], eps[j], &rt, 1);
+                int rt_known = (ast == VA_STATUS_SUCCESS) && (rt.value != VA_ATTRIB_NOT_SUPPORTED);
+                if (profiles[i] == VAProfileHEVCMain && (!rt_known || (rt.value & VA_RT_FORMAT_YUV420))) *caps |= 1;
+                if (profiles[i] == VAProfileHEVCMain10 && (!rt_known || (rt.value & VA_RT_FORMAT_YUV420_10))) *caps |= 2;
                 if (profiles[i] == VAProfileAV1Profile0) {
-                    if (rt.value & VA_RT_FORMAT_YUV420) *caps |= 4;
-                    if (rt.value & VA_RT_FORMAT_YUV420_10) *caps |= 8;
+                    if (rt_known && (rt.value & VA_RT_FORMAT_YUV420)) *caps |= 4;
+                    if (rt_known && (rt.value & VA_RT_FORMAT_YUV420_10)) *caps |= 8;
                 }
             }
         }
@@ -162,8 +179,19 @@ static int open_codec(rm_va *r, char *err, int errlen) {
         // vcn_unified_0 timeout`), at 40 Mbit/s and up with this buffer, and the rest of the
         // stream came back empty; at a variable rate it ran. HEVC ran at a constant rate there.
         if (r->cfg.codec == 0) c->rc_max_rate = r->cfg.bitrate;
-        // About one frame's worth of buffer, as with NVENC: no frame may run far over.
-        c->rc_buffer_size = (int)(r->cfg.bitrate / r->cfg.fps * 2);
+        // On WAN/gaming (low_latency != 0), tighten VBV to one frame's worth (bitrate / vbv_div)
+        // to avoid burst queuing; on LAN default, allow two frames' worth.
+        uint32_t vbv_div = r->cfg.vbv_div ? r->cfg.vbv_div : r->cfg.fps;
+        if (vbv_div == 0) vbv_div = 60;
+        uint64_t vbv_bits = (uint64_t)r->cfg.bitrate / vbv_div;
+        if (!r->cfg.low_latency) vbv_bits *= 2u;
+        if (vbv_bits < 1u) vbv_bits = 1u;
+        if (vbv_bits > (uint64_t)INT_MAX) vbv_bits = (uint64_t)INT_MAX;
+        c->rc_buffer_size = (int)vbv_bits;
+        if (r->cfg.low_latency) c->rc_initial_buffer_occupancy = c->rc_buffer_size;
+        // Zero-reorder / low-delay coding so Apple VideoToolbox and other hardware decoders
+        // emit every decoded frame immediately without DPB reorder buffering.
+        c->flags |= AV_CODEC_FLAG_LOW_DELAY;
         c->max_b_frames = 0;
         // No periodic keyframes: one at the start, then only when asked.
         c->gop_size = 1 << 30;
@@ -171,14 +199,23 @@ static int open_codec(rm_va *r, char *err, int errlen) {
         c->color_trc = AVCOL_TRC_BT709;
         c->colorspace = AVCOL_SPC_BT709;
         c->color_range = AVCOL_RANGE_MPEG;
-        if (r->cfg.codec == 0)
+        if (r->cfg.codec == 0) {
             c->profile = r->cfg.depth == 10 ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
+        } else {
+            c->profile = AV_PROFILE_AV1_MAIN;
+        }
         AVDictionary *o = NULL;
         // One frame in flight: each frame sent comes back before the next goes in.
         av_dict_set(&o, "async_depth", "1", 0);
         av_dict_set(&o, "idr_interval", "0", 0);
         av_dict_set(&o, "low_power", lp ? "1" : "0", 0);
         if (r->cfg.codec == 0) av_dict_set(&o, "aud", "0", 0);
+        if (c->priv_data && codec->priv_class && av_opt_find(c->priv_data, "low_delay", NULL, 0, 0)) {
+            av_dict_set(&o, "low_delay", "1", 0);
+        }
+        if (c->priv_data && codec->priv_class && av_opt_find(c->priv_data, "low_delay_brc", NULL, 0, 0)) {
+            av_dict_set(&o, "low_delay_brc", "1", 0);
+        }
         int e = avcodec_open2(c, codec, &o);
         av_dict_free(&o);
         if (e >= 0) {
@@ -221,6 +258,8 @@ rm_va *rm_va_open(const char *node, const rm_va_cfg *cfg, char *err, int errlen)
     r->frames = av_hwframe_ctx_alloc(r->device);
     if (!r->frames) goto fail;
     AVHWFramesContext *fc = (AVHWFramesContext *)r->frames->data;
+    // FFmpeg's VA-API frames pool allocates VA_RT_FORMAT_YUV420 / VA_FOURCC_NV12 surfaces for
+    // AV_PIX_FMT_NV12 (depth == 8) and VA_RT_FORMAT_YUV420_10 / VA_FOURCC_P010 for AV_PIX_FMT_P010.
     fc->format = AV_PIX_FMT_VAAPI;
     fc->sw_format = cfg->depth == 10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
     fc->width = (int)cfg->width;
@@ -245,7 +284,15 @@ rm_va *rm_va_open(const char *node, const rm_va_cfg *cfg, char *err, int errlen)
     }
     if (open_codec(r, err, errlen) < 0) goto fail;
     r->pkt = av_packet_alloc();
-    say(r->note, sizeof r->note, "VA-API %s, %u-bit, %s rate, %s entrypoint, on %s (%s)", cfg->codec == 1 ? "AV1" : "HEVC", cfg->depth, r->cc->rc_max_rate ? "constant" : "variable", r->low_power ? "low-power" : "full", node, vaQueryVendorString(r->dpy));
+    say(r->note, sizeof r->note, "VA-API %s, %u-bit (%s), %s rate, %s entrypoint%s, on %s (%s)",
+        cfg->codec == 1 ? "AV1" : "HEVC",
+        cfg->depth,
+        cfg->depth == 10 ? "P010" : "NV12",
+        r->cc->rc_max_rate ? "constant" : "variable",
+        r->low_power ? "low-power" : "full",
+        cfg->low_latency ? ", low-latency VBV" : "",
+        node,
+        vaQueryVendorString(r->dpy));
     say(err, errlen, "%s", r->note);
     return r;
 fail:

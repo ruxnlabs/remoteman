@@ -1,12 +1,15 @@
-//! NVENC through NVIDIA's API directly (by way of the C wrapper in `shim/`): 10-bit, 4:2:0 or
-//! 4:4:4, HEVC or AV1, tuned for the lowest delay. On Linux it is fed from CUDA memory that
-//! Vulkan wrote; on Windows from P010 textures of a Direct3D 11 device (4:2:0 only).
+//! NVENC through NVIDIA's API directly (by way of the C wrapper in `shim/`): 8-bit (`NV12`,
+//! 4:2:0 SDR) or 10-bit (`P010`, 4:2:0 or 4:4:4), HEVC or AV1, tuned for the lowest delay. On
+//! Linux it is fed from CUDA memory that Vulkan wrote; on Windows from NV12/P010/ABGR10 textures
+//! of a Direct3D 11 device.
 //!
 //! What a host needs of any encoder is the small [`FrameEncoder`] trait, and what it does with
 //! a client's loss reports is [`recovery::Recovery`]; neither knows about NVIDIA, so another
 //! encoder (AMF, QSV, Direct3D 12 Video Encode, VA-API) goes behind the same two.
 
 pub mod recovery;
+
+pub use recovery::recommended_dpb;
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 
@@ -40,6 +43,113 @@ pub fn nvenc_const_qp(codec: Codec, qp: u32) -> u32 {
     }
 }
 
+/// Inputs to [`choose_wan_encode_tuning`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeTuningInput {
+    pub codec_is_av1: bool,
+    pub is_444: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+    pub gaming: bool,
+    pub wan_rtt_us: u64,
+}
+
+/// Quality and rate-control tuning for NVENC across WAN gaming and LAN desktop sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WanEncodeTuning {
+    /// NVENC preset (`1` = P1, `3` = P3, `4` = P4).
+    pub preset: u32,
+    /// Multi-pass mode (`0` = disabled, `1` = quarter-resolution 2-pass).
+    pub multi_pass: u32,
+    /// Enable Spatial Adaptive Quantisation (`NV_ENC_RC_PARAMS::enableAQ`).
+    pub spatial_aq: bool,
+    /// Spatial AQ strength (`1..=15` when enabled, `0` when disabled).
+    pub aq_strength: u32,
+    /// Split-frame encoding mode (`0` = auto, `3` = 3-strip forced).
+    pub split_mode: u32,
+    /// Whether still-picture static refinement (CONSTQP boost) is permitted.
+    pub allow_refine: bool,
+    /// VBV divisor in frames per second (`fps` for tight 1-frame WAN VBV, `min(fps, 60)` on LAN).
+    pub vbv_fps: u32,
+    /// Emit HEVC VUI `bitstreamRestrictionFlag = 1` for zero-reorder low-latency decode.
+    pub bitstream_restriction_vui: bool,
+    /// First-keyframe VBV scale (`2` on WAN, `4` on LAN).
+    pub first_key_scale: u32,
+    /// Encoded bit depth (`8` for 8-bit SDR `NV12` 4:2:0 fast-path, `10` for 10-bit `P010`/4:4:4/HDR).
+    pub depth: u32,
+}
+
+impl Default for WanEncodeTuning {
+    fn default() -> Self {
+        Self {
+            preset: 1,
+            multi_pass: 0,
+            spatial_aq: false,
+            aq_strength: 0,
+            split_mode: 0,
+            allow_refine: true,
+            vbv_fps: 0,
+            bitstream_restriction_vui: true,
+            first_key_scale: 4,
+            depth: 10,
+        }
+    }
+}
+
+/// Choose NVENC quality, multi-pass, Spatial AQ, split-encode, and VBV tuning from the session
+/// codec, format, resolution, frame rate, bitrate, gaming flag, and measured WAN RTT.
+///
+/// Defaults `depth` to `10` for backward compatibility; chain [`WanEncodeTuning::with_depth`] or
+/// call [`choose_wan_encode_tuning_for_depth`] to opt into the 8-bit SDR `NV12` fast-path.
+pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
+    let fps = if input.fps == 0 { 60 } else { input.fps };
+    let pixels = input.width as u64 * input.height as u64;
+    let pixels_per_sec = pixels.saturating_mul(fps as u64);
+
+    // 3-strip split encoding: HEVC 4:2:0 at all resolutions and AV1 4:2:0 at >= 4K.
+    let split_mode = if !input.is_444 && (!input.codec_is_av1 || pixels >= 8_000_000) {
+        3
+    } else {
+        0
+    };
+
+    let wan_or_constrained = input.gaming || input.wan_rtt_us >= 8_000 || input.bitrate_bps <= 60_000_000;
+    let quality_boost = (input.gaming || input.wan_rtt_us >= 8_000 || input.bitrate_bps <= 80_000_000) && !input.is_444;
+    let tight_wan = quality_boost || wan_or_constrained;
+
+    let (preset, multi_pass, spatial_aq, aq_strength) = if quality_boost {
+        // P3 for >= 1440p@120 (>= 400 Mpx/s) or 4K (>= 8 Mpx); P4 for <= 1440p@60 or <= 1080p@120.
+        let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000;
+        let preset = if heavy { 3 } else { 4 };
+        (preset, 1, true, 7)
+    } else {
+        (1, 0, false, 0)
+    };
+
+    WanEncodeTuning {
+        preset,
+        multi_pass,
+        spatial_aq,
+        aq_strength,
+        split_mode,
+        allow_refine: !tight_wan,
+        vbv_fps: if tight_wan { fps } else { fps.min(60) },
+        bitstream_restriction_vui: !input.codec_is_av1,
+        first_key_scale: if tight_wan { 2 } else { 4 },
+        depth: 10,
+    }
+}
+
+/// Like [`choose_wan_encode_tuning`], selecting the 8-bit SDR `NV12` fast-path (`depth == 8`,
+/// 4:2:0 only) or 10-bit (`depth == 10`).
+pub fn choose_wan_encode_tuning_for_depth(input: EncodeTuningInput, depth: u8) -> WanEncodeTuning {
+    let mut tuning = choose_wan_encode_tuning(input);
+    tuning.depth = if depth == 8 && !input.is_444 { 8 } else { 10 };
+    tuning
+}
+
 #[repr(C)]
 struct Cfg {
     codec: u32,
@@ -63,6 +173,37 @@ struct Cfg {
     split: u32,
 }
 
+#[repr(C)]
+struct NvencTuning {
+    multi_pass: u32,
+    spatial_aq: u32,
+    aq_strength: u32,
+    bitstream_restriction_vui: u32,
+    first_key_scale: u32,
+    vbv_div: u32,
+    depth: u32,
+}
+
+impl WanEncodeTuning {
+    /// Select encoded bit depth (`8` for 8-bit SDR `NV12` 4:2:0, `10` otherwise).
+    pub fn with_depth(mut self, depth: u8) -> Self {
+        self.depth = if depth == 8 { 8 } else { 10 };
+        self
+    }
+
+    fn raw(&self) -> NvencTuning {
+        NvencTuning {
+            multi_pass: self.multi_pass,
+            spatial_aq: self.spatial_aq as u32,
+            aq_strength: if self.spatial_aq { self.aq_strength.min(15) } else { 0 },
+            bitstream_restriction_vui: self.bitstream_restriction_vui as u32,
+            first_key_scale: self.first_key_scale,
+            vbv_div: self.vbv_fps,
+            depth: if self.depth == 8 { 8 } else { 10 },
+        }
+    }
+}
+
 /// What an HDR stream (BT.2020 PQ) says about the picture's light, as the mastering display
 /// colour volume (SMPTE ST 2086) and the content light level (CTA-861.3), written on keyframes:
 /// SEI messages in HEVC, metadata OBUs in AV1.
@@ -81,6 +222,7 @@ pub struct HdrLight {
 impl HdrLight {
     /// BT.2020 primaries and a D65 white point, in ST 2086's units of 0.00002: green, blue, red,
     /// white, each x then y.
+    #[cfg_attr(not(windows), allow(dead_code))]
     const BT2020: [u32; 8] = [8500, 39850, 6550, 2300, 35400, 14600, 15635, 16450];
 }
 
@@ -90,12 +232,14 @@ unsafe extern "C" {
     fn rm_cuda_close(c: *mut c_void);
     fn rm_cuda_import(c: *mut c_void, fd: c_int, size: u64, devptr: *mut u64, err: *mut c_char, errlen: c_int) -> c_int;
     fn rm_nvenc_open(cuda: *mut c_void, cfg: *const Cfg, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    fn rm_nvenc_open_v2(cuda: *mut c_void, cfg: *const Cfg, tuning: *const NvencTuning, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn rm_nvenc_register(e: *mut c_void, devptr: u64, pitch: u32) -> c_int;
 }
 
 #[cfg(windows)]
 unsafe extern "C" {
     fn rm_nvenc_open_d3d11(device: *mut c_void, cfg: *const Cfg, err: *mut c_char, errlen: c_int) -> *mut c_void;
+    fn rm_nvenc_open_d3d11_v2(device: *mut c_void, cfg: *const Cfg, tuning: *const NvencTuning, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn rm_nvenc_register_d3d11(e: *mut c_void, texture: *mut c_void) -> c_int;
 }
 
@@ -103,11 +247,27 @@ unsafe extern "C" {
     fn rm_nvenc_error(e: *mut c_void) -> *const c_char;
     #[allow(clippy::too_many_arguments)]
     fn rm_nvenc_encode(e: *mut c_void, idx: c_int, ts: u64, force_idr: c_int, first: c_int, mark: c_int, refer: u32, data: *mut *const u8, size: *mut u32, key: *mut c_int, long_term: *mut u32) -> c_int;
+    #[allow(clippy::too_many_arguments)]
+    fn rm_nvenc_encode_scaled(e: *mut c_void, idx: c_int, ts: u64, force_idr: c_int, first: c_int, mark: c_int, refer: u32, vbv_scale: f32, data: *mut *const u8, size: *mut u32, key: *mut c_int, long_term: *mut u32) -> c_int;
+    fn rm_nvenc_set_tuning(e: *mut c_void, tuning: *const NvencTuning) -> c_int;
     fn rm_nvenc_short_term(e: *mut c_void) -> u32;
     fn rm_nvenc_last_qp(e: *mut c_void) -> u32;
     fn rm_nvenc_long_term(e: *mut c_void) -> u32;
     fn rm_nvenc_engines(e: *mut c_void) -> u32;
     fn rm_nvenc_split(e: *mut c_void) -> u32;
+    fn rm_nvenc_preset(e: *mut c_void) -> u32;
+    fn rm_nvenc_multi_pass(e: *mut c_void) -> u32;
+    fn rm_nvenc_spatial_aq(e: *mut c_void) -> u32;
+    fn rm_nvenc_first_key_scale(e: *mut c_void) -> u32;
+    fn rm_nvenc_depth(e: *mut c_void) -> u32;
+    #[cfg(test)]
+    fn rm_nvenc_cfg_size() -> u32;
+    #[cfg(test)]
+    fn rm_nvenc_tuning_size() -> u32;
+    #[cfg(test)]
+    fn rm_nvenc_resolve_depth(cfg: *const Cfg, tuning: *const NvencTuning) -> u32;
+    #[cfg(test)]
+    fn rm_nvenc_resolve_format(cfg: *const Cfg, tuning: *const NvencTuning, is_directx: c_int) -> u32;
     fn rm_nvenc_set_bitrate(e: *mut c_void, bitrate: u32) -> c_int;
     fn rm_nvenc_invalidate(e: *mut c_void, ts: u64) -> c_int;
     fn rm_nvenc_boost_begin(e: *mut c_void, factor: u32, qp: u32) -> c_int;
@@ -189,8 +349,19 @@ pub trait FrameEncoder {
     /// Encode input `idx` as `how` says; `timestamp` is the frame's number, by which
     /// [`Self::invalidate`] names it later.
     fn encode_how(&mut self, idx: usize, timestamp: u64, how: How) -> Result<Made<'_>>;
+    /// Like [`Self::encode_how`], with a per-frame VBV budget multiplier (`vbv_scale`, e.g.
+    /// `1.75` for an LTR recovery frame, `2.0` for a WAN first IDR, `1.0` for normal frames).
+    /// Encoders without per-frame VBV scaling fall back to [`Self::encode_how`].
+    fn encode_scaled(&mut self, idx: usize, timestamp: u64, how: How, _vbv_scale: f32) -> Result<Made<'_>> {
+        self.encode_how(idx, timestamp, how)
+    }
     /// Encode at this many bits a second from the next frame on, with no keyframe.
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()>;
+    /// Update live-adjustable WAN tuning (VBV divisor, first-keyframe scale, Spatial AQ) on an
+    /// open encoder where supported.
+    fn set_tuning(&mut self, _tuning: &WanEncodeTuning) -> Result<()> {
+        Ok(())
+    }
     /// Whether [`Self::encode_refined`] does anything (NVENC only).
     fn can_refine(&self) -> bool {
         false
@@ -244,6 +415,20 @@ impl Config {
             split: self.split,
         }
     }
+
+    fn raw_with_tuning(&self, tuning: &WanEncodeTuning) -> Cfg {
+        let mut raw = self.raw();
+        if (1..=7).contains(&tuning.preset) {
+            raw.preset = tuning.preset;
+        }
+        if raw.split == 0 {
+            raw.split = tuning.split_mode;
+        }
+        if tuning.vbv_fps > 0 {
+            raw.rate_buffer_div = tuning.vbv_fps;
+        }
+        raw
+    }
 }
 
 impl Encoder {
@@ -258,6 +443,29 @@ impl Encoder {
                 bail!("{}", text(&err));
             }
             let enc = rm_nvenc_open(cuda, &cfg.raw(), err.as_mut_ptr(), 256);
+            if enc.is_null() {
+                rm_cuda_close(cuda);
+                bail!("{}", text(&err));
+            }
+            Ok(Self { cuda, enc, codec: cfg.codec, note: text(&err) })
+        }
+    }
+
+    /// As [`Self::new`], applying [`WanEncodeTuning`] (preset, 2-pass, Spatial AQ, HEVC VUI
+    /// bitstream restriction, tight VBV divisor, split mode, and first-keyframe scale) with
+    /// automatic graceful fallback on older GPUs/drivers.
+    #[cfg(not(windows))]
+    pub fn new_tuned(cfg: &Config, tuning: &WanEncodeTuning) -> Result<Self> {
+        let mut err = [0 as c_char; 256];
+        let raw = cfg.raw_with_tuning(tuning);
+        let raw_tuning = tuning.raw();
+        // SAFETY: the wrapper's contract; `err` is a writable buffer of the given length.
+        unsafe {
+            let cuda = rm_cuda_open(err.as_mut_ptr(), 256);
+            if cuda.is_null() {
+                bail!("{}", text(&err));
+            }
+            let enc = rm_nvenc_open_v2(cuda, &raw, &raw_tuning, err.as_mut_ptr(), 256);
             if enc.is_null() {
                 rm_cuda_close(cuda);
                 bail!("{}", text(&err));
@@ -307,8 +515,43 @@ impl Encoder {
         }
     }
 
-    /// Register a texture of the encoder's size as an input: P010 for 4:2:0, R10G10B10A2 of
-    /// BT.709 R'G'B' for 4:4:4. Returns the input's index.
+    /// As [`Self::new_d3d11_light`], applying [`WanEncodeTuning`] with automatic fallback on
+    /// drivers that do not support 2-pass, Spatial AQ, or higher presets.
+    ///
+    /// # Safety
+    /// As [`Self::new_d3d11`].
+    #[cfg(windows)]
+    pub unsafe fn new_d3d11_tuned(
+        device: *mut c_void,
+        cfg: &Config,
+        hdr: bool,
+        light: Option<HdrLight>,
+        tuning: &WanEncodeTuning,
+    ) -> Result<Self> {
+        let mut err = [0 as c_char; 256];
+        let mut raw = cfg.raw_with_tuning(tuning);
+        raw.hdr_pq = hdr as u32;
+        if let (true, Some(l)) = (hdr, light) {
+            raw.hdr_light = 1;
+            raw.hdr_chroma = HdrLight::BT2020;
+            raw.hdr_max_lum = (l.peak * 10000.0).round().clamp(1.0, u32::MAX as f32) as u32;
+            raw.hdr_min_lum = (l.min * 10000.0).round().max(0.0) as u32;
+            raw.hdr_max_cll = l.max_cll;
+            raw.hdr_max_fall = l.max_fall;
+        }
+        let raw_tuning = tuning.raw();
+        // SAFETY: the wrapper's contract; `err` is a writable buffer of the given length.
+        unsafe {
+            let enc = rm_nvenc_open_d3d11_v2(device, &raw, &raw_tuning, err.as_mut_ptr(), 256);
+            if enc.is_null() {
+                bail!("{}", text(&err));
+            }
+            Ok(Self { cuda: std::ptr::null_mut(), enc, codec: cfg.codec, note: text(&err) })
+        }
+    }
+
+    /// Register a texture of the encoder's size as an input: `NV12` (8-bit) or `P010` (10-bit) for
+    /// 4:2:0, `R10G10B10A2` of BT.709/BT.2020 R'G'B' for 4:4:4. Returns the input's index.
     ///
     /// # Safety
     /// `texture` must be a live `ID3D11Texture2D*` of the device the encoder was opened on, and
@@ -373,6 +616,46 @@ impl Encoder {
         unsafe { rm_nvenc_split(self.enc) }
     }
 
+    /// Preset number (`1..=7`) accepted by the NVENC driver after any fallback.
+    pub fn preset(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_preset(self.enc) }
+    }
+
+    /// Multi-pass mode accepted by the NVENC driver (`0` = disabled, `1` = quarter-res, `2` = full).
+    pub fn multi_pass(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_multi_pass(self.enc) }
+    }
+
+    /// Active Spatial AQ strength (`0` when disabled, `1..=15` when active).
+    pub fn spatial_aq(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_spatial_aq(self.enc) }
+    }
+
+    /// Active first-keyframe scale (`2` on WAN, `4` on LAN).
+    pub fn first_key_scale(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_first_key_scale(self.enc) }
+    }
+
+    /// Active encoded bit depth (`8` for NV12 SDR, `10` for P010/4:4:4/HDR).
+    pub fn depth(&self) -> u32 {
+        // SAFETY: a live encoder.
+        unsafe { rm_nvenc_depth(self.enc) }
+    }
+
+    /// Update live-adjustable tuning (`first_key_scale`, `vbv_fps`, Spatial AQ) on an open session.
+    pub fn set_tuning(&mut self, tuning: &WanEncodeTuning) -> Result<()> {
+        let raw_tuning = tuning.raw();
+        // SAFETY: a live encoder and a valid pointer for the duration of the call.
+        if unsafe { rm_nvenc_set_tuning(self.enc, &raw_tuning) } != 0 {
+            bail!("{}", self.last_error());
+        }
+        Ok(())
+    }
+
     /// Encode input `idx`; returns the bitstream and whether it is a keyframe.
     pub fn encode(&mut self, idx: usize, timestamp: u64, force_idr: bool) -> Result<(&[u8], bool)> {
         let made = self.encode_how(idx, timestamp, How { idr: force_idr, ..How::default() })?;
@@ -387,6 +670,27 @@ impl Encoder {
         // which the borrow of `self` enforces.
         unsafe {
             if rm_nvenc_encode(self.enc, idx as c_int, timestamp, how.idr as c_int, how.first as c_int, mark, how.refer, &mut data, &mut size, &mut key, &mut long_term) != 0 {
+                bail!("{}", self.last_error());
+            }
+            Ok(Made {
+                data: std::slice::from_raw_parts(data, size as usize),
+                key: key != 0,
+                marked: (long_term >> 31 != 0).then_some(long_term >> 16 & 0xff),
+                referred: long_term & 0xffff,
+                qp: rm_nvenc_last_qp(self.enc),
+            })
+        }
+    }
+
+    /// Encode input `idx` as `how` says, applying a per-frame `vbv_scale` (such as `1.75` for an
+    /// LTR recovery frame, `2.0` for a WAN first IDR, or `1.0` for a normal delta frame).
+    pub fn encode_scaled(&mut self, idx: usize, timestamp: u64, how: How, vbv_scale: f32) -> Result<Made<'_>> {
+        let (mut data, mut size, mut key, mut long_term) = (std::ptr::null(), 0u32, 0, 0u32);
+        let mark = how.mark.map_or(-1, |m| m as c_int);
+        // SAFETY: the returned bytes are the encoder's own buffer, valid until the next call,
+        // which the borrow of `self` enforces.
+        unsafe {
+            if rm_nvenc_encode_scaled(self.enc, idx as c_int, timestamp, how.idr as c_int, how.first as c_int, mark, how.refer, vbv_scale, &mut data, &mut size, &mut key, &mut long_term) != 0 {
                 bail!("{}", self.last_error());
             }
             Ok(Made {
@@ -456,8 +760,16 @@ impl FrameEncoder for Encoder {
         Encoder::encode_how(self, idx, timestamp, how)
     }
 
+    fn encode_scaled(&mut self, idx: usize, timestamp: u64, how: How, vbv_scale: f32) -> Result<Made<'_>> {
+        Encoder::encode_scaled(self, idx, timestamp, how, vbv_scale)
+    }
+
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
         Encoder::set_bitrate(self, bitrate)
+    }
+
+    fn set_tuning(&mut self, tuning: &WanEncodeTuning) -> Result<()> {
+        Encoder::set_tuning(self, tuning)
     }
 
     fn can_refine(&self) -> bool {
@@ -524,5 +836,332 @@ mod tests {
         assert_eq!(nvenc_const_qp(Codec::Av1, 28), 140);
         assert_eq!(nvenc_const_qp(Codec::Av1, 32), 160);
         assert_eq!(nvenc_const_qp(Codec::Av1, 51), 255);
+    }
+
+    #[test]
+    fn wan_gaming_quality_tuning_presets_and_aq() {
+        // WAN Gaming 1080p60 HEVC 4:2:0 -> P4, quarter-res 2-pass, Spatial AQ 7, 3-strip, no refine.
+        let t = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 25_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t.preset, 4);
+        assert_eq!(t.multi_pass, 1);
+        assert!(t.spatial_aq);
+        assert_eq!(t.aq_strength, 7);
+        assert_eq!(t.split_mode, 3);
+        assert!(!t.allow_refine);
+        assert_eq!(t.vbv_fps, 60);
+        assert!(t.bitstream_restriction_vui);
+        assert_eq!(t.first_key_scale, 2);
+
+        // WAN Gaming 1080p120 HEVC 4:2:0 -> P4, tight 120-fps VBV.
+        let t1080_120 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_bps: 35_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t1080_120.preset, 4);
+        assert_eq!(t1080_120.multi_pass, 1);
+        assert_eq!(t1080_120.vbv_fps, 120);
+        assert_eq!(t1080_120.split_mode, 3);
+
+        // WAN Gaming 1440p60 AV1 -> P4, AV1 < 4K keeps auto split (0), no HEVC VUI flag.
+        let t1440_60 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: true,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_bps: 30_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t1440_60.preset, 4);
+        assert_eq!(t1440_60.multi_pass, 1);
+        assert!(t1440_60.spatial_aq);
+        assert_eq!(t1440_60.split_mode, 0);
+        assert!(!t1440_60.bitstream_restriction_vui);
+        assert!(!t1440_60.allow_refine);
+        assert_eq!(t1440_60.first_key_scale, 2);
+
+        // WAN Gaming 1440p120 HEVC -> P3 (high pixel throughput), 3-strip, tight 120-fps VBV.
+        let t1440_120 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 45_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t1440_120.preset, 3);
+        assert_eq!(t1440_120.multi_pass, 1);
+        assert!(t1440_120.spatial_aq);
+        assert_eq!(t1440_120.aq_strength, 7);
+        assert_eq!(t1440_120.split_mode, 3);
+        assert_eq!(t1440_120.vbv_fps, 120);
+        assert!(!t1440_120.allow_refine);
+        assert_eq!(t1440_120.first_key_scale, 2);
+
+        // WAN Gaming 4K60 AV1 -> P3, 3-strip split enabled for AV1 >= 4K!
+        let t4k_60 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: true,
+            is_444: false,
+            width: 3840,
+            height: 2160,
+            fps: 60,
+            bitrate_bps: 50_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t4k_60.preset, 3);
+        assert_eq!(t4k_60.multi_pass, 1);
+        assert!(t4k_60.spatial_aq);
+        assert_eq!(t4k_60.split_mode, 3);
+        assert!(!t4k_60.bitstream_restriction_vui);
+        assert_eq!(t4k_60.vbv_fps, 60);
+        assert_eq!(t4k_60.first_key_scale, 2);
+    }
+
+    #[test]
+    fn lan_desktop_and_444_tuning() {
+        // LAN desktop 4:4:4 at 150 Mbps, 120 Hz -> P1, single-pass, no AQ, auto split, refine ON,
+        // VBV capped at 60 fps, 4x first keyframe.
+        let lan_444 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: true,
+            width: 3840,
+            height: 2160,
+            fps: 120,
+            bitrate_bps: 150_000_000,
+            gaming: false,
+            wan_rtt_us: 1_000,
+        });
+        assert_eq!(lan_444.preset, 1);
+        assert_eq!(lan_444.multi_pass, 0);
+        assert!(!lan_444.spatial_aq);
+        assert_eq!(lan_444.aq_strength, 0);
+        assert_eq!(lan_444.split_mode, 0);
+        assert!(lan_444.allow_refine);
+        assert_eq!(lan_444.vbv_fps, 60);
+        assert!(lan_444.bitstream_restriction_vui);
+        assert_eq!(lan_444.first_key_scale, 4);
+
+        // LAN desktop 4:2:0 HEVC at 150 Mbps, 120 Hz -> stays P1/single-pass/refine ON, still gets 3-strip.
+        let lan_420 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 150_000_000,
+            gaming: false,
+            wan_rtt_us: 2_000,
+        });
+        assert_eq!(lan_420.preset, 1);
+        assert_eq!(lan_420.multi_pass, 0);
+        assert!(!lan_420.spatial_aq);
+        assert_eq!(lan_420.split_mode, 3);
+        assert!(lan_420.allow_refine);
+        assert_eq!(lan_420.vbv_fps, 60);
+        assert_eq!(lan_420.first_key_scale, 4);
+
+        // 4:4:4 over WAN does not turn on P3/P4 or 2-pass, but disables refine and tightens VBV/IDR.
+        let wan_444 = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: true,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 50_000_000,
+            gaming: false,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(wan_444.preset, 1);
+        assert_eq!(wan_444.multi_pass, 0);
+        assert!(!wan_444.spatial_aq);
+        assert_eq!(wan_444.split_mode, 0);
+        assert!(!wan_444.allow_refine);
+        assert_eq!(wan_444.vbv_fps, 120);
+        assert_eq!(wan_444.first_key_scale, 2);
+    }
+
+    #[test]
+    fn allow_refine_gating_and_config_raw_mapping() {
+        // Gaming mode disables refine even on LAN at 150 Mbps.
+        let gaming_lan = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 150_000_000,
+            gaming: true,
+            wan_rtt_us: 1_000,
+        });
+        assert!(!gaming_lan.allow_refine);
+        assert_eq!(gaming_lan.preset, 3);
+        assert_eq!(gaming_lan.vbv_fps, 120);
+
+        // WAN RTT >= 8 ms disables refine even at high bitrate.
+        let wan_rtt = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 120_000_000,
+            gaming: false,
+            wan_rtt_us: 8_000,
+        });
+        assert!(!wan_rtt.allow_refine);
+
+        // Low bitrate (<= 60 Mbps) disables refine even on LAN 4:4:4.
+        let low_br = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: true,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_bps: 60_000_000,
+            gaming: false,
+            wan_rtt_us: 500,
+        });
+        assert!(!low_br.allow_refine);
+
+        // Config::raw_with_tuning applies tuning preset, split (when cfg.split == 0), and vbv_fps,
+        // while respecting an explicit cfg.split override (e.g. --split-encode 1).
+        let cfg = Config {
+            codec: Codec::Hevc,
+            chroma444: false,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate: 40_000_000,
+            preset: 1,
+            long_term: 3,
+            short_term: Some(4),
+            slices: 0,
+            split: 0,
+        };
+        let raw = cfg.raw_with_tuning(&gaming_lan);
+        assert_eq!(raw.preset, 3);
+        assert_eq!(raw.split, 3);
+        assert_eq!(raw.rate_buffer_div, 120);
+        let raw_t = gaming_lan.raw();
+        assert_eq!(raw_t.multi_pass, 1);
+        assert_eq!(raw_t.spatial_aq, 1);
+        assert_eq!(raw_t.aq_strength, 7);
+        assert_eq!(raw_t.bitstream_restriction_vui, 1);
+        assert_eq!(raw_t.first_key_scale, 2);
+        assert_eq!(raw_t.vbv_div, 120);
+        assert_eq!(raw_t.depth, 10);
+
+        let cfg_explicit_split = Config { split: 1, ..cfg };
+        assert_eq!(cfg_explicit_split.raw_with_tuning(&gaming_lan).split, 1);
+    }
+
+    #[test]
+    fn eight_bit_sdr_tuning_and_nvenc_shim_abi() {
+        const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
+        const NV_ENC_BUFFER_FORMAT_YUV420_10BIT: u32 = 0x0001_0000;
+        const NV_ENC_BUFFER_FORMAT_YUV444_10BIT: u32 = 0x0010_0000;
+        const NV_ENC_BUFFER_FORMAT_ABGR10: u32 = 0x2000_0000;
+
+        // C/Rust FFI struct sizes must match byte-for-byte.
+        // SAFETY: pure size queries with no pointer dereferences.
+        unsafe {
+            assert_eq!(std::mem::size_of::<Cfg>() as u32, rm_nvenc_cfg_size());
+            assert_eq!(std::mem::size_of::<NvencTuning>() as u32, rm_nvenc_tuning_size());
+        }
+
+        // Default WanEncodeTuning and choose_wan_encode_tuning keep 10-bit for compatibility.
+        assert_eq!(WanEncodeTuning::default().depth, 10);
+        let input_420 = EncodeTuningInput {
+            codec_is_av1: false,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 35_000_000,
+            gaming: true,
+            wan_rtt_us: 25_000,
+        };
+        let t10 = choose_wan_encode_tuning(input_420);
+        assert_eq!(t10.depth, 10);
+        assert_eq!(t10.raw().depth, 10);
+
+        // Chaining with_depth(8) and choose_wan_encode_tuning_for_depth(input, 8) enable 8-bit.
+        let t8 = t10.with_depth(8);
+        assert_eq!(t8.depth, 8);
+        assert_eq!(t8.raw().depth, 8);
+        assert_eq!(choose_wan_encode_tuning_for_depth(input_420, 8), t8);
+        assert_eq!(t10.with_depth(10).depth, 10);
+        assert_eq!(t10.with_depth(0).depth, 10);
+
+        // 4:4:4 always stays 10-bit in choose_wan_encode_tuning_for_depth.
+        let input_444 = EncodeTuningInput { is_444: true, ..input_420 };
+        assert_eq!(choose_wan_encode_tuning_for_depth(input_444, 8).depth, 10);
+
+        // Verify nvenc_shim.c depth & NV_ENC_BUFFER_FORMAT resolution directly across FFI.
+        let cfg_hevc_420 = Config {
+            codec: Codec::Hevc,
+            chroma444: false,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate: 20_000_000,
+            preset: 4,
+            long_term: 3,
+            short_term: Some(4),
+            slices: 0,
+            split: 3,
+        };
+        let raw_hevc_sdr = cfg_hevc_420.raw();
+        let mut raw_hevc_hdr = cfg_hevc_420.raw();
+        raw_hevc_hdr.hdr_pq = 1;
+        let raw_hevc_444 = Config { chroma444: true, ..cfg_hevc_420 }.raw();
+        let raw_av1_sdr = Config { codec: Codec::Av1, ..cfg_hevc_420 }.raw();
+
+        let raw_t8 = t8.raw();
+        let raw_t10 = t10.raw();
+        let raw_t0 = NvencTuning { depth: 0, ..t10.raw() };
+
+        // SAFETY: all pointers reference live stack values for the duration of each call.
+        unsafe {
+            // Legacy NULL tuning and depth == 0 both resolve to 10-bit P010.
+            assert_eq!(rm_nvenc_resolve_depth(&raw_hevc_sdr, std::ptr::null()), 10);
+            assert_eq!(rm_nvenc_resolve_depth(&raw_hevc_sdr, &raw_t0), 10);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_sdr, &raw_t0, 0), NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_sdr, &raw_t10, 1), NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+
+            // 8-bit SDR 4:2:0 selects NV12 on both CUDA and Direct3D 11 for HEVC and AV1.
+            assert_eq!(rm_nvenc_resolve_depth(&raw_hevc_sdr, &raw_t8), 8);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_sdr, &raw_t8, 0), NV_ENC_BUFFER_FORMAT_NV12);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_sdr, &raw_t8, 1), NV_ENC_BUFFER_FORMAT_NV12);
+            assert_eq!(rm_nvenc_resolve_depth(&raw_av1_sdr, &raw_t8), 8);
+            assert_eq!(rm_nvenc_resolve_format(&raw_av1_sdr, &raw_t8, 0), NV_ENC_BUFFER_FORMAT_NV12);
+            assert_eq!(rm_nvenc_resolve_format(&raw_av1_sdr, &raw_t8, 1), NV_ENC_BUFFER_FORMAT_NV12);
+
+            // HDR PQ and 4:4:4 stay 10-bit even if tuning.depth == 8 is passed.
+            assert_eq!(rm_nvenc_resolve_depth(&raw_hevc_hdr, &raw_t8), 10);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_hdr, &raw_t8, 1), NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+            assert_eq!(rm_nvenc_resolve_depth(&raw_hevc_444, &raw_t8), 10);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_444, &raw_t8, 0), NV_ENC_BUFFER_FORMAT_YUV444_10BIT);
+            assert_eq!(rm_nvenc_resolve_format(&raw_hevc_444, &raw_t8, 1), NV_ENC_BUFFER_FORMAT_ABGR10);
+        }
     }
 }

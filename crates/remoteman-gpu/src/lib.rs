@@ -1,6 +1,6 @@
 //! Zero-copy conversion: the compositor's DMA-BUF is imported into Vulkan as an image, and one
-//! compute pass writes 10-bit Y'CbCr straight into a buffer whose memory CUDA and NVENC share.
-//! No copy on the way and nothing touches CPU memory.
+//! compute pass writes 8-bit (`NV12`) or 10-bit (`P010` / 4:4:4) Y'CbCr straight into a buffer
+//! whose memory CUDA and NVENC share. No copy on the way and nothing touches CPU memory.
 
 use std::collections::HashMap;
 use std::os::fd::{BorrowedFd, IntoRawFd};
@@ -16,10 +16,46 @@ pub use modifiers::modifiers_on;
 /// Layout of the encoder input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chroma {
-    /// P010: a Y plane, then interleaved CbCr at half size.
+    /// Semi-planar 4:2:0 (`NV12` at 8-bit or `P010` at 10-bit): a Y plane, then interleaved CbCr at half height.
     C420,
-    /// Three full-size planes.
+    /// Three full-size 10-bit planes.
     C444,
+}
+
+/// Computed buffer geometry and compute dispatch dimensions for a Vulkan Y'CbCr conversion slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurfaceLayout {
+    /// Bytes per row of every plane in the slot buffer (always a multiple of 4).
+    pub pitch: u32,
+    /// Total byte size of the slot buffer (`pitch * height * 3 / 2` for 4:2:0, `pitch * height * 3` for 4:4:4).
+    pub bytes: u64,
+    /// Compute workgroup count along X (`local_size_x = 8`).
+    pub dispatch_x: u32,
+    /// Compute workgroup count along Y (`local_size_y = 8`).
+    pub dispatch_y: u32,
+}
+
+/// Compute slot pitch, total buffer byte size, and compute dispatch counts for `(width, height, chroma, depth)`.
+pub fn surface_layout(width: u32, height: u32, chroma: Chroma, depth: u8) -> Result<SurfaceLayout> {
+    anyhow::ensure!(width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2), "odd or empty sizes aren't handled");
+    anyhow::ensure!(depth == 8 || depth == 10, "unsupported bit depth {depth} (expected 8 or 10)");
+    anyhow::ensure!(depth == 10 || chroma == Chroma::C420, "8-bit NV12 conversion supports 4:2:0 only");
+
+    let (pitch, bytes, dispatch_x) = if depth == 8 {
+        // 1 byte/sample, 4-byte aligned so each shader invocation writes 4 packed bytes (1 u32 word).
+        let pitch = width.checked_next_multiple_of(4).context("width overflow")?;
+        let bytes = pitch as u64 * height as u64 * 3 / 2;
+        let dispatch_x = width.div_ceil(4).div_ceil(8);
+        (pitch, bytes, dispatch_x)
+    } else {
+        // 2 bytes/sample (even width guarantees pitch % 4 == 0); each invocation handles a 2x2 block.
+        let pitch = width.checked_mul(2).context("width overflow")?;
+        let bytes = pitch as u64 * height as u64 * if chroma == Chroma::C444 { 6 } else { 3 } / 2;
+        let dispatch_x = (width / 2).div_ceil(8);
+        (pitch, bytes, dispatch_x)
+    };
+    let dispatch_y = (height / 2).div_ceil(8);
+    Ok(SurfaceLayout { pitch, bytes, dispatch_x, dispatch_y })
 }
 
 /// One encoder input buffer, written by Vulkan and read by NVENC.
@@ -87,7 +123,11 @@ pub struct Converter {
     pub height: u32,
     /// Bytes per row of every plane in a slot.
     pub pitch: u32,
+    /// Output sample bit depth (`8` for `NV12`, `10` for `P010` / 4:4:4).
+    pub depth: u8,
     chroma: Chroma,
+    dispatch_x: u32,
+    dispatch_y: u32,
 }
 
 // SAFETY: used by one thread at a time (built on the main thread, then owned by the capture
@@ -97,8 +137,19 @@ unsafe impl Send for Converter {}
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
 
 impl Converter {
+    /// Create a 10-bit converter (`P010` for 4:2:0, three 10-bit planes for 4:4:4).
     pub fn new(width: u32, height: u32, chroma: Chroma, slots: usize) -> Result<Self> {
-        anyhow::ensure!(width % 2 == 0 && height % 2 == 0, "odd sizes aren't handled");
+        Self::new_with_depth(width, height, chroma, 10, slots)
+    }
+
+    /// Create an 8-bit SDR `NV12` (4:2:0) converter, halving slot VRAM footprint and write bandwidth.
+    pub fn new_nv12(width: u32, height: u32, slots: usize) -> Result<Self> {
+        Self::new_with_depth(width, height, Chroma::C420, 8, slots)
+    }
+
+    /// Create a converter for `chroma` at `depth` bits (`8` for `NV12` 4:2:0, `10` for `P010`/4:4:4).
+    pub fn new_with_depth(width: u32, height: u32, chroma: Chroma, depth: u8, slots: usize) -> Result<Self> {
+        let surface = surface_layout(width, height, chroma, depth)?;
         // SAFETY: plain Vulkan setup; every handle created here is owned by the returned value.
         unsafe {
             let (entry, instance) = crate::vulkan()?.clone();
@@ -156,7 +207,12 @@ impl Converter {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges),
                 None,
             )?;
-            let spirv = ash::util::read_spv(&mut std::io::Cursor::new(&include_bytes!(concat!(env!("OUT_DIR"), "/convert.spv"))[..]))?;
+            let spv_bytes: &[u8] = if depth == 8 {
+                include_bytes!(concat!(env!("OUT_DIR"), "/convert_nv12.spv"))
+            } else {
+                include_bytes!(concat!(env!("OUT_DIR"), "/convert.spv"))
+            };
+            let spirv = ash::util::read_spv(&mut std::io::Cursor::new(spv_bytes))?;
             let module = device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None)?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let pipeline = device
@@ -170,8 +226,6 @@ impl Converter {
             let desc_pool = device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)?;
             let set = device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(desc_pool).set_layouts(&set_layouts))?[0];
 
-            let pitch = width * 2;
-            let bytes = pitch as u64 * height as u64 * if chroma == Chroma::C444 { 6 } else { 3 } / 2;
             let mut this = Self {
                 _entry: entry,
                 instance,
@@ -193,11 +247,14 @@ impl Converter {
                 images: HashMap::new(),
                 width,
                 height,
-                pitch,
+                pitch: surface.pitch,
+                depth,
                 chroma,
+                dispatch_x: surface.dispatch_x,
+                dispatch_y: surface.dispatch_y,
             };
             for _ in 0..slots {
-                let slot = this.make_slot(bytes)?;
+                let slot = this.make_slot(surface.bytes)?;
                 this.slots.push(slot);
             }
             Ok(this)
@@ -356,9 +413,16 @@ impl Converter {
             d.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
             d.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline);
             d.cmd_bind_descriptor_sets(self.cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
-            let pc = [self.width, self.height, self.pitch / 4, if self.chroma == Chroma::C444 { 1 } else { 0 }];
+            let mode = if self.depth == 8 {
+                0u32
+            } else if self.chroma == Chroma::C444 {
+                1u32
+            } else {
+                0u32
+            };
+            let pc = [self.width, self.height, self.pitch / 4, mode];
             d.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, std::slice::from_raw_parts(pc.as_ptr() as *const u8, 16));
-            d.cmd_dispatch(self.cmd, (self.width / 2).div_ceil(8), (self.height / 2).div_ceil(8), 1);
+            d.cmd_dispatch(self.cmd, self.dispatch_x, self.dispatch_y, 1);
             let release = vk::ImageMemoryBarrier::default()
                 .image(image)
                 .subresource_range(range)
@@ -398,5 +462,45 @@ impl Drop for Converter {
             self.device.destroy_device(None);
             // The instance is the program's (see `vulkan`).
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nv12_surface_layout_halves_vram_and_aligns_pitch() {
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            let nv12 = surface_layout(w, h, Chroma::C420, 8).unwrap();
+            let p010 = surface_layout(w, h, Chroma::C420, 10).unwrap();
+            let yuv444 = surface_layout(w, h, Chroma::C444, 10).unwrap();
+            assert_eq!(nv12.pitch, w);
+            assert!(nv12.pitch.is_multiple_of(4));
+            assert_eq!(p010.pitch, w * 2);
+            assert_eq!(nv12.bytes * 2, p010.bytes);
+            assert_eq!(p010.bytes * 2, yuv444.bytes);
+            assert!(nv12.dispatch_x * 8 * 4 >= w);
+            assert!(nv12.dispatch_y * 8 * 2 >= h);
+            assert!(p010.dispatch_x * 8 * 2 >= w);
+            assert_eq!(nv12.dispatch_y, p010.dispatch_y);
+        }
+
+        // Widths congruent to 2 mod 4 (e.g. 1366x768) align pitch up to a 4-byte word boundary.
+        let laptop = surface_layout(1366, 768, Chroma::C420, 8).unwrap();
+        assert_eq!(laptop.pitch, 1368);
+        assert!(laptop.pitch.is_multiple_of(4));
+        assert_eq!(laptop.bytes, 1368 * 768 * 3 / 2);
+        assert!(laptop.dispatch_x * 8 * 4 >= 1366);
+        assert!(laptop.dispatch_y * 8 * 2 >= 768);
+    }
+
+    #[test]
+    fn surface_layout_rejects_invalid_configurations() {
+        assert!(surface_layout(1921, 1080, Chroma::C420, 8).is_err());
+        assert!(surface_layout(1920, 1081, Chroma::C420, 10).is_err());
+        assert!(surface_layout(0, 1080, Chroma::C420, 8).is_err());
+        assert!(surface_layout(1920, 1080, Chroma::C420, 12).is_err());
+        assert!(surface_layout(1920, 1080, Chroma::C444, 8).is_err());
     }
 }

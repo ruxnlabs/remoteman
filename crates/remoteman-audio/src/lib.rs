@@ -28,6 +28,7 @@ mod frame;
 mod jitter;
 #[cfg(all(feature = "pipewire", any(feature = "c-opus", feature = "ropus"), not(any(windows, target_os = "android"))))]
 mod node;
+pub mod red;
 #[doc(hidden)]
 pub mod testing;
 

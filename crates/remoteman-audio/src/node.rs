@@ -14,10 +14,12 @@ use crate::frame::Framer;
 use crate::jitter::{JITTER_FRAMES, JitterBuffer, JitterStats};
 use crate::{Channels, Packet, SAMPLE_RATE};
 
-/// The graph is asked to run in cycles of one frame while one of these nodes is in it. With
-/// PipeWire's usual 1024 samples, packets would leave in bursts of two or three every 21 ms,
-/// which a 30 ms jitter buffer barely covers. (PipeWire rounds to a power of two: 256.)
-const LATENCY: &str = "480/48000";
+/// The graph is asked to run in 256-sample (5.33 ms) cycles while one of these nodes is in it.
+/// PipeWire's default 1024-sample quantum (21.3 ms) would batch packets in bursts of two or three
+/// and add playout phase jitter against our 20 ms (`JITTER_FRAMES = 2`) adaptive jitter buffer.
+/// Requesting `256/48000` directly ensures deterministic 5.33 ms cycles even when PipeWire's
+/// `clock.power-of-two-quantum` setting is disabled.
+const LATENCY: &str = "256/48000";
 
 /// How long PipeWire gets to create a node.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
@@ -347,6 +349,10 @@ impl SpeakerSink {
             direction: spa::utils::Direction::Input,
             channels: Channels::Stereo,
             target: None,
+            // `capture` runs Opus encoding (`Framer::feed`), allocates `Packet::data`, and invokes
+            // the caller's `on_packet` callback — none of which is RT-safe on PipeWire's graph
+            // thread (`StreamFlags::RT_PROCESS`). Running on the node's own `remoteman-audio`
+            // thread avoids stalling the system PipeWire graph while waking every 256-sample cycle.
             realtime: false,
         };
         let framer = Framer::new(Channels::Stereo, Box::new(on_packet))?;
@@ -383,10 +389,20 @@ impl MicSource {
     }
 
     /// Take a packet from the client's microphone, in whatever order the network delivered it.
-    /// It is played after about 30 ms (see [`JitterBuffer`]). While no program records from
-    /// the source, only the newest packets are kept.
+    /// It is played after about 20 ms on a clean link, adapting up to 80 ms on WAN jitter (see
+    /// [`JitterBuffer`]). While no program records from the source, only the newest packets are
+    /// kept.
     pub fn push(&self, packet: Packet) {
         self.jitter.lock().unwrap_or_else(|e| e.into_inner()).push(packet);
+    }
+
+    /// RED-aware, timestamped ingress for incoming client microphone packets.
+    ///
+    /// Pass `start` (`FLAG_START`), `is_red` (`FLAG_RED`), and a monotonic `arrival_us` timestamp
+    /// to activate RFC-2198 single-packet RED recovery, RFC-3550 adaptive jitter sizing, and
+    /// Catmull-Rom fractional micro-resampling inside [`JitterBuffer`].
+    pub fn push_packet(&self, seq: u32, start: bool, data: &[u8], is_red: bool, arrival_us: u64) {
+        self.jitter.lock().unwrap_or_else(|e| e.into_inner()).push_packet(seq, start, data, is_red, arrival_us);
     }
 
     /// What became of the packets pushed so far.
@@ -424,9 +440,19 @@ impl Player {
     }
 
     /// Take a packet from the host, in whatever order the network delivered it. It is played
-    /// after about 30 ms (see [`JitterBuffer`]).
+    /// after about 20 ms on a clean link, adapting up to 80 ms on WAN jitter (see
+    /// [`JitterBuffer`]).
     pub fn push(&self, packet: Packet) {
         self.jitter.lock().unwrap_or_else(|e| e.into_inner()).push(packet);
+    }
+
+    /// RED-aware, timestamped ingress for incoming host audio packets.
+    ///
+    /// Pass `start` (`FLAG_START`), `is_red` (`FLAG_RED`), and a monotonic `arrival_us` timestamp
+    /// to activate RFC-2198 single-packet RED recovery, RFC-3550 adaptive jitter sizing, and
+    /// Catmull-Rom fractional micro-resampling inside [`JitterBuffer`].
+    pub fn push_packet(&self, seq: u32, start: bool, data: &[u8], is_red: bool, arrival_us: u64) {
+        self.jitter.lock().unwrap_or_else(|e| e.into_inner()).push_packet(seq, start, data, is_red, arrival_us);
     }
 
     /// What became of the packets pushed so far.
@@ -461,6 +487,8 @@ impl MicCapture {
             direction: spa::utils::Direction::Input,
             channels: Channels::Mono,
             target: target.map(Into::into),
+            // `capture` runs Opus encoding (`Framer::feed`), allocates `Packet::data`, and invokes
+            // the caller's `on_packet` callback — kept off PipeWire's RT graph thread (`RT_PROCESS`).
             realtime: false,
         };
         let framer = Framer::new(Channels::Mono, Box::new(on_packet))?;
@@ -485,5 +513,14 @@ mod tests {
         shared::<Player>();
         shared::<MicCapture>();
         shared::<crate::DefaultSink>();
+    }
+
+    #[test]
+    fn low_latency_quantum_and_red_ingress_signatures() {
+        assert_eq!(LATENCY, "256/48000");
+        let _: fn(&Player, Packet) = Player::push;
+        let _: fn(&Player, u32, bool, &[u8], bool, u64) = Player::push_packet;
+        let _: fn(&MicSource, Packet) = MicSource::push;
+        let _: fn(&MicSource, u32, bool, &[u8], bool, u64) = MicSource::push_packet;
     }
 }
