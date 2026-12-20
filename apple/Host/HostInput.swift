@@ -16,9 +16,13 @@ final class HostInput {
 
     private let queue = DispatchQueue(label: "remoteman.host.input", qos: .userInteractive)
     private let source = CGEventSource(stateID: .hidSystemState)
+    /// Cached once at init so high-frequency clicks never hit AppKit (`NSEvent`) from the input queue.
+    private let doubleClickInterval: TimeInterval = NSEvent.doubleClickInterval
     private var pressed: [CGMouseButton] = []
     private var modifiers: CGEventFlags = []
     private var last = CGPoint.zero
+    /// Subpixel fractional remainder for relative `mouseEventDeltaX`/`Y` so small deltas never vanish.
+    private var fracDeltaX = 0.0, fracDeltaY = 0.0
     /// When this host last put the pointer somewhere (uptime seconds).
     private var movedAt = 0.0
     private var lastDown: (button: CGMouseButton, at: CGPoint, time: TimeInterval, count: Int)?
@@ -49,8 +53,7 @@ final class HostInput {
     private static var wokenAt = 0.0
     private static var wakeID: IOPMAssertionID = 0
     private static var wakeRefused = false
-    static func wake() {
-        let now = ProcessInfo.processInfo.systemUptime
+    static func wake(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         wakeLock.lock()
         defer { wakeLock.unlock() }
         guard now - wokenAt >= 1 else { return }
@@ -73,8 +76,16 @@ final class HostInput {
         var x: Float, y: Float
         init(_ x: Float, _ y: Float) { self.x = x; self.y = y }
     }
+    /// A relative pointer delta waiting in the queue. High-frequency (1000–8000 Hz) gaming mouselook
+    /// reports that arrive while one is queued are summed into it with zero lost movement; any
+    /// click, key, scroll, or absolute move seals it so ordering stays exact.
+    private final class Delta {
+        var dx: Float, dy: Float
+        init(_ dx: Float, _ dy: Float) { self.dx = dx; self.dy = dy }
+    }
     private let moveLock = NSLock()
     private var waitingMove: Move?
+    private var waitingDelta: Delta?
     /// The longest an event waited in the queue, and how many moves were merged, since last asked.
     private var longestWait = 0.0, merged = 0
     func takeQueueFigures() -> (longestWaitMs: Double, merged: Int) {
@@ -94,10 +105,12 @@ final class HostInput {
     }
 
     func handle(_ e: Event) {
-        HostInput.wake()
         let queued = ProcessInfo.processInfo.systemUptime
+        HostInput.wake(at: queued)
         moveLock.lock()
-        if case .pointerTo(let x, let y) = e {
+        switch e {
+        case .pointerTo(let x, let y):
+            waitingDelta = nil
             if let m = waitingMove {
                 m.x = x
                 m.y = y
@@ -111,14 +124,41 @@ final class HostInput {
             queue.async { [self] in
                 moveLock.lock()
                 if waitingMove === m { waitingMove = nil }
+                let x = m.x, y = m.y
                 moveLock.unlock()
-                run(.pointerTo(m.x, m.y), queued: queued)
+                run(.pointerTo(x, y), queued: queued)
             }
             return
+        case .pointerBy(let dx, let dy):
+            guard dx.isFinite && dy.isFinite else {
+                moveLock.unlock()
+                return
+            }
+            waitingMove = nil
+            if let d = waitingDelta {
+                d.dx += dx
+                d.dy += dy
+                merged += 1
+                moveLock.unlock()
+                return
+            }
+            let d = Delta(dx, dy)
+            waitingDelta = d
+            moveLock.unlock()
+            queue.async { [self] in
+                moveLock.lock()
+                if waitingDelta === d { waitingDelta = nil }
+                let dx = d.dx, dy = d.dy
+                moveLock.unlock()
+                run(.pointerBy(dx, dy), queued: queued)
+            }
+            return
+        default:
+            waitingMove = nil
+            waitingDelta = nil
+            moveLock.unlock()
+            queue.async { [self] in run(e, queued: queued) }
         }
-        waitingMove = nil
-        moveLock.unlock()
-        queue.async { [self] in run(e, queued: queued) }
     }
 
     private func run(_ e: Event, queued: TimeInterval) {
@@ -137,22 +177,37 @@ final class HostInput {
                 move(to: at(x, y))
                 onMoved?(last, b)
             case .pointerBy(let dx, let dy):
+                guard dx.isFinite && dy.isFinite, scale.isFinite, scale > 0 else { return }
                 // From where the pointer really is, when this host hasn't just put it somewhere
                 // itself: the first relative movement of a session used to start from the display's
                 // corner, and so did the first after anything else had moved the pointer. Between
                 // quick movements the running position is kept, so that none of them is lost to
                 // an event that hasn't landed yet.
                 let now = ProcessInfo.processInfo.systemUptime
-                if now - movedAt > 0.3, let real = CGEvent(source: nil)?.location { last = real }
-                // Display pixels to points, kept on the display, while carrying the raw relative
-                // delta on the CGEvent so 3D games / pointer-locked cameras keep turning smoothly
-                // even when the clamped cursor sits on a display edge.
-                let deltaX = CGFloat(dx) / scale
-                let deltaY = CGFloat(dy) / scale
-                let p = CGPoint(x: last.x + deltaX, y: last.y + deltaY)
+                if now - movedAt > 0.3 {
+                    if let real = CGEvent(source: source)?.location { last = real }
+                    fracDeltaX = 0
+                    fracDeltaY = 0
+                }
+                // Display pixels to logical points, kept on the display, while carrying the
+                // logical relative delta on the CGEvent so 3D games / pointer-locked cameras keep
+                // consistent sensitivity on 2× Retina displays even at a display edge.
+                let scaleD = Double(scale)
+                let deltaX = Double(dx) / scaleD
+                let deltaY = Double(dy) / scaleD
+                guard deltaX.isFinite && deltaY.isFinite else { return }
+                let p = CGPoint(x: last.x + CGFloat(deltaX), y: last.y + CGFloat(deltaY))
+                let totalX = deltaX + fracDeltaX
+                let totalY = deltaY + fracDeltaY
+                let stepX = min(100_000.0, max(-100_000.0, totalX.rounded(.towardZero)))
+                let stepY = min(100_000.0, max(-100_000.0, totalY.rounded(.towardZero)))
+                let remX = totalX - stepX
+                let remY = totalY - stepY
+                fracDeltaX = remX.isFinite && abs(remX) < 1.0 ? remX : 0
+                fracDeltaY = remY.isFinite && abs(remY) < 1.0 ? remY : 0
                 move(
                     to: CGPoint(x: min(b.maxX - 1, max(b.minX, p.x)), y: min(b.maxY - 1, max(b.minY, p.y))),
-                    delta: (Int64(dx.rounded()), Int64(dy.rounded())))
+                    delta: (Int64(stepX), Int64(stepY)))
                 onMoved?(last, b)
             case .button(let n, let down):
                 // 0 left, 1 right, 2 middle, 3 back, 4 forward: macOS numbers its buttons the same
@@ -209,6 +264,10 @@ final class HostInput {
     /// macOS takes it as mouse events carrying tablet fields, after a proximity event that says a
     /// pen has come near; programs that know tablets read pressure and tilt from them.
     func pen(phase: UInt8, buttons: UInt8, at p: CGPoint, pressure: Float, tiltX: Float, tiltY: Float, twist: Float) {
+        moveLock.lock()
+        waitingMove = nil
+        waitingDelta = nil
+        moveLock.unlock()
         queue.async { [self] in
             if phase != 4, !penNear {
                 proximity(true, eraser: buttons & 2 != 0)
@@ -283,7 +342,7 @@ final class HostInput {
         var count = 1
         if down {
             let now = ProcessInfo.processInfo.systemUptime
-            if let l = lastDown, l.button == button, now - l.time < NSEvent.doubleClickInterval,
+            if let l = lastDown, l.button == button, now - l.time < doubleClickInterval,
                 abs(l.at.x - last.x) < 5, abs(l.at.y - last.y) < 5
             {
                 count = l.count + 1
@@ -333,12 +392,18 @@ final class HostInput {
 
     /// Let go of held buttons and modifiers when the client leaves.
     func release() {
+        moveLock.lock()
+        waitingMove = nil
+        waitingDelta = nil
+        moveLock.unlock()
         queue.async { [self] in
             for b in pressed {
                 post(mouse(b == .left ? .leftMouseUp : b == .right ? .rightMouseUp : .otherMouseUp, last, button: b))
             }
             pressed = []
             touchSlot = nil
+            fracDeltaX = 0
+            fracDeltaY = 0
             if !modifiers.isEmpty {
                 modifiers = []
                 let e = CGEvent(source: source)

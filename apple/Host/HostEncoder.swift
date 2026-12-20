@@ -1,12 +1,19 @@
-// The Mac host's encoder: HEVC Main10 in hardware, no reordering, no frame delay, no periodic
-// keyframes, and never a queue. A frame offered while two are still being encoded or sent is
-// dropped, which is how a slow network (or a slow encoder) holds the picture back. Each frame comes out
-// in Annex-B, with the parameter sets in front of every keyframe.
+// The Mac host's encoder: HEVC (8-bit Main or 10-bit Main10) in hardware, no reordering, no frame
+// delay, no periodic keyframes, and never a queue. A frame offered while two are still being
+// encoded or sent is dropped, which is how a slow network (or a slow encoder) holds the picture
+// back. Each frame comes out in Annex-B, with the parameter sets in front of every keyframe.
 // Adapted from espalier's ScreenEncoder.
 import CoreMedia
 import Foundation
 import QuartzCore
 import VideoToolbox
+
+/// Viewer display Vsync-phase feedback on the host's session clock (microseconds).
+struct VsyncPhase: Equatable {
+    var nextVsyncHostUs: UInt64
+    var periodUs: UInt32
+    var marginUs: UInt32
+}
 
 final class HostEncoder {
     struct Output {
@@ -17,10 +24,15 @@ final class HostEncoder {
         let encodeMs: Double
     }
 
-    /// For measuring only (`--encoder`): "plain" (as shipped), "realtime", or "lowlatency".
+    /// RTT threshold (8 ms) separating LAN from WAN for tight VBV shaping and refinement gating.
+    static let wanRttThresholdUs: UInt64 = 8_000
+    /// Static still-frame refinement is disabled at or below 60 Mb/s to prevent burst spikes.
+    static let wanRefineBitrateThreshold = 60_000_000
+
+    /// For measuring only (`--encoder`): "plain" (as shipped, real-time), "nonrealtime", or "lowlatency".
     static var testMode = "plain"
 
-    let width: Int, height: Int
+    let width: Int, height: Int, tenBit: Bool, depth: Int
     private var session: VTCompressionSession?
     private let lock = NSLock()
     /// Frames inside the encoder or being sent. The hardware works on more than one at a time
@@ -29,6 +41,10 @@ final class HostEncoder {
     private var inFlight = 0
     var maxInFlight = 2
     private var forceKey = true
+    private var currentBitrate: Int
+    private var gaming: Bool
+    private var rttUs: UInt64
+    private var vsyncPhase: VsyncPhase?
     /// The newest frame that found the encoder busy. It is encoded as soon as a frame comes out:
     /// ScreenCaptureKit sends nothing while the screen is still, so if the last frame of a burst
     /// were simply dropped, the device would keep an old picture until something else changed.
@@ -51,6 +67,31 @@ final class HostEncoder {
     }
     /// Called on VideoToolbox's thread; the encoder takes no new frame until it returns.
     var onFrame: ((Output) -> Void)?
+
+    /// Hard data-rate limit (`[bytesInWindow, windowSeconds]`) for `kVTCompressionPropertyKey_DataRateLimits`.
+    /// On WAN (`rttUs >= 8_000`) or during Gaming Mode (`gaming == true`), tighten the VBV window
+    /// so VideoToolbox never emits giant keyframe or sudden-motion spikes into ISP queues.
+    static func dataRateLimits(bitrate: Int, gaming: Bool, rttUs: UInt64) -> [NSNumber] {
+        let bytesPerSec = Double(max(bitrate, 500_000)) / 8.0
+        let wan = rttUs >= wanRttThresholdUs
+        if gaming && wan {
+            let bytes = max(1, Int((bytesPerSec * 1.10 * 0.10).rounded()))
+            return [NSNumber(value: bytes), NSNumber(value: 0.10)]
+        }
+        if gaming || wan {
+            let bytes = max(1, Int((bytesPerSec * 1.15 * 0.25).rounded()))
+            return [NSNumber(value: bytes), NSNumber(value: 0.25)]
+        }
+        let bytes = max(1, Int((bytesPerSec * 1.5).rounded()))
+        return [NSNumber(value: bytes), NSNumber(value: 1.0)]
+    }
+
+    /// Static still-frame refinement is disabled during Gaming Mode, on WAN (`rttUs >= 8_000`),
+    /// or when the target bitrate is constrained (`<= 60 Mb/s`) so huge refinement bursts never
+    /// collide with interactive frames.
+    static func allowsRefinement(bitrate: Int, gaming: Bool, rttUs: UInt64) -> Bool {
+        !gaming && rttUs < wanRttThresholdUs && bitrate > wanRefineBitrateThreshold
+    }
 
     /// Whether this Mac's hardware encodes HEVC 4:4:4 (asked once: one small frame goes through
     /// the encoder and its parameter sets are read). Macs differ, so it is asked, not assumed.
@@ -84,9 +125,19 @@ final class HostEncoder {
     }()
 
     /// `chroma444`: the frames given are 4:4:4 and are to stay so (only where `has444`).
-    init(width: Int, height: Int, fps: Int, bitrate: Int, tenBit: Bool = true, hdr: Bool = false, chroma444: Bool = false) throws {
+    /// `tenBit`: false selects 8-bit HEVC Main (`NV12`), true selects 10-bit HEVC Main10 (`P010`).
+    init(
+        width: Int, height: Int, fps: Int, bitrate: Int, tenBit: Bool = true, hdr: Bool = false, chroma444: Bool = false,
+        gaming: Bool = false, rttUs: UInt64 = 0, vsyncPhase: VsyncPhase? = nil
+    ) throws {
         self.width = width
         self.height = height
+        self.tenBit = tenBit
+        self.depth = tenBit ? 10 : 8
+        self.currentBitrate = bitrate
+        self.gaming = gaming
+        self.rttUs = rttUs
+        self.vsyncPhase = vsyncPhase
         var s: VTCompressionSession?
         // The ordinary rate control, not the low-latency one: with reordering off it too gives
         // each frame back before the next goes in, and the hardware takes about half as long
@@ -99,19 +150,18 @@ final class HostEncoder {
             encoderSpecification: spec, imageBufferAttributes: nil, compressedDataAllocator: nil,
             outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         guard status == noErr, let s else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        let limits = Self.dataRateLimits(bitrate: bitrate, gaming: gaming, rttUs: rttUs)
         let props: [(CFString, Any)] = [
-            // Not "real time": that lets the encoder take its time up to the frame rate; this
-            // has it finish each frame as fast as it can.
-            (kVTCompressionPropertyKey_RealTime, Self.testMode != "plain"),
-            (kVTCompressionPropertyKey_AllowFrameReordering, false),
-                        (kVTCompressionPropertyKey_ExpectedFrameRate, fps),
-            (kVTCompressionPropertyKey_AverageBitRate, bitrate),
-            // Bytes per second over one second: 1.5× the average, as a ceiling for bursts.
-            (kVTCompressionPropertyKey_DataRateLimits, [bitrate * 3 / 16, 1] as CFArray),
+            (kVTCompressionPropertyKey_RealTime, Self.testMode == "nonrealtime" ? kCFBooleanFalse! : kCFBooleanTrue!),
+            (kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse!),
+            (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!),
+            (kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber),
+            (kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber),
+            (kVTCompressionPropertyKey_DataRateLimits, limits as CFArray),
             // Keyframes only when the client asks.
-            (kVTCompressionPropertyKey_MaxKeyFrameInterval, Int(Int32.max)),
-            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, true),
-            // What the stream says it is: BT.709, limited range.
+            (kVTCompressionPropertyKey_MaxKeyFrameInterval, Int(Int32.max) as CFNumber),
+            (kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue!),
+            // What the stream says it is: BT.709 limited range (SDR) or BT.2020 PQ (HDR).
             (kVTCompressionPropertyKey_ColorPrimaries, hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2),
             (kVTCompressionPropertyKey_TransferFunction, hdr ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2),
             (kVTCompressionPropertyKey_YCbCrMatrix, hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2),
@@ -127,32 +177,68 @@ final class HostEncoder {
         session = s
     }
 
+    /// Update WAN/gaming rate-control state live without forcing a keyframe.
+    func setWanContext(gaming: Bool, rttUs: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        let wasWan = self.rttUs >= Self.wanRttThresholdUs
+        let nowWan = rttUs >= Self.wanRttThresholdUs
+        let regimeChanged = self.gaming != gaming || wasWan != nowWan
+        self.gaming = gaming
+        self.rttUs = rttUs
+        let rate = currentBitrate
+        let limits = Self.dataRateLimits(bitrate: rate, gaming: gaming, rttUs: rttUs)
+        let abortRefine = refining != nil && !Self.allowsRefinement(bitrate: rate, gaming: gaming, rttUs: rttUs)
+        if abortRefine { refining = nil }
+        let applyLimits = (regimeChanged && refining == nil) || abortRefine
+        guard let s = session, applyLimits else { return }
+        if abortRefine {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: rate as CFNumber)
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.5 as CFNumber)
+        }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+    }
+
+    /// Store the latest viewer Vsync-phase feedback.
+    func setVsyncPhase(_ phase: VsyncPhase?) {
+        lock.lock()
+        vsyncPhase = phase
+        lock.unlock()
+    }
+
+    var currentVsyncPhase: VsyncPhase? {
+        lock.lock()
+        defer { lock.unlock() }
+        return vsyncPhase
+    }
+
     /// The picture has been still for a moment: encode it once more at a much higher bitrate, so
     /// that what the first, quick frames left soft (text above all) comes out sharp. The next
-    /// ordinary frame puts the bitrate back.
+    /// ordinary frame puts the bitrate back. Disabled on WAN, in Gaming Mode, or at <= 60 Mb/s.
     private var refining: Int?
     func refine(_ pb: CVPixelBuffer, pts: CMTime, bitrate: Int) {
-        lock.lock()
-        let s = session
-        if refining == nil { refining = bitrate }
-        lock.unlock()
-        guard let s else { return }
-        let high = bitrate * Self.refineFactor
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: high as CFTypeRef)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [high / 4, 1] as CFArray)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 1.0 as CFNumber)
-        _ = encode(pb, pts: pts, refining: true)
+        _ = encodeFrame(pb, pts: pts, refining: true, refineBitrate: bitrate)
     }
     static var refineFactor = 8
 
     /// Another average bitrate, from the next frame on, with no keyframe.
     func setBitrate(_ bitrate: Int) {
         lock.lock()
-        let s = session
-        lock.unlock()
-        guard let s else { return }
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFTypeRef)
-        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [bitrate * 3 / 16, 1] as CFArray)
+        defer { lock.unlock() }
+        currentBitrate = bitrate
+        let limits = Self.dataRateLimits(bitrate: bitrate, gaming: gaming, rttUs: rttUs)
+        let abortRefine = refining != nil && !Self.allowsRefinement(bitrate: bitrate, gaming: gaming, rttUs: rttUs)
+        if abortRefine {
+            refining = nil
+        } else if refining != nil {
+            refining = bitrate
+        }
+        guard let s = session, refining == nil else { return }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+        if abortRefine {
+            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.5 as CFNumber)
+        }
     }
 
     func invalidate() {
@@ -160,6 +246,7 @@ final class HostEncoder {
         let s = session
         session = nil
         waiting = nil
+        refining = nil
         lock.unlock()
         if let s { VTCompressionSessionInvalidate(s) }
     }
@@ -173,17 +260,35 @@ final class HostEncoder {
     /// Encode now, or drop the frame (returns false) if the previous one isn't out and sent yet.
     @discardableResult
     func encode(_ pb: CVPixelBuffer, pts: CMTime, refining isRefine: Bool = false) -> Bool {
+        encodeFrame(pb, pts: pts, refining: isRefine, refineBitrate: nil)
+    }
+
+    private func encodeFrame(_ pb: CVPixelBuffer, pts: CMTime, refining isRefine: Bool, refineBitrate: Int?) -> Bool {
         lock.lock()
-        // An ordinary frame after a refining one: the ordinary bitrate again.
-        if !isRefine, let normal = refining, let s = session {
-            refining = nil
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: normal as CFTypeRef)
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_DataRateLimits, value: [normal * 3 / 16, 1] as CFArray)
-            VTSessionSetProperty(s, key: kVTCompressionPropertyKey_Quality, value: 0.5 as CFNumber)
-        }
         guard let session else {
             lock.unlock()
             return false
+        }
+        if let bitrate = refineBitrate {
+            // Serialize refinement eligibility, state transition, and VTSessionSetProperty calls
+            // under `lock` so concurrent `setWanContext`/`setBitrate` cannot be overwritten.
+            guard Self.allowsRefinement(bitrate: bitrate, gaming: gaming, rttUs: rttUs),
+                  inFlight < maxInFlight else {
+                lock.unlock()
+                return false
+            }
+            if refining == nil { refining = currentBitrate }
+            let high = bitrate * Self.refineFactor
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: high as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: [NSNumber(value: high / 4), NSNumber(value: 1.0)] as CFArray)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 1.0 as CFNumber)
+        } else if !isRefine, let normal = refining {
+            // An ordinary frame after a refining one: the ordinary bitrate and VBV limits again.
+            refining = nil
+            let limits = Self.dataRateLimits(bitrate: normal, gaming: gaming, rttUs: rttUs)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: normal as CFNumber)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits, value: limits as CFArray)
+            VTSessionSetProperty(session, key: kVTCompressionPropertyKey_Quality, value: 0.5 as CFNumber)
         }
         let now = CACurrentMediaTime()
         guard inFlight < maxInFlight else {

@@ -306,6 +306,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     func dropClient() -> Bool { host.map { rm_host_drop_client($0) != 0 } ?? false }
 
     private let frames = DispatchQueue(label: "remoteman.host.frames", qos: .userInteractive)
+    private let streamConfigQueue = DispatchQueue(label: "remoteman.host.stream-config", qos: .userInteractive)
     private let input = HostInput()
 
     // Main queue.
@@ -330,24 +331,46 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var captureMs = 0.0, captured = 0, ageMs = 0.0
     private var askedFps = 60, saidSlow = false
     private var inputs = 0, inputMax = 0.0
-    private var captureConfig: SCStreamConfiguration?, pacedFps = 0
+    private struct CaptureParams: Equatable {
+        var width: Int
+        var height: Int
+        var cursorApart: Bool
+        var hdr: Bool
+        var sharp: Bool
+        var tenBit: Bool
+        var fps: Int
+        var queueDepth: Int
+    }
+    private var captureParams: CaptureParams?
+    private var appliedCapture: (stream: ObjectIdentifier, params: CaptureParams)?
+    private var pacedFps = 0
     /// Automatic picture size (AdaptiveSize.swift): the display's size, the stream's, and the
-    /// encode times of this second's frames. The last measured speed is kept per chroma (4:4:4
-    /// or not) for as long as this host runs, so a new picture starts at a size that fits.
+    /// encode times of this second's frames. The last measured speed is kept per chroma and depth
+    /// for as long as this host runs, so a new picture starts at a size that fits.
+    private struct StreamModeKey: Hashable {
+        var sharp: Bool
+        var tenBit: Bool
+    }
     private var adaptive = AdaptiveSize()
-    private var displaySize = (0, 0), streamSize: (Int, Int)?, streamSharp = false
+    private var displaySize = (0, 0), streamSize: (Int, Int)?, streamSharp = false, streamTenBit = false
     private var encodeTimes: [Double] = []
-    /// Per chroma (4:4:4 or not): stream pixels to the last median encode time measured at that size.
-    private var measured: [Bool: [Int: Double]] = [:]
+    /// Per (chroma, depth): stream pixels to the last median encode time measured at that size.
+    private var measured: [StreamModeKey: [Int: Double]] = [:]
     private var liveStream: SCStream?
+    /// WAN / gaming state from core callbacks (preserved across live restarts, reset on client left).
+    private var gaming = false
+    private var rttUs: UInt64 = 0
+    private var vsyncPhase: VsyncPhase?
     /// Static refinement: when the screen has been still this long, the last picture once more, sharper.
     private var lastCaptureAt = 0.0, refined = true, refineTimer: Timer?, refinements = 0
     private func refineIfStill() {
         lock.lock()
         let still = CACurrentMediaTime() - lastCaptureAt
-        let go = options.refine && !refined && still >= 0.4 && lastBuffer != nil
+        let rate = followedRate > 0 ? followedRate : picture.map { bitrate(for: $0) } ?? 25_000_000
+        let allowRefine = options.refine && HostEncoder.allowsRefinement(bitrate: rate, gaming: gaming, rttUs: rttUs)
+        let go = allowRefine && !refined && still >= 0.4 && lastBuffer != nil
         if go { refined = true; refinements += 1 }
-        let enc = encoder, pb = lastBuffer, rate = followedRate > 0 ? followedRate : picture.map { bitrate(for: $0) } ?? 25_000_000
+        let enc = encoder, pb = lastBuffer
         lock.unlock()
         guard go, let enc, let pb else { return }
         frames.async {
@@ -474,6 +497,19 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
                 Unmanaged<MacHost>.fromOpaque(ctx!).takeUnretainedValue().followRate(Int(bits))
             }, Unmanaged.passUnretained(self).toOpaque())
         }
+        rm_host_set_wan_callbacks(
+            h,
+            { ctx, on in
+                Unmanaged<MacHost>.fromOpaque(ctx!).takeUnretainedValue().setGaming(on != 0)
+            },
+            { ctx, rttUs in
+                Unmanaged<MacHost>.fromOpaque(ctx!).takeUnretainedValue().setRttUs(rttUs)
+            },
+            { ctx, nextVsyncHostUs, periodUs, marginUs in
+                Unmanaged<MacHost>.fromOpaque(ctx!).takeUnretainedValue().setVsyncPhase(
+                    nextVsyncHostUs: nextVsyncHostUs, periodUs: periodUs, marginUs: marginUs)
+            },
+            Unmanaged.passUnretained(self).toOpaque())
         advertise(options.advertise)
     }
 
@@ -488,6 +524,77 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         if changed { hostLog("host: bitrate following the network: \(bits / 1000) kbit/s") }
     }
     private var followedRate = 0
+
+    /// Apply the latest `captureParams` (with current `gaming` queueDepth) to the live `SCStream`
+    /// on a dedicated serial queue using a fresh `SCStreamConfiguration` snapshot so concurrent
+    /// `setGaming`, `resize`, `pace`, and `teardown` never mutate a shared configuration object.
+    private func syncStreamConfiguration(label: String) {
+        streamConfigQueue.async { [weak self] in
+            guard let self else { return }
+            let update: (SCStream, SCStreamConfiguration)? = self.lock.withLock {
+                guard let activeStream = self.liveStream, var params = self.captureParams else { return nil }
+                params.queueDepth = self.gaming ? 2 : 3
+                self.captureParams = params
+                let streamID = ObjectIdentifier(activeStream)
+                if let applied = self.appliedCapture, applied.stream == streamID, applied.params == params {
+                    return nil
+                }
+                self.appliedCapture = (streamID, params)
+                return (activeStream, self.makeCaptureConfiguration(params))
+            }
+            guard let (activeStream, cfg) = update else { return }
+            activeStream.updateConfiguration(cfg) { [weak self] error in
+                guard let self, let error else { return }
+                if self.lock.withLock({ self.liveStream === activeStream }) {
+                    hostLog("host: \(label) update failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// The core's thread: interactive gaming mode toggled via `configure.gaming`.
+    private func setGaming(_ on: Bool) {
+        lock.lock()
+        let changed = gaming != on
+        gaming = on
+        let rtt = rttUs
+        adaptive.setWanContext(gaming: gaming, rttUs: rtt)
+        let enc = encoder
+        lock.unlock()
+        enc?.setWanContext(gaming: on, rttUs: rtt)
+        guard changed else { return }
+        hostLog(String(format: "host: gaming mode %@ (rtt %.1f ms)", on ? "on" : "off", Double(rtt) / 1000))
+        second.setWanContext(gaming: on, rttUs: rtt)
+        syncStreamConfiguration(label: "gaming queueDepth")
+    }
+
+    /// The core's thread: live smoothed path RTT update in microseconds.
+    private func setRttUs(_ us: UInt64) {
+        lock.lock()
+        let wasWan = rttUs >= HostEncoder.wanRttThresholdUs
+        let nowWan = us >= HostEncoder.wanRttThresholdUs
+        rttUs = us
+        let g = gaming
+        adaptive.setWanContext(gaming: g, rttUs: us)
+        let enc = encoder
+        lock.unlock()
+        enc?.setWanContext(gaming: g, rttUs: us)
+        if wasWan != nowWan {
+            hostLog(String(format: "host: link %@ (rtt %.1f ms)", nowWan ? "WAN" : "LAN", Double(us) / 1000))
+            second.setWanContext(gaming: g, rttUs: us)
+        }
+    }
+
+    /// The core's thread: client display Vsync-phase feedback on the host session clock.
+    private func setVsyncPhase(nextVsyncHostUs: UInt64, periodUs: UInt32, marginUs: UInt32) {
+        guard periodUs > 0 else { return }
+        let phase = VsyncPhase(nextVsyncHostUs: nextVsyncHostUs, periodUs: periodUs, marginUs: marginUs)
+        lock.lock()
+        vsyncPhase = phase
+        let enc = encoder
+        lock.unlock()
+        enc?.setVsyncPhase(phase)
+    }
 
     private var listening = ("", "")
     /// The device is shown this Mac's own screen as it is (it asked to mirror).
@@ -517,15 +624,53 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
+    deinit {
+        stop()
+    }
+
     func stop() {
+        // Clear WAN callbacks first so late core callbacks cannot touch this host during teardown
+        // or deallocation.
+        if let h = host {
+            rm_host_set_wan_callbacks(h, nil, nil, nil, nil)
+        }
         advertiser.stop()
-        soundQueue.sync { speakers.restore() }
+        soundQueue.sync {
+            sound?.stop()
+            sound = nil
+            speakers.restore()
+        }
         teardown()
         // `host` stays set until the core has stopped: its last callbacks (the client leaving) use it.
         if let h = host {
             if options.logConnections { hostLog("host: connection log: \(connections(20))") }
             rm_host_stop(h)
             host = nil
+        }
+    }
+
+    /// Whether an ordered client decoder list prefers 8-bit 4:2:0 SDR over 10-bit 4:2:0.
+    /// True only when the client cannot take 10-bit (`!allowsTenBit`) or its first 8-bit 4:2:0
+    /// mode (`av1_8` / `hevc_8`) precedes its first 10-bit 4:2:0 mode (`av1` / `hevc`).
+    private static func prefersEightBitSDR(tokens: [String], allowsTenBit: Bool) -> Bool {
+        guard allowsTenBit else { return true }
+        let firstEight = tokens.firstIndex { $0 == "av1_8" || $0 == "hevc_8" }
+        let firstTen = tokens.firstIndex { $0 == "av1" || $0 == "hevc" }
+        guard let firstEight else { return false }
+        return firstTen.map { firstEight < $0 } ?? true
+    }
+
+    private static func decoderToken(_ mode: [String: Any]) -> String? {
+        guard let codec = mode["codec"] as? String else { return nil }
+        let chroma = mode["chroma"] as? String ?? "420"
+        let depth = (mode["depth"] as? NSNumber)?.intValue ?? 10
+        switch (codec, chroma, depth) {
+        case ("av1", "420", 8): return "av1_8"
+        case ("av1", "420", let d) where d >= 10: return "av1"
+        case ("hevc", "444", _): return "hevc444"
+        case ("hevc", "420", 8): return "hevc_8"
+        case ("hevc", "420", let d) where d >= 10: return "hevc"
+        default: return nil
         }
     }
 
@@ -577,7 +722,12 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
                 hostLog("host: locked: unlocked for \(name)")
             }
         }
-        guard decoders.contains("hevc") else { return refuse("this host sends HEVC 4:2:0 and the client doesn't decode it") }
+        let supportsHevc10 = decoders.contains("hevc")
+        let supportsHevc8 = decoders.contains("hevc_8")
+        let supportsHevc444 = decoders.contains("hevc444") && HostEncoder.has444
+        guard supportsHevc10 || supportsHevc8 || supportsHevc444 else {
+            return refuse("this host sends HEVC 4:2:0 and the client doesn't decode it")
+        }
         guard RMVirtualDisplay.isSupported() else { return refuse("this macOS has no virtual displays") }
         if !CGPreflightScreenCaptureAccess() {
             // At the login window the question can't be asked or answered: try all the same.
@@ -593,10 +743,19 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         p.hdr = c.hdr != 0 && c.placement != 3
         // Sharp text: 4:4:4 for a device that puts it first, on a Mac whose encoder has it.
         p.sharp = decoders.first == "hevc444" && HostEncoder.has444
+        // 8-bit SDR negotiation: pick 8-bit when the client only decodes 8-bit HEVC or ranks an
+        // 8-bit 4:2:0 mode ("av1_8" / "hevc_8") ahead of 10-bit 4:2:0 ("av1" / "hevc"), while
+        // keeping 10-bit available for HDR and 4:4:4.
+        p.allowsTenBit = supportsHevc10 || supportsHevc444
+        p.preferEightBitSDR = Self.prefersEightBitSDR(tokens: decoders, allowsTenBit: p.allowsTenBit)
         if p.hdr { hostLog("host: the device's screen shows HDR, headroom \(c.headroom)") }
         mirroring = c.placement == 3
         limit = 0
         lock.lock()
+        gaming = false
+        rttUs = 0
+        vsyncPhase = nil
+        followedRate = 0
         adaptive = AdaptiveSize()
         adaptive.on = options.adapt
         lock.unlock()
@@ -627,6 +786,10 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         var ownScreen = false
         /// Sent as 4:4:4 (the device asked for sharp text and this Mac's encoder has it).
         var sharp = false
+        /// Client prefers 8-bit SDR 4:2:0 ahead of 10-bit 4:2:0, or only decodes 8-bit HEVC.
+        var preferEightBitSDR = false
+        /// Client supports 10-bit HEVC ("hevc" or "hevc444") for HDR and 4:4:4.
+        var allowsTenBit = true
         init(width: Int, height: Int, fps: Int, hiDPI: Bool, cursorApart: Bool, placement: Int) {
             self.width = min(7680, max(640, width & ~1))
             self.height = min(4320, max(360, height & ~1))
@@ -651,16 +814,34 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         return limit > 0 ? max(500_000, min(limit, 300_000_000)) : own
     }
 
-    /// Whether a stream is 10-bit: HDR and 4:4:4 as `tenBit` says, SDR 4:2:0 as `sdrDepth` too.
-    private func deep(hdr: Bool, sharp: Bool) -> Bool { options.tenBit && (hdr || sharp || options.sdrDepth == 10) }
+    /// Whether a stream is 10-bit: HDR and 4:4:4 stay 10-bit (when `tenBit` and client support it);
+    /// SDR 4:2:0 uses 8-bit when the client prefers 8-bit SDR ahead of 10-bit, Gaming Mode or WAN
+    /// is active, or `sdrDepth == 8` (the default).
+    private func deep(
+        hdr: Bool, sharp: Bool, preferEightBitSDR: Bool = false, allowsTenBit: Bool = true, gaming: Bool = false, wan: Bool = false
+    ) -> Bool {
+        guard options.tenBit, allowsTenBit else { return false }
+        if hdr || sharp { return true }
+        if preferEightBitSDR || gaming || wan { return false }
+        return options.sdrDepth == 10
+    }
+
+    private func deep(for p: Picture) -> Bool {
+        lock.lock()
+        let g = gaming
+        let wan = rttUs >= HostEncoder.wanRttThresholdUs
+        lock.unlock()
+        return deep(hdr: hdrNow(p), sharp: p.sharp, preferEightBitSDR: p.preferEightBitSDR, allowsTenBit: p.allowsTenBit, gaming: g, wan: wan)
+    }
 
     private func fill(_ accept: UnsafeMutablePointer<rm_accept>, _ p: Picture) {
         accept.pointee.codec = 0
-        accept.pointee.depth = deep(hdr: hdrNow(p), sharp: p.sharp) ? 10 : 8
-        accept.pointee.chroma = p.sharp ? 444 : 420
         lock.lock()
         let (w, h) = streamSize ?? (p.width, p.height)
+        let depth10 = encoder != nil ? streamTenBit : deep(hdr: hdrNow(p), sharp: p.sharp, preferEightBitSDR: p.preferEightBitSDR, allowsTenBit: p.allowsTenBit, gaming: gaming, wan: rttUs >= HostEncoder.wanRttThresholdUs)
         lock.unlock()
+        accept.pointee.depth = depth10 ? 10 : 8
+        accept.pointee.chroma = p.sharp ? 444 : 420
         accept.pointee.width = UInt32(w)
         accept.pointee.height = UInt32(h)
         accept.pointee.refresh = UInt32(p.fps)
@@ -672,7 +853,7 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// HDR needs 10 bits and a display of this host's making (not the Mac's own screen, not a mirror).
-    private func hdrNow(_ p: Picture) -> Bool { MacHost.hdrCapture && (options.hdr || p.hdr) && options.tenBit && !p.ownScreen }
+    private func hdrNow(_ p: Picture) -> Bool { MacHost.hdrCapture && (options.hdr || p.hdr) && options.tenBit && p.allowsTenBit && !p.ownScreen }
     /// ScreenCaptureKit captures HDR from macOS 15.
     static var hdrCapture: Bool { if #available(macOS 15.0, *) { return true } else { return false } }
 
@@ -682,11 +863,13 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     /// the device: the login window is only dependably on a screen the Mac already has.
     private func atLoginWindow(_ p: Picture, mirror: Bool = false) -> Picture {
         guard mirror || options.loginWindow || options.ownScreen, let m = CGDisplayCopyDisplayMode(CGMainDisplayID()), m.pixelWidth >= 640, m.pixelHeight >= 360 else { return p }
-var own = Picture(
+        var own = Picture(
             width: m.pixelWidth, height: m.pixelHeight, fps: m.refreshRate >= 24 ? Int(m.refreshRate.rounded()) : 60, hiDPI: m.pixelWidth > m.width,
             cursorApart: p.cursorApart, placement: 1)
         own.ownScreen = true
         own.sharp = p.sharp
+        own.preferEightBitSDR = p.preferEightBitSDR
+        own.allowsTenBit = p.allowsTenBit
         return own
     }
 
@@ -726,8 +909,9 @@ var own = Picture(
         let done = DispatchSemaphore(value: 0)
         var failure: String? = "starting the display timed out"
         let rate = bitrate(for: p)
+        let tenBit = deep(for: p)
         lock.lock()
-        let known = measured[p.sharp] ?? [:]
+        let known = measured[StreamModeKey(sharp: p.sharp, tenBit: tenBit)] ?? [:]
         let f = adaptive.on ? AdaptiveSize.start(p.width, p.height, fps: p.fps, measured: known) : 1
         adaptive.begin(at: f)
         lock.unlock()
@@ -736,8 +920,8 @@ var own = Picture(
             hostLog(String(format: "host: picture size: %d×%d for a %d×%d display (encode %.1f ms a frame expected at full size, %.1f ms allowed)", sw, sh, p.width, p.height, full, AdaptiveSize.frameMs(p.fps)))
         }
         DispatchQueue.main.async { [self] in
-            // Only the size, the refresh rate or 1×/2× differ: the same display takes the new mode,
-            // so it stays where it is (and stays main) and the windows on it stay on it.
+            // Only the size, the refresh rate, chroma/depth or 1×/2× differ: the same display
+            // takes the new mode, so it stays where it is (and stays main) and windows stay on it.
             let inPlace = keep && display != nil && !p.ownScreen && p.placement == shownPlacement && p.placement < 2
                 && p.hdr == shownHDR
                 && p.width <= displayMax.0 && p.height <= displayMax.1
@@ -748,7 +932,7 @@ var own = Picture(
                 failure = await self.setUp(
                     width: p.width, height: p.height, fps: p.fps, hiDPI: p.hiDPI, cursorApart: p.cursorApart, placement: p.placement,
                     bitrate: rate, gen: gen, ownScreen: p.ownScreen, inPlace: inPlace, wantsHDR: p.hdr, sharp: p.sharp,
-                    stream: (sw, sh))
+                    tenBit: tenBit, stream: (sw, sh))
                 done.signal()
             }
         }
@@ -784,7 +968,7 @@ var own = Picture(
         // Only what the owner allowed is taken; the rest is read and thrown away.
         if kind == BlobKind.clipboard, !options.allowClipboard { return }
         if kind == BlobKind.file, !options.allowFiles {
-            if what == 0, let fid = header["id"] { link.send(["t": "file_result", "id": fid, "ok": false, "message": "This Mac doesn't take files."]) }
+            if what == 0, let fid = header["id"] { _ = link.send(["t": "file_result", "id": fid, "ok": false, "message": "This Mac doesn't take files."]) }
             return
         }
         sharing.blob(what: what, id: id, kind: kind, header: header, data: data, complete: complete)
@@ -860,6 +1044,7 @@ var own = Picture(
             if let s = sound, !on {
                 hostLog("host: sound off after \(s.buffers) buffers captured, \(s.totals.packets) packets, \(s.totals.bytes) bytes, \(s.totals.pauses) pauses; \(s.gapReport)")
             }
+            sound?.stop()
             sound = nil
             guard on else { return }
             guard let s = HostSound() else { return hostLog("host: no Opus encoder for sound") }
@@ -890,6 +1075,10 @@ var own = Picture(
         if m["t"] as? String == "display_keyframe" { return second.keyframe() }
         if m["t"] as? String == "display", (m["index"] as? NSNumber)?.intValue == 1 { return setSecond(m) }
         guard m["t"] as? String == "configure", let host, let old = picture else { return }
+        // Belt-and-suspenders fallback alongside `rm_host_set_wan_callbacks`: applying `gaming`
+        // before handling `bitrate` / `decoders` / `display` also ensures any immediate stream
+        // restart in this message sees the updated gaming state right away.
+        if let g = m["gaming"] as? Bool { setGaming(g) }
         if let b = (m["bitrate"] as? NSNumber)?.intValue {
             limit = max(0, b)
             let rate = bitrate(for: old)
@@ -901,23 +1090,45 @@ var own = Picture(
             rm_host_send_message(host, "{\"t\":\"status\",\"bitrate\":\(rate)}")
         }
         if let a = (m["adapt"] as? Bool) ?? ((m["display"] as? [String: Any])?["adapt"] as? Bool) { setAdapt(a) }
-        guard let d = m["display"] as? [String: Any] else { return }
-        func int(_ k: String, _ now: Int) -> Int { (d[k] as? NSNumber)?.intValue ?? now }
-        var placement = old.placement
-        if let s = d["placement"] as? String {
-            mirroring = s == "mirror"
-            placement = mirroring ? 1 : placed(["extend": 0, "main": 1, "only": 2][s] ?? placement)
+        let d = m["display"] as? [String: Any]
+        let modes = m["decoders"] as? [[String: Any]]
+        lock.lock()
+        let currentTenBit = streamTenBit
+        lock.unlock()
+        var new = old
+        if let modes, !modes.isEmpty {
+            let tokens = modes.compactMap(Self.decoderToken)
+            let hasHevc444 = tokens.contains("hevc444") && HostEncoder.has444
+            let hasHevc420_10 = tokens.contains("hevc")
+            let hasHevc420_8 = tokens.contains("hevc_8")
+            if hasHevc444 || hasHevc420_10 || hasHevc420_8 {
+                let first = modes.first
+                new.sharp = (first?["codec"] as? String) == "hevc" && (first?["chroma"] as? String) == "444" && HostEncoder.has444
+                new.allowsTenBit = hasHevc420_10 || hasHevc444
+                new.preferEightBitSDR = Self.prefersEightBitSDR(tokens: tokens, allowsTenBit: new.allowsTenBit)
+            }
         }
-        var asked = Picture(
-            width: int("width", old.width), height: int("height", old.height), fps: int("refresh", old.fps),
-            hiDPI: (d["scale"] as? NSNumber).map { $0.doubleValue >= 1.5 } ?? old.hiDPI, cursorApart: old.cursorApart,
-            placement: max(placement, options.makeMain ? 1 : 0))
-        asked.sharp = old.sharp
-        var new = atLoginWindow(asked, mirror: mirroring)
-        // A display without the word is an SDR one, as in the hello.
-        new.hdr = (d["hdr"] as? Bool ?? false) && !mirroring
-        guard new != old else { return }
-        hostLog("host: configure: display \(new.width)×\(new.height) at \(new.fps) Hz, 2× \(new.hiDPI), placement \(new.placement)")
+        if let d {
+            func int(_ k: String, _ now: Int) -> Int { (d[k] as? NSNumber)?.intValue ?? now }
+            var placement = old.placement
+            if let s = d["placement"] as? String {
+                mirroring = s == "mirror"
+                placement = mirroring ? 1 : placed(["extend": 0, "main": 1, "only": 2][s] ?? placement)
+            }
+            var asked = Picture(
+                width: int("width", old.width), height: int("height", old.height), fps: int("refresh", old.fps),
+                hiDPI: (d["scale"] as? NSNumber).map { $0.doubleValue >= 1.5 } ?? old.hiDPI, cursorApart: old.cursorApart,
+                placement: max(placement, options.makeMain ? 1 : 0))
+            asked.sharp = new.sharp
+            asked.preferEightBitSDR = new.preferEightBitSDR
+            asked.allowsTenBit = new.allowsTenBit
+            new = atLoginWindow(asked, mirror: mirroring)
+            // A display without the word is an SDR one, as in the hello.
+            new.hdr = (d["hdr"] as? Bool ?? false) && !mirroring
+        }
+        let depthChanged = (d != nil || modes != nil || m["gaming"] != nil) && deep(for: new) != currentTenBit
+        guard new != old || depthChanged else { return }
+        hostLog("host: configure: display \(new.width)×\(new.height) at \(new.fps) Hz, 2× \(new.hiDPI), placement \(new.placement), \(new.sharp ? "4:4:4" : "4:2:0") \(deep(for: new) ? "10-bit" : "8-bit")")
         var now = new
         if let failure = begin(new, keep: !old.ownScreen) {
             // Back to what worked; if that fails too, the client is dropped.
@@ -973,11 +1184,17 @@ var own = Picture(
         let width = min(7680, max(640, int("width", 1920) & ~1)), height = min(4320, max(360, int("height", 1080) & ~1))
         let fps = min(240, max(24, int("refresh", 60)))
         let hiDPI = ((d["scale"] as? NSNumber)?.doubleValue ?? 1) >= 1.5
-        let tenBit = options.tenBit
+        lock.lock()
+        let g = gaming
+        let rtt = rttUs
+        lock.unlock()
+        let tenBit = deep(
+            hdr: false, sharp: false, preferEightBitSDR: picture?.preferEightBitSDR ?? false,
+            allowsTenBit: picture?.allowsTenBit ?? true, gaming: g, wan: rtt >= HostEncoder.wanRttThresholdUs)
         // Which side of the others it sits on; left out, the right.
         let side = m["side"] as? String ?? ""
         Task { @MainActor in
-            if let why = await self.second.start(width: width, height: height, fps: fps, hiDPI: hiDPI, tenBit: tenBit, side: side) {
+            if let why = await self.second.start(width: width, height: height, fps: fps, hiDPI: hiDPI, tenBit: tenBit, side: side, gaming: g, rttUs: rtt) {
                 hostLog("host: no second display: \(why)")
                 if why != "replaced" { rm_host_second_stop(host, why) }
                 return
@@ -1043,6 +1260,11 @@ var own = Picture(
         secondAnnounced = false
         lock.lock()
         aimedAtSecond = false
+        gaming = false
+        rttUs = 0
+        vsyncPhase = nil
+        followedRate = 0
+        adaptive.setWanContext(gaming: false, rttUs: 0)
         lock.unlock()
         Task { @MainActor in await self.second.stop() }
         if options.lockOnLeave, !options.loginWindow {
@@ -1056,6 +1278,7 @@ var own = Picture(
         setCamera(["on": false])
         setMicrophone(["on": false])
         soundQueue.sync {
+            sound?.stop()
             sound = nil
             speakers.restore()
         }
@@ -1085,21 +1308,29 @@ var own = Picture(
     @MainActor
     private func setUp(
         width: Int, height: Int, fps: Int, hiDPI: Bool, cursorApart: Bool, placement: Int, bitrate: Int, gen: Int, ownScreen: Bool = false,
-        inPlace: Bool = false, wantsHDR: Bool = false, sharp: Bool = false, stream size: (Int, Int)? = nil
+        inPlace: Bool = false, wantsHDR: Bool = false, sharp: Bool = false, tenBit: Bool = false, stream size: (Int, Int)? = nil
     ) async -> String? {
         // What is encoded and sent: the display's size, or smaller (automatic picture size).
         let (sw, sh) = size ?? (width, height)
-        let hdr = MacHost.hdrCapture && (options.hdr || wantsHDR) && options.tenBit && !ownScreen
+        let hdr = MacHost.hdrCapture && (options.hdr || wantsHDR) && tenBit && !ownScreen
         holdAwake()
         let id: CGDirectDisplayID
         if inPlace, let display {
-            guard applyMode(display, width: width, height: height, fps: fps, hiDPI: hiDPI, hdr: hdr) else {
-                return "the virtual display refused \(width)×\(height) at \(fps) Hz"
-            }
             id = display.displayID
-            await settle(id, width: width, height: height, hiDPI: hiDPI)
-            if let m = CGDisplayCopyDisplayMode(id) {
-                hostLog("host: display \(id) changed in place: \(m.pixelWidth)×\(m.pixelHeight) px, \(m.width)×\(m.height) pt, \(m.refreshRate) Hz")
+            let points = hiDPI ? width / 2 : width
+            let alreadyMatches: Bool = {
+                guard wantsHDR == shownHDR, let m = CGDisplayCopyDisplayMode(id) else { return false }
+                let rate = m.refreshRate > 0 ? Int(m.refreshRate.rounded()) : fps
+                return m.pixelWidth == width && m.pixelHeight == height && m.width == points && rate == fps
+            }()
+            if !alreadyMatches {
+                guard applyMode(display, width: width, height: height, fps: fps, hiDPI: hiDPI, hdr: hdr) else {
+                    return "the virtual display refused \(width)×\(height) at \(fps) Hz"
+                }
+                await settle(id, width: width, height: height, hiDPI: hiDPI)
+                if let m = CGDisplayCopyDisplayMode(id) {
+                    hostLog("host: display \(id) changed in place: \(m.pixelWidth)×\(m.pixelHeight) px, \(m.width)×\(m.height) pt, \(m.refreshRate) Hz")
+                }
             }
         } else if ownScreen {
             id = CGMainDisplayID()
@@ -1147,51 +1378,66 @@ var own = Picture(
         guard let d = found else { return "the virtual display didn't appear for capture" }
         guard gen == generation else { return "replaced by a newer client" }
 
+        let (currentGaming, currentRttUs, currentVsync) = lock.withLock { (gaming, rttUs, vsyncPhase) }
+
         let enc: HostEncoder
-        do { enc = try HostEncoder(width: sw, height: sh, fps: fps, bitrate: bitrate, tenBit: deep(hdr: hdr, sharp: sharp), hdr: hdr, chroma444: sharp) } catch {
-            return "no HEVC Main10 hardware encoder for \(sw)×\(sh) (\(error.localizedDescription))"
+        do {
+            enc = try HostEncoder(
+                width: sw, height: sh, fps: fps, bitrate: bitrate, tenBit: tenBit, hdr: hdr, chroma444: sharp,
+                gaming: currentGaming, rttUs: currentRttUs, vsyncPhase: currentVsync)
+        } catch {
+            return "no HEVC \(tenBit ? "Main10" : "Main (8-bit)") hardware encoder for \(sw)×\(sh) (\(error.localizedDescription))"
         }
         enc.maxInFlight = max(1, options.inFlight)
         enc.queue = frames
         enc.onFrame = { [weak self, weak enc] o in self?.send(o, from: enc) }
 
-        let config = captureConfiguration(width: sw, height: sh, cursorApart: cursorApart, hdr: hdr, sharp: sharp)
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 3
-        captureConfig = config
-        pacedFps = fps
+        let initialParams = CaptureParams(
+            width: sw, height: sh, cursorApart: cursorApart, hdr: hdr, sharp: sharp, tenBit: tenBit,
+            fps: fps, queueDepth: currentGaming ? 2 : 3)
+        let config = makeCaptureConfiguration(initialParams)
         let s = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: config, delegate: self)
-        lock.lock()
-        liveStream = s
-        lock.unlock()
+        lock.withLock { liveStream = s }
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: frames)
             if options.sound { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: soundQueue) }
             try await s.startCapture()
         } catch {
+            lock.withLock {
+                if liveStream === s { liveStream = nil }
+            }
             return "screen capture failed: \(error.localizedDescription)"
         }
         guard gen == generation else {
+            lock.withLock {
+                if liveStream === s { liveStream = nil }
+            }
             try? await s.stopCapture()
             return "replaced by a newer client"
         }
         let b = CGDisplayBounds(id)
-        lock.lock()
-        encoder = enc
-        lastBuffer = nil
-        geometry = (b, b.width > 0 ? CGFloat(sw) / b.width : 1)
-        sent = 0; bytes = 0; encodeMs = 0; dropped = 0
-        encodeTimes = []
-        displaySize = (width, height)
-        streamSize = (sw, sh)
-        streamSharp = sharp
-        askedFps = fps
-        saidSlow = false
-        lock.unlock()
+        let needsGamingSync = lock.withLock { () -> Bool in
+            encoder = enc
+            lastBuffer = nil
+            geometry = (b, b.width > 0 ? CGFloat(sw) / b.width : 1)
+            sent = 0; bytes = 0; encodeMs = 0; dropped = 0
+            encodeTimes = []
+            displaySize = (width, height)
+            streamSize = (sw, sh)
+            streamSharp = sharp
+            streamTenBit = tenBit
+            askedFps = fps
+            saidSlow = false
+            pacedFps = fps
+            captureParams = initialParams
+            appliedCapture = (ObjectIdentifier(s), initialParams)
+            return initialParams.queueDepth != (gaming ? 2 : 3)
+        }
         stream = s
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.stats() }
-        refineTimer?.invalidate()
-        refineTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.refineIfStill() }
+        if needsGamingSync {
+            syncStreamConfiguration(label: "gaming queueDepth")
+        }
+        startSessionTimers()
         if cursorApart { startCursor() }
         if options.testWindow { testWindow.show(on: id) }
         // For testing the pen without a device that sends one: a stroke across the middle, pressing
@@ -1208,14 +1454,30 @@ var own = Picture(
                 }
             }
         }
-        firstFrame(d, width: sw, height: sh, cursorApart: cursorApart, sharp: sharp, gen: gen)
-        hostLog("host: sending \(sw)×\(sh)\(sw != width ? " (of a \(width)×\(height) display)" : "") at \(fps) Hz, HEVC \(deep(hdr: hdr, sharp: sharp) ? "Main10" : "Main (8-bit)") \(sharp ? "4:4:4" : "4:2:0")\(hdr ? " HDR (BT.2020, PQ)" : ""), \(bitrate / 1000) kbit/s, capture \(sharp ? (options.tenBit ? "x444" : "444v") : deep(hdr: hdr, sharp: false) ? options.capture : "420v"), cursor \(cursorApart ? "apart" : "in the picture"), \(sw * sh * fps / 1_000_000) megapixels a second")
+        firstFrame(d, width: sw, height: sh, cursorApart: cursorApart, hdr: hdr, sharp: sharp, tenBit: tenBit, gen: gen)
+        hostLog("host: sending \(sw)×\(sh)\(sw != width ? " (of a \(width)×\(height) display)" : "") at \(fps) Hz, HEVC \(tenBit ? "Main10" : "Main (8-bit)") \(sharp ? "4:4:4" : "4:2:0")\(hdr ? " HDR (BT.2020, PQ)" : ""), \(bitrate / 1000) kbit/s, capture \(sharp ? (tenBit ? "x444" : "444v") : tenBit ? options.capture : "420v"), cursor \(cursorApart ? "apart" : "in the picture"), \(sw * sh * fps / 1_000_000) megapixels a second")
         return nil
     }
 
-    private func captureConfiguration(width: Int, height: Int, cursorApart: Bool, hdr: Bool = false, sharp: Bool = false) -> SCStreamConfiguration {
+    private func startSessionTimers() {
+        statsTimer?.invalidate()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.stats() }
+        refineTimer?.invalidate()
+        refineTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.refineIfStill() }
+    }
+
+    private func makeCaptureConfiguration(_ params: CaptureParams) -> SCStreamConfiguration {
+        let config = captureConfiguration(
+            width: params.width, height: params.height, cursorApart: params.cursorApart,
+            hdr: params.hdr, sharp: params.sharp, tenBit: params.tenBit)
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, params.fps)))
+        config.queueDepth = params.queueDepth
+        return config
+    }
+
+    private func captureConfiguration(width: Int, height: Int, cursorApart: Bool, hdr: Bool = false, sharp: Bool = false, tenBit: Bool = false) -> SCStreamConfiguration {
         // 4:4:4 frames from the capture itself, so the colour detail is never halved on the way.
-        let full = options.tenBit ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        let full = tenBit ? kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
         if hdr, #available(macOS 15.0, *) {
             // HDR10 as any HDR screen expects it ("canonical"), not as this Mac's own display would show it.
             let config = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
@@ -1227,6 +1489,7 @@ var own = Picture(
             config.colorSpaceName = CGColorSpace.itur_2100_PQ
             config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_2020
             config.showsCursor = !cursorApart
+            config.shouldBeOpaque = true
             config.capturesAudio = options.sound
             config.sampleRate = 48000
             config.channelCount = 2
@@ -1237,7 +1500,7 @@ var own = Picture(
         config.width = width
         config.height = height
         config.pixelFormat =
-            switch deep(hdr: false, sharp: false) ? options.capture : "420v" {
+            switch tenBit ? options.capture : "420v" {
             case "420v": kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             case "l10r": kCVPixelFormatType_ARGB2101010LEPacked
             default: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -1246,6 +1509,7 @@ var own = Picture(
         config.colorSpaceName = CGColorSpace.sRGB
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.showsCursor = !cursorApart
+        config.shouldBeOpaque = true
         // Everything this Mac plays, bar this app; listened to all the time, sent only on request.
         config.capturesAudio = options.sound
         config.sampleRate = 48000
@@ -1256,13 +1520,13 @@ var own = Picture(
 
     /// ScreenCaptureKit sends nothing while the screen doesn't change, so without a frame soon
     /// after the start, a screenshot is encoded instead: the client always gets a picture.
-    private func firstFrame(_ d: SCDisplay, width: Int, height: Int, cursorApart: Bool, sharp: Bool, gen: Int) {
+    private func firstFrame(_ d: SCDisplay, width: Int, height: Int, cursorApart: Bool, hdr: Bool, sharp: Bool, tenBit: Bool, gen: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [self] in
             lock.lock()
             let enc = encoder, have = lastBuffer != nil
             lock.unlock()
             guard gen == generation, let enc, !have, stream != nil else { return }
-            let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart, sharp: sharp)
+            let config = captureConfiguration(width: width, height: height, cursorApart: cursorApart, hdr: hdr, sharp: sharp, tenBit: tenBit)
             SCScreenshotManager.captureSampleBuffer(
                 contentFilter: SCContentFilter(display: d, excludingWindows: []), configuration: config
             ) { [weak self] sb, error in
@@ -1301,6 +1565,8 @@ var own = Picture(
         lastBuffer = nil
         geometry = nil
         liveStream = nil
+        captureParams = nil
+        appliedCapture = nil
         lock.unlock()
         enc?.invalidate()
         if let s = stream {
@@ -1511,7 +1777,7 @@ var own = Picture(
         let times = encodeTimes.sorted()
         let median = times.isEmpty ? 0 : times[times.count / 2]
         let (dw, dh) = displaySize, (sw, sh) = streamSize ?? displaySize
-        if sent >= 20, median > 0, sw * sh > 0 { measured[streamSharp, default: [:]][sw * sh] = median }
+        if sent >= 20, median > 0, sw * sh > 0 { measured[StreamModeKey(sharp: streamSharp, tenBit: streamTenBit), default: [:]][sw * sh] = median }
         let step = adaptive.second(now: CACurrentMediaTime(), width: dw, height: dh, fps: askedFps, encodeMs: median, sent: sent, dropped: dropped)
         let factor = adaptive.factor
         encodeTimes = []
@@ -1558,14 +1824,26 @@ var own = Picture(
     /// Main queue: the stream goes on at this factor of the display's size. The display stays
     /// as it is; the capture is scaled, a new encoder made, and the device told (a restart, then a whole frame).
     private func resize(to f: Double, display dw: Int, _ dh: Int, encodeMs: Double) {
-        guard let stream, let config = captureConfig, let host, let p = picture else { return }
+        guard let host, let p = picture else { return }
         let (sw, sh) = AdaptiveSize.size(dw, dh, f)
         lock.lock()
+        guard let activeStream = liveStream, captureParams != nil else {
+            lock.unlock()
+            return
+        }
         let rate = followedRate > 0 ? followedRate : bitrate(for: p)
         let gen = generation
+        let tenBit = streamTenBit
+        let currentGaming = gaming
+        let currentRttUs = rttUs
+        let currentVsync = vsyncPhase
         lock.unlock()
         let enc: HostEncoder
-        do { enc = try HostEncoder(width: sw, height: sh, fps: p.fps, bitrate: rate, tenBit: deep(hdr: hdrNow(p), sharp: p.sharp), hdr: hdrNow(p), chroma444: p.sharp) } catch {
+        do {
+            enc = try HostEncoder(
+                width: sw, height: sh, fps: p.fps, bitrate: rate, tenBit: tenBit, hdr: hdrNow(p), chroma444: p.sharp,
+                gaming: currentGaming, rttUs: currentRttUs, vsyncPhase: currentVsync)
+        } catch {
             return hostLog("host: picture size: no encoder for \(sw)×\(sh) (\(error.localizedDescription)); staying as it is")
         }
         enc.maxInFlight = max(1, options.inFlight)
@@ -1579,7 +1857,7 @@ var own = Picture(
         // Between two captured frames: from here on frames go to the new encoder, and only frames of its size.
         frames.async { [self] in
             lock.lock()
-            guard gen == generation, stream === liveStream else {
+            guard gen == generation, activeStream === liveStream else {
                 lock.unlock()
                 return enc.invalidate()
             }
@@ -1602,10 +1880,15 @@ var own = Picture(
                 _ = enc.encode(small, pts: CMClockGetTime(CMClockGetHostTimeClock()))
             }
         }
-        config.width = sw
-        config.height = sh
-        stream.updateConfiguration(config) { error in
-            if let error { hostLog("host: picture size: the capture didn't take \(sw)×\(sh): \(error.localizedDescription)") }
+        let updated = lock.withLock { () -> Bool in
+            guard liveStream === activeStream, var params = captureParams else { return false }
+            params.width = sw
+            params.height = sh
+            captureParams = params
+            return true
+        }
+        if updated {
+            syncStreamConfiguration(label: "picture size \(sw)×\(sh)")
         }
     }
 
@@ -1623,18 +1906,23 @@ var own = Picture(
 
     /// Capture at this rate from now on, and tell the device (status "refresh").
     private func pace(to fps: Int, encodeMs: Double) {
-        guard let stream, let config = captureConfig, let host, fps != pacedFps else { return }
-        pacedFps = fps
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        stream.updateConfiguration(config) { error in
-            if let error { hostLog("host: pacing capture failed: \(error.localizedDescription)") }
+        guard let host else { return }
+        let updated = lock.withLock { () -> Bool in
+            guard liveStream != nil, var params = captureParams, fps != pacedFps else { return false }
+            pacedFps = fps
+            params.fps = fps
+            captureParams = params
+            return true
         }
+        guard updated else { return }
+        syncStreamConfiguration(label: "pacing capture")
         hostLog(String(format: "host: capturing at %d Hz from now on: the encoder takes %.1f ms a frame at this size", fps, encodeMs))
         rm_host_send_message(host, "{\"t\":\"status\",\"refresh\":\(fps)}")
     }
 
     // MARK: Cursor (main queue)
 
+    private let cursorSource = CGEventSource(stateID: .hidSystemState)
     private var cursorAt: (Float, Float, Bool)?
     private var cursorPixels: [UInt8]?
     private var cursorTick = 0
@@ -1653,7 +1941,7 @@ var own = Picture(
         lock.lock()
         let g = geometry
         lock.unlock()
-        guard let (b, scale) = g, let p = CGEvent(source: nil)?.location else { return }
+        guard let (b, scale) = g, let p = CGEvent(source: cursorSource)?.location else { return }
         let visible = b.contains(p)
         let at = (Float((p.x - b.minX) / b.width), Float((p.y - b.minY) / b.height), visible)
         if cursorAt == nil || cursorAt! != at {
