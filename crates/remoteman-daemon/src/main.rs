@@ -62,7 +62,7 @@ fn main() -> Result<()> {
     let mut state = if root { PathBuf::from("/var/lib/remoteman") } else { state_dir() };
     let mut socket = relay::socket_path(root);
     let mut said_socket = false;
-    let (mut pair, mut drop_one_in, mut name) = (false, None::<u32>, None::<String>);
+    let (mut pair, mut drop_one_in, mut name, mut bitrate) = (false, None::<u32>, None::<String>, broker::DEFAULT_BITRATE / 1_000_000);
     let mut ctl = None::<Vec<String>>;
     let (mut standin, mut label) = (false, "stand-in".to_owned());
     let mut advertise = None::<bool>;
@@ -97,6 +97,7 @@ fn main() -> Result<()> {
                 said_socket = true;
             }
             "--name" => name = Some(value()?),
+            "--bitrate" => bitrate = value()?.parse().context("--bitrate in Mbit/s")?,
             "--pair" => pair = true,
             "--user" => user = Some(value()?),
             "--login" => login = value()?,
@@ -189,6 +190,7 @@ fn main() -> Result<()> {
         other => anyhow::bail!("--login {other}: screen, key or off"),
     };
     let shared = broker::Shared::new(owner, login, Some(&state), people);
+    shared.set_default_bitrate(bitrate.saturating_mul(1_000_000));
     // What the agents can do. (Each agent says what it has when it attaches; until the daemon
     // tells clients per session, it lists what an agent allowed everything would have.)
     let features = ["video", "input", "cursor", BUTTON_AT, RELATIVE_START, "placement", "mirror", "displays", "way_in", "configure", "sound", "output_volume", "mic", "camera", "files", "clipboard", "gamepad"].map(String::from).to_vec();

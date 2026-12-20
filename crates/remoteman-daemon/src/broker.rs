@@ -10,13 +10,29 @@ use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, Link};
+use remoteman_core::media::VsyncDatagram;
 use remoteman_core::{BlobEvent, BlobSender, Button, Event, Frame, Message, Packet};
 use remoteman_core::relay::{self, FastToAgent, FastToDaemon, INPUT_TIMEOUT, ToAgent, ToDaemon};
+
+/// Default bitrate ceiling (bits/sec) advertised to `remoteman-core`'s rate controller when the
+/// viewer has not set an explicit ceiling (matches `remoteman-agent`'s 150 Mbit/s default).
+pub const DEFAULT_BITRATE: u32 = 150_000_000;
+
+/// Best-effort priority boost for latency-critical Linux threads (input worker and fast-channel
+/// cursor/sound/rumble reader). Silently ignores `EPERM` when unprivileged.
+#[cfg(target_os = "linux")]
+fn boost_thread_priority() {
+    // SAFETY: plain Linux syscall with no pointer arguments; errors (such as EPERM) are ignored.
+    let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, -5) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boost_thread_priority() {}
 
 use crate::gdm::{self, Gdm};
 use crate::users::{self, LoggedIn, Users, may_serve};
@@ -44,6 +60,8 @@ struct Agent {
     uid: u32,
     pid: i32,
     features: Vec<String>,
+    /// Whether this agent advertised `relay::WAN_IPC` (understands `0x1B..=0x1E` and fast-socket media).
+    has_wan_ipc: bool,
     /// Answers still to come from it for clients that have gone since it was asked. An agent
     /// answers every `Client` it is sent, in order, so that many answers are nobody's.
     owed: u32,
@@ -57,7 +75,9 @@ impl Agent {
     fn client(&self, info: ClientInfo, link: &Link) -> ToAgent {
         let elapsed_us = link.now_us();
         if self.direct() {
-            ToAgent::ClientV2 { info, elapsed_us, input: link.input_config() }
+            let mut input = link.input_config();
+            input.fast_media = self.has_wan_ipc;
+            ToAgent::ClientV2 { info, elapsed_us, input }
         } else {
             ToAgent::Client { info, elapsed_us }
         }
@@ -74,6 +94,7 @@ struct InputPeer {
     fast: Option<UnixStream>,
     writer: Writer,
     direct: bool,
+    click_feedback: AtomicBool,
     pending: Mutex<Option<Pending>>,
     link: Link,
     // Agent epochs always start at 1. This client may have seen several
@@ -84,8 +105,10 @@ struct InputPeer {
 impl InputPeer {
     fn start(agent: &Agent, fast: Option<UnixStream>, main: &UnixStream, link: Link, switching: bool) -> io::Result<Arc<Self>> {
         let epoch_offset = link.cursor_epoch().unwrap_or(1).wrapping_sub(1).wrapping_add(switching as u16);
+        let click_feedback = AtomicBool::new(link.input_config().click_feedback);
         let peer = Arc::new(Self {
             fast, writer: agent.writer.clone(), direct: agent.direct(),
+            click_feedback,
             pending: Mutex::default(), link, epoch_offset,
         });
         if let Some(socket) = &peer.fast {
@@ -93,6 +116,7 @@ impl InputPeer {
             let main = main.try_clone()?;
             let weak = Arc::downgrade(&peer);
             std::thread::Builder::new().name("agent cursor".into()).spawn(move || {
+                boost_thread_priority();
                 while let Ok(Some(message)) = FastToDaemon::read(&mut reader) {
                     let Some(peer) = weak.upgrade() else { return };
                     peer.feedback(message);
@@ -122,11 +146,17 @@ impl InputPeer {
                     let _ = pending.take().unwrap().reply.send(message);
                 }
             }
+            FastToDaemon::Sound(p) => {
+                self.link.send_sound(p.start, p.seq, p.time_us, &p.data);
+            }
+            FastToDaemon::Rumble { pad, large, small } => {
+                self.link.rumble(pad, large, small);
+            }
         }
     }
 
-    // The core serializes input. Only clicks and layout changes need a
-    // round trip. A late reply cannot satisfy the next request, even after
+    // The core serializes input. Only clicks (when click_feedback is negotiated) and layout
+    // changes need a round trip. A late reply cannot satisfy the next request, even after
     // reconnecting to the same agent on the legacy socket.
     fn send(&self, mut message: FastToAgent, packet: &mut Vec<u8>) -> Option<FastToDaemon> {
         if !self.direct {
@@ -140,6 +170,19 @@ impl InputPeer {
                 FastToAgent::Fence { .. } => {}
             }
             return None;
+        }
+        // Avoid synchronously blocking the input worker on ClickReply when click_feedback is
+        // disabled, and tell the agent not to produce unused ClickReply records.
+        if !self.click_feedback.load(Ordering::Relaxed) {
+            match &mut message {
+                FastToAgent::Click { button, .. } => {
+                    message = FastToAgent::Input { event: Event::Button { button: *button, down: true }, motion_id: None };
+                }
+                FastToAgent::ButtonAt { receipt, .. } => {
+                    *receipt = None;
+                }
+                _ => {}
+            }
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let fence = matches!(message, FastToAgent::Fence { .. });
@@ -213,6 +256,10 @@ struct State {
     said: Vec<Message>,
     /// The bitrate ceiling the client last asked for, if it asked: the next agent is told it.
     ceiling: Option<u32>,
+    /// The interactive gaming hint the client last set: replayed to the next agent on handoff.
+    gaming: Option<bool>,
+    /// Last smoothed path RTT in microseconds: replayed to the next agent on handoff.
+    last_rtt_us: u64,
     /// Counts clients, so that work started for one stops when it has gone.
     generation: u64,
     /// Clients dropped for want of a session when nothing is listening (tests of the broker).
@@ -282,6 +329,8 @@ pub struct Shared {
     /// out to be people (`--users`).
     people: Vec<u32>,
     login: Option<Login>,
+    /// Default bitrate ceiling (bits/sec) reported to `remoteman-core`'s rate controller.
+    default_bitrate: AtomicU32,
     /// The listening side, once it is up: the trust list and the client's connection.
     /// Not held: the daemon's main thread is the one that stops it.
     host: std::sync::OnceLock<std::sync::Weak<remoteman_core::host::Host>>,
@@ -293,7 +342,11 @@ impl Shared {
         let users = Users::load(state, owner.as_ref().map(|o| o.1));
         // SAFETY: no arguments, no state.
         let euid = unsafe { libc::geteuid() };
-        Arc::new(Self { sending: Mutex::new(()), routing: Mutex::new(()), state: Mutex::default(), owner, users, pairing: Mutex::default(), euid, people, login, host: Default::default() })
+        Arc::new(Self { sending: Mutex::new(()), routing: Mutex::new(()), state: Mutex::default(), owner, users, pairing: Mutex::default(), euid, people, login, default_bitrate: AtomicU32::new(DEFAULT_BITRATE), host: Default::default() })
+    }
+
+    pub fn set_default_bitrate(&self, bitrate: u32) {
+        self.default_bitrate.store(bitrate.max(1_000_000), Ordering::Relaxed);
     }
 
     fn host(&self) -> Option<Arc<remoteman_core::host::Host>> {
@@ -517,14 +570,19 @@ pub struct Broker(pub Arc<Shared>);
 struct BrokerInputBackend {
     shared: Arc<Shared>,
     packet: Vec<u8>,
+    prioritized: bool,
 }
 
 impl BrokerInputBackend {
     fn new(shared: &Arc<Shared>) -> Self {
-        Self { shared: shared.clone(), packet: Vec::with_capacity(48) }
+        Self { shared: shared.clone(), packet: Vec::with_capacity(48), prioritized: false }
     }
 
     fn send(&mut self, message: FastToAgent) -> Option<ClickSample> {
+        if !self.prioritized {
+            self.prioritized = true;
+            boost_thread_priority();
+        }
         let _routing = self.shared.routing.lock().unwrap();
         match self.shared.input()?.send(message, &mut self.packet) {
             Some(FastToDaemon::ClickReply { sample, .. }) => sample,
@@ -557,6 +615,21 @@ impl Broker {
         let writer = {
             let st = self.0.state.lock().unwrap();
             st.current.and_then(|id| st.agents.get(&id)).map(|a| a.writer.clone())
+        };
+        if let Some(w) = writer {
+            tell(&w, message);
+        }
+    }
+
+    /// Forward WAN IPC tags (`0x1B..=0x1E`) only to agents that advertised `relay::WAN_IPC`,
+    /// preserving rolling-upgrade compatibility with older agents.
+    fn to_current_wan(&self, message: ToAgent) {
+        let writer = {
+            let st = self.0.state.lock().unwrap();
+            st.current
+                .and_then(|id| st.agents.get(&id))
+                .filter(|a| a.has_wan_ipc)
+                .map(|a| a.writer.clone())
         };
         if let Some(w) = writer {
             tell(&w, message);
@@ -688,6 +761,32 @@ impl HostHandler for Broker {
         answer
     }
 
+    fn default_bitrate(&mut self) -> u32 {
+        self.0.default_bitrate.load(Ordering::Relaxed)
+    }
+
+    fn bitrate(&mut self, bits_per_second: u32) {
+        self.to_current_wan(ToAgent::Bitrate(bits_per_second));
+    }
+
+    fn gaming(&mut self, on: bool) {
+        self.0.state.lock().unwrap().gaming = Some(on);
+        self.to_current_wan(ToAgent::Gaming(on));
+    }
+
+    fn rtt_us(&mut self, rtt_us: u64) {
+        self.0.state.lock().unwrap().last_rtt_us = rtt_us;
+        self.to_current_wan(ToAgent::RttUs(rtt_us));
+    }
+
+    fn vsync_phase(&mut self, phase: VsyncDatagram) {
+        self.to_current_wan(ToAgent::VsyncPhase {
+            next_vsync_host_us: phase.next_vsync_host_us,
+            period_us: phase.period_us,
+            margin_us: phase.margin_us,
+        });
+    }
+
     fn keyframe(&mut self) {
         self.to_current(ToAgent::Keyframe);
     }
@@ -726,7 +825,7 @@ impl HostHandler for Broker {
             // have the next agent make the display, with the decoders, as last asked for, and
             // keep to the ceiling last asked for. (Only the last `Configure` stays in `said`,
             // and it needn't carry all three.)
-            if let Message::Configure { display, bitrate, decoders, .. } = message {
+            if let Message::Configure { display, bitrate, decoders, gaming, .. } = message {
                 if let Some(client) = st.client.as_mut() {
                     if let Some(display) = display {
                         client.display = *display;
@@ -737,6 +836,9 @@ impl HostHandler for Broker {
                 }
                 if let Some(bitrate) = bitrate {
                     st.ceiling = Some(*bitrate);
+                }
+                if let Some(on) = gaming {
+                    st.gaming = Some(*on);
                 }
             }
             if !matches!(message, Message::FileResult { .. } | Message::DisplayKeyframe { .. }) {
@@ -779,7 +881,7 @@ impl HostHandler for Broker {
                 agent.input.take();
                 agent.writer.clone()
             });
-            (st.link, st.client, st.client_user, st.ceiling) = (None, None, None, None);
+            (st.link, st.client, st.client_user, st.ceiling, st.gaming, st.last_rtt_us) = (None, None, None, None, None, 0);
             st.said.clear();
             st.generation += 1;
             [current, waiting].into_iter().flatten().collect()
@@ -849,12 +951,13 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
         _ => return,
     };
     let direct = features.iter().any(|f| f == relay::DIRECTWIRE);
+    let has_wan_ipc = features.iter().any(|f| f == relay::WAN_IPC);
     let _ = reader.set_read_timeout(None);
     let (id, orphan) = {
         let mut st = shared.state.lock().unwrap();
         st.last_id += 1;
         let id = st.last_id;
-        st.agents.insert(id, Agent { writer: writer.clone(), input: None, uid, pid, features, owed: 0 });
+        st.agents.insert(id, Agent { writer: writer.clone(), input: None, uid, pid, features, has_wan_ipc, owed: 0 });
         // A client whose session's agent went away, and this is its user's: it is taken up.
         (id, st.client.is_some() && st.current.is_none() && st.waiting.is_none() && may_serve(st.client_user, uid, false))
     };
@@ -909,7 +1012,7 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                     // exactly here.
                     None => {
                         let old = st.current.replace(id).and_then(|o| st.agents.get_mut(&o)).map(|a| (a.writer.clone(), a.input.take()));
-                        let (said, ceiling) = (st.said.clone(), st.ceiling);
+                        let (said, ceiling, gaming, last_rtt_us) = (st.said.clone(), st.ceiling, st.gaming, st.last_rtt_us);
                         drop(st);
                         // Drain the old desktop's input and refusals before
                         // advancing the epoch. No input can enter during replay.
@@ -918,15 +1021,19 @@ fn serve(shared: Arc<Shared>, stream: UnixStream, uid: u32, pid: i32) {
                             writer
                         });
                         link.restart(accept);
-                        // What the client had switched on carries over, and its ceiling. (Its
-                        // display and decoders came with the client.)
+                        // What the client had switched on carries over, and its ceiling / gaming
+                        // hint / RTT. (Its display and decoders came with the client.)
                         for message in said {
                             if !matches!(message, Message::Configure { .. }) {
                                 input.message(message);
                             }
                         }
-                        if let Some(bitrate) = ceiling {
-                            input.message(Message::Configure { display: None, bitrate: Some(bitrate), decoders: None, adapt: None, gaming: None });
+                        let replay_gaming = if has_wan_ipc { gaming } else { None };
+                        if ceiling.is_some() || replay_gaming.is_some() {
+                            input.message(Message::Configure { display: None, bitrate: ceiling, decoders: None, adapt: None, gaming: replay_gaming });
+                        }
+                        if has_wan_ipc && last_rtt_us > 0 {
+                            tell(&writer, ToAgent::RttUs(last_rtt_us));
                         }
                         if let Some(old) = old { tell(&old, ToAgent::Left); }
                         tracing::info!(agent = id, "the client's picture now comes from this agent");
@@ -1478,6 +1585,8 @@ mod tests {
         relay::send_fast_channel(&main, &peer).unwrap();
         drop(peer);
         arriving.join().unwrap().unwrap();
+        // `Link::pipe` leaves `click_feedback` off; turn it on here to exercise ClickReply matching.
+        shared.input().unwrap().click_feedback.store(true, Ordering::Relaxed);
 
         let sample = ClickSample { before: None, after: [0.25, 0.5] };
         let worker = std::thread::spawn(move || {
@@ -1665,6 +1774,123 @@ mod tests {
             other => panic!("the next agent was told {other:?}"),
         }
         told_left(&first);
+    }
+
+    #[test]
+    fn wan_callbacks_fast_sound_rumble_and_nonblocking_clicks_when_feedback_disabled() {
+        use remoteman_core::host::CursorMsg;
+        use remoteman_core::media::{KIND_SOUND, VsyncDatagram};
+
+        let shared = Shared::new(None, None, None, vec![]);
+        let mut main = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into(), relay::WAN_IPC.into()]);
+        let (link, mut end) = Link::pipe(0);
+        let s = shared.clone();
+        let arriving = std::thread::spawn(move || Broker(s).connected(&device('a'), link));
+        assert!(matches!(ToAgent::read(&mut main).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if input.fast_media));
+        let (mut fast, peer) = UnixStream::pair().unwrap();
+        fast.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ToDaemon::AcceptedFast(accept(1920)).write(&mut main).unwrap();
+        relay::send_fast_channel(&main, &peer).unwrap();
+        drop(peer);
+        arriving.join().unwrap().unwrap();
+
+        let mut broker = Broker(shared.clone());
+        assert_eq!(broker.default_bitrate(), DEFAULT_BITRATE);
+        broker.bitrate(22_000_000);
+        broker.gaming(true);
+        broker.rtt_us(28_500);
+        broker.vsync_phase(VsyncDatagram { next_vsync_host_us: 999_000, period_us: 8_333, margin_us: 1_500 });
+
+        assert!(matches!(ToAgent::read(&mut main).unwrap(), Some(ToAgent::Bitrate(22_000_000))));
+        assert!(matches!(ToAgent::read(&mut main).unwrap(), Some(ToAgent::Gaming(true))));
+        assert!(matches!(ToAgent::read(&mut main).unwrap(), Some(ToAgent::RttUs(28_500))));
+        assert!(matches!(
+            ToAgent::read(&mut main).unwrap(),
+            Some(ToAgent::VsyncPhase { next_vsync_host_us: 999_000, period_us: 8_333, margin_us: 1_500 })
+        ));
+
+        // Fast-socket Sound and Rumble reach the client link immediately without touching main.
+        let pkt = Packet { kind: KIND_SOUND, start: true, seq: 9, time_us: 12_345, data: vec![1, 2, 3, 4] };
+        FastToDaemon::Sound(pkt.clone()).write(&mut fast).unwrap();
+        FastToDaemon::Rumble { pad: 0, large: 200, small: 80 }.write(&mut fast).unwrap();
+        assert!(matches!(end.cursor.blocking_recv(), Some(CursorMsg::Sound(got)) if got == pkt));
+        assert!(matches!(end.cursor.blocking_recv(), Some(CursorMsg::Rumble(0, 200, 80))));
+
+        // With click_feedback disabled (default on `Link::pipe`), clicks never block 250 ms
+        // waiting on `ClickReply` even when the agent sends no reply.
+        let mut input = broker.input_backend().unwrap();
+        let started = Instant::now();
+        assert_eq!(input.click(Button::Left, false), None);
+        assert_eq!(input.button_at_motion(0.5, 0.5, Button::Right, true, 5, Some(false)), None);
+        assert!(started.elapsed() < Duration::from_millis(50), "click blocked despite click_feedback=false: {:?}", started.elapsed());
+        assert!(matches!(
+            FastToAgent::read(&mut fast).unwrap(),
+            Some(FastToAgent::Input { event: Event::Button { button: Button::Left, down: true }, motion_id: None })
+        ));
+        assert!(matches!(
+            FastToAgent::read(&mut fast).unwrap(),
+            Some(FastToAgent::ButtonAt { button: Button::Right, down: true, motion_id: 5, receipt: None, .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_agent_without_wan_ipc_receives_no_fast_media_and_zero_wan_ipc_tags() {
+        let shared = Shared::new(None, None, None, vec![]);
+        // Older DirectWire agent that does NOT advertise `relay::WAN_IPC`.
+        let mut main1 = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into()]);
+        let arriving = arrive(&shared, 'a');
+        assert!(matches!(ToAgent::read(&mut main1).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if !input.fast_media));
+        let (mut fast1, peer1) = UnixStream::pair().unwrap();
+        fast1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ToDaemon::AcceptedFast(accept(1920)).write(&mut main1).unwrap();
+        relay::send_fast_channel(&main1, &peer1).unwrap();
+        drop(peer1);
+        arriving.join().unwrap().unwrap();
+
+        // Live WAN callbacks must never emit 0x1B..=0x1E to an older agent.
+        let mut broker = Broker(shared.clone());
+        broker.bitrate(22_000_000);
+        broker.gaming(true);
+        broker.rtt_us(28_500);
+        broker.vsync_phase(VsyncDatagram { next_vsync_host_us: 999_000, period_us: 8_333, margin_us: 1_500 });
+        broker.keyframe();
+        assert!(matches!(ToAgent::read(&mut main1).unwrap(), Some(ToAgent::Keyframe)));
+
+        // Desktop handoff to another older agent (without `WAN_IPC`) also receives `fast_media=false`
+        // and zero `0x1B..=0x1E` replay tags even though gaming and RTT are recorded in broker state.
+        let mut main2 = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into()]);
+        begin_switch(&shared, 2).unwrap();
+        assert!(matches!(ToAgent::read(&mut main2).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if !input.fast_media));
+        let (mut fast2, peer2) = UnixStream::pair().unwrap();
+        fast2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ToDaemon::AcceptedFast(accept(1920)).write(&mut main2).unwrap();
+        relay::send_fast_channel(&main2, &peer2).unwrap();
+        drop(peer2);
+        let FastToAgent::Fence { seq } = FastToAgent::read(&mut fast1).unwrap().unwrap() else { panic!("expected handoff fence on old agent") };
+        FastToDaemon::FenceAck { seq }.write(&mut fast1).unwrap();
+        told_left(&main1);
+        broker.keyframe();
+        assert!(matches!(ToAgent::read(&mut main2).unwrap(), Some(ToAgent::Keyframe)));
+
+        // Desktop handoff to a WAN-capable agent receives `fast_media=true` plus replayed gaming and RTT.
+        let mut main3 = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into(), relay::WAN_IPC.into()]);
+        begin_switch(&shared, 3).unwrap();
+        assert!(matches!(ToAgent::read(&mut main3).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if input.fast_media));
+        let (mut fast3, peer3) = UnixStream::pair().unwrap();
+        fast3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        ToDaemon::AcceptedFast(accept(1920)).write(&mut main3).unwrap();
+        relay::send_fast_channel(&main3, &peer3).unwrap();
+        drop(peer3);
+        let FastToAgent::Fence { seq } = FastToAgent::read(&mut fast2).unwrap().unwrap() else { panic!("expected handoff fence on legacy agent") };
+        FastToDaemon::FenceAck { seq }.write(&mut fast2).unwrap();
+        let FastToAgent::Fence { seq } = FastToAgent::read(&mut fast3).unwrap().unwrap() else { panic!("expected configure fence on new agent") };
+        FastToDaemon::FenceAck { seq }.write(&mut fast3).unwrap();
+        assert!(matches!(
+            ToAgent::read(&mut main3).unwrap(),
+            Some(ToAgent::Message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: Some(true) }))
+        ));
+        assert!(matches!(ToAgent::read(&mut main3).unwrap(), Some(ToAgent::RttUs(28_500))));
+        told_left(&main2);
     }
 
     #[test]

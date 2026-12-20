@@ -122,6 +122,25 @@ impl VirtualDisplay {
         }
     }
 
+    /// Like [`Self::try_inject_sync`], queuing the event into the compositor's socket buffer
+    /// without flushing so consecutive buffered events can be flushed once via [`Self::flush_sync`].
+    pub fn try_inject_sync_no_flush(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        match self {
+            Self::Gnome(_) => None,
+            Self::Kde(d) => d.try_inject_sync_no_flush(event, size, scale),
+            Self::Wlroots(d) => d.try_inject_sync_no_flush(event, size, scale),
+        }
+    }
+
+    /// Flush any events queued with [`Self::try_inject_sync_no_flush`].
+    pub fn flush_sync(&self) -> Result<()> {
+        match self {
+            Self::Gnome(_) => Ok(()),
+            Self::Kde(d) => d.flush_sync(),
+            Self::Wlroots(d) => d.flush_sync(),
+        }
+    }
+
     /// Put one input event into the desktop.
     pub async fn inject(&self, event: &Event, size: (u32, u32), scale: f32) -> Result<()> {
         match self {

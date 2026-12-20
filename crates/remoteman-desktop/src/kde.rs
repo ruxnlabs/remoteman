@@ -364,6 +364,24 @@ impl VirtualDisplay {
     /// Tokio overhead. Returns `None` for `Event::Text` or when EIS cannot handle that event
     /// and the caller must fall back to async portal D-Bus in [`Self::inject`].
     pub fn try_inject_sync(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        self.try_inject_sync_inner(event, size, scale, true)
+    }
+
+    /// Like [`Self::try_inject_sync`], queuing the EIS frame without flushing the socket so a
+    /// burst of buffered events can be flushed once via [`Self::flush_sync`].
+    pub fn try_inject_sync_no_flush(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        self.try_inject_sync_inner(event, size, scale, false)
+    }
+
+    /// Flush any EIS frames queued with [`Self::try_inject_sync_no_flush`].
+    pub fn flush_sync(&self) -> Result<()> {
+        if let Some(e) = &self.eis {
+            e.flush();
+        }
+        Ok(())
+    }
+
+    fn try_inject_sync_inner(&self, event: &Event, size: (u32, u32), scale: f32, flush: bool) -> Option<Result<()>> {
         let scale = if scale > 0.0 { scale as f64 } else { 1.0 };
         let logical = (size.0 as f64 / scale, size.1 as f64 / scale);
         let fallback = || {
@@ -372,31 +390,85 @@ impl VirtualDisplay {
         };
         match event {
             Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => Some(Ok(())),
-            Event::PointerTo { x, y } => self.eis.as_ref().is_some_and(|e| e.pointer_to(&self.output, fallback(), *x, *y)).then_some(Ok(())),
+            Event::PointerTo { x, y } => self
+                .eis
+                .as_ref()
+                .is_some_and(|e| {
+                    if flush {
+                        e.pointer_to(&self.output, fallback(), *x, *y)
+                    } else {
+                        e.pointer_to_no_flush(&self.output, fallback(), *x, *y)
+                    }
+                })
+                .then_some(Ok(())),
             Event::PointerBy { dx, dy } => {
                 if *dx == 0.0 && *dy == 0.0 {
                     return Some(Ok(()));
                 }
-                self.eis.as_ref().is_some_and(|e| e.pointer_by(*dx, *dy)).then_some(Ok(()))
+                self.eis
+                    .as_ref()
+                    .is_some_and(|e| if flush { e.pointer_by(*dx, *dy) } else { e.pointer_by_no_flush(*dx, *dy) })
+                    .then_some(Ok(()))
             }
-            Event::Button { button, down } => self.eis.as_ref().is_some_and(|e| e.button(linux_button(*button), *down)).then_some(Ok(())),
-            Event::ButtonAt { x, y, button, down } => {
-                self.eis.as_ref().is_some_and(|e| e.button_at(&self.output, fallback(), *x, *y, linux_button(*button), *down)).then_some(Ok(()))
-            }
+            Event::Button { button, down } => self
+                .eis
+                .as_ref()
+                .is_some_and(|e| {
+                    if flush {
+                        e.button(linux_button(*button), *down)
+                    } else {
+                        e.button_no_flush(linux_button(*button), *down)
+                    }
+                })
+                .then_some(Ok(())),
+            Event::ButtonAt { x, y, button, down } => self
+                .eis
+                .as_ref()
+                .is_some_and(|e| {
+                    if flush {
+                        e.button_at(&self.output, fallback(), *x, *y, linux_button(*button), *down)
+                    } else {
+                        e.button_at_no_flush(&self.output, fallback(), *x, *y, linux_button(*button), *down)
+                    }
+                })
+                .then_some(Ok(())),
             Event::Scroll { dx, dy } => {
                 if *dx == 0.0 && *dy == 0.0 {
                     return Some(Ok(()));
                 }
                 // Event::Scroll is in display pixels; libei scroll takes logical pixels.
-                self.eis.as_ref().is_some_and(|e| e.scroll((*dx as f64 / scale) as f32, (*dy as f64 / scale) as f32)).then_some(Ok(()))
+                let (sdx, sdy) = ((*dx as f64 / scale) as f32, (*dy as f64 / scale) as f32);
+                self.eis
+                    .as_ref()
+                    .is_some_and(|e| if flush { e.scroll(sdx, sdy) } else { e.scroll_no_flush(sdx, sdy) })
+                    .then_some(Ok(()))
             }
             Event::Key { usage, down } => match hid_to_linux(*usage) {
-                Some(code) => self.eis.as_ref().is_some_and(|e| e.key(code as u32, *down)).then_some(Ok(())),
+                Some(code) => self
+                    .eis
+                    .as_ref()
+                    .is_some_and(|e| {
+                        if flush {
+                            e.key(code as u32, *down)
+                        } else {
+                            e.key_no_flush(code as u32, *down)
+                        }
+                    })
+                    .then_some(Ok(())),
                 None => Some(Ok(())),
             },
             Event::Touch { phase, slot, x, y } => {
                 let place = (*phase != TouchPhase::Up).then_some((*x, *y));
-                self.eis.as_ref().is_some_and(|e| e.touch(&self.output, fallback(), *slot as u32, *phase == TouchPhase::Down, place)).then_some(Ok(()))
+                self.eis
+                    .as_ref()
+                    .is_some_and(|e| {
+                        if flush {
+                            e.touch(&self.output, fallback(), *slot as u32, *phase == TouchPhase::Down, place)
+                        } else {
+                            e.touch_no_flush(&self.output, fallback(), *slot as u32, *phase == TouchPhase::Down, place)
+                        }
+                    })
+                    .then_some(Ok(()))
             }
             Event::Text(_) => None,
         }

@@ -215,7 +215,23 @@ impl VirtualDisplay {
             return None;
         }
         let mut input = self.input.lock().unwrap();
-        Some(input.inject(event, size, scale))
+        Some(input.inject(event, size, scale, true))
+    }
+
+    /// Like [`Self::try_inject_sync`], queuing the Wayland request without flushing the socket
+    /// so a burst of buffered events can be flushed once via [`Self::flush_sync`].
+    pub fn try_inject_sync_no_flush(&self, event: &Event, size: (u32, u32), scale: f32) -> Option<Result<()>> {
+        if matches!(event, Event::Text(_)) {
+            return None;
+        }
+        let mut input = self.input.lock().unwrap();
+        Some(input.inject(event, size, scale, false))
+    }
+
+    /// Flush any Wayland input events queued with [`Self::try_inject_sync_no_flush`].
+    pub fn flush_sync(&self) -> Result<()> {
+        let mut input = self.input.lock().unwrap();
+        input.flush()
     }
 
     /// Put one input event into the desktop. `size` is the monitor's size in pixels and
@@ -225,7 +241,7 @@ impl VirtualDisplay {
             return res;
         }
         let mut input = self.input.lock().unwrap();
-        input.inject(event, size, scale)
+        input.inject(event, size, scale, true)
     }
 
     /// End the session: the monitor goes, and the computer's own come back if they were off.
@@ -417,7 +433,11 @@ impl Input {
         self.modifiers();
     }
 
-    fn inject(&mut self, event: &Event, size: (u32, u32), scale: f32) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
+        self.conn.flush().context("talk to the compositor")
+    }
+
+    fn inject(&mut self, event: &Event, size: (u32, u32), scale: f32, flush: bool) -> Result<()> {
         let t = self.now();
         let p = &self.pointer;
         let scale = if scale > 0.0 { scale as f64 } else { 1.0 };
@@ -490,7 +510,9 @@ impl Input {
             Event::Text(text) => self.type_text(text)?,
             Event::Display(_) | Event::Pen { .. } | Event::Gamepad { .. } => return Ok(()),
         }
-        self.conn.flush().context("talk to the compositor")?;
+        if flush {
+            self.conn.flush().context("talk to the compositor")?;
+        }
         Ok(())
     }
 

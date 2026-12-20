@@ -5,10 +5,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, Link};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FileHeader, safe_file_name};
+use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FileHeader, VsyncDatagram, safe_file_name};
 use remoteman_desktop::clipboard::{self, Clipboard};
 use remoteman_audio::{DefaultSink, MicSource, SpeakerSink};
 use remoteman_core::{BlobEvent, Button, Display, Event, Message, Mode, Packet, Side};
@@ -21,10 +21,21 @@ fn modes() -> Vec<Mode> {
     crate::gpu::modes()
 }
 
+/// The modes in `host_modes` that the client also decodes, in the client's preferred order
+/// without duplicates.
+fn common_modes(decoders: &[Mode], host_modes: &[Mode]) -> Vec<Mode> {
+    let mut out = Vec::with_capacity(decoders.len().min(host_modes.len()));
+    for &m in decoders {
+        if host_modes.contains(&m) && !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// The modes this host encodes among those the client decodes, the client's favourite first.
 fn common(decoders: &[Mode]) -> Vec<Mode> {
-    let ours = modes();
-    decoders.iter().copied().filter(|m| ours.contains(m)).collect()
+    common_modes(decoders, &modes())
 }
 
 /// The first of `modes` that `open` succeeds with, and what it made. A card's encoder can lack
@@ -122,6 +133,9 @@ struct InputState {
     gamepad: Option<crate::gamepad::HostGamepad>,
     last_cursor: Arc<AtomicU64>,
     link: Option<Link>,
+    /// Held by the background flush worker while it holds a temporary `Arc<VirtualDisplay>`
+    /// clone so `close_desktop`'s `Arc::try_unwrap` never races a live flush.
+    flush_gate: Arc<Mutex<()>>,
 }
 
 impl Default for InputState {
@@ -134,19 +148,140 @@ impl Default for InputState {
             gamepad: None,
             last_cursor: Arc::new(AtomicU64::new(u64::MAX)),
             link: None,
+            flush_gate: Arc::new(Mutex::new(())),
         }
     }
 }
 
+#[derive(Default)]
+struct FlushPending {
+    primary: bool,
+    second: bool,
+    stop: bool,
+}
+
+/// Coalescing flush worker for `AgentInputBackend`.
+///
+/// Consecutive buffered events are written synchronously into the EIS / Wayland userspace socket
+/// buffer via `try_inject_sync_no_flush`, then flushed together in one syscall + one compositor
+/// wakeup per burst.
+struct InputFlusher {
+    pending: Arc<(Mutex<FlushPending>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputFlusher {
+    fn start(state: Arc<Mutex<InputState>>, flush_gate: Arc<Mutex<()>>) -> Self {
+        let pending = Arc::new((Mutex::new(FlushPending::default()), Condvar::new()));
+        let p = pending.clone();
+        let thread = std::thread::Builder::new()
+            .name("input-flush".into())
+            .spawn(move || {
+                crate::pipeline::boost_thread_priority();
+                let (lock, cvar) = &*p;
+                loop {
+                    let (flush_primary, flush_second, stop) = {
+                        let mut g = lock.lock().unwrap();
+                        while !g.primary && !g.second && !g.stop {
+                            g = cvar.wait(g).unwrap();
+                        }
+                        (
+                            std::mem::take(&mut g.primary),
+                            std::mem::take(&mut g.second),
+                            g.stop,
+                        )
+                    };
+                    if flush_primary || flush_second {
+                        let _gate = flush_gate.lock().unwrap();
+                        let (primary, second) = {
+                            let st = state.lock().unwrap();
+                            (
+                                flush_primary.then(|| st.primary.as_ref().map(|d| d.desktop.clone())).flatten(),
+                                flush_second.then(|| st.second.as_ref().map(|d| d.desktop.clone())).flatten(),
+                            )
+                        };
+                        if let Some(d) = primary
+                            && let Err(e) = d.flush_sync()
+                        {
+                            tracing::warn!("input flush: {e:#}");
+                        }
+                        if let Some(d) = second
+                            && let Err(e) = d.flush_sync()
+                        {
+                            tracing::warn!("input flush (second): {e:#}");
+                        }
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self { pending, thread }
+    }
+
+    fn mark_dirty(&self, primary: bool) {
+        let (lock, cvar) = &*self.pending;
+        let mut g = lock.lock().unwrap();
+        let was_dirty = g.primary || g.second;
+        if primary {
+            g.primary = true;
+        } else {
+            g.second = true;
+        }
+        if !was_dirty {
+            cvar.notify_one();
+        }
+    }
+
+    fn clear_dirty(&self, primary: bool) {
+        let (lock, _) = &*self.pending;
+        let mut g = lock.lock().unwrap();
+        if primary {
+            g.primary = false;
+        } else {
+            g.second = false;
+        }
+    }
+
+    fn stop(&mut self) {
+        {
+            let (lock, cvar) = &*self.pending;
+            let mut g = lock.lock().unwrap();
+            g.stop = true;
+            cvar.notify_one();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for InputFlusher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Dedicated serial input backend for the Linux agent. Runs synchronously on EIS / wlroots
-/// without Tokio overhead, and falls back to the desktop runtime only for async D-Bus calls.
+/// without Tokio overhead, batching consecutive buffered events into a single socket flush per
+/// burst, and falls back to the desktop runtime only for async D-Bus calls.
 struct AgentInputBackend {
     state: Arc<Mutex<InputState>>,
     runtime: tokio::runtime::Handle,
+    flusher: Option<InputFlusher>,
+    prioritized: bool,
 }
 
 impl AgentInputBackend {
-    fn inject_event(&self, event: Event, release: bool) -> (bool, bool, Option<Link>) {
+    fn ensure_priority(&mut self) {
+        if !self.prioritized {
+            self.prioritized = true;
+            crate::pipeline::boost_thread_priority();
+        }
+    }
+
+    fn inject_event(&mut self, event: Event, release: bool, flush_now: bool) -> (bool, bool, Option<Link>) {
         // The desktop takes a moment to notice where a new display's pointer has first been
         // put on GNOME Shell 51; KDE EIS and wlroots do not need this settle sleep.
         const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
@@ -159,7 +294,23 @@ impl AgentInputBackend {
                 return (true, true, None);
             }
             if let Event::Display(index) = event {
+                let prev = st.target;
                 st.target = index;
+                if prev != index {
+                    let prev_primary = prev != 1 || st.second.is_none();
+                    let prev_desktop = if prev_primary {
+                        st.primary.as_ref().map(|d| d.desktop.clone())
+                    } else {
+                        st.second.as_ref().map(|d| d.desktop.clone())
+                    };
+                    drop(st);
+                    if let Some(flusher) = &self.flusher {
+                        flusher.clear_dirty(prev_primary);
+                    }
+                    if let Some(d) = prev_desktop {
+                        let _ = d.flush_sync();
+                    }
+                }
                 return (true, true, None);
             }
             let pointing = matches!(
@@ -201,9 +352,31 @@ impl AgentInputBackend {
         if let Some(wait) = wait {
             std::thread::sleep(wait);
         }
-        let result = match desktop.try_inject_sync(&event, size, scale) {
-            Some(r) => r,
-            None => self.runtime.block_on(desktop.inject(&event, size, scale)),
+        let result = if !flush_now && let Some(flusher) = &self.flusher {
+            match desktop.try_inject_sync_no_flush(&event, size, scale) {
+                Some(Ok(())) => {
+                    flusher.mark_dirty(primary_target);
+                    Ok(())
+                }
+                Some(Err(e)) => Err(e),
+                None => {
+                    // Preserve strict FIFO order before falling back to async D-Bus injection.
+                    flusher.clear_dirty(primary_target);
+                    let _ = desktop.flush_sync();
+                    self.runtime.block_on(desktop.inject(&event, size, scale))
+                }
+            }
+        } else {
+            if let Some(flusher) = &self.flusher {
+                flusher.clear_dirty(primary_target);
+            }
+            match desktop.try_inject_sync(&event, size, scale) {
+                Some(r) => r,
+                None => {
+                    let _ = desktop.flush_sync();
+                    self.runtime.block_on(desktop.inject(&event, size, scale))
+                }
+            }
         };
         if let Err(e) = result {
             tracing::warn!("input: {e:#}");
@@ -220,8 +393,9 @@ impl AgentInputBackend {
 
 impl InputBackend for AgentInputBackend {
     fn input(&mut self, event: Event) {
+        self.ensure_priority();
         let is_motion = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. });
-        let (ok, primary, link) = self.inject_event(event, false);
+        let (ok, primary, link) = self.inject_event(event, false, false);
         if !ok && is_motion && primary
             && let Some(link) = link
         {
@@ -230,12 +404,14 @@ impl InputBackend for AgentInputBackend {
     }
 
     fn release_input(&mut self, up: Event) {
-        let _ = self.inject_event(up, true);
+        self.ensure_priority();
+        let _ = self.inject_event(up, true, true);
     }
 
     fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
+        self.ensure_priority();
         let before = probe.then(|| self.current_cursor()).flatten();
-        let (ok, primary, _) = self.inject_event(Event::Button { button, down: true }, false);
+        let (ok, primary, _) = self.inject_event(Event::Button { button, down: true }, false, true);
         if !ok || !primary {
             return None;
         }
@@ -243,8 +419,9 @@ impl InputBackend for AgentInputBackend {
     }
 
     fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        self.ensure_priority();
         let before = (receipt == Some(true)).then(|| self.current_cursor()).flatten();
-        let (ok, primary, link) = self.inject_event(Event::ButtonAt { x, y, button, down }, false);
+        let (ok, primary, link) = self.inject_event(Event::ButtonAt { x, y, button, down }, false, receipt.is_some());
         if !ok {
             if primary
                 && let Some(link) = link
@@ -257,6 +434,12 @@ impl InputBackend for AgentInputBackend {
             return Some(ClickSample { before, after: [x, y] });
         }
         None
+    }
+
+    fn finish_input(&mut self) {
+        if let Some(mut flusher) = self.flusher.take() {
+            flusher.stop();
+        }
     }
 }
 
@@ -387,6 +570,10 @@ pub struct Agent {
     ending: Option<tokio::task::JoinHandle<()>>,
     /// For tests: how many clients have been told this computer is logging in.
     told_logging_in: u32,
+    /// Client interactive gaming hint, preserved across display/codec restarts.
+    gaming: bool,
+    /// Last smoothed path RTT in microseconds, preserved across display/codec restarts.
+    rtt_us: u64,
 }
 
 /// How long a login screen's session is kept after its client has gone.
@@ -462,7 +649,17 @@ impl Agent {
             tracing::info!("this is a login screen's session: no files, no clipboard, and it ends when its client goes");
         }
 
-        Ok(Self { runtime, bitrate, refs, allowed, login_screen, clipboard_wanted: false, sound: None, microphone: None, mic_count: (0, 0, None), camera: None, early: Vec::new(), last_copy: Arc::default(), take_output, copies: Arc::default(), live: None, input: Arc::default(), unlocked_for_client: false, wrong: (0, None), ending: None, told_logging_in: 0 })
+        Ok(Self { runtime, bitrate, refs, allowed, login_screen, clipboard_wanted: false, sound: None, microphone: None, mic_count: (0, 0, None), camera: None, early: Vec::new(), last_copy: Arc::default(), take_output, copies: Arc::default(), live: None, input: Arc::default(), unlocked_for_client: false, wrong: (0, None), ending: None, told_logging_in: 0, gaming: false, rtt_us: 0 })
+    }
+
+    fn set_gaming(&mut self, on: bool) {
+        self.gaming = on;
+        if let Some(l) = &self.live {
+            l.pipeline.set_gaming(on);
+            if let Some(second) = &l.second {
+                second.pipeline.set_gaming(on);
+            }
+        }
     }
 
     /// What the picture is encoded at when the client's ceiling is `ceiling`.
@@ -539,7 +736,7 @@ impl Agent {
             }
             tracing::warn!("couldn't give the display its refresh rate and scale: {e:#}");
         }
-        let (picture, bitrate, refs) = (desktop.picture(), self.rate(ceiling), self.refs);
+        let (picture, bitrate, refs, gaming, rtt_us) = (desktop.picture(), self.rate(ceiling), self.refs, self.gaming, self.rtt_us);
         let clamped_scale = screen.scale.clamp(1.0, 4.0);
         let linear_scale = desktop.pointer_curve_linear_scale(clamped_scale);
         let last_cursor = Arc::new(AtomicU64::new(u64::MAX));
@@ -559,6 +756,8 @@ impl Agent {
                 refs,
                 last_cursor: Some(last_cursor.clone()),
                 linear_pointer_curve: linear_scale.is_some(),
+                gaming,
+                rtt_us,
             };
             Pipeline::start(settings, link.clone())
         });
@@ -698,11 +897,13 @@ impl Agent {
     fn second_display(&mut self, on: bool, display: Option<Display>, side: Side) {
         let Some(l) = self.live.as_mut() else { return };
         if let Some(old) = l.second.take() {
-            {
+            let flush_gate = {
                 let mut input = self.input.lock().unwrap();
                 input.second = None;
                 input.target = 0;
-            }
+                input.flush_gate.clone()
+            };
+            drop(flush_gate.lock().unwrap());
             old.placing.abort();
             drop(old.pipeline);
             close_desktop(&self.runtime, old.desktop);
@@ -746,6 +947,8 @@ impl Agent {
             refs: self.refs,
             last_cursor: None,
             linear_pointer_curve: false,
+            gaming: self.gaming,
+            rtt_us: self.rtt_us,
         };
         let pipeline = match Pipeline::start(settings, second) {
             Ok(p) => p,
@@ -769,7 +972,7 @@ impl Agent {
     /// Stop the picture and take the display away. Files half received are thrown away.
     fn stop(&mut self) -> Option<(Live, Option<crate::gamepad::HostGamepad>)> {
         let mut l = self.live.take()?;
-        let gamepad = {
+        let (gamepad, flush_gate) = {
             let mut input = self.input.lock().unwrap();
             input.primary = None;
             input.second = None;
@@ -777,8 +980,9 @@ impl Agent {
             input.pointed = None;
             input.link = None;
             input.last_cursor.store(u64::MAX, Ordering::Release);
-            input.gamepad.take()
+            (input.gamepad.take(), input.flush_gate.clone())
         };
+        drop(flush_gate.lock().unwrap());
         *self.allowed.link.lock().unwrap() = None;
         // The second display goes with the first.
         if let Some(second) = l.second.take() {
@@ -1056,9 +1260,13 @@ impl Agent {
         }
     }
 
-    /// The client changed what it wants: a new ceiling for the bitrate takes effect in the
-    /// running picture; another display or other decoders start the picture afresh.
-    fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>) {
+    /// The client changed what it wants: a new ceiling for the bitrate or gaming hint takes effect
+    /// in the running picture without tearing down the display; another display or other decoders
+    /// start the picture afresh.
+    fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>, gaming: Option<bool>) {
+        if let Some(on) = gaming {
+            self.set_gaming(on);
+        }
         let Some(l) = self.live.as_mut() else { return };
         if let Some(b) = bitrate {
             l.ceiling = b;
@@ -1241,7 +1449,11 @@ impl HostHandler for Agent {
                 }
             }
             *last = Some(packet.seq);
-            microphone.push(remoteman_audio::Packet { seq: packet.seq, capture_us: packet.time_us, data: packet.data.clone() });
+            if let Some(l) = &self.live {
+                microphone.push_packet(packet.seq, packet.start, &packet.data, false, l.link.now_us());
+            } else {
+                microphone.push(remoteman_audio::Packet { seq: packet.seq, capture_us: packet.time_us, data: packet.data.clone() });
+            }
         }
     }
 
@@ -1264,7 +1476,7 @@ impl HostHandler for Agent {
 
     fn message(&mut self, message: &Message) {
         match message {
-            Message::Configure { display, bitrate, decoders, .. } => self.configure(*display, *bitrate, decoders.clone()),
+            Message::Configure { display, bitrate, decoders, gaming, .. } => self.configure(*display, *bitrate, decoders.clone(), *gaming),
             Message::Clipboard { on } => {
                 self.clipboard_wanted = *on;
                 self.share_clipboard(*on);
@@ -1312,6 +1524,36 @@ impl HostHandler for Agent {
         }
     }
 
+    fn default_bitrate(&mut self) -> u32 {
+        self.bitrate
+    }
+
+    fn bitrate(&mut self, bits_per_second: u32) {
+        if let Some(l) = &self.live {
+            l.pipeline.set_bitrate(bits_per_second.clamp(*BITRATE.start(), *BITRATE.end()));
+        }
+    }
+
+    fn gaming(&mut self, on: bool) {
+        self.set_gaming(on);
+    }
+
+    fn rtt_us(&mut self, rtt_us: u64) {
+        self.rtt_us = rtt_us;
+        if let Some(l) = &self.live {
+            l.pipeline.set_rtt_us(rtt_us);
+            if let Some(second) = &l.second {
+                second.pipeline.set_rtt_us(rtt_us);
+            }
+        }
+    }
+
+    fn vsync_phase(&mut self, phase: VsyncDatagram) {
+        if let Some(l) = &self.live {
+            l.pipeline.set_vsync_phase(phase);
+        }
+    }
+
     fn keyframe(&mut self) {
         if let Some(l) = &self.live {
             l.pipeline.request_keyframe();
@@ -1325,36 +1567,42 @@ impl HostHandler for Agent {
     }
 
     fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+        let flush_gate = self.input.lock().unwrap().flush_gate.clone();
+        let flusher = InputFlusher::start(self.input.clone(), flush_gate);
         Some(Box::new(AgentInputBackend {
             state: self.input.clone(),
             runtime: self.runtime.handle().clone(),
+            flusher: Some(flusher),
+            prioritized: false,
         }))
     }
 
     fn input(&mut self, event: Event) {
         self.clipboard_switched_off();
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone(), flusher: None, prioritized: true };
         backend.input(event);
     }
 
     fn release_input(&mut self, up: Event) {
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone(), flusher: None, prioritized: true };
         backend.release_input(up);
     }
 
     fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone(), flusher: None, prioritized: true };
         backend.click(button, probe)
     }
 
     fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone(), flusher: None, prioritized: true };
         backend.button_at(x, y, button, down, receipt)
     }
 
     fn left(&mut self) {
         *self.allowed.now.lock().unwrap() = None;
         self.clipboard_wanted = false;
+        self.gaming = false;
+        self.rtt_us = 0;
         self.drop_camera();
         self.drop_microphone();
         self.sound = None;
@@ -1475,5 +1723,75 @@ mod tests {
             Some(Message::PointerCurve { speed: 14, accel: 0, dpi: 192, refresh: 144, .. })
         ));
         assert!(pointer_curve_message(1.333, 1.333, 60).is_none());
+    }
+
+    #[test]
+    fn agent_exposes_default_bitrate_and_tracks_wan_hints_across_configure() {
+        let mut agent = Agent::new(150_000_000, None, Allowed::default(), false).unwrap();
+        assert_eq!(agent.default_bitrate(), 150_000_000);
+        agent.gaming(true);
+        assert!(agent.gaming);
+        agent.rtt_us(34_000);
+        assert_eq!(agent.rtt_us, 34_000);
+        // Configure with gaming=Some(false) updates state cleanly without live display.
+        agent.message(&Message::Configure { display: None, bitrate: Some(40_000_000), decoders: None, adapt: None, gaming: Some(false) });
+        assert!(!agent.gaming);
+        agent.left();
+        assert!(!agent.gaming);
+        assert_eq!(agent.rtt_us, 0);
+
+        // InputFlusher coalesces burst marks and joins cleanly on drop/stop.
+        let state = Arc::new(Mutex::new(InputState::default()));
+        let gate = state.lock().unwrap().flush_gate.clone();
+        let mut flusher = InputFlusher::start(state, gate);
+        for _ in 0..32 {
+            flusher.mark_dirty(true);
+        }
+        flusher.clear_dirty(false);
+        flusher.stop();
+    }
+
+    #[test]
+    fn negotiates_8bit_sdr_vs_10bit_by_client_preference_order() {
+        let m = |codec, chroma, depth| Mode { codec, chroma, depth };
+        let av1_10 = m(Codec::Av1, Chroma::C420, 10);
+        let hevc_444_10 = m(Codec::Hevc, Chroma::C444, 10);
+        let hevc_10 = m(Codec::Hevc, Chroma::C420, 10);
+        let av1_8 = m(Codec::Av1, Chroma::C420, 8);
+        let hevc_8 = m(Codec::Hevc, Chroma::C420, 8);
+        let hevc_444_8 = m(Codec::Hevc, Chroma::C444, 8);
+
+        let nvenc_host = [av1_10, hevc_444_10, hevc_10, av1_8, hevc_8];
+        let vaapi_hevc_only = [hevc_10, hevc_8];
+
+        // SDR Gaming Mode client (via GamingModePolicy::prioritize_decoders) puts 8-bit first.
+        let client_hw = [av1_10, hevc_444_10, hevc_10];
+        let sdr_gaming_offer = remoteman_core::wan_input::GamingModePolicy::prioritize_decoders(&client_hw, false, true);
+        assert_eq!(sdr_gaming_offer, vec![av1_8, av1_10, hevc_8, hevc_10]);
+
+        // On Ada/Blackwell NVENC (supports AV1): picks 8-bit AV1 NV12 first.
+        let negotiated = common_modes(&sdr_gaming_offer, &nvenc_host);
+        assert_eq!(negotiated, vec![av1_8, av1_10, hevc_8, hevc_10]);
+        assert_eq!(first_opened(&negotiated, |_| Ok(())).map(|(mode, _)| mode), Ok(av1_8));
+
+        // On pre-Ada NVENC (refuses AV1): falls cleanly through to 8-bit HEVC NV12.
+        let pre_ada = first_opened(&negotiated, |mode| {
+            if mode.codec == Codec::Av1 { anyhow::bail!("no AV1 on pre-Ada") } else { Ok(()) }
+        });
+        assert_eq!(pre_ada.map(|(mode, _)| mode), Ok(hevc_8));
+
+        // On HEVC-only VA-API host: skips unsupported AV1 and picks 8-bit HEVC NV12 directly.
+        let vaapi_neg = common_modes(&sdr_gaming_offer, &vaapi_hevc_only);
+        assert_eq!(vaapi_neg, vec![hevc_8, hevc_10]);
+        assert_eq!(first_opened(&vaapi_neg, |_| Ok(())).map(|(mode, _)| mode), Ok(hevc_8));
+
+        // Desktop / HDR / legacy 10-bit client keeps 10-bit P010 / 4:4:4 ahead of 8-bit.
+        let hdr_offer = remoteman_core::wan_input::GamingModePolicy::prioritize_decoders(&client_hw, true, true);
+        assert_eq!(common_modes(&hdr_offer, &nvenc_host), vec![av1_10, hevc_10]);
+        assert_eq!(common_modes(&[av1_10, hevc_444_10, hevc_10, av1_8, hevc_8], &nvenc_host).first(), Some(&av1_10));
+        assert_eq!(common_modes(&[av1_10, hevc_10, hevc_8], &vaapi_hevc_only).first(), Some(&hevc_10));
+
+        // 8-bit 4:4:4 is never offered by the host, and duplicate client entries are deduplicated.
+        assert_eq!(common_modes(&[hevc_444_8, hevc_444_10, hevc_444_10], &nvenc_host), vec![hevc_444_10]);
     }
 }

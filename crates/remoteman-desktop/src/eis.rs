@@ -119,12 +119,38 @@ impl Eis {
         (x as f32, y as f32)
     }
 
+    /// Monotonic timestamp in microseconds (`CLOCK_MONOTONIC`) for `ei_device.frame()`.
     fn now() -> u64 {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as u64)
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid writable `libc::timespec`.
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0
+            && ts.tv_sec >= 0
+            && ts.tv_nsec >= 0
+        {
+            (ts.tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add((ts.tv_nsec as u64) / 1_000)
+        } else {
+            0
+        }
+    }
+
+    /// Flush all queued EIS frames to KWin in one socket write.
+    pub(crate) fn flush(&self) {
+        let _ = self.context.flush();
     }
 
     /// Move the pointer by `(dx, dy)` relative to its current position.
     pub(crate) fn pointer_by(&self, dx: f32, dy: f32) -> bool {
+        self.pointer_by_inner(dx, dy, true)
+    }
+
+    /// Like [`Self::pointer_by`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn pointer_by_no_flush(&self, dx: f32, dy: f32) -> bool {
+        self.pointer_by_inner(dx, dy, false)
+    }
+
+    fn pointer_by_inner(&self, dx: f32, dy: f32, flush: bool) -> bool {
         if dx == 0.0 && dy == 0.0 {
             return true;
         }
@@ -132,29 +158,53 @@ impl Eis {
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.rel_pointer.is_some()) else { return false };
         l.rel_pointer.as_ref().unwrap().motion_relative(dx, dy);
         l.device.frame(l.serial, Self::now());
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
     /// Move the pointer to a point of `output`. False if KWin gives us no device for it.
     pub(crate) fn pointer_to(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32) -> bool {
+        self.pointer_to_inner(output, fallback, x, y, true)
+    }
+
+    /// Like [`Self::pointer_to`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn pointer_to_no_flush(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32) -> bool {
+        self.pointer_to_inner(output, fallback, x, y, false)
+    }
+
+    fn pointer_to_inner(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32, flush: bool) -> bool {
         let s = self.state.lock().unwrap();
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.pointer.is_some()) else { return false };
         let (x, y) = Self::place(l.info.regions(), output, fallback, x, y);
         l.pointer.as_ref().unwrap().motion_absolute(x, y);
         l.device.frame(l.serial, Self::now());
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
     /// Press or release a mouse button (`linux/input-event-codes.h` code).
     pub(crate) fn button(&self, code: u32, down: bool) -> bool {
+        self.button_inner(code, down, true)
+    }
+
+    /// Like [`Self::button`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn button_no_flush(&self, code: u32, down: bool) -> bool {
+        self.button_inner(code, down, false)
+    }
+
+    fn button_inner(&self, code: u32, down: bool, flush: bool) -> bool {
         let s = self.state.lock().unwrap();
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.button.is_some()) else { return false };
         let state = if down { ei::button::ButtonState::Press } else { ei::button::ButtonState::Released };
         l.button.as_ref().unwrap().button(code, state);
         l.device.frame(l.serial, Self::now());
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
@@ -162,6 +212,15 @@ impl Eis {
     /// when both capabilities share a device, or back-to-back in a single socket flush when KWin
     /// separates them across devices.
     pub(crate) fn button_at(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32, code: u32, down: bool) -> bool {
+        self.button_at_inner(output, fallback, x, y, code, down, true)
+    }
+
+    /// Like [`Self::button_at`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn button_at_no_flush(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32, code: u32, down: bool) -> bool {
+        self.button_at_inner(output, fallback, x, y, code, down, false)
+    }
+
+    fn button_at_inner(&self, output: &str, fallback: (f64, f64, f64, f64), x: f32, y: f32, code: u32, down: bool, flush: bool) -> bool {
         let s = self.state.lock().unwrap();
         let state = if down { ei::button::ButtonState::Press } else { ei::button::ButtonState::Released };
         let now = Self::now();
@@ -170,7 +229,9 @@ impl Eis {
             l.pointer.as_ref().unwrap().motion_absolute(px, py);
             l.button.as_ref().unwrap().button(code, state);
             l.device.frame(l.serial, now);
-            let _ = self.context.flush();
+            if flush {
+                let _ = self.context.flush();
+            }
             return true;
         }
         let Some(p) = s.devices.iter().find(|l| l.serial != 0 && l.pointer.is_some()) else { return false };
@@ -180,12 +241,23 @@ impl Eis {
         p.device.frame(p.serial, now);
         b.button.as_ref().unwrap().button(code, state);
         b.device.frame(b.serial, now);
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
     /// Smooth scroll in logical pixels; positive `dy` scrolls down (matching libei / Wayland).
     pub(crate) fn scroll(&self, dx: f32, dy: f32) -> bool {
+        self.scroll_inner(dx, dy, true)
+    }
+
+    /// Like [`Self::scroll`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn scroll_no_flush(&self, dx: f32, dy: f32) -> bool {
+        self.scroll_inner(dx, dy, false)
+    }
+
+    fn scroll_inner(&self, dx: f32, dy: f32, flush: bool) -> bool {
         if dx == 0.0 && dy == 0.0 {
             return true;
         }
@@ -193,23 +265,45 @@ impl Eis {
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.scroll.is_some()) else { return false };
         l.scroll.as_ref().unwrap().scroll(dx, dy);
         l.device.frame(l.serial, Self::now());
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
     /// Press or release a keyboard key (`linux/input-event-codes.h` evdev keycode).
     pub(crate) fn key(&self, code: u32, down: bool) -> bool {
+        self.key_inner(code, down, true)
+    }
+
+    /// Like [`Self::key`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn key_no_flush(&self, code: u32, down: bool) -> bool {
+        self.key_inner(code, down, false)
+    }
+
+    fn key_inner(&self, code: u32, down: bool, flush: bool) -> bool {
         let s = self.state.lock().unwrap();
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.keyboard.is_some()) else { return false };
         let state = if down { ei::keyboard::KeyState::Press } else { ei::keyboard::KeyState::Released };
         l.keyboard.as_ref().unwrap().key(code, state);
         l.device.frame(l.serial, Self::now());
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
     /// A touch going down, moving (`Some` place) or lifting (`None`).
     pub(crate) fn touch(&self, output: &str, fallback: (f64, f64, f64, f64), slot: u32, down: bool, at: Option<(f32, f32)>) -> bool {
+        self.touch_inner(output, fallback, slot, down, at, true)
+    }
+
+    /// Like [`Self::touch`], leaving the EIS socket unflushed until [`Self::flush`].
+    pub(crate) fn touch_no_flush(&self, output: &str, fallback: (f64, f64, f64, f64), slot: u32, down: bool, at: Option<(f32, f32)>) -> bool {
+        self.touch_inner(output, fallback, slot, down, at, false)
+    }
+
+    fn touch_inner(&self, output: &str, fallback: (f64, f64, f64, f64), slot: u32, down: bool, at: Option<(f32, f32)>, flush: bool) -> bool {
         let s = self.state.lock().unwrap();
         let Some(l) = s.devices.iter().find(|l| l.serial != 0 && l.touch.is_some()) else { return false };
         let touch = l.touch.as_ref().unwrap();
@@ -221,7 +315,9 @@ impl Eis {
             None => touch.up(slot),
         }
         l.device.frame(l.serial, Self::now());
-        let _ = self.context.flush();
+        if flush {
+            let _ = self.context.flush();
+        }
         true
     }
 
@@ -358,5 +454,18 @@ mod tests {
         // Zero-sized fallback doesn't underflow below rx/ry.
         let (zx, zy) = Eis::place(&[], "Virtual-1", (100.0, 200.0, 0.0, 0.0), 1.0, 1.0);
         assert_eq!((zx, zy), (100.0, 200.0));
+    }
+
+    #[test]
+    fn now_uses_clock_monotonic_microseconds() {
+        let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `ts` is a valid writable `libc::timespec`.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) }, 0);
+        let expected = (ts.tv_sec as u64) * 1_000_000 + (ts.tv_nsec as u64) / 1_000;
+        let a = Eis::now();
+        let b = Eis::now();
+        assert!(b >= a, "CLOCK_MONOTONIC moved backwards: {a} -> {b}");
+        assert!(a >= expected, "Eis::now() ({a}) behind CLOCK_MONOTONIC ({expected})");
+        assert!(a.saturating_sub(expected) < 5_000_000, "Eis::now() ({a}) diverged from CLOCK_MONOTONIC ({expected})");
     }
 }
