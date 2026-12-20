@@ -1649,9 +1649,9 @@ mod wan_pacing_tests {
         // Legacy viewer sending 2_500 us margin gets floored to 4_500 us.
         let v_legacy = VsyncDatagram { next_vsync_host_us: 100_000, period_us: 16_667, margin_us: 2_500 };
         let clean_spread = wan_frame_spread_us(60, true);
-        assert_eq!(clean_spread, 4_166);
-        assert_eq!(vsync_lead_us(4_000, 32_000, clean_spread, 2_500), 28_666);
-        let clean_target = 100_000i128 - 28_666;
+        assert_eq!(clean_spread, 6_999);
+        assert_eq!(vsync_lead_us(4_000, 32_000, clean_spread, 2_500), 31_499);
+        let clean_target = 100_000i128 - 31_499;
         assert_eq!(compute_vsync_slew_us(clean_target, v_legacy, stream_60, 4_000, 32_000, clean_spread, true), Some(0));
         // 2 ms late relative to WAN target -> pulls earlier by -1000 us.
         assert_eq!(

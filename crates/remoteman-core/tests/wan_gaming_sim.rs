@@ -606,15 +606,15 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     assert_eq!(tailnet_max, 1156);
 
     // Part A: 120 KB (~105+ fragments) video frame + urgent audio/cursor preemption in DatagramPacer.
-    // Clean WAN defaults to tight 25% spread (~4.17 ms at 60 Hz) and 19.2 KiB queue cap.
+    // Clean WAN defaults to 42% spread (~7.0 ms at 60 Hz) and 14.4 KiB queue cap.
     let mut pacer = DatagramPacer::new(60);
     pacer.set_min_rtt_us(32_000);
     assert!(!pacer.is_lan_bypass());
     assert!(pacer.is_clean_wan());
     assert_eq!(pacer.max_quinn_queued_bytes(), CLEAN_WAN_QUINN_QUEUE_CAP);
     let expected_clean_spread = pacer.frame_spread();
-    // 60 Hz => 16_666 us interval => 25% spread = 4_166 us (~4.17 ms).
-    assert!((4_100..=4_250).contains(&expected_clean_spread.as_micros()));
+    // 60 Hz => 16_666 us interval => 42% spread = 6_999 us (~7.0 ms).
+    assert!((6_900..=7_050).contains(&expected_clean_spread.as_micros()));
 
     let big_frame = ProtoFrame {
         key: true,
@@ -719,13 +719,13 @@ fn wan_pacer_urgent_audio_preempts_video_and_rate_controller_converges() {
     let total_spread_us = *video_times_us.last().unwrap();
     assert!(
         total_spread_us.abs_diff(expected_clean_spread.as_micros() as u64) <= 100,
-        "clean WAN video spread {total_spread_us} us differed from 25% frame spread {} us",
+        "clean WAN video spread {total_spread_us} us differed from 42% frame spread {} us",
         expected_clean_spread.as_micros()
     );
     let mid_us = video_times_us[total_video_packets / 2];
     assert!(
-        (1_700..=2_500).contains(&mid_us),
-        "clean WAN midpoint video fragment left at {mid_us} us (expected ~2083 us)"
+        (3_000..=4_000).contains(&mid_us),
+        "clean WAN midpoint video fragment left at {mid_us} us (expected ~3500 us)"
     );
 
     // Under WAN congestion (>= 8 ms queuing), pacer falls back smoothly to 60% spread (~10 ms),

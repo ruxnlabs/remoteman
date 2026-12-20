@@ -335,11 +335,14 @@ impl OutputMixer {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn monotonic_us() -> u64 {
+/// Current kernel `CLOCK_MONOTONIC` timestamp in microseconds.
+#[cfg(unix)]
+pub fn monotonic_now_us() -> u64 {
     use rustix::time::{ClockId, clock_gettime};
     let t = clock_gettime(ClockId::Monotonic);
-    t.tv_sec as u64 * 1_000_000 + t.tv_nsec as u64 / 1000
+    (t.tv_sec.max(0) as u64)
+        .saturating_mul(1_000_000)
+        .saturating_add(t.tv_nsec.max(0) as u64 / 1_000)
 }
 
 /// The way to one connected client. Cheap to clone; usable from any thread.
@@ -360,6 +363,9 @@ pub struct Link {
     frames: tokio::sync::mpsc::Sender<Out>,
     cursor: tokio::sync::mpsc::UnboundedSender<CursorMsg>,
     clock: Instant,
+    /// Shared kernel `CLOCK_MONOTONIC` session epoch in microseconds (`0` = unset, fall back to
+    /// local `Instant::now()`).
+    clock_origin_us: Arc<AtomicU64>,
     frame_timing: bool,
     /// What is sent through this copy is the second display's picture.
     second: bool,
@@ -388,15 +394,22 @@ impl Link {
     pub(crate) fn agent_pipe(elapsed_us: u64, origin: Option<u64>, input: InputConfig) -> (Link, LinkEnd) {
         let (frames, frame_rx) = tokio::sync::mpsc::channel::<Out>(1);
         let (cursor, cursor_rx) = tokio::sync::mpsc::unbounded_channel::<CursorMsg>();
+        let initial_origin = origin.unwrap_or(0);
         // Account for time spent handing off the desktop between processes.
-        #[cfg(target_os = "linux")]
-        let elapsed_us = origin.map_or(elapsed_us, |start| monotonic_us().saturating_sub(start));
+        #[cfg(unix)]
+        let elapsed_us = if initial_origin != 0 {
+            monotonic_now_us().saturating_sub(initial_origin)
+        } else {
+            elapsed_us
+        };
         let now = Instant::now();
         let clock = now.checked_sub(Duration::from_micros(elapsed_us)).unwrap_or(now);
         let motion = (input.input_mode >= InputMode::Motion).then(|| Arc::new(AtomicU64::new(0)));
         let cursor_epoch = motion.as_ref().map(|_| Arc::new(AtomicU32::new(1)));
         let link = Link {
-            frames, cursor, clock, frame_timing: origin.is_some(), second: false, input, motion, cursor_epoch,
+            frames, cursor, clock,
+            clock_origin_us: Arc::new(AtomicU64::new(initial_origin)),
+            frame_timing: origin.is_some(), second: false, input, motion, cursor_epoch,
             target_bps: Arc::new(AtomicU32::new(0)),
             pacer_spread_us: Arc::new(AtomicU64::new(u64::MAX)),
             vsync_phase: Arc::new(Mutex::new(None)),
@@ -405,6 +418,26 @@ impl Link {
             feedback: None,
         };
         (link, LinkEnd { frames: frame_rx, cursor: cursor_rx })
+    }
+
+    /// Kernel `CLOCK_MONOTONIC` session epoch in microseconds, if set on Unix hosts.
+    pub fn clock_origin_monotonic_us(&self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            let origin = self.clock_origin_us.load(Ordering::Acquire);
+            (origin != 0).then_some(origin)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Synchronize this link's session clock epoch to a kernel `CLOCK_MONOTONIC` timestamp
+    /// (microseconds) from the owning daemon so cross-process timestamps share one epoch.
+    /// Passing `0` clears the origin and falls back to the local `Instant` clock.
+    pub fn set_clock_origin_monotonic_us(&self, origin_us: u64) {
+        self.clock_origin_us.store(origin_us, Ordering::Release);
     }
 
     /// Latest display Vsync-phase feedback received from the client, if any.
@@ -455,6 +488,13 @@ impl Link {
 
     /// This session's clock in microseconds: stamp each frame with it when it is captured.
     pub fn now_us(&self) -> u64 {
+        #[cfg(unix)]
+        {
+            let origin = self.clock_origin_us.load(Ordering::Acquire);
+            if origin != 0 {
+                return monotonic_now_us().saturating_sub(origin);
+            }
+        }
         self.clock.elapsed().as_micros() as u64
     }
 
@@ -2060,6 +2100,20 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
         }
     };
     let clock = Instant::now();
+    #[cfg(unix)]
+    let clock_origin_us = Arc::new(AtomicU64::new(monotonic_now_us().max(1)));
+    #[cfg(not(unix))]
+    let clock_origin_us = Arc::new(AtomicU64::new(0));
+    let session_now_us = || -> u64 {
+        #[cfg(unix)]
+        {
+            let origin = clock_origin_us.load(Ordering::Acquire);
+            if origin != 0 {
+                return monotonic_now_us().saturating_sub(origin);
+            }
+        }
+        clock.elapsed().as_micros() as u64
+    };
     // A completed or cancelled serve may still have a stream reader in a
     // synchronous parse, even when QUIC hasn't signalled closure yet.
     let _end_input = input::EndDevice(&gate, None);
@@ -2084,7 +2138,9 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
     }));
     let input = InputConfig { input_mode, absolute_motion, button_at, pointer_curve, click_feedback, fast_media: false };
     let link = Link {
-        frames: frame_tx, cursor: cursor_tx, clock, frame_timing, second: false, input, motion, cursor_epoch: cursor_epoch.clone(),
+        frames: frame_tx, cursor: cursor_tx, clock,
+        clock_origin_us: clock_origin_us.clone(),
+        frame_timing, second: false, input, motion, cursor_epoch: cursor_epoch.clone(),
         target_bps: target_bps.clone(),
         pacer_spread_us: pacer_spread_us.clone(),
         vsync_phase: latest_vsync.clone(),
@@ -2095,12 +2151,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     let client_name = name.trim().to_owned();
     #[cfg(target_os = "linux")]
-    let frame_clock_us = frame_timing.then(|| {
-        // Read `link.now_us()` first so any preemption pushes the agent origin later rather
-        // than ahead of this clock, preserving `encode_end_us <= send_us`.
-        let elapsed = link.now_us();
-        monotonic_us().saturating_sub(elapsed)
-    });
+    let frame_clock_us = frame_timing.then(|| clock_origin_us.load(Ordering::Acquire));
     #[cfg(not(target_os = "linux"))]
     let frame_clock_us = None;
     let info = ClientInfo { name, fingerprint, display, decoders, cursor, unlock, attach_only: way_in.as_deref() == Some("attach"), logged_in_here: false, frame_clock_us };
@@ -2336,7 +2387,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                         pacer_dwell_us.store(pacer.avg_dwell_us(), Ordering::Relaxed);
                         if let Some(capture_us) = pending_primary_capture.take() {
                             took.push(
-                                (clock.elapsed().as_micros() as u64)
+                                session_now_us()
                                     .saturating_sub(capture_us)
                                     .min(u32::MAX as u64) as u32,
                             );
@@ -2506,7 +2557,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     }
                     let mut to_send = Vec::with_capacity(datagrams.len() + 1);
                     if frame_timing && let Some(encode) = &encode_us {
-                        let send_us = clock.elapsed().as_micros() as u64;
+                        let send_us = session_now_us();
                         if proto_frame.capture_us <= encode.start && encode.start <= encode.end && encode.end <= send_us {
                             let timing = FrameTiming {
                                 epoch: frame_epoch,
@@ -2530,7 +2581,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                         answer.store(number.wrapping_add(1), Ordering::Relaxed);
                     }
                     if to_send.is_empty() {
-                        took.push((clock.elapsed().as_micros() as u64).saturating_sub(proto_frame.capture_us).min(u32::MAX as u64) as u32);
+                        took.push(session_now_us().saturating_sub(proto_frame.capture_us).min(u32::MAX as u64) as u32);
                     } else {
                         pending_primary_capture = Some(proto_frame.capture_us);
                         pacer.enqueue_video_frame(to_send, Instant::now());
@@ -2565,7 +2616,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                 Message::Features { features } => {
                     wan_caps.lock().unwrap().set_explicit(&features, parity);
                 }
-                Message::Ping { id, client_us } => write_message(&mut *send.lock().await, &Message::Pong { id, client_us, host_us: clock.elapsed().as_micros() as u64 }).await?,
+                Message::Ping { id, client_us } => write_message(&mut *send.lock().await, &Message::Pong { id, client_us, host_us: session_now_us() }).await?,
                 m @ (Message::OutputVolume { .. } | Message::Sound { .. } | Message::Mic { .. } | Message::Camera { .. } | Message::Configure { .. } | Message::Clipboard { .. } | Message::FileResult { .. } | Message::Display { .. } | Message::DisplayKeyframe { .. }) => {
                     // What the device isn't allowed is dropped here, whatever it was told.
                     if message_allowed(&m, &gate.get()) {
@@ -3905,6 +3956,116 @@ mod tests {
                 }
             }
             assert_eq!(stop_rumbles, 2, "expected initial rumble stop plus one 20 ms repeat");
+            anyhow::Ok(())
+        })?;
+        host.stop();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_pipe_clock_origin_sync_matches_daemon_link_across_20ms_delay() -> Result<()> {
+        use remoteman_transport::{Expect, connect};
+
+        const MODE: Mode = Mode { codec: crate::Codec::Hevc, chroma: crate::Chroma::C420, depth: 8 };
+        struct Desk(mpsc::Sender<Link>);
+        impl HostHandler for Desk {
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                let _ = self.0.send(link);
+                Ok(Accept { mode: MODE, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn keyframe(&mut self) {}
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) {}
+        }
+
+        let dir = tempfile::tempdir()?;
+        let (link_tx, link_rx) = mpsc::channel();
+        let host = Host::start(
+            HostOptions {
+                listen: "127.0.0.1:0".parse()?,
+                state: dir.path().into(),
+                name: "clock-host".into(),
+                os: "linux".into(),
+                features: vec!["video".into()],
+                pair: true,
+                input_mode: InputMode::Legacy,
+                test_drop_one_in: None,
+                wan_relay: None,
+            },
+            Desk(link_tx),
+        )?;
+
+        host.runtime.as_ref().unwrap().block_on(async {
+            let (_ep, conn, _) = connect(host.address, &Identity::generate()?, Expect::Anyone).await?;
+            let (mut send, mut recv) = conn.open_bi().await?;
+            write_message(&mut send, &Message::ClientHello {
+                proto: crate::PROTO,
+                name: "viewer".into(),
+                decoders: vec![MODE],
+                cursor: false,
+                display: Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 },
+                unlock: None,
+                way_in: None,
+                parity: false,
+                frame_timing: false,
+                input_preview: false,
+                cursor_motion: false,
+                cursor_absolute: false,
+                cursor_click: false,
+                pointer_curve: false,
+            }).await?;
+            let _hello = read_message(&mut recv).await?.context("missing HostHello")?;
+            let _stream = read_message(&mut recv).await?.context("missing Stream")?;
+            let daemon_link = link_rx.recv_timeout(Duration::from_secs(2))?;
+
+            let origin = daemon_link
+                .clock_origin_monotonic_us()
+                .expect("daemon session link must expose CLOCK_MONOTONIC origin");
+            assert!(origin > 0);
+
+            // Simulate a 20 ms handoff delay before the agent creates its pipe link.
+            std::thread::sleep(Duration::from_millis(20));
+            let (agent_link, _end) = Link::agent_pipe(0, None, InputConfig::default());
+            assert_eq!(agent_link.clock_origin_monotonic_us(), None);
+            assert!(
+                daemon_link.now_us().saturating_sub(agent_link.now_us()) >= 15_000,
+                "unsynchronized agent pipe should lag daemon clock by ~20 ms"
+            );
+
+            // Synchronize to the daemon's CLOCK_MONOTONIC origin; primary and second display share it.
+            let agent_second = agent_link.second();
+            agent_link.set_clock_origin_monotonic_us(origin);
+            assert_eq!(agent_link.clock_origin_monotonic_us(), Some(origin));
+            assert_eq!(agent_second.clock_origin_monotonic_us(), Some(origin));
+
+            let d_now = daemon_link.now_us();
+            let a_now = agent_link.now_us();
+            let s_now = agent_second.now_us();
+            assert!(
+                d_now.abs_diff(a_now) < 1_000,
+                "synchronized agent clock drifted from daemon: daemon={d_now} us, agent={a_now} us"
+            );
+            assert!(
+                d_now.abs_diff(s_now) < 1_000,
+                "synchronized second display clock drifted from daemon: daemon={d_now} us, second={s_now} us"
+            );
+
+            // Verify Ping/Pong host_us shares the exact same epoch.
+            write_message(&mut send, &Message::Ping { id: 1, client_us: 100 }).await?;
+            let Message::Pong { host_us, .. } = read_message(&mut recv).await?.context("missing Pong")? else {
+                bail!("expected Pong");
+            };
+            let after_pong = agent_link.now_us();
+            assert!(
+                after_pong >= host_us.saturating_sub(1_000) && after_pong.saturating_sub(host_us) < 20_000,
+                "Pong host_us ({host_us}) and agent now_us ({after_pong}) diverged"
+            );
+
+            // Clearing to 0 falls back cleanly to local Instant.
+            agent_link.set_clock_origin_monotonic_us(0);
+            assert_eq!(agent_link.clock_origin_monotonic_us(), None);
+            assert!(daemon_link.now_us().saturating_sub(agent_link.now_us()) >= 15_000);
             anyhow::Ok(())
         })?;
         host.stop();

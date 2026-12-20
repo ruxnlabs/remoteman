@@ -47,8 +47,8 @@ const LIMIT: usize = 64 << 20;
 pub const DIRECTWIRE: &str = "relay_directwire_v1";
 
 /// An agent offering this in Hello understands WAN IPC extensions (`ToAgent::{Bitrate, Gaming,
-/// RttUs, VsyncPhase}` and `FastToDaemon::{Sound, Rumble}` on the fast channel when bit 6 of
-/// `ClientV2`'s flags byte is set by the daemon).
+/// RttUs, VsyncPhase, ClockOrigin}` and `FastToDaemon::{Sound, Rumble}` on the fast channel when
+/// bit 6 of `ClientV2`'s flags byte is set by the daemon).
 pub const WAN_IPC: &str = "relay_wan_v1";
 
 /// Bound writes as well as waits for click receipts and layout barriers.
@@ -142,6 +142,8 @@ pub enum ToAgent {
     RttUs(u64),
     /// Client display Vsync phase feedback for capture-phase locking.
     VsyncPhase { next_vsync_host_us: u64, period_us: u32, margin_us: u32 },
+    /// Daemon's `CLOCK_MONOTONIC` session epoch in microseconds, for cross-process clock sync.
+    ClockOrigin(u64),
 }
 
 /// Agent to daemon.
@@ -458,6 +460,7 @@ impl ToAgent {
             ToAgent::VsyncPhase { next_vsync_host_us, period_us, margin_us } => {
                 put(w, 0x1E, &[&next_vsync_host_us.to_le_bytes(), &period_us.to_le_bytes(), &margin_us.to_le_bytes()])
             }
+            ToAgent::ClockOrigin(origin_us) => put(w, 0x1F, &[&origin_us.to_le_bytes()]),
         }
     }
 
@@ -504,6 +507,7 @@ impl ToAgent {
                 period_us: u32::from_le_bytes(b[8..12].try_into().unwrap()),
                 margin_us: u32::from_le_bytes(b[12..16].try_into().unwrap()),
             },
+            0x1F if b.len() == 8 => ToAgent::ClockOrigin(number(&b)),
             _ => return Err(bad("unknown message for an agent")),
         }))
     }
@@ -710,12 +714,14 @@ struct Session {
     // Blob IDs survive client changes. A file can still be draining after Left.
     blobs: Arc<std::sync::atomic::AtomicU32>,
     input: Option<AgentInput>,
+    link: Option<Link>,
     worker: Option<AgentWorker>,
     carrying: Vec<thread::JoinHandle<()>>,
 }
 
 impl Session {
     fn stop(&mut self, handler: &mut dyn HostHandler) {
+        self.link = None;
         if self.input.take().is_none() { return; }
         if let Some(worker) = self.worker.take() { worker.stop(); }
         handler.left();
@@ -740,6 +746,7 @@ impl Session {
             rx
         });
         let input = AgentInput { progress: link.motion_progress(), feedback: link.feedback.clone() };
+        let session_link = link.clone();
         let accept = match handler.connected(&info, link) {
             Ok(accept) => accept,
             Err(why) => {
@@ -747,6 +754,7 @@ impl Session {
                 return Ok(());
             }
         };
+        self.link = Some(session_link);
         self.input = Some(input.clone());
         let backend = handler.input_backend();
         // The daemon only starts writing after it has consumed
@@ -879,6 +887,11 @@ impl Session {
                 ToAgent::VsyncPhase { next_vsync_host_us, period_us, margin_us } if serving => {
                     handler.vsync_phase(remoteman_proto::media::VsyncDatagram { next_vsync_host_us, period_us, margin_us });
                 }
+                ToAgent::ClockOrigin(origin_us) if serving => {
+                    if origin_us != 0 && let Some(link) = &self.link {
+                        link.set_clock_origin_monotonic_us(origin_us);
+                    }
+                }
                 ToAgent::Left => self.stop(handler),
                 _ => {}
             }
@@ -899,7 +912,7 @@ pub fn run_agent(socket: UnixStream, mut features: Vec<String>, mut handler: imp
         features.push(WAN_IPC.into());
     }
     ToDaemon::Hello { features }.write(&mut *writer.lock().unwrap()).context("say hello to the daemon")?;
-    let mut session = Session { writer, blobs: Arc::default(), input: None, worker: None, carrying: Vec::new() };
+    let mut session = Session { writer, blobs: Arc::default(), input: None, link: None, worker: None, carrying: Vec::new() };
     let result = session.serve(&mut reader, &mut handler);
     // Also end any writes still in progress when the daemon went away.
     let _ = reader.shutdown(Shutdown::Both);
@@ -1067,6 +1080,7 @@ mod tests {
         ToAgent::VsyncPhase { next_vsync_host_us: 987_654_321, period_us: 8333, margin_us: 1500 }
             .write(&mut wire)
             .unwrap();
+        ToAgent::ClockOrigin(123_456_789_012).write(&mut wire).unwrap();
         let mut r = &wire[..];
         assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::Bitrate(24_500_000))));
         assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::Gaming(true))));
@@ -1076,11 +1090,14 @@ mod tests {
             ToAgent::read(&mut r).unwrap(),
             Some(ToAgent::VsyncPhase { next_vsync_host_us: 987_654_321, period_us: 8333, margin_us: 1500 })
         ));
+        assert!(matches!(ToAgent::read(&mut r).unwrap(), Some(ToAgent::ClockOrigin(123_456_789_012))));
         assert!(ToAgent::read(&mut r).unwrap().is_none());
 
-        // Malformed Gaming value (> 1) is rejected.
+        // Malformed Gaming value (> 1) and truncated ClockOrigin are rejected.
         let bad_gaming = [2u8, 0, 0, 0, 0x1C, 2];
         assert!(ToAgent::read(&mut &bad_gaming[..]).is_err());
+        let bad_origin = [5u8, 0, 0, 0, 0x1F, 1, 2, 3, 4];
+        assert!(ToAgent::read(&mut &bad_origin[..]).is_err());
 
         // FastToDaemon::Sound and FastToDaemon::Rumble roundtrip over both FastToDaemon and legacy ToDaemon readers.
         let pkt = Packet { kind: remoteman_proto::media::KIND_SOUND, start: true, seq: 77, time_us: 55_000, data: vec![0xAA; 180] };
@@ -1218,6 +1235,64 @@ mod tests {
         assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Rumble { pad: 1, large: 200, small: 100 })));
         let mut probe = [0u8; 1];
         assert!(fast.read(&mut probe).is_err(), "legacy daemon fast socket must not receive Sound/Rumble");
+
+        let _ = daemon.shutdown(Shutdown::Write);
+        while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn clock_origin_ipc_synchronizes_agent_link_across_20ms_delay() {
+        struct ClockAgent {
+            link: Option<Link>,
+            tx: mpsc::Sender<(Option<u64>, u64)>,
+        }
+        impl HostHandler for ClockAgent {
+            fn connected(&mut self, _: &ClientInfo, link: Link) -> Result<Accept, String> {
+                self.link = Some(link);
+                Ok(Accept { mode: Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 }, width: 640, height: 480, refresh: 60, colour: "bt709".into(), sdr_white: 0, peak: 0 })
+            }
+            fn keyframe(&mut self) {
+                let link = self.link.as_ref().unwrap();
+                let _ = self.tx.send((link.clock_origin_monotonic_us(), link.now_us()));
+            }
+            fn input(&mut self, _: Event) {}
+            fn left(&mut self) { self.link = None; }
+        }
+
+        let (agent_sock, mut daemon) = UnixStream::pair().unwrap();
+        daemon.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || run_agent(agent_sock, vec!["video".into()], ClockAgent { link: None, tx }));
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Hello { features }) if features.iter().any(|f| f == WAN_IPC)));
+
+        // Daemon establishes its session clock origin, then 20 ms pass before handing off to agent.
+        let daemon_origin = crate::host::monotonic_now_us().max(1);
+        let (daemon_link, _daemon_end) = Link::pipe(0);
+        daemon_link.set_clock_origin_monotonic_us(daemon_origin);
+        thread::sleep(Duration::from_millis(20));
+
+        let display = Display { width: 640, height: 480, scale: 1.0, refresh: 60, placement: Default::default(), hdr: false, headroom: 0.0 };
+        let info = ClientInfo { name: "v".into(), fingerprint: "f".into(), display, decoders: vec![], cursor: false, unlock: None, attach_only: false, logged_in_here: false, frame_clock_us: None };
+        ToAgent::ClientV2 { info: info.clone(), elapsed_us: 0, input: InputConfig::default() }.write(&mut daemon).unwrap();
+        assert!(matches!(ToDaemon::read(&mut daemon).unwrap(), Some(ToDaemon::Accepted(_))));
+
+        // Without ToAgent::ClockOrigin (old daemon), agent keeps origin unset and uses local Instant.
+        ToAgent::Keyframe.write(&mut daemon).unwrap();
+        let (origin_before, now_before) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(origin_before, None);
+        assert!(daemon_link.now_us().saturating_sub(now_before) >= 15_000);
+
+        // Sending ToAgent::ClockOrigin aligns the agent's Link::now_us() within < 1 ms of daemon.
+        ToAgent::ClockOrigin(daemon_origin).write(&mut daemon).unwrap();
+        ToAgent::Keyframe.write(&mut daemon).unwrap();
+        let (origin_after, now_after) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let daemon_now = daemon_link.now_us();
+        assert_eq!(origin_after, Some(daemon_origin));
+        assert!(
+            daemon_now.abs_diff(now_after) < 1_000,
+            "agent clock after ToAgent::ClockOrigin drifted from daemon: daemon={daemon_now} us, agent={now_after} us"
+        );
 
         let _ = daemon.shutdown(Shutdown::Write);
         while let Ok(Some(_)) = ToDaemon::read(&mut daemon) {}

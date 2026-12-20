@@ -60,7 +60,7 @@ struct Agent {
     uid: u32,
     pid: i32,
     features: Vec<String>,
-    /// Whether this agent advertised `relay::WAN_IPC` (understands `0x1B..=0x1E` and fast-socket media).
+    /// Whether this agent advertised `relay::WAN_IPC` (understands `0x1B..=0x1F` and fast-socket media).
     has_wan_ipc: bool,
     /// Answers still to come from it for clients that have gone since it was asked. An agent
     /// answers every `Client` it is sent, in order, so that many answers are nobody's.
@@ -548,11 +548,28 @@ fn begin_switch(shared: &Shared, id: u32) -> Result<(), &'static str> {
     if st.waiting.is_some() {
         return Err("a change is under way already");
     }
-    let (writer, request) = (agent.writer.clone(), agent.client(client, &link));
+    let (writer, request, clock_origin) = (
+        agent.writer.clone(),
+        agent.client(client, &link),
+        agent.has_wan_ipc.then(|| link.clock_origin_monotonic_us()).flatten(),
+    );
     st.waiting = Some(Waiting { agent: id, reply: None });
     drop(st);
-    tell(&writer, request);
+    tell_client(&writer, request, clock_origin);
     Ok(())
+}
+
+fn tell_client(writer: &Writer, request: ToAgent, clock_origin_us: Option<u64>) {
+    let mut stream = writer.lock().unwrap();
+    if request.write(&mut *stream).is_err() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    if let Some(origin_us) = clock_origin_us
+        && ToAgent::ClockOrigin(origin_us).write(&mut *stream).is_err()
+    {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 fn tell(writer: &Writer, message: ToAgent) {
@@ -621,7 +638,7 @@ impl Broker {
         }
     }
 
-    /// Forward WAN IPC tags (`0x1B..=0x1E`) only to agents that advertised `relay::WAN_IPC`,
+    /// Forward WAN IPC tags (`0x1B..=0x1F`) only to agents that advertised `relay::WAN_IPC`,
     /// preserving rolling-upgrade compatibility with older agents.
     fn to_current_wan(&self, message: ToAgent) {
         let writer = {
@@ -707,11 +724,12 @@ impl Broker {
             }
             (None, _, None) => return Err("nobody is logged in on this computer".into()),
         };
-        let (writer, request) = {
+        let (writer, request, clock_origin) = {
             let mut st = self.0.state.lock().unwrap();
             let Some(agent) = st.agents.get(&id) else { return Err("the desktop session ended".into()) };
             let writer = agent.writer.clone();
             let request = agent.client(client.clone(), &link);
+            let clock_origin = agent.has_wan_ipc.then(|| link.clock_origin_monotonic_us()).flatten();
             match (following, &self.0.login) {
                 (Some(Follow::Gdm(remote_id, uid)), Some(login)) => drop(login.runtime.spawn(follow(self.0.clone(), remote_id, generation, uid))),
                 (Some(Follow::Plasma(uid)), Some(login)) => drop(login.runtime.spawn(follow_plasma(self.0.clone(), generation, uid))),
@@ -721,10 +739,10 @@ impl Broker {
             st.client = Some(client.clone());
             st.client_user = user;
             st.waiting = Some(Waiting { agent: id, reply: Some(tx) });
-            (writer, request)
+            (writer, request, clock_origin)
         };
         tracing::info!(name = %client.name, agent = id, user = ?user, "client");
-        tell(&writer, request);
+        tell_client(&writer, request, clock_origin);
         let answer = match rx.recv_timeout(ANSWER) {
             Ok(answer) => answer,
             Err(_) => {
@@ -1891,6 +1909,38 @@ mod tests {
         ));
         assert!(matches!(ToAgent::read(&mut main3).unwrap(), Some(ToAgent::RttUs(28_500))));
         told_left(&main2);
+    }
+
+    #[test]
+    fn clock_origin_is_sent_to_wan_ipc_agents_and_omitted_for_legacy_agents() {
+        let shared = Shared::new(None, None, None, vec![]);
+        let mut wan_agent = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into(), relay::WAN_IPC.into()]);
+        let link = Link::pipe(0).0;
+        let origin_us = 42_123_456_789u64;
+        link.set_clock_origin_monotonic_us(origin_us);
+        let s = shared.clone();
+        let arriving = std::thread::spawn(move || Broker(s).connected(&device('a'), link));
+        assert!(matches!(ToAgent::read(&mut wan_agent).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if input.fast_media));
+        assert!(matches!(ToAgent::read(&mut wan_agent).unwrap(), Some(ToAgent::ClockOrigin(o)) if o == origin_us));
+        ToDaemon::Accepted(accept(1920)).write(&mut wan_agent).unwrap();
+        arriving.join().unwrap().unwrap();
+
+        // Handoff to a legacy agent (no WAN_IPC) must NOT emit ClockOrigin.
+        let mut legacy_agent = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into()]);
+        begin_switch(&shared, 2).unwrap();
+        assert!(matches!(ToAgent::read(&mut legacy_agent).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if !input.fast_media));
+        ToDaemon::Accepted(accept(1920)).write(&mut legacy_agent).unwrap();
+        told_left(&wan_agent);
+        Broker(shared.clone()).keyframe();
+        assert!(matches!(ToAgent::read(&mut legacy_agent).unwrap(), Some(ToAgent::Keyframe)));
+
+        // Handoff back to a WAN_IPC agent DOES emit ClockOrigin right after ClientV2.
+        let mut wan_agent2 = attach_with(&shared, ALICE, vec![relay::DIRECTWIRE.into(), relay::WAN_IPC.into()]);
+        begin_switch(&shared, 3).unwrap();
+        assert!(matches!(ToAgent::read(&mut wan_agent2).unwrap(), Some(ToAgent::ClientV2 { input, .. }) if input.fast_media));
+        assert!(matches!(ToAgent::read(&mut wan_agent2).unwrap(), Some(ToAgent::ClockOrigin(o)) if o == origin_us));
+        ToDaemon::Accepted(accept(1920)).write(&mut wan_agent2).unwrap();
+        told_left(&legacy_agent);
     }
 
     #[test]
