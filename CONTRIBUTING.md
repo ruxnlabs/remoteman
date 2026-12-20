@@ -15,4 +15,4 @@ These matter more than anything else here.
 
 ## The contributor licence agreement
 
-Your first pull request goes in once you've signed the [contributor licence agreement](CLA.md), by adding your line to [CLA-SIGNERS.md](CLA-SIGNERS.md) in that pull request. You keep your copyright. The agreement gives RUXN LLC a licence to your work that isn't tied to the GPL, and RUXN LLC keeps publishing your work under GPL-3.0-or-later. A check on the pull request looks for your line.
+Your first pull request goes in once you've signed the [contributor licence agreement](CLA.md), by adding your line to [CLA-SIGNERS.md](CLA-SIGNERS.md) in that pull request. You keep your copyright. The agreement gives RUXN LLC a licence to your work under the project's current licence and any future licence it chooses, including non-open-source or source-available terms, while releases already published under an earlier licence remain under that earlier licence. A check on the pull request looks for your line.
