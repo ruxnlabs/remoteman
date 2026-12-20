@@ -368,7 +368,7 @@ struct CursorPrediction {
     mutating func confirmClick(id: UInt64, motion: UInt64, x: Float, y: Float, now: UInt64) {
         guard let i = clicks.firstIndex(where: { $0.id == id }) else { return }
         let click = clicks.remove(at: i)
-        guard click.motion == motion, now >= click.sent, now - click.sent < 80_000_000,
+        guard click.motion == motion, now >= click.sent, now - click.sent < timeoutNs,
               (0..<1).contains(x), (0..<1).contains(y), var point = host else { return }
         point.x = x * point.width
         point.y = y * point.height
@@ -572,10 +572,46 @@ struct CursorPrediction {
         }
     }
 
+    private mutating func mergeOldestPending() {
+        guard pending.count >= 2 else { return }
+        let a = pending[0]
+        let b = pending[1]
+        let dx = a.dx + b.dx
+        let dy = a.dy + b.dy
+        let ma = hypot(a.dx, a.dy)
+        let mb = hypot(b.dx, b.dy)
+        let mSum = ma + mb
+        let scale = mSum > 0 ? (a.scale * ma + b.scale * mb) / mSum : b.scale
+        let displayFixed = a.displayFixed && b.displayFixed
+        let merged = Delta(
+            motion: b.motion,
+            sent: a.sent,
+            dx: dx,
+            dy: dy,
+            speed: 0,
+            scale: scale,
+            displayFixed: displayFixed,
+            correction: 0,
+            estimate: nil,
+            clicked: a.clicked || b.clicked
+        )
+        pending.removeFirst(2)
+        pending.insert(merged, at: 0)
+        if a.scale != b.scale || a.displayFixed != b.displayFixed || a.correction != 0 || b.correction != 0,
+           let origin = projectionOrigin {
+            var updated = Projection(origin)
+            for step in pending {
+                updated.project(step)
+                updated.display(step)
+            }
+            projection = updated
+        }
+    }
+
     mutating func move(dx: Float, dy: Float, motion: UInt64, now: UInt64, source: Source = .raw, inputNs: UInt64? = nil) {
         expire(now: now)
         guard let host, motion > (pending.last?.motion ?? minimumMotion) else { return }
-        guard dx.isFinite, dy.isFinite, !host.isJump(dx: dx, dy: dy), pending.count < 256 else {
+        guard dx.isFinite, dy.isFinite, !host.isJump(dx: dx, dy: dy) else {
             suspend(through: motion)
             return
         }
@@ -647,6 +683,9 @@ struct CursorPrediction {
         }
         projection?.display(delta)
         pending.append(delta)
+        if pending.count > 256 {
+            mergeOldestPending()
+        }
     }
 
     /// nil selects the caller's confirmed host position.

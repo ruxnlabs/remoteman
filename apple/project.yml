@@ -93,6 +93,7 @@ targets:
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
       - sdk: Metal.framework
+      - sdk: MetalFX.framework
       - sdk: MetalKit.framework
       - sdk: QuartzCore.framework
       - sdk: CoreText.framework
@@ -108,6 +109,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleDisplayName: remoteman
         LSApplicationCategoryType: public.app-category.utilities
+        LSSupportsGameMode: true
         NSLocalNetworkUsageDescription: remoteman connects to your PC on the local network to show and control its desktop.
         NSBonjourServices: [_remoteman._udp]
         NSHighResolutionCapable: true
@@ -130,6 +132,7 @@ targets:
         embed: false
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
+      - sdk: MetalFX.framework
     info:
       path: Support/iOS-Info.plist
       properties:
@@ -145,6 +148,7 @@ targets:
         NSFaceIDUsageDescription: remoteman can ask for Face ID before it connects to a computer, when you switch that on.
         # 120 Hz on iPhones with ProMotion; iPads need nothing.
         CADisableMinimumFrameDurationOnPhone: true
+        LSSupportsGameMode: true
         # Clicks and drags from a trackpad or mouse arrive as pointer events, not fake touches.
         UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarHidden: true

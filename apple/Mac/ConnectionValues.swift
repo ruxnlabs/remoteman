@@ -38,24 +38,39 @@ struct ConnectionValues {
     var rows: [Row] = []
 
     init(_ s: ViewerSession.Snapshot, _ history: ConnectionHistory, hdr: Bool, details: Bool,
-         diagnostics: PresentationDiagnostics.Snapshot?) {
+         diagnostics: PresentationDiagnostics.Snapshot?, wan: CoreClient.WanStats? = nil) {
         func number(_ value: Double?, digits: Int = 1, unit: String = " ms") -> String {
             guard let value, value.isFinite else { return "—" }
             return String(format: "%.\(digits)f", value) + unit
         }
+        func triple(_ a: Double?, _ b: Double?, _ c: Double?, unit: String = " ms") -> String {
+            guard let a, a.isFinite, let b, b.isFinite, let c, c.isFinite else { return "—" }
+            return String(format: "%.1f/%.1f/%.1f", a, b, c) + unit
+        }
         let count = history.recentLosses
         let rtt = s.cardPing
         let level = ConnectionHistory.Warning.latency(rtt)
+        let jitterMs = wan.flatMap { $0.rttJitterUs > 0 ? Double($0.rttJitterUs) / 1000 : nil }
+        let jitterLevel = jitterMs.map(ConnectionHistory.Warning.jitter) ?? .none
         loss = count > 0
-        ping = level != .none
+        ping = level != .none || jitterLevel != .none
         waiting = history.samples.isEmpty || (!rtt.isFinite && !loss)
-        warning = level == .high || history.lossWarning == .high ? .high : loss || ping ? .elevated : .none
+        warning = (level == .high || jitterLevel == .high || history.lossWarning == .high)
+            ? .high : (loss || ping ? .elevated : .none)
         if loss {
             status = "\(count) frame\(count == 1 ? "" : "s") lost" + (history.hasFullWindow ? " in 30 s" : "")
-        } else if ping {
+        } else if level != .none {
             status = "High ping to host"
+        } else if jitterLevel != .none {
+            status = "Elevated network jitter"
         } else if waiting {
             status = "Waiting for measurements"
+        } else if let wan, wan.repaired > 0, wan.nackRepaired > 0 {
+            status = "No lost frames · FEC \(wan.repaired) · NACK \(wan.nackRepaired)"
+        } else if let wan, wan.nackRepaired > 0 {
+            status = "No lost frames · NACK \(wan.nackRepaired) repaired"
+        } else if let wan, wan.repaired > 0 {
+            status = "No lost frames · \(wan.repaired) FEC repaired"
         } else {
             status = history.hasFullWindow ? "No lost frames in 30 s" : "No new frame losses"
         }
@@ -71,14 +86,48 @@ struct ConnectionValues {
         format = [s.codec, s.chroma, hdr ? "HDR" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
         guard details else { return }
         if let d = diagnostics {
-            rows = [
-                Row("Arrival to display · P95", number(s.onScreenP95Ms)),
-                Row("Decode · max", number(s.decodeMaxMs)),
-                Row("GPU to display · max", number(d.maximumMs), .presentation),
-                Row("Over 10 ms / measured frames", "\(d.over10Ms) / \(d.count)"),
-                Row("Fixed refresh rate", number(d.refreshHz, unit: " Hz")),
-                Row("Runs aligned to refresh", d.gridRuns.map(String.init) ?? "—", .cadence),
-            ]
+            let hasWan = wan.map {
+                $0.rttP95Us > 0 || $0.rttJitterUs > 0 || $0.maxDatagramSize > 0
+                    || $0.repaired > 0 || $0.reorderSaved > 0 || $0.freezeMsTotal > 0
+                    || $0.nackSent > 0 || $0.nackRepaired > 0
+            } ?? false
+            if hasWan, let w = wan {
+                let p95Text = w.rttP95Us > 0 ? String(format: "%.0f", Double(w.rttP95Us) / 1000) : "—"
+                let jitText = w.rttJitterUs > 0 ? String(format: "±%.1f", Double(w.rttJitterUs) / 1000) : "±0"
+                let mtuPart = w.maxDatagramSize > 0 ? " · \(w.maxDatagramSize)B" : ""
+                let wanNet = "\(p95Text) \(jitText) ms\(mtuPart)"
+                let recoveryLabel: String
+                let wanRecovery: String
+                if w.nackRepaired > 0 {
+                    if w.freezeMsTotal > 0 {
+                        recoveryLabel = "FEC · NACK · freeze"
+                        wanRecovery = "\(w.repaired) · \(w.nackRepaired) · \(w.freezeMsTotal) ms"
+                    } else {
+                        recoveryLabel = "Packet recovery"
+                        wanRecovery = "FEC \(w.repaired) · NACK \(w.nackRepaired)"
+                    }
+                } else {
+                    recoveryLabel = "FEC · reorder · freeze"
+                    wanRecovery = "\(w.repaired) · \(w.reorderSaved) · \(w.freezeMsTotal) ms"
+                }
+                rows = [
+                    Row("GPU→display 10s P50/95/max", triple(d.rollingP50Ms, d.rollingP95Ms, d.rollingMaxMs), .presentation),
+                    Row("Session max · >10 ms", "\(number(d.maximumMs)) · \(d.over10Ms)/\(d.count)"),
+                    Row("Arrival P95 · Decode max", "\(number(s.onScreenP95Ms, unit: "")) / \(number(s.decodeMaxMs))"),
+                    Row("Refresh · aligned runs", "\(number(d.refreshHz, digits: 0, unit: " Hz")) · \(d.gridRuns.map(String.init) ?? "—")", .cadence),
+                    Row("RTT P95 · jitter · MTU", wanNet, .wan),
+                    Row(recoveryLabel, wanRecovery, .wan),
+                ]
+            } else {
+                rows = [
+                    Row("Arrival to display · P95", number(s.onScreenP95Ms)),
+                    Row("Decode · max", number(s.decodeMaxMs)),
+                    Row("GPU→display 10s P50/95/max", triple(d.rollingP50Ms, d.rollingP95Ms, d.rollingMaxMs), .presentation),
+                    Row("Session max · >10 ms", "\(number(d.maximumMs)) · \(d.over10Ms)/\(d.count)"),
+                    Row("Fixed refresh rate", number(d.refreshHz, unit: " Hz")),
+                    Row("Runs aligned to refresh", d.gridRuns.map(String.init) ?? "—", .cadence),
+                ]
+            }
             return
         }
         #if REMOTEMAN_FRAME_TIMING

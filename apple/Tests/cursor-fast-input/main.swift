@@ -231,3 +231,123 @@ do {
     precondition(deltaAfter > 18.0 && deltaAfter < 28.0, "calibrated 4x gain lost after timeout: got \(deltaAfter)")
     print("PASS CursorPrediction 4x wide gain, burst speed retention and adaptive timeout without amnesia")
 }
+
+// MARK: 4. WAN RTT-adaptive mouse coalescing, zero-wait click/key flush, click-receipt RTT scaling & 256+ merge
+
+do {
+    // 4a. Coalescing interval tiers match LAN / moderate WAN / higher WAN spec.
+    precondition(FastDesktopInput.moveCoalesceNs(forRttUs: 0) == 0)
+    precondition(FastDesktopInput.moveCoalesceNs(forRttUs: 7_999) == 0)
+    precondition(FastDesktopInput.moveCoalesceNs(forRttUs: 8_000) == 2_000_000)
+    precondition(FastDesktopInput.moveCoalesceNs(forRttUs: 19_999) == 2_000_000)
+    precondition(FastDesktopInput.moveCoalesceNs(forRttUs: 20_000) == 4_000_000)
+    precondition(FastDesktopInput.moveCoalesceNs(forRttUs: 32_000) == 4_000_000)
+
+    let frame = CGRect(x: 0, y: 0, width: 1000, height: 500)
+    let video = CGSize(width: 2000, height: 1000)
+    let wanFast = FastDesktopInput()
+    var log: [String] = []
+    wanFast.update { snap in
+        snap.active = true
+        snap.capturing = false
+        snap.captureOnClick = false
+        snap.canSendPointer = true
+        snap.canSendKeys = true
+        snap.supportsTrackedAbsolute = true
+        snap.supportsButtonAt = true
+        snap.displayIndex = 0
+        snap.rttUs = 32_000 // 32 ms WAN -> 4 ms coalescing
+        snap.hostOS = "windows"
+        snap.videoCGFrame = frame
+        snap.videoSize = video
+        snap.sendMove = { wire, _, _ in
+            log.append("move:\(Int(floor(Double(wire.x) * 2000))),\(Int(floor(Double(wire.y) * 1000)))")
+        }
+        snap.sendButtonAt = { wire, btn, down, _, _ in
+            log.append("btn:\(btn):\(down ? "d" : "u"):\(Int(floor(Double(wire.x) * 2000))),\(Int(floor(Double(wire.y) * 1000)))")
+        }
+        snap.sendKey = { usage, down, _ in
+            log.append("key:\(String(format: "0x%02X", usage)):\(down ? "d" : "u")")
+        }
+    }
+
+    // First move goes immediately; intermediate moves inside 4 ms coalesce; key flushes immediately before key!
+    wanFast.handleMove(location: CGPoint(x: 100, y: 100), timestampNs: 10_000_000_000)
+    wanFast.handleMove(location: CGPoint(x: 150, y: 100), timestampNs: 10_001_000_000) // coalesced
+    wanFast.handleMove(location: CGPoint(x: 200, y: 100), timestampNs: 10_002_000_000) // replaces pending
+    precondition(log == ["move:200,200"], "moves inside 4 ms window must coalesce: \(log)")
+
+    // Key press at +2.5 ms must flush pending move (400, 200) IMMEDIATELY before sending the key.
+    wanFast.handleKey(code: 12, down: true, isRepeat: false, flags: 0, timestampNs: 10_002_500_000) // 'Q' = 0x14
+    precondition(log == ["move:200,200", "move:400,200", "key:0x14:d"], "key must flush coalesced move first: \(log)")
+
+    // Another coalesced move followed immediately by an atomic click sends buttonAt with 0 us wait.
+    wanFast.handleMove(location: CGPoint(x: 250, y: 100), timestampNs: 10_003_500_000) // coalesced
+    wanFast.handleButton(0, down: true, location: CGPoint(x: 250, y: 100), timestampNs: 10_004_000_000)
+    precondition(log.last == "btn:0:d:500,200", "buttonAt must deliver latest position with 0 wait: \(log)")
+    wanFast.stop()
+
+    // 4b. CursorPrediction: confirmClick honors RTT-scaled timeoutNs instead of hardcoded 80 ms.
+    var lanPred = CursorPrediction()
+    lanPred.confirm(x: 0.1, y: 0.2, visible: true, motion: 0, width: 1000, height: 500, now: 0)
+    for i: UInt64 in 1...6 {
+        lanPred.move(dx: 8, dy: 0, motion: i, now: i * 1_000_000)
+        lanPred.confirm(x: (100 + Float(i) * 16) / 1000, y: 0.2, visible: true, motion: i, width: 1000, height: 500, now: i * 1_000_000)
+    }
+    var wanPred = lanPred
+    wanPred.setRoundTripNs(40_000_000) // 40 ms RTT -> timeoutNs = 160 ms
+    // Submit 4 bad-prediction clicks whose receipts arrive 120 ms later (> 80 ms LAN, < 160 ms WAN).
+    // Space moves 1 ms apart (<= 20 ms) with strictly monotonic timestamps.
+    var xHost: Float = 196
+    var clickHosts: [Float] = []
+    for k: UInt64 in 0..<4 {
+        let m = 7 + 2 * k
+        let sentMs = 7 + k
+        xHost += 16
+        clickHosts.append(xHost)
+        lanPred.move(dx: 8, dy: 0, motion: m, now: sentMs * 1_000_000)
+        lanPred.markClick(id: m + 1)
+        lanPred.confirm(x: xHost / 1000, y: 0.2, visible: true, motion: m, width: 1000, height: 500, now: sentMs * 1_000_000)
+
+        wanPred.move(dx: 8, dy: 0, motion: m, now: sentMs * 1_000_000)
+        wanPred.markClick(id: m + 1)
+        wanPred.confirm(x: xHost / 1000, y: 0.2, visible: true, motion: m, width: 1000, height: 500, now: sentMs * 1_000_000)
+    }
+    for k: UInt64 in 0..<4 {
+        let m = 7 + 2 * k
+        let receiptMs = 7 + k + 120
+        let cx = clickHosts[Int(k)]
+        lanPred.confirmClick(id: m + 1, motion: m, x: (cx - 8) / 1000, y: 0.2, now: receiptMs * 1_000_000)
+        wanPred.confirmClick(id: m + 1, motion: m, x: (cx - 8) / 1000, y: 0.2, now: receiptMs * 1_000_000)
+    }
+    // WAN accepted the 120 ms click receipts and fell back to 1x fixed (+8 px); LAN discarded them (+16 px).
+    // Give a 1 ms lead-in move so instantaneous speed is in the same band (~8 px/ms).
+    let leadMs: UInt64 = 135
+    let probeMs: UInt64 = 136
+    lanPred.move(dx: 8, dy: 0, motion: 19, now: leadMs * 1_000_000)
+    lanPred.confirm(x: (xHost + 16) / 1000, y: 0.2, visible: true, motion: 19, width: 1000, height: 500, now: leadMs * 1_000_000)
+    lanPred.move(dx: 8, dy: 0, motion: 20, now: probeMs * 1_000_000)
+
+    wanPred.move(dx: 8, dy: 0, motion: 19, now: leadMs * 1_000_000)
+    wanPred.confirm(x: (xHost + 16) / 1000, y: 0.2, visible: true, motion: 19, width: 1000, height: 500, now: leadMs * 1_000_000)
+    wanPred.move(dx: 8, dy: 0, motion: 20, now: probeMs * 1_000_000)
+
+    let lanX = lanPred.position(now: probeMs * 1_000_000)!.x * 1000
+    let wanX = wanPred.position(now: probeMs * 1_000_000)!.x * 1000
+    precondition(abs(lanX - (xHost + 16 + 16)) < 0.1, "LAN should discard 120 ms stale click receipts, got \(lanX)")
+    precondition(abs(wanX - (xHost + 16 + 8)) < 0.1, "WAN (40 ms RTT) should accept 120 ms click receipts, got \(wanX)")
+
+    // 4c. CursorPrediction: 300 pending moves under WAN jitter merge without suspending or snapping back.
+    var burst = CursorPrediction()
+    burst.setRoundTripNs(40_000_000)
+    burst.confirm(x: 0.1, y: 0.5, visible: true, motion: 0, width: 2000, height: 1000, now: 0)
+    for id: UInt64 in 1...300 {
+        burst.move(dx: 2, dy: 0, motion: id, now: id * 100_000)
+    }
+    precondition(burst.anchored, "300 pending moves must coalesce oldest entries without suspending")
+    let bp = burst.position(now: 30_000_000)!
+    precondition(abs(bp.x * 2000 - 800.0) < 0.1, "expected 200 + 300*2 = 800 px, got \(bp.x * 2000)")
+    burst.confirm(x: 800.0 / 2000.0, y: 0.5, visible: true, motion: 300, width: 2000, height: 1000, now: 35_000_000)
+    precondition(burst.position(now: 35_000_000) == nil && burst.anchored)
+    print("PASS WAN coalescing, zero-wait click/key flush, RTT-scaled click receipts and 300-move merge")
+}

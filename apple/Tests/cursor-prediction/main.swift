@@ -141,11 +141,13 @@ do {
     cursor.expect(107, 110, at: 1200)
     cursor.report(4, 108, 111, at: 1201)
     for id: UInt64 in 5...261 { cursor.send(id, 1, 0, at: 1202) }
-    cursor.expectHost(at: 1202)
+    // Past 256 pending moves, the two oldest entries merge instead of suspending (no snap-back).
+    precondition(cursor.anchored)
+    cursor.expect(365, 111, at: 1202)
     cursor.report(261, 365, 111, at: 1203)
     cursor.send(262, 1, 0, at: 1204)
     cursor.expect(366, 111, at: 1204)
-    print("PASS idle start, 80 ms timeout, late feedback, 256-entry limit and recovery")
+    print("PASS idle start, 80 ms timeout, late feedback, 256-entry merge without snap-back and recovery")
 }
 
 do {

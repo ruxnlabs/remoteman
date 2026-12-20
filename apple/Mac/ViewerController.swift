@@ -61,6 +61,7 @@ final class ViewerController {
 
     private enum Keys {
         static let windowControls = "windowControls" // "titleBar" (always pill) | "slideIn" (hover)
+        static let windowControlsPinned = "windowControls.pinned"
         static let startFullscreen = "session.startFullscreen"
         static let showFigures = "showFiguresAtStart"
         static let lookTheme = "look.theme"
@@ -122,6 +123,7 @@ final class ViewerController {
     private var fittingWindow = false
     private var windowFit: WindowFit?
     private var gaming = GamingMode()
+    private var gamingActivity: NSObjectProtocol?
     private var shortcutsNote = ""
     private var askedAccessForPC = false
     private var automationStarted = false
@@ -148,6 +150,10 @@ final class ViewerController {
         ])
     }
 
+    deinit {
+        endGamingActivity()
+    }
+
     // MARK: Lifecycle
 
     func launched() {
@@ -169,7 +175,7 @@ final class ViewerController {
         }
 
         overlay.isAutomated = { [weak self] in self?.automated == true }
-        overlay.isHoverMode = { [weak self] in self?.isHoverBarEnabled() == true }
+        overlay.isHoverMode = { [weak self] in self?.effectiveHoverBar() == true }
         overlay.onSizeChanged = { [weak self] _ in self?.windowResized() }
         overlay.onSync = { [weak self] in self?.updatePictureSettings() }
         overlay.onWillExitFullScreen = { [weak self] in
@@ -229,6 +235,8 @@ final class ViewerController {
     }
 
     func shutdown() {
+        endGamingActivity()
+        session.isGamingMode = false
         pendingWakeTimer?.invalidate()
         pictureTimer?.invalidate()
         noticeTimer?.invalidate()
@@ -249,6 +257,28 @@ final class ViewerController {
         rm_viewer_window_changed()
     }
 
+    private func endGamingActivity() {
+        if let token = gamingActivity {
+            ProcessInfo.processInfo.endActivity(token)
+            gamingActivity = nil
+        }
+    }
+
+    private func syncGamingModeState() {
+        let active = hasPicture && session.isActive && gaming.isActive
+        session.isGamingMode = active
+        if active {
+            if gamingActivity == nil {
+                gamingActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical, .idleDisplaySleepDisabled],
+                    reason: "RemoteMan Gaming Mode"
+                )
+            }
+        } else {
+            endGamingActivity()
+        }
+    }
+
     private func updatePictureSettings() {
         guard self.hasPicture, case .streaming = self.session.state else { return }
         if self.gaming.state != .off || self.gaming.pendingRestore {
@@ -256,10 +286,13 @@ final class ViewerController {
             if let problem = self.gaming.update(self.session, now: ProcessInfo.processInfo.systemUptime) {
                 self.session.notice = problem
             }
-            if previous != self.gaming.state { self.notifyChanged() }
+            if previous != self.gaming.state {
+                self.syncGamingModeState()
+                self.notifyChanged()
+            }
         }
         // The first frame at the fullscreen resolution can arrive after the animation.
-        if let fit = self.windowFit, let video = self.session.renderer?.videoSize, video != fit.video,
+        if !self.gaming.isActive, let fit = self.windowFit, let video = self.session.renderer?.videoSize, video != fit.video,
            self.overlay.pictureSize == fit.picture, self.overlay.window?.inLiveResize == false {
             self.fitWindowToPicture(video)
         }
@@ -412,6 +445,11 @@ final class ViewerController {
         UserDefaults.standard.string(forKey: Keys.windowControls) == "slideIn"
     }
 
+    private func effectiveHoverBar() -> Bool {
+        if isHoverBarEnabled() { return true }
+        return hasPicture && gaming.isActive && !UserDefaults.standard.bool(forKey: Keys.windowControlsPinned)
+    }
+
     private func catchKeysForPC() {
         guard !automated, let c = session.input, c.host.os != "macos", session.pcKeyboard else { return }
         if !AXIsProcessTrusted(), !askedAccessForPC {
@@ -521,6 +559,8 @@ final class ViewerController {
     }
 
     private func disconnect() {
+        endGamingActivity()
+        session.isGamingMode = false
         cancelPendingWake()
         reconnecting = false
         if activeId != nil {
@@ -728,6 +768,7 @@ final class ViewerController {
         switch s {
         case .connecting:
             gaming = GamingMode()
+            syncGamingModeState()
             windowFit = nil
             leavingFullScreen = false
             resizeCount += 1
@@ -815,6 +856,7 @@ final class ViewerController {
         hasPicture = false
         requested = nil
         gaming = GamingMode()
+        syncGamingModeState()
         windowFit = nil
         leavingFullScreen = false
         resizeCount += 1
@@ -1262,7 +1304,7 @@ final class ViewerController {
                 "Always show, as a pill over the picture",
                 "Show when the pointer is at the top",
             ], at: controlsIdx),
-            "hover_bar": isHoverBarEnabled(),
+            "hover_bar": effectiveHoverBar(),
             "fullscreen": d.bool(forKey: Keys.startFullscreen),
             "show_figures": d.bool(forKey: Keys.showFigures),
             "default_quality": choiceDict(PictureProfile.allCases.map(\.label), at: profileIdx),
@@ -1741,9 +1783,11 @@ final class ViewerController {
                 if profile != prev { reconnect(rejoin: true) }
             }
         case "gaming-mode":
-            if hasPicture, session.has("configure"),
-               let problem = gaming.toggle(session, now: ProcessInfo.processInfo.systemUptime) {
-                session.notice = problem
+            if hasPicture, session.has("configure") {
+                if let problem = gaming.toggle(session, now: ProcessInfo.processInfo.systemUptime) {
+                    session.notice = problem
+                }
+                syncGamingModeState()
             }
         case "match-window":
             if windowFit != nil, followsWindow { reconnect() }
@@ -1910,6 +1954,7 @@ final class ViewerController {
             if vals.indices.contains(index) { d.set(vals[index], forKey: Keys.lookAccent) }
         case "controls":
             d.set(index == 1 ? "slideIn" : "titleBar", forKey: Keys.windowControls)
+            d.set(index == 0, forKey: Keys.windowControlsPinned)
         case "default-quality":
             if PictureProfile.allCases.indices.contains(index) {
                 d.set(PictureProfile.allCases[index].rawValue, forKey: ViewerPrefs.qualityKey)

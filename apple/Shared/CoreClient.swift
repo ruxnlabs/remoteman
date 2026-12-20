@@ -26,6 +26,26 @@ final class CoreClient: SharingLink {
         var latestRoundTripUs: UInt32 = 0
     }
 
+    struct WanStats: Equatable {
+        var repaired: UInt64 = 0
+        var reorderSaved: UInt64 = 0
+        var reorderEvicted: UInt64 = 0
+        var oooPackets: UInt64 = 0
+        var lastFragmentSpreadUs: UInt64 = 0
+        var maxDatagramSize: UInt32 = 0
+        var rttMinUs: UInt64 = 0
+        var rttP50Us: UInt64 = 0
+        var rttP95Us: UInt64 = 0
+        var rttJitterUs: UInt64 = 0
+        var freezeMsTotal: UInt64 = 0
+        var freezeMsMax: UInt64 = 0
+        var estimatedBps: UInt64 = 0
+        var queuingDelayUs: UInt64 = 0
+        var ecnCeEvents: UInt64 = 0
+        var nackSent: UInt64 = 0
+        var nackRepaired: UInt64 = 0
+    }
+
     // Called on the core's threads, one at a time.
     var onStream: ((StreamInfo) -> Void)?
     /// `flags`: bit 0 a keyframe, bit 1 a recovery point (an ordinary frame to the decoder, the
@@ -45,6 +65,9 @@ final class CoreClient: SharingLink {
     /// One Opus packet of the desktop's sound: the packet, whether it is the first after a
     /// pause, its number, and the host's clock at capture.
     var onSound: ((UnsafeRawBufferPointer, _ start: Bool, _ seq: UInt32, _ timeUs: UInt64) -> Void)?
+    /// One Opus (or RFC-2198 RED) packet of the desktop's sound with full wire flags
+    /// (bit 0 = FLAG_START, bit 1 = FLAG_RED). When set, invoked in place of `onSound`.
+    var onSoundPacket: ((UnsafeRawBufferPointer, _ flags: UInt8, _ seq: UInt32, _ timeUs: UInt64) -> Void)?
     /// A blob from the host. what 0: opened (kind, header). 1: a piece. 2: closed (complete).
     var onBlob: ((_ what: UInt8, _ id: UInt32, _ kind: UInt8, _ header: [String: Any], UnsafeRawBufferPointer, _ complete: Bool) -> Void)?
 
@@ -138,7 +161,13 @@ final class CoreClient: SharingLink {
             },
             on_sound: { ctx, data, len, start, seq, timeUs in
                 let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
-                me.onSound?(UnsafeRawBufferPointer(start: data, count: len), start != 0, seq, timeUs)
+                let buffer = UnsafeRawBufferPointer(start: data, count: data == nil ? 0 : len)
+                let flags = rm_current_sound_flags() | (start != 0 ? 1 : 0)
+                if let onSoundPacket = me.onSoundPacket {
+                    onSoundPacket(buffer, flags, seq, timeUs)
+                } else {
+                    me.onSound?(buffer, start != 0, seq, timeUs)
+                }
             },
             on_blob: { ctx, what, id, kind, header, data, len, complete in
                 let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
@@ -235,6 +264,10 @@ final class CoreClient: SharingLink {
         return writeSharingBlob(blob, next: next)
     }
 
+    static func currentSoundFlags() -> UInt8 {
+        rm_current_sound_flags()
+    }
+
     var stats: Stats {
         var s = Stats()
         with {
@@ -242,6 +275,44 @@ final class CoreClient: SharingLink {
             s.latestRoundTripUs = rm_client_latest_round_trip_us($0)
         }
         return s
+    }
+
+    func wanStats() -> WanStats {
+        var raw = rm_wan_stats()
+        var ok = false
+        with { ok = rm_client_wan_stats($0, &raw) != 0 }
+        guard ok else { return WanStats() }
+        return WanStats(
+            repaired: raw.repaired,
+            reorderSaved: raw.reorder_saved,
+            reorderEvicted: raw.reorder_evicted,
+            oooPackets: raw.ooo_packets,
+            lastFragmentSpreadUs: raw.last_fragment_spread_us,
+            maxDatagramSize: raw.max_datagram_size,
+            rttMinUs: raw.rtt_min_us,
+            rttP50Us: raw.rtt_p50_us,
+            rttP95Us: raw.rtt_p95_us,
+            rttJitterUs: raw.rtt_jitter_us,
+            freezeMsTotal: raw.freeze_ms_total,
+            freezeMsMax: raw.freeze_ms_max,
+            estimatedBps: raw.estimated_bps,
+            queuingDelayUs: raw.queuing_delay_us,
+            ecnCeEvents: raw.ecn_ce_events,
+            nackSent: raw.nack_sent,
+            nackRepaired: raw.nack_repaired
+        )
+    }
+
+    /// Estimated host session time in microseconds (0 if unsynchronized) and sample RTT.
+    func inputClock() -> (hostUs: UInt64, rttUs: UInt64) {
+        var hostUs: UInt64 = 0
+        var rttUs: UInt64 = 0
+        with { hostUs = rm_client_input_clock($0, &rttUs) }
+        return (hostUs, rttUs)
+    }
+
+    func sendVsyncPhase(nextVsyncHostUs: UInt64, periodUs: UInt32, marginUs: UInt32) {
+        with { _ = rm_client_send_vsync($0, nextVsyncHostUs, periodUs, marginUs) }
     }
 
     /// Ask for a second display of this size (again while on: another size), or give it back.
@@ -268,6 +339,7 @@ final class CoreClient: SharingLink {
     }
     #endif
     func pointerBy(dx: Float, dy: Float) { with { rm_client_pointer_by($0, dx, dy) } }
+    func pointerByFps(_ dx: Float, _ dy: Float) { with { rm_client_pointer_by_fps($0, dx, dy) } }
     #if os(macOS)
     func trackedPointerBy(dx: Float, dy: Float) -> UInt64 {
         var id: UInt64 = 0

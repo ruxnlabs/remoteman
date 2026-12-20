@@ -63,13 +63,21 @@ enum PictureProfile: String, CaseIterable, Identifiable {
     /// The ceiling asked for a picture this size and rate, in bits a second; 0 leaves it to the
     /// computer.
     func ceiling(width: Int, height: Int, refresh: Int) -> Int {
+        ceiling(width: width, height: height, refresh: refresh, wan: false)
+    }
+
+    /// WAN-aware ceiling: on Internet links (`wan == true`), Games caps bursts by resolution
+    /// and frame rate so UDP fragmentation and encoder spikes stay within WAN headroom.
+    func ceiling(width: Int, height: Int, refresh: Int, wan: Bool) -> Int {
         switch self {
         case .balanced, .sharpText:
             return 0
         case .best:
             return 300_000_000
         case .games:
-            return Self.gamesCeiling(width: width, height: height, refresh: refresh)
+            return wan
+                ? Self.wanGamesCeiling(width: width, height: height, refresh: refresh)
+                : Self.gamesCeiling(width: width, height: height, refresh: refresh)
         }
     }
 
@@ -82,5 +90,16 @@ enum PictureProfile: String, CaseIterable, Identifiable {
         let rate = hz <= 60 ? hz / 60 : (hz / 60).squareRoot()
         let megabits = (20 * pixels * rate).rounded()
         return Int(min(150, max(20, megabits))) * 1_000_000
+    }
+
+    /// Resolution- and refresh-aware WAN gaming ceiling, in bits a second:
+    /// 25 Mb/s for <=1080p60, 35 Mb/s for <=1200p60 or <=1080p120, 50 Mb/s for 1440p60+.
+    static func wanGamesCeiling(width: Int, height: Int, refresh: Int) -> Int {
+        guard width > 0, height > 0 else { return 25_000_000 }
+        let pixels = width * height
+        let hz = max(1, refresh)
+        if pixels <= 1920 * 1080 && hz <= 60 { return 25_000_000 }
+        if (pixels <= 1920 * 1200 && hz <= 60) || (pixels <= 1920 * 1080 && hz <= 120) { return 35_000_000 }
+        return 50_000_000
     }
 }
