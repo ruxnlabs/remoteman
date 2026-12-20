@@ -2,7 +2,7 @@
 name = "remoteman-core"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # The shared core, with a client role and a host role: everything about the connection, so the

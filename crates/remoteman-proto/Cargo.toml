@@ -2,7 +2,7 @@
 name = "remoteman-proto"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # The wire format (docs/PROTOCOL.md): types and framing only, no I/O.

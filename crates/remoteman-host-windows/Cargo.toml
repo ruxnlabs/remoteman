@@ -2,7 +2,7 @@
 name = "remoteman-host-windows"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # The Windows host: streams a monitor of an indirect display driver and takes the client's

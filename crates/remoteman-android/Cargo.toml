@@ -2,7 +2,7 @@
 name = "remoteman-android"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # remoteman for Android and Android TV: the shared core and the video decoder (MediaCodec into

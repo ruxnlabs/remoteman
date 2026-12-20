@@ -3,7 +3,7 @@ name = "remoteman-ui"
 description = "remoteman's shared GPUI interface: Guesthouse's theme (Dark, Light, Custom, backdrops), its components, window chrome and installer pages."
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # The same stack and look as Guesthouse's apps (its `shared/ui`, guesthouse-ui): GPUI from

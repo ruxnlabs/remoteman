@@ -2,7 +2,7 @@
 name = "remoteman-host-ui"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Remoteman Host's window, the same on Windows, Linux and macOS: the sidebar (Sharing, Devices,

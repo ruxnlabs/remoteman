@@ -2,7 +2,7 @@
 name = "remoteman-encode"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # NVENC through NVIDIA's own API, fed from memory Vulkan wrote.

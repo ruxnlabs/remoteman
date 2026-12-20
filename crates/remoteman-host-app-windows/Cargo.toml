@@ -2,7 +2,7 @@
 name = "remoteman-host-app-windows"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Remoteman Host, the owner's app on Windows: the window (Sharing, Devices, About), the icon in

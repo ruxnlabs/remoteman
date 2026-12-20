@@ -2,7 +2,7 @@
 name = "remoteman-agent"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # The Linux host: runs in a graphical session, gives a client a virtual monitor, streams it and

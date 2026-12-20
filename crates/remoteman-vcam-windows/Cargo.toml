@@ -2,7 +2,7 @@
 name = "remoteman-vcam-windows"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # Windows: a device's camera as a camera on this PC (Windows 11's virtual camera). Two halves:

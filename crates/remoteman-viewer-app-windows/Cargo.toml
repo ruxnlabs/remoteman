@@ -2,7 +2,7 @@
 name = "remoteman-viewer-app-windows"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # remoteman for Windows: the app. GPUI with remoteman-ui (crates/remoteman-ui), in Guesthouse's

@@ -2,7 +2,7 @@
 name = "remoteman-daemon"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # `remotemand`: the system service of a Linux host. It owns the port, the trust list and every

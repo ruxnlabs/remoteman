@@ -2,7 +2,7 @@
 name = "remoteman-testclient"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 
 # A client with no screen, on the same core the apps use: connects to a host, takes the stream, measures it, and can save it
