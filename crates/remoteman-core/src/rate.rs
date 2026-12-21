@@ -4,9 +4,8 @@
 //! climbing back smoothly once the path is clean. The ceiling is what the client asked for with
 //! `configure` (or the host's own default); the target never goes above it.
 //!
-//! Legacy loss/tick methods remain pure millisecond-clock methods for backward compatibility;
-//! [`RateController::observe_network`] adds GCC-inspired delay-gradient and transport-aware
-//! control for WAN links.
+//! Desktop sessions use loss reports and a timer. Gaming sessions also feed
+//! [`RateController::observe_network`] and let it drive recovery once telemetry arrives.
 
 use std::time::{Duration, Instant};
 
@@ -253,12 +252,10 @@ impl RateController {
         Some(target)
     }
 
-    /// Call now and then (a few times a second). Returns the new target if it climbed.
+    /// Periodic recovery for desktops and for games before the first network sample.
+    /// After that sample, only `observe_network` drives the gaming recovery clock.
     pub fn tick(&mut self, now_ms: u64) -> Option<u32> {
-        if self.target >= self.ceiling {
-            return None;
-        }
-        if self.has_observations && !matches!(self.state, RateState::Steady) {
+        if self.has_observations || self.target >= self.ceiling {
             return None;
         }
         if self.last_loss.is_some_and(|t| now_ms.saturating_sub(t) < CLEAN_MS)

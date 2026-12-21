@@ -51,12 +51,14 @@ pub struct EncodeTuningInput {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Configured ceiling, independent of temporary bitrate changes after loss.
     pub bitrate_bps: u32,
     pub gaming: bool,
+    /// Link metadata retained for callers. Recovery owns RTT-dependent decisions.
     pub wan_rtt_us: u64,
 }
 
-/// Quality and rate-control tuning for NVENC across WAN gaming and LAN desktop sessions.
+/// Quality and rate-control tuning for NVENC across gaming and desktop sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WanEncodeTuning {
     /// NVENC preset (`1` = P1, `2` = P2, `3` = P3, `4` = P4).
@@ -71,11 +73,11 @@ pub struct WanEncodeTuning {
     pub split_mode: u32,
     /// Whether still-picture static refinement (CONSTQP boost) is permitted.
     pub allow_refine: bool,
-    /// VBV divisor in frames per second (`fps` for tight 1-frame WAN VBV, `min(fps, 60)` on LAN).
+    /// VBV divisor in frames per second (`fps` in gaming mode, `min(fps, 60)` on the desktop).
     pub vbv_fps: u32,
     /// Emit HEVC VUI `bitstreamRestrictionFlag = 1` for zero-reorder low-latency decode.
     pub bitstream_restriction_vui: bool,
-    /// First-keyframe VBV scale (`2` on WAN, `4` on LAN).
+    /// First-keyframe VBV scale (`2` in gaming mode, `4` on the desktop).
     pub first_key_scale: u32,
     /// Encoded bit depth (`8` for 8-bit SDR `NV12` 4:2:0 fast-path, `10` for 10-bit `P010`/4:4:4/HDR).
     pub depth: u32,
@@ -98,8 +100,8 @@ impl Default for WanEncodeTuning {
     }
 }
 
-/// Choose NVENC quality, multi-pass, Spatial AQ, split-encode, and VBV tuning from the session
-/// codec, format, resolution, frame rate, bitrate, gaming flag, and measured WAN RTT.
+/// Choose encoder settings for the requested picture. Link RTT affects loss recovery,
+/// but it must never move a desktop into the gaming profile or force an encoder restart.
 ///
 /// Defaults `depth` to `10` for backward compatibility; chain [`WanEncodeTuning::with_depth`] or
 /// call [`choose_wan_encode_tuning_for_depth`] to opt into the 8-bit SDR `NV12` fast-path.
@@ -115,10 +117,6 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
         0
     };
 
-    let wan_or_constrained = input.gaming || input.wan_rtt_us >= 8_000 || input.bitrate_bps <= 60_000_000;
-    let quality_boost = (input.gaming || input.wan_rtt_us >= 8_000 || input.bitrate_bps <= 80_000_000) && !input.is_444;
-    let tight_wan = quality_boost || wan_or_constrained;
-
     let (preset, multi_pass, spatial_aq, aq_strength) = if input.gaming && !input.is_444 {
         // Interactive gaming: always 1-pass for deterministic low encode latency without
         // second-pass p99 spikes on Ampere/Ada under 10-bit HDR and >= 60 fps motion.
@@ -127,8 +125,8 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
         let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000 || fps > 90;
         let preset = if heavy { 2 } else { 3 };
         (preset, 0, true, 5)
-    } else if quality_boost {
-        // Non-gaming WAN / constrained desktop & video: looser latency budget permits
+    } else if !input.is_444 && input.bitrate_bps <= 80_000_000 {
+        // Bandwidth-constrained 4:2:0 desktop and video: a looser latency budget permits
         // quarter-res 2-pass + P3/P4 + Spatial AQ 7.
         let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000;
         let preset = if heavy { 3 } else { 4 };
@@ -143,10 +141,10 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
         spatial_aq,
         aq_strength,
         split_mode,
-        allow_refine: !tight_wan,
-        vbv_fps: if tight_wan { fps } else { fps.min(60) },
+        allow_refine: !input.gaming,
+        vbv_fps: if input.gaming { fps } else { fps.min(60) },
         bitstream_restriction_vui: !input.codec_is_av1,
-        first_key_scale: if tight_wan { 2 } else { 4 },
+        first_key_scale: if input.gaming { 2 } else { 4 },
         depth: 10,
     }
 }
@@ -985,9 +983,9 @@ mod tests {
         assert_eq!(wan_desk_1080.multi_pass, 1);
         assert!(wan_desk_1080.spatial_aq);
         assert_eq!(wan_desk_1080.aq_strength, 7);
-        assert!(!wan_desk_1080.allow_refine);
+        assert!(wan_desk_1080.allow_refine);
         assert_eq!(wan_desk_1080.vbv_fps, 60);
-        assert_eq!(wan_desk_1080.first_key_scale, 2);
+        assert_eq!(wan_desk_1080.first_key_scale, 4);
 
         let wan_desk_4k = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
@@ -1048,7 +1046,7 @@ mod tests {
         assert_eq!(lan_420.vbv_fps, 60);
         assert_eq!(lan_420.first_key_scale, 4);
 
-        // 4:4:4 over WAN does not turn on P3/P4 or 2-pass, but disables refine and tightens VBV/IDR.
+        // An ordinary desktop keeps its still-picture and keyframe budgets on a slower link.
         let wan_444 = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: true,
@@ -1063,9 +1061,29 @@ mod tests {
         assert_eq!(wan_444.multi_pass, 0);
         assert!(!wan_444.spatial_aq);
         assert_eq!(wan_444.split_mode, 0);
-        assert!(!wan_444.allow_refine);
-        assert_eq!(wan_444.vbv_fps, 120);
-        assert_eq!(wan_444.first_key_scale, 2);
+        assert!(wan_444.allow_refine);
+        assert_eq!(wan_444.vbv_fps, 60);
+        assert_eq!(wan_444.first_key_scale, 4);
+    }
+
+    #[test]
+    fn ultrawide_desktop_and_gaming_profiles_are_independent_of_link_jitter() {
+        let picture = EncodeTuningInput {
+            codec_is_av1: false, is_444: true, width: 3440, height: 1440, fps: 240,
+            bitrate_bps: 300_000_000, gaming: false, wan_rtt_us: 0,
+        };
+        let desktop = choose_wan_encode_tuning(picture);
+        assert_eq!((desktop.vbv_fps, desktop.first_key_scale, desktop.allow_refine), (60, 4, true));
+        for bitrate_bps in [4_000_000, 45_000_000, 60_000_000, 300_000_000] {
+            for wan_rtt_us in [7_076, 2_896, 8_938, 5_999, 6_000, 7_999, 8_000, 32_000] {
+                let input = EncodeTuningInput { wan_rtt_us, bitrate_bps, ..picture };
+                assert_eq!(choose_wan_encode_tuning(input), desktop);
+                let game = choose_wan_encode_tuning(EncodeTuningInput { gaming: true, ..input });
+                assert_eq!((game.vbv_fps, game.first_key_scale, game.allow_refine), (240, 2, false));
+                let video = EncodeTuningInput { is_444: false, ..input };
+                assert_eq!(choose_wan_encode_tuning(video), choose_wan_encode_tuning(EncodeTuningInput { wan_rtt_us: 0, ..video }));
+            }
+        }
     }
 
     #[test]
@@ -1087,7 +1105,7 @@ mod tests {
         assert_eq!(gaming_lan.aq_strength, 5);
         assert_eq!(gaming_lan.vbv_fps, 120);
 
-        // WAN RTT >= 8 ms disables refine even at high bitrate.
+        // Crossing 8 ms is not a request for gaming.
         let wan_rtt = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: true,
@@ -1098,9 +1116,9 @@ mod tests {
             gaming: false,
             wan_rtt_us: 8_000,
         });
-        assert!(!wan_rtt.allow_refine);
+        assert!(wan_rtt.allow_refine);
 
-        // Low bitrate (<= 60 Mbps) disables refine even on LAN 4:4:4.
+        // The desktop still needs a sharp final frame at a low bitrate.
         let low_br = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: true,
@@ -1111,7 +1129,7 @@ mod tests {
             gaming: false,
             wan_rtt_us: 500,
         });
-        assert!(!low_br.allow_refine);
+        assert!(low_br.allow_refine);
 
         // Config::raw_with_tuning applies tuning preset, split (when cfg.split == 0), and vbv_fps,
         // while respecting an explicit cfg.split override (e.g. --split-encode 1).

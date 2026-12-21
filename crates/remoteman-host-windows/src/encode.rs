@@ -48,11 +48,62 @@ pub struct Settings {
     pub light: Option<remoteman_encode::HdrLight>,
 }
 
-/// Interactive gaming flag and smoothed path RTT used to pick WAN/gaming NVENC tuning and DPB size.
+/// Interactive gaming flag and smoothed path RTT. Only explicit gaming selects the gaming DPB.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WanContext {
     pub gaming: bool,
     pub rtt_us: u64,
+}
+
+/// Requested NVENC parameters. The driver may grant fewer references; recovery uses the
+/// granted counts, while reopening compares what we would actually request again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NvencSettings {
+    pub tuning: WanEncodeTuning,
+    dpb: (u32, u32),
+}
+
+impl NvencSettings {
+    pub fn for_stream(mode: Mode, width: u32, height: u32, fps: u32, bitrate: u32, wan: WanContext) -> Self {
+        Self {
+            tuning: tuning_for(mode, width, height, fps, bitrate, wan),
+            dpb: recommended_dpb(mode.codec == Codec::Av1, width, height, wan.gaming),
+        }
+    }
+
+    fn default_for(s: &Settings) -> Self {
+        Self::for_stream(s.mode, s.width, s.height, s.fps, s.bitrate, WanContext::default())
+    }
+
+    /// The mode and picture size are fixed for the lifetime of the converter.
+    pub fn needs_reopen(&self, next: &Self) -> bool {
+        self.dpb != next.dpb
+            || self.tuning.preset != next.tuning.preset
+            || self.tuning.multi_pass != next.tuning.multi_pass
+            || self.tuning.bitstream_restriction_vui != next.tuning.bitstream_restriction_vui
+            || self.tuning.split_mode != next.tuning.split_mode
+            || self.tuning.depth != next.tuning.depth
+    }
+
+    /// Keep the open encoder's init parameters while a reopen is pending. Refinement is a
+    /// host decision and takes effect even if the driver declines a live update.
+    pub fn update_live(&mut self, next: &Self, retry: bool, apply: impl FnOnce(&WanEncodeTuning) -> Result<()>) -> Result<()> {
+        self.tuning.allow_refine = next.tuning.allow_refine;
+        let live = WanEncodeTuning {
+            vbv_fps: next.tuning.vbv_fps,
+            first_key_scale: next.tuning.first_key_scale,
+            spatial_aq: next.tuning.spatial_aq,
+            aq_strength: next.tuning.aq_strength,
+            ..self.tuning
+        };
+        // A failed call can already have changed the first-key scale. Reapply the full
+        // live set on retry, even if the user has since switched back to the old profile.
+        if retry || live != self.tuning {
+            apply(&live)?;
+            self.tuning = live;
+        }
+        Ok(())
+    }
 }
 
 /// Compute NVENC quality, multi-pass, Spatial AQ, split-encode, and VBV tuning for the given
@@ -75,8 +126,9 @@ fn tuning_for_split(split_said: u32, mode: Mode, width: u32, height: u32, fps: u
         },
         mode.depth,
     );
-    if split_said != u32::MAX {
-        tuning.split_mode = split_said;
+    let split = split_for(split_said, mode, width, height);
+    if split_said != u32::MAX || split != 0 {
+        tuning.split_mode = split;
     }
     tuning
 }
@@ -125,10 +177,6 @@ pub static SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 /// - 4:4:4: the driver's choice. At 3840x2160 a third strip made it no faster (3.9 ms) and its
 ///   frames larger; below that it is faster (3.3 ms to 1.7 at 2560x1440) but the picture was not
 ///   measured.
-fn split(s: &Settings) -> u32 {
-    split_for(SPLIT.load(std::sync::atomic::Ordering::Relaxed), s.mode, s.width, s.height)
-}
-
 fn split_for(said: u32, mode: Mode, width: u32, height: u32) -> u32 {
     let large = width as u64 * height as u64 >= 3840 * 2160;
     match said {
@@ -247,11 +295,11 @@ pub(crate) fn plan_for(gpu: &Gpu, hdr: bool, modes: &[Mode]) -> Vec<(Mode, Backe
 }
 
 /// Open one specific `(mode, backend)` encoder for `input`, applying WAN/gaming tuning where supported.
-pub(crate) fn open_backend_with_wan(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend, wan: WanContext) -> Result<Box<dyn FrameEncoder>> {
+pub(crate) fn open_backend_tuned(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend, nvenc: NvencSettings) -> Result<Box<dyn FrameEncoder>> {
     anyhow::ensure!(MODES.contains(&settings.mode), "this host doesn't encode {:?}", settings.mode);
     anyhow::ensure!(!settings.hdr || settings.mode.depth == 10, "HDR requires 10-bit encoding, not {:?}", settings.mode);
     match backend {
-        Backend::Nvenc => nvidia::open(gpu, input, settings, wan).with_context(|| format!("NVENC on {}", gpu.adapter)),
+        Backend::Nvenc => nvidia::open(gpu, input, settings, nvenc).with_context(|| format!("NVENC on {}", gpu.adapter)),
         Backend::D3D12 => {
             let e = d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter))?;
             tracing::info!(note = e.note(), "encoder");
@@ -269,12 +317,12 @@ pub(crate) fn open_backend_with_wan(gpu: &Gpu, input: &ID3D11Texture2D, settings
 /// Open one specific `(mode, backend)` encoder for `input`.
 #[allow(dead_code)]
 pub(crate) fn open_backend(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend) -> Result<Box<dyn FrameEncoder>> {
-    open_backend_with_wan(gpu, input, settings, backend, WanContext::default())
+    open_backend_tuned(gpu, input, settings, backend, NvencSettings::default_for(settings))
 }
 
 /// An encoder and its selected backend for pictures drawn into `input`, applying WAN/gaming
 /// tuning where supported.
-pub fn open_with_wan(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, wan: WanContext) -> Result<(Box<dyn FrameEncoder>, Backend)> {
+pub(crate) fn open_tuned(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, nvenc: NvencSettings) -> Result<(Box<dyn FrameEncoder>, Backend)> {
     anyhow::ensure!(MODES.contains(&settings.mode), "this host doesn't encode {:?}", settings.mode);
     anyhow::ensure!(!settings.hdr || settings.mode.depth == 10, "HDR requires 10-bit encoding, not {:?}", settings.mode);
     let attempts = plan_for(gpu, settings.hdr, std::slice::from_ref(&settings.mode));
@@ -283,7 +331,7 @@ pub fn open_with_wan(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, wa
     }
     let mut errors = Vec::new();
     for (_, backend) in attempts {
-        match open_backend_with_wan(gpu, input, settings, backend, wan) {
+        match open_backend_tuned(gpu, input, settings, backend, nvenc) {
             Ok(encoder) => return Ok((encoder, backend)),
             Err(e) => errors.push(format!("{e:#}")),
         }
@@ -295,7 +343,7 @@ pub fn open_with_wan(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, wa
 /// P010 for 10-bit SDR/HDR, or for 4:4:4 10-bit R'G'B' that NVENC converts with the matrix the
 /// stream says: BT.709, or BT.2020 for HDR). The input's index for `encode_how` is 0.
 pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings) -> Result<Box<dyn FrameEncoder>> {
-    open_with_wan(gpu, input, settings, WanContext::default()).map(|(encoder, _)| encoder)
+    open_tuned(gpu, input, settings, NvencSettings::default_for(settings)).map(|(encoder, _)| encoder)
 }
 
 /// Direct3D 12 Video Encode, given the stream only once it has made a picture: a driver can take
@@ -389,13 +437,11 @@ mod nvidia {
         }
     }
 
-    pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings, wan: WanContext) -> Result<Box<dyn FrameEncoder>> {
+    pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings, nvenc: NvencSettings) -> Result<Box<dyn FrameEncoder>> {
         let from = load()?;
         let codec_is_av1 = s.mode.codec == Codec::Av1;
         let is_444 = s.mode.chroma == Chroma::C444;
-        let wan_dpb = wan.gaming || wan.rtt_us >= remoteman_encode::recovery::WAN_RTT_THRESHOLD_US;
-        let (short_term, long_term) = recommended_dpb(codec_is_av1, s.width, s.height, wan_dpb);
-        let tuning = super::tuning_for(s.mode, s.width, s.height, s.fps, s.bitrate, wan);
+        let NvencSettings { tuning, dpb: (short_term, long_term) } = nvenc;
         let config = Config {
             codec: if codec_is_av1 { remoteman_encode::Codec::Av1 } else { remoteman_encode::Codec::Hevc },
             chroma444: is_444,
@@ -407,7 +453,7 @@ mod nvidia {
             long_term,
             short_term: Some(short_term),
             slices: if s.mode.codec == Codec::Hevc && is_444 { hevc444_slices() } else { 0 },
-            split: super::split(s),
+            split: tuning.split_mode,
         };
         // SAFETY: a live device with multithread protection on (`Gpu` sees to that) and a live
         // texture of that device; the pipeline keeps both for longer than the encoder.
@@ -529,6 +575,80 @@ mod tests {
     }
 
     #[test]
+    fn desktop_rtt_jitter_does_not_reopen_nvenc() {
+        let desktop = |rtt_us| NvencSettings::for_stream(HEVC444, 3440, 1440, 240, 150_000_000, WanContext { gaming: false, rtt_us });
+        let opened = desktop(0);
+        assert_eq!(opened.dpb, (4, 2));
+        for rtt_us in [5_999, 6_000, 6_001, 5_800, 8_000, 32_000, 1_000] {
+            let next = desktop(rtt_us);
+            assert!(!opened.needs_reopen(&next));
+            assert_eq!(next.tuning.vbv_fps, 60);
+            assert!(next.tuning.allow_refine);
+        }
+    }
+
+    #[test]
+    fn only_a_real_dpb_change_requires_a_new_session() {
+        for mode in [HEVC444, HEVC, AV1] {
+            let settings = |gaming, rtt_us| NvencSettings::for_stream(mode, 2560, 1440, 120, 25_000_000, WanContext { gaming, rtt_us });
+            for rtt_us in [0, 5_999, 6_000, 32_000] {
+                assert_eq!(settings(false, rtt_us).dpb, (4, 2));
+                assert_eq!(settings(true, rtt_us).dpb, (4, 3));
+            }
+        }
+        let desktop = NvencSettings::for_stream(HEVC444, 2560, 1440, 120, 25_000_000, WanContext::default());
+        let gaming = NvencSettings::for_stream(HEVC444, 2560, 1440, 120, 25_000_000, WanContext { gaming: true, rtt_us: 0 });
+        assert!(desktop.needs_reopen(&gaming));
+        assert!(gaming.needs_reopen(&desktop));
+        assert!(desktop.needs_reopen(&NvencSettings { dpb: (3, 2), ..desktop }));
+    }
+
+    #[test]
+    fn ultrawide_gaming_switch_updates_live_in_both_directions() {
+        let settings = |gaming| NvencSettings::for_stream(HEVC444, 3440, 1440, 240, 25_000_000, WanContext { gaming, rtt_us: 32_000 });
+        let mut active = settings(false);
+        for gaming in [true, false] {
+            let next = settings(gaming);
+            assert!(!active.needs_reopen(&next));
+            active.update_live(&next, false, |live| {
+                assert_eq!(live.vbv_fps, if gaming { 240 } else { 60 });
+                assert_eq!(live.first_key_scale, next.tuning.first_key_scale);
+                Ok(())
+            }).unwrap();
+            assert_eq!(active, next);
+            active.update_live(&next, false, |_| panic!("already applied")).unwrap();
+        }
+    }
+
+    #[test]
+    fn live_updates_preserve_pending_init_changes_and_retry_declined_values() {
+        let mut active = NvencSettings::for_stream(HEVC, 1920, 1080, 120, 150_000_000, WanContext::default());
+        let opened = active;
+        let mut next = active;
+        next.tuning.multi_pass ^= 1;
+        next.tuning.vbv_fps = 120;
+        next.tuning.first_key_scale = 2;
+        next.tuning.spatial_aq = true;
+        next.tuning.aq_strength = 5;
+        next.tuning.allow_refine = false;
+        assert!(active.needs_reopen(&next));
+        assert!(active.update_live(&next, false, |_| anyhow::bail!("declined")).is_err());
+        assert_eq!(active.tuning.vbv_fps, opened.tuning.vbv_fps);
+        assert!(!active.tuning.allow_refine);
+        let mut restored = active;
+        let mut sent = false;
+        restored.update_live(&opened, true, |live| {
+            assert_eq!(live, &opened.tuning);
+            sent = true;
+            Ok(())
+        }).unwrap();
+        assert!(sent);
+        active.update_live(&next, true, |_| Ok(())).unwrap();
+        assert_eq!(active.tuning, WanEncodeTuning { multi_pass: opened.tuning.multi_pass, ..next.tuning });
+        assert!(active.needs_reopen(&next));
+    }
+
+    #[test]
     fn wan_gaming_tuning_applies_quality_vbv_and_respects_split_override() {
         let t_wan = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 60, 25_000_000, WanContext { gaming: true, rtt_us: 32_000 });
         assert_eq!(t_wan.preset, 3);
@@ -552,6 +672,8 @@ mod tests {
         assert_eq!(t_wan_desktop.multi_pass, 1);
         assert!(t_wan_desktop.spatial_aq);
         assert_eq!(t_wan_desktop.aq_strength, 7);
+        assert_eq!(t_wan_desktop.vbv_fps, 60);
+        assert!(t_wan_desktop.allow_refine);
 
         let t_lan = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 120, 150_000_000, WanContext { gaming: false, rtt_us: 1_000 });
         assert_eq!(t_lan.preset, 1);

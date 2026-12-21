@@ -211,6 +211,14 @@ pub fn fast_refresh(asked: u32) -> u32 {
     asked * (240 / asked)
 }
 
+fn change_fast_refresh(wanted: bool, attempted: bool, active: bool, asked: u32, source_fps: u32) -> bool {
+    if wanted {
+        !attempted && !active && fast_refresh(asked) > source_fps
+    } else {
+        active
+    }
+}
+
 fn valid_size(screen: Display) -> bool {
     [screen.width, screen.height].into_iter().all(|n| n % 2 == 0 && (64..=8192).contains(&n))
 }
@@ -724,7 +732,7 @@ impl Host {
     }
 
     /// The client changed what it wants: a new ceiling for the bitrate or gaming hint takes effect
-    /// in the running picture; another display, other decoders, or auto-enabling fast-display for
+    /// in the running picture; another display, other decoders, or changing fast-display for
     /// gaming starts the picture afresh.
     fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>, gaming: Option<bool>) {
         if let Some(on) = gaming {
@@ -736,39 +744,34 @@ impl Host {
         let own = self.bitrate;
         let vdd_own = self.allowed.own_monitor.load(Ordering::Relaxed);
         let Some(l) = self.live.as_mut() else { return };
-        if let Some(on) = gaming {
-            l.pipeline.set_gaming(on);
-            if let Some(second) = &l.second {
-                second.pipeline.set_gaming(on);
-            }
-        }
-        if let Some(b) = bitrate {
+        let ceiling = bitrate.map(|b| {
             l.ceiling = b;
-            l.pipeline.set_bitrate(if b == 0 { own } else { b.clamp(*BITRATE.start(), *BITRATE.end()) });
+            if b == 0 { own } else { b.clamp(*BITRATE.start(), *BITRATE.end()) }
+        });
+        l.pipeline.configure(ceiling, gaming);
+        if let Some(second) = &l.second {
+            second.pipeline.configure(None, gaming);
         }
         let screen = display.unwrap_or(l.screen);
         let decoders = decoders.unwrap_or_else(|| l.decoders.clone());
-        let need_fast_upgrade = self.gaming
-            && !l.fast_attempted
-            && !l.fast_display
-            && screen.placement != Placement::Mirror
-            && self.fit != Fit::Keep
-            && vdd_own
-            && l.second.is_none()
-            && fast_display_for(true, true)
-            && fast_refresh(screen.refresh.clamp(1, 240)) > l.source_fps;
-        // Another picture only if the display differs, the modes to choose from do, or gaming
-        // auto-enables fast-display pacing on VDD.
+        // Undo only a boost we actually applied. Respect a host's explicit fast-display
+        // override and leave a second display attached.
+        let want_fast = fast_display_for(self.gaming, self.fit != Fit::Keep && vdd_own);
+        let change_refresh = l.second.is_none() && screen.placement != Placement::Mirror
+            && change_fast_refresh(want_fast, l.fast_attempted, l.fast_display, screen.refresh, l.source_fps);
+        if !want_fast && !l.fast_display {
+            l.fast_attempted = false;
+        }
         let same_modes = Self::common(&decoders) == l.common;
-        if screen == l.screen && same_modes && !need_fast_upgrade {
+        if screen == l.screen && same_modes && !change_refresh {
             l.decoders = decoders;
             return;
         }
-        tracing::info!(?screen, ?decoders, need_fast_upgrade, "the client asked for another picture");
+        tracing::info!(?screen, ?decoders, change_refresh, "the client asked for another picture");
         // The lab window loses its grant when its picture changes. The
         // desktop router validates the actual new geometry on each record.
         self.input.with(|s| { if let Some(lab) = &mut s.hid { lab.revoke(); } });
-        if !need_fast_upgrade && same_modes && l.second.is_none() && self.fit != Fit::Keep && size_only(l.screen, screen) && let Some(refresh) = l.resize_refresh {
+        if !change_refresh && same_modes && l.second.is_none() && self.fit != Fit::Keep && size_only(l.screen, screen) && let Some(refresh) = l.resize_refresh {
             let target = display::Mode { width: screen.width, height: screen.height, refresh };
             let resized = l.pipeline.follow_resize(|| {
                 let area = self.screen.resize_listed(l.monitor, target, screen.placement == Placement::Main)?;
@@ -794,7 +797,7 @@ impl Host {
         // The old picture goes first; then the monitor changes, the client is told, and the
         // new picture starts. A resolution change keeps the desktop's pressed inputs live
         // through either restart attempt, even if the second picture also goes away.
-        let mut pressed = (resolution_changed(l.screen, screen) || need_fast_upgrade).then(|| self.input.devices(|d| {
+        let mut pressed = (resolution_changed(l.screen, screen) || change_refresh).then(|| self.input.devices(|d| {
             let mut pressed = d.primary.injector.take_pressed();
             if let Some(second) = &mut d.second {
                 pressed.move_pressed_from(&mut second.injector);
@@ -1009,11 +1012,6 @@ impl HostHandler for Host {
     fn gaming(&mut self, on: bool) {
         if self.gaming != on {
             self.configure(None, None, None, Some(on));
-        } else if let Some(l) = &self.live {
-            l.pipeline.set_gaming(on);
-            if let Some(second) = &l.second {
-                second.pipeline.set_gaming(on);
-            }
         }
     }
 
@@ -1465,7 +1463,18 @@ mod resize_tests {
 
 #[cfg(test)]
 mod fast_display_tests {
-    use super::{fast_display_policy, fast_refresh};
+    use super::{change_fast_refresh, fast_display_policy, fast_refresh};
+
+    #[test]
+    fn only_a_real_refresh_boost_needs_undoing() {
+        assert!(change_fast_refresh(true, false, false, 60, 60));
+        assert!(!change_fast_refresh(true, true, true, 60, 240));
+        assert!(change_fast_refresh(false, true, true, 60, 240));
+        // A failed attempt or an already fast monitor needs no display restart.
+        assert!(!change_fast_refresh(false, true, false, 60, 60));
+        assert!(!change_fast_refresh(true, false, false, 240, 240));
+        assert!(!change_fast_refresh(false, true, false, 240, 240));
+    }
 
     #[test]
     fn the_fastest_multiple_up_to_240() {

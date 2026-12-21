@@ -18,8 +18,8 @@ use remoteman_core::host::{Accept, Link};
 use remoteman_core::media::VsyncDatagram;
 use remoteman_core::pacer::{LAN_RTT_THRESHOLD_US, wan_frame_spread_us};
 use remoteman_core::{Codec, Message, Mode};
-use remoteman_encode::{FrameEncoder, WanEncodeTuning};
-use remoteman_encode::recovery::{Recovery, Sent, WAN_RTT_THRESHOLD_US};
+use remoteman_encode::FrameEncoder;
+use remoteman_encode::recovery::{Recovery, Sent};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
@@ -49,6 +49,7 @@ pub struct Settings {
     pub fps: u32,
     /// The rate the monitor shows frames at: `fps`, or a multiple of it (`session::FAST_DISPLAY`).
     pub source_fps: u32,
+    /// Configured ceiling, independent of temporary loss recovery cuts.
     pub bitrate: u32,
     /// Where on the desktop to draw a dot for a moment, to make Windows show a frame when the
     /// channel has none yet.
@@ -167,6 +168,8 @@ struct Control {
     lost: Mutex<Option<(u32, u32)>>,
     /// The bitrate wanted, in bits a second; the encoder follows it at its next turn.
     bitrate: AtomicU32,
+    /// Picture quality is selected from the configured ceiling, even when the target falls.
+    ceiling: AtomicU32,
     /// Interactive gaming hint from the client (`Message::Configure { gaming }`).
     gaming: AtomicBool,
     /// Latest smoothed link RTT in microseconds from the core.
@@ -324,6 +327,7 @@ impl Pipeline {
             keyframe: AtomicBool::new(true),
             lost: Mutex::new(None),
             bitrate: AtomicU32::new(settings.bitrate),
+            ceiling: AtomicU32::new(settings.bitrate),
             gaming: AtomicBool::new(settings.gaming),
             rtt_us: AtomicU64::new(settings.rtt_us),
             vsync,
@@ -350,7 +354,7 @@ impl Pipeline {
                     return;
                 }
             };
-            if let Err(e) = run(picture, &settings, &link, &c) {
+            if let Err(e) = run(picture, &mut settings, &link, &c) {
                 tracing::error!("the picture stopped: {e:#}");
             }
             c.stream.lock().unwrap().stopped = true;
@@ -399,27 +403,28 @@ impl Pipeline {
         self.control.wake();
     }
 
-    /// Encode at this many bits a second from now on.
+    /// Set a new target for the current profile, keeping its quality preset.
     pub fn set_bitrate(&self, bitrate: u32) {
         self.control.bitrate.store(bitrate, Ordering::Relaxed);
         self.control.wake();
     }
 
-    /// Update the interactive gaming hint lock-free.
-    pub fn set_gaming(&self, on: bool) {
-        if self.control.gaming.swap(on, Ordering::Relaxed) != on {
+    /// Apply both parts of a profile change before waking the picture thread.
+    pub fn configure(&self, ceiling: Option<u32>, gaming: Option<bool>) {
+        if let Some(bps) = ceiling {
+            self.control.ceiling.store(bps, Ordering::Relaxed);
+            self.control.bitrate.store(bps, Ordering::Relaxed);
+        }
+        let changed = gaming.is_some_and(|on| self.control.gaming.swap(on, Ordering::Release) != on);
+        if ceiling.is_some() || changed {
             self.control.wake();
         }
     }
 
     /// Update the measured link RTT in microseconds lock-free.
     pub fn set_rtt_us(&self, rtt_us: u64) {
-        let prev = self.control.rtt_us.swap(rtt_us, Ordering::Relaxed);
-        let was_wan = prev >= 8_000;
-        let now_wan = rtt_us >= 8_000;
-        if was_wan != now_wan {
-            self.control.wake();
-        }
+        // Recovery and pacing sample this on the next frame. An idle desktop needs no wake.
+        self.control.rtt_us.store(rtt_us, Ordering::Relaxed);
     }
 
     /// Update client display Vsync-phase feedback lock-free.
@@ -540,15 +545,10 @@ struct Picture {
     height: u32,
     /// BT.2020 PQ (SDR white and peak, in nits), or BT.709.
     hdr: Option<(u32, u32)>,
-    /// True when the active encoder backend is NVENC (supports live tuning and WAN reopen).
     is_nvenc: bool,
-    /// Bitrate and WAN context with which the currently active encoder was opened (for fallback).
+    /// Last working settings, including successful live updates, for comparison and fallback.
     opened_bitrate: u32,
-    opened_wan: encode::WanContext,
-    /// Active WAN/gaming tuning applied to the open encoder.
-    tuning: WanEncodeTuning,
-    /// Whether the encoder was opened with WAN DPB sizing.
-    wan_dpb: bool,
+    nvenc: encode::NvencSettings,
     /// The encoder's input holds a picture: there is something to encode again.
     have: bool,
     /// Take the newest frame even if it was taken before (a new client, or a new channel).
@@ -591,8 +591,7 @@ struct BuiltEncoder {
     mode: Mode,
     hdr: Option<(u32, u32)>,
     is_nvenc: bool,
-    tuning: WanEncodeTuning,
-    wan_dpb: bool,
+    nvenc: encode::NvencSettings,
 }
 
 fn new_recovery(encoder: &dyn FrameEncoder, fps: u32, wan: encode::WanContext) -> Recovery {
@@ -629,7 +628,6 @@ fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, modes: &[Mode], bitrate: u32,
     // them on stays black. Devices have the light levels from the stream message anyway.
     // REMOTEMAN_AV1_HDR_METADATA=1 sends them.
     let av1_light = std::env::var("REMOTEMAN_AV1_HDR_METADATA").as_deref() == Ok("1");
-    let wan_dpb = wan.gaming || wan.rtt_us >= WAN_RTT_THRESHOLD_US;
     let mut refused = Vec::new();
     for (mode, backend) in encode::plan_for(gpu, hdr, modes) {
         let target = convert::TargetFormat::for_mode(mode, hdr);
@@ -641,8 +639,8 @@ fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, modes: &[Mode], bitrate: u32,
                 continue;
             }
         };
-        let tuning = encode::tuning_for(mode, width, height, s.fps, bitrate, wan);
-        match encode::open_backend_with_wan(gpu, &converter.output, &encode::Settings { mode, width, height, fps: s.fps, bitrate, hdr, light: if mode.codec == Codec::Av1 && !av1_light { None } else { light_sei } }, backend, wan) {
+        let nvenc = encode::NvencSettings::for_stream(mode, width, height, s.fps, s.bitrate, wan);
+        match encode::open_backend_tuned(gpu, &converter.output, &encode::Settings { mode, width, height, fps: s.fps, bitrate, hdr, light: if mode.codec == Codec::Av1 && !av1_light { None } else { light_sei } }, backend, nvenc) {
             Ok(encoder) => {
                 tracing::info!(?mode, ?target, width, height, fps = s.fps, bitrate, gaming = wan.gaming, rtt_us = wan.rtt_us, rate_buffer_fps = remoteman_encode::RATE_BUFFER_FPS.load(Ordering::Relaxed), format = meta.format, hdr = meta.is_hdr, ?input, ?output, "encoder ready ({})", encoder.note());
                 return Ok(BuiltEncoder {
@@ -650,8 +648,7 @@ fn build(gpu: &Gpu, meta: &Metadata, s: &Settings, modes: &[Mode], bitrate: u32,
                     mode,
                     hdr: light,
                     is_nvenc: backend == encode::Backend::Nvenc,
-                    tuning,
-                    wan_dpb,
+                    nvenc,
                 });
             }
             Err(e) => {
@@ -675,7 +672,7 @@ impl Picture {
             let meta = screen.meta;
             let built = build(&gpu, &meta, s, &s.modes, s.bitrate, wan)?;
             let recovery = new_recovery(built.encoding.encoder()?.as_ref(), s.fps, wan);
-            return Ok(Self { encoding: built.encoding, recovery, gpu, mode: built.mode, width: meta.width, height: meta.height, hdr: built.hdr, is_nvenc: built.is_nvenc, opened_bitrate: s.bitrate, opened_wan: wan, tuning: built.tuning, wan_dpb: built.wan_dpb, source: Frames::Screen(screen), have: false, again: true });
+            return Ok(Self { encoding: built.encoding, recovery, gpu, mode: built.mode, width: meta.width, height: meta.height, hdr: built.hdr, is_nvenc: built.is_nvenc, opened_bitrate: s.bitrate, nvenc: built.nvenc, source: Frames::Screen(screen), have: false, again: true });
         }
         let Some(channel) = wait_for_channel(s, Duration::from_secs(6))? else {
             let device = s.only_output.as_deref().context("the driver still has no frame channel after 6 seconds")?;
@@ -694,7 +691,7 @@ impl Picture {
                     let built = build(&gpu, &meta, s, &s.modes, s.bitrate, wan)?;
                     let recovery = new_recovery(built.encoding.encoder()?.as_ref(), s.fps, wan);
                     tracing::warn!(device, width = meta.width, height = meta.height, fps = s.fps, "no IddCx frame channel after 6 seconds; capturing the Only desktop through GDI");
-                    Ok(Self { encoding: built.encoding, recovery, gpu, mode: built.mode, width: meta.width, height: meta.height, hdr: built.hdr, is_nvenc: built.is_nvenc, opened_bitrate: s.bitrate, opened_wan: wan, tuning: built.tuning, wan_dpb: built.wan_dpb, source: Frames::Desktop(desktop), have: false, again: true })
+                    Ok(Self { encoding: built.encoding, recovery, gpu, mode: built.mode, width: meta.width, height: meta.height, hdr: built.hdr, is_nvenc: built.is_nvenc, opened_bitrate: s.bitrate, nvenc: built.nvenc, source: Frames::Desktop(desktop), have: false, again: true })
                 })();
                 match attempt {
                     Ok(picture) => return Ok(picture),
@@ -719,7 +716,7 @@ impl Picture {
         let source = Source::open(&gpu, channel)?;
         let built = build(&gpu, &source.meta, s, &s.modes, s.bitrate, wan)?;
         let recovery = new_recovery(built.encoding.encoder()?.as_ref(), s.fps, wan);
-        Ok(Self { encoding: built.encoding, recovery, gpu, mode: built.mode, width: source.meta.width, height: source.meta.height, hdr: built.hdr, is_nvenc: built.is_nvenc, opened_bitrate: s.bitrate, opened_wan: wan, tuning: built.tuning, wan_dpb: built.wan_dpb, source: Frames::Driver(source), have: false, again: true })
+        Ok(Self { encoding: built.encoding, recovery, gpu, mode: built.mode, width: source.meta.width, height: source.meta.height, hdr: built.hdr, is_nvenc: built.is_nvenc, opened_bitrate: s.bitrate, nvenc: built.nvenc, source: Frames::Driver(source), have: false, again: true })
     }
 
     /// The channel in hand is dead (or may be): take the driver's current one. If the picture
@@ -771,9 +768,7 @@ impl Picture {
             self.recovery = new_recovery(self.encoding.encoder()?.as_ref(), s.fps, wan);
             self.is_nvenc = built.is_nvenc;
             self.opened_bitrate = bitrate;
-            self.opened_wan = wan;
-            self.tuning = built.tuning;
-            self.wan_dpb = built.wan_dpb;
+            self.nvenc = built.nvenc;
             (self.width, self.height, self.have, self.hdr) = (new.width, new.height, false, built.hdr);
             if !link.restart(Started { fps: s.fps, desktop_copy: matches!(self.source, Frames::Desktop(_)), mode: built.mode, width: new.width, height: new.height, hdr: built.hdr }.accept()) {
                 bail!("the client is gone");
@@ -789,7 +784,7 @@ impl Picture {
 
     /// Open the encoder again at `bitrate` and `wan` tuning, on the same converter, for the same
     /// picture and mode: for rate changes on encoders that can't change live, or for upgrading
-    /// NVENC preset / 2-pass / DPB when entering WAN or gaming mode.
+    /// NVENC parameters that can only be set at initialization.
     ///
     /// Drops the active encoder before opening its replacement so the converter's `ID3D11Texture2D`
     /// is never registered twice and concurrent-session limits are not exceeded. Updates
@@ -801,50 +796,40 @@ impl Picture {
         let av1_light = std::env::var("REMOTEMAN_AV1_HDR_METADATA").as_deref() == Ok("1");
         let light = (hdr && (self.mode.codec != Codec::Av1 || av1_light)).then(|| encode::hdr_light(&meta, s.sdr_white));
         let prev_bitrate = self.opened_bitrate;
-        let prev_wan = self.opened_wan;
+        let previous = self.nvenc;
         let gpu = &self.gpu;
         let mode = self.mode;
         let (width, height, fps) = (self.width, self.height, s.fps);
         let settings = encode::Settings { mode, width, height, fps, bitrate, hdr, light };
-        match self.encoding.replace_encoder(|converter| encode::open_with_wan(gpu, &converter.output, &settings, wan)) {
+        let nvenc = encode::NvencSettings::for_stream(mode, width, height, fps, s.bitrate, wan);
+        let (backend, result) = match self.encoding.replace_encoder(|converter| encode::open_tuned(gpu, &converter.output, &settings, nvenc)) {
             Ok(backend) => {
-                let enc = self.encoding.encoder().map_err(ReopenError::Fatal)?;
-                tracing::info!(bitrate, ?backend, gaming = wan.gaming, rtt_us = wan.rtt_us, "encoder opened again ({})", enc.note());
-                self.is_nvenc = backend == encode::Backend::Nvenc;
                 self.opened_bitrate = bitrate;
-                self.opened_wan = wan;
-                self.tuning = encode::tuning_for(mode, width, height, fps, bitrate, wan);
-                self.wan_dpb = wan.gaming || wan.rtt_us >= WAN_RTT_THRESHOLD_US;
-                self.recovery.renewed(enc.short_term(), enc.long_term(), fps);
-                self.recovery.set_rtt_us(wan.rtt_us);
-                self.recovery.set_wan_mode(wan.gaming);
-                Ok(())
+                self.nvenc = nvenc;
+                (backend, Ok(()))
             }
             Err(open_err) => {
-                if (prev_bitrate, prev_wan) == (bitrate, wan) {
+                if (prev_bitrate, previous) == (bitrate, nvenc) {
                     return Err(ReopenError::Fatal(open_err));
                 }
-                let fallback = encode::Settings { mode, width, height, fps, bitrate: prev_bitrate, hdr, light };
-                match self.encoding.replace_encoder(|converter| encode::open_with_wan(gpu, &converter.output, &fallback, prev_wan)) {
-                    Ok(backend) => {
-                        let enc = self.encoding.encoder().map_err(ReopenError::Fatal)?;
-                        tracing::info!(bitrate = prev_bitrate, ?backend, gaming = prev_wan.gaming, rtt_us = prev_wan.rtt_us, "restored previous encoder ({})", enc.note());
-                        self.is_nvenc = backend == encode::Backend::Nvenc;
-                        self.opened_bitrate = prev_bitrate;
-                        self.opened_wan = prev_wan;
-                        self.tuning = encode::tuning_for(mode, width, height, fps, prev_bitrate, prev_wan);
-                        self.wan_dpb = prev_wan.gaming || prev_wan.rtt_us >= WAN_RTT_THRESHOLD_US;
-                        self.recovery.renewed(enc.short_term(), enc.long_term(), fps);
-                        self.recovery.set_rtt_us(wan.rtt_us);
-                        self.recovery.set_wan_mode(wan.gaming);
-                        Err(ReopenError::Recovered(open_err))
-                    }
-                    Err(fallback_err) => {
-                        Err(ReopenError::Fatal(open_err.context(format!("fallback encoder reopen also failed: {fallback_err:#}"))))
-                    }
-                }
+                let fallback = encode::Settings { bitrate: prev_bitrate, ..settings };
+                let backend = match self.encoding.replace_encoder(|converter| encode::open_tuned(gpu, &converter.output, &fallback, previous)) {
+                    Ok(backend) => backend,
+                    Err(fallback_err) => return Err(ReopenError::Fatal(open_err.context(format!("fallback encoder reopen also failed: {fallback_err:#}")))),
+                };
+                (backend, Err(ReopenError::Recovered(open_err)))
             }
+        };
+        self.is_nvenc = backend == encode::Backend::Nvenc;
+        let enc = self.encoding.encoder().map_err(ReopenError::Fatal)?;
+        if result.is_ok() {
+            tracing::info!(bitrate, ?backend, gaming = wan.gaming, rtt_us = wan.rtt_us, "encoder opened again ({})", enc.note());
+        } else {
+            tracing::info!(bitrate = prev_bitrate, ?backend, "restored previous encoder ({})", enc.note());
         }
+        // Recovery keeps the latest link measurements even when restoring the old encoder.
+        self.recovery.renewed(enc.short_term(), enc.long_term(), fps);
+        result
     }
 }
 
@@ -894,10 +879,8 @@ fn refine_qp(width: u32, height: u32) -> u32 {
     }
 }
 
-/// Static CONSTQP refinement is disabled automatically on gaming sessions, WAN links (`rtt_us >= 8 ms`),
-/// or bitrates `<= 60 Mbit/s` so a 450 KB–2.4 MB CONSTQP burst never stalls a WAN queue.
-pub(crate) fn allow_refine(global_refine: bool, gaming: bool, rtt_us: u64, bitrate: u32) -> bool {
-    global_refine && !gaming && rtt_us < 8_000 && bitrate > 60_000_000
+fn allow_refine(global_refine: bool, nvenc: &encode::NvencSettings) -> bool {
+    global_refine && nvenc.tuning.allow_refine
 }
 
 /// True when the capture source refreshes fast enough above the stream's target FPS (e.g.
@@ -972,7 +955,7 @@ fn compute_vsync_slew_us(
     Some(((err / 2) as i64).clamp(-max_slew, max_slew))
 }
 
-/// Minimum interval between automatic NVENC tuning reopens driven by RTT/bitrate changes.
+/// Minimum interval between automatic NVENC tuning reopens or retries of declined live updates.
 const TUNING_REOPEN_COOLDOWN: Duration = Duration::from_secs(5);
 /// Stop steering capture phase if no fresh client `VsyncDatagram` has arrived for this long.
 const VSYNC_FRESHNESS: Duration = Duration::from_secs(5);
@@ -1036,11 +1019,13 @@ impl Motion {
     }
 }
 
-fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<()> {
+fn run(mut p: Picture, s: &mut Settings, link: &Link, control: &Control) -> Result<()> {
     let mut motion = Motion::default();
     let mut rate = s.bitrate;
-    let mut gaming = control.gaming.load(Ordering::Relaxed);
-    let mut rtt_us = control.rtt_us.load(Ordering::Relaxed);
+    // Recovery starts with the opening settings. Pick up any changes made before the first frame.
+    let mut gaming = s.gaming;
+    let mut rtt_us = s.rtt_us;
+    let mut live_declined_at = None::<Instant>;
     let mut last_tuning_reopen = Instant::now() - TUNING_REOPEN_COOLDOWN;
     // The rate last asked for, and since when; how often the encoder was opened again for one.
     let (mut asked, mut reopens) = ((rate, Instant::now()), 0u64);
@@ -1107,7 +1092,8 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
         }
 
         // Poll lock-free WAN/gaming/Vsync updates from the host handler.
-        let new_gaming = control.gaming.load(Ordering::Relaxed);
+        let new_gaming = control.gaming.load(Ordering::Acquire);
+        s.bitrate = control.ceiling.load(Ordering::Relaxed);
         let new_rtt_us = control.rtt_us.load(Ordering::Relaxed);
         let gaming_changed = new_gaming != gaming;
         let rtt_changed = new_rtt_us != rtt_us;
@@ -1135,6 +1121,7 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
                 Ok(()) => {
                     tracing::info!(from = rate, to = want, "bitrate");
                     rate = want;
+                    p.opened_bitrate = rate;
                     if s.status {
                         link.send_message(Message::Status { bitrate: Some(rate), host_us: None });
                     }
@@ -1165,47 +1152,31 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             }
         }
 
-        // Apply WAN/gaming NVENC tuning live where supported, or reopen NVENC in-place when
-        // init-time parameters (preset, 2-pass, VUI restriction, DPB LTR count) change.
-        let want_tuning = encode::tuning_for(p.mode, p.width, p.height, s.fps, rate, wan);
-        let want_wan_dpb = wan.gaming || wan.rtt_us >= WAN_RTT_THRESHOLD_US;
-        if want_tuning != p.tuning || (p.is_nvenc && want_wan_dpb != p.wan_dpb) {
-            let init_changed = p.is_nvenc
-                && (want_tuning.preset != p.tuning.preset
-                    || want_tuning.multi_pass != p.tuning.multi_pass
-                    || want_tuning.bitstream_restriction_vui != p.tuning.bitstream_restriction_vui
-                    || want_tuning.split_mode != p.tuning.split_mode
-                    || want_wan_dpb != p.wan_dpb);
-            if init_changed && (gaming_changed || last_tuning_reopen.elapsed() >= TUNING_REOPEN_COOLDOWN) {
-                match p.reopen_encoder(s, rate, wan) {
-                    Ok(()) => {
-                        reopens += 1;
-                        last_tuning_reopen = Instant::now();
-                        control.keyframe.store(true, Ordering::Relaxed);
-                    }
-                    Err(ReopenError::Recovered(e)) => {
-                        tracing::warn!("couldn't reopen encoder for WAN/gaming tuning: {e:#}; restored previous encoder");
-                        rate = p.opened_bitrate;
-                        last_tuning_reopen = Instant::now();
-                        control.keyframe.store(true, Ordering::Relaxed);
-                    }
-                    Err(ReopenError::Fatal(e)) => {
-                        return Err(e.context("couldn't reopen encoder for WAN/gaming tuning"));
-                    }
+        // Only a change to the requested init parameters needs a new session. In particular,
+        // loss recovery may change cadence at any RTT without changing the reference counts.
+        let desired = encode::NvencSettings::for_stream(p.mode, p.width, p.height, s.fps, s.bitrate, wan);
+        if p.is_nvenc && p.nvenc.needs_reopen(&desired) && (gaming_changed || last_tuning_reopen.elapsed() >= TUNING_REOPEN_COOLDOWN) {
+            match p.reopen_encoder(s, rate, wan) {
+                Ok(()) => reopens += 1,
+                Err(ReopenError::Recovered(e)) => {
+                    tracing::warn!("couldn't reopen encoder for WAN/gaming tuning: {e:#}; restored previous encoder");
+                    rate = p.opened_bitrate;
                 }
-            } else if want_tuning.vbv_fps != p.tuning.vbv_fps
-                || want_tuning.first_key_scale != p.tuning.first_key_scale
-                || want_tuning.spatial_aq != p.tuning.spatial_aq
-                || want_tuning.aq_strength != p.tuning.aq_strength
-            {
-                if let Err(e) = p.encoding.encoder_mut()?.set_tuning(&want_tuning) {
+                Err(ReopenError::Fatal(e)) => return Err(e.context("couldn't reopen encoder for WAN/gaming tuning")),
+            }
+            last_tuning_reopen = Instant::now();
+            live_declined_at = None;
+            control.keyframe.store(true, Ordering::Relaxed);
+        } else if p.is_nvenc && (p.nvenc.tuning != desired.tuning || live_declined_at.is_some())
+            && (gaming_changed || live_declined_at.is_none_or(|at| at.elapsed() >= TUNING_REOPEN_COOLDOWN))
+        {
+            let encoder = p.encoding.encoder_mut()?;
+            match p.nvenc.update_live(&desired, live_declined_at.is_some(), |live| encoder.set_tuning(live)) {
+                Ok(()) => live_declined_at = None,
+                Err(e) => {
                     tracing::debug!("live encoder tuning update declined: {e:#}");
+                    live_declined_at = Some(Instant::now());
                 }
-                p.tuning.vbv_fps = want_tuning.vbv_fps;
-                p.tuning.first_key_scale = want_tuning.first_key_scale;
-                p.tuning.spatial_aq = want_tuning.spatial_aq;
-                p.tuning.aq_strength = want_tuning.aq_strength;
-                p.tuning.allow_refine = want_tuning.allow_refine;
             }
         }
 
@@ -1381,8 +1352,8 @@ fn run(mut p: Picture, s: &Settings, link: &Link, control: &Control) -> Result<(
             other => other,
         };
         // Still for a moment, nobody asking for anything, no frame waiting its turn: the last
-        // picture once more, finer. Disabled automatically in gaming/WAN/constrained-bitrate modes.
-        let refine_ok = allow_refine(REFINE.load(Ordering::Relaxed), gaming, rtt_us, rate);
+        // picture once more, finer, if the current session policy permits it.
+        let refine_ok = allow_refine(REFINE.load(Ordering::Relaxed), &desired);
         let refining = stamp.is_none() && !asked && !refined && held_back.is_none() && refine_ok && quiet_since.elapsed() >= REFINE_AFTER && p.encoding.encoder()?.can_refine();
         let capture_us = match stamp {
             Some(us) => us,
@@ -1571,15 +1542,15 @@ mod wan_pacing_tests {
     use super::*;
 
     #[test]
-    fn refine_disables_automatically_for_gaming_wan_and_low_bitrate() {
-        assert!(allow_refine(true, false, 1_000, 150_000_000));
-        assert!(allow_refine(true, false, 7_999, 60_000_001));
-        assert!(!allow_refine(false, false, 1_000, 150_000_000));
-        assert!(!allow_refine(true, true, 1_000, 150_000_000));
-        assert!(!allow_refine(true, false, 8_000, 150_000_000));
-        assert!(!allow_refine(true, false, 32_000, 150_000_000));
-        assert!(!allow_refine(true, false, 1_000, 60_000_000));
-        assert!(!allow_refine(true, false, 1_000, 25_000_000));
+    fn refinement_follows_session_policy_and_global_switch() {
+        let mode = Mode { codec: Codec::Hevc, chroma: remoteman_core::Chroma::C444, depth: 10 };
+        for rtt_us in [1_000, 6_000, 8_000, 32_000] {
+            for gaming in [false, true] {
+                let desired = encode::NvencSettings::for_stream(mode, 3440, 1440, 240, 25_000_000, encode::WanContext { gaming, rtt_us });
+                assert_eq!(allow_refine(true, &desired), !gaming);
+                assert!(!allow_refine(false, &desired));
+            }
+        }
     }
 
     #[test]

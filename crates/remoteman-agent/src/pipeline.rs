@@ -14,7 +14,7 @@ use remoteman_core::host::Link;
 use remoteman_core::media::VsyncDatagram;
 use remoteman_core::pacer::{LAN_RTT_THRESHOLD_US, wan_frame_spread_us};
 use remoteman_core::{self as control, CursorShape, Message};
-use remoteman_encode::recovery::{Recovery, Sent, Tally, WAN_RTT_THRESHOLD_US, recommended_dpb};
+use remoteman_encode::recovery::{Recovery, Sent, Tally, recommended_dpb};
 use remoteman_encode::{Codec, Config, EncodeTuningInput, WanEncodeTuning, choose_wan_encode_tuning_for_depth};
 use remoteman_gpu::Chroma;
 
@@ -111,6 +111,8 @@ struct EncoderSignal {
     lost: Mutex<Option<(u32, u32)>>,
     /// The bitrate wanted, in bits a second; the encoder follows it at its next wakeup.
     bitrate: AtomicU32,
+    /// Persistent encoder quality is selected from the requested ceiling.
+    ceiling: AtomicU32,
     /// Interactive gaming hint for WAN encode tuning and recovery cadence.
     gaming: AtomicBool,
     /// Latest measured path RTT in microseconds.
@@ -127,6 +129,7 @@ impl EncoderSignal {
             keyframe: AtomicBool::new(true),
             lost: Mutex::new(None),
             bitrate: AtomicU32::new(bitrate),
+            ceiling: AtomicU32::new(bitrate),
             gaming: AtomicBool::new(gaming),
             rtt_us: AtomicU64::new(rtt_us),
             encode_ewma_us: AtomicU64::new(DEFAULT_ENCODE_EWMA_US),
@@ -410,8 +413,7 @@ impl Pipeline {
             let is_444 = chroma == Chroma::C444;
             let mut applied_gaming = gaming;
             let mut applied_rtt_us = rtt_us;
-            let initial_wan = applied_gaming || applied_rtt_us >= WAN_RTT_THRESHOLD_US;
-            let (rec_short, rec_long) = recommended_dpb(codec_is_av1, width, height, initial_wan);
+            let (rec_short, rec_long) = recommended_dpb(codec_is_av1, width, height, applied_gaming);
             let mut tuning = initial_tuning;
             let opened = opener.open_tuned(
                 &Config {
@@ -482,7 +484,8 @@ impl Pipeline {
                         }
                     }
                 }
-                let next_tuning = encode_tuning(mode, width, height, fps, rate, applied_gaming, applied_rtt_us);
+                let ceiling = signal_e.ceiling.load(Ordering::Acquire);
+                let next_tuning = encode_tuning(mode, width, height, fps, ceiling, applied_gaming, applied_rtt_us);
                 if next_tuning != tuning {
                     if enc.supports_live_tuning() {
                         match enc.set_tuning(&next_tuning) {
@@ -682,7 +685,13 @@ impl Pipeline {
         self.signal.request_keyframe();
     }
 
-    /// Encode at this many bits a second from the next frame on (wakes the encoder thread immediately).
+    /// A client request changes both the quality preset and the starting rate.
+    pub fn set_ceiling(&self, bitrate: u32) {
+        self.signal.ceiling.store(bitrate, Ordering::Release);
+        self.signal.set_bitrate(bitrate);
+    }
+
+    /// Loss recovery adjusts only the current target.
     pub fn set_bitrate(&self, bitrate: u32) {
         self.signal.set_bitrate(bitrate);
     }

@@ -1922,24 +1922,30 @@ impl Agent {
         if let Some(b) = bitrate {
             l.ceiling = b;
             let rate = if b == 0 { self.bitrate } else { b.clamp(*BITRATE.start(), *BITRATE.end()) };
-            l.pipeline.set_bitrate(rate);
+            l.pipeline.set_ceiling(rate);
         }
         let screen = display.unwrap_or(l.screen);
         let decoders = decoders.unwrap_or_else(|| l.decoders.clone());
-        let need_fast_upgrade = self.gaming
-            && !l.fast_attempted
-            && matches!(*l.desktop, VirtualDisplay::Kde(_))
+        let change_refresh = matches!(*l.desktop, VirtualDisplay::Kde(_))
             && screen.placement != remoteman_core::Placement::Mirror
             && l.second.is_none()
-            && fast_kde_refresh(screen.refresh.clamp(1, 240)) > l.source_fps;
+            && if self.gaming {
+                !l.fast_attempted && fast_kde_refresh(screen.refresh.clamp(1, 240)) > l.source_fps
+            } else {
+                l.fast_attempted && l.source_fps > l.screen.refresh.clamp(1, 240)
+            };
+        // A failed attempt can be retried on the next explicit activation.
+        if !self.gaming && l.source_fps <= l.screen.refresh.clamp(1, 240) {
+            l.fast_attempted = false;
+        }
         // The same modes in common give the same picture, and so does a client whose favourite
         // is the one it has. (Not merely the first in common: the encoder may have refused it.)
         let wanted = common(&decoders);
-        if screen == l.screen && (wanted.first() == Some(&l.mode) || wanted == common(&l.decoders)) && !need_fast_upgrade {
+        if screen == l.screen && (wanted.first() == Some(&l.mode) || wanted == common(&l.decoders)) && !change_refresh {
             l.decoders = decoders;
             return;
         }
-        tracing::info!(?screen, ?decoders, need_fast_upgrade, "the client asked for another picture");
+        tracing::info!(?screen, ?decoders, change_refresh, "the client asked for another picture");
         // Release held UHID inputs before display teardown (>2s) so keys/buttons cannot stay
         // stuck or trigger a false HoldGuard lease expiry while the input worker is fenced.
         if let Some(router) = self.uhid.lock().unwrap().as_mut() {

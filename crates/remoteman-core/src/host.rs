@@ -838,8 +838,8 @@ struct Follow {
     default: u32,
     /// The ceiling the client set (0: none).
     asked: u32,
-    /// Set once periodic `observe_network` telemetry is driving the controller.
-    has_network_observations: bool,
+    /// Only the client's explicit gaming request enables proactive rate control.
+    gaming: bool,
     /// Last measured min RTT (us), preserved across `Configure` rebuilds.
     last_min_rtt_us: u64,
     control: Option<RateController>,
@@ -854,7 +854,7 @@ impl Follow {
             follows: own > 0 || hooked.is_some(),
             default,
             asked: 0,
-            has_network_observations: false,
+            gaming: false,
             last_min_rtt_us: 0,
             control: None,
         };
@@ -866,7 +866,7 @@ impl Follow {
         let ceiling = if self.asked > 0 { self.asked } else { self.default };
         self.control = (self.follows && ceiling > 0).then(|| {
             let mut c = RateController::new(ceiling);
-            if self.last_min_rtt_us >= WAN_AUTO_DETECT_RTT_US {
+            if self.gaming && self.last_min_rtt_us >= WAN_AUTO_DETECT_RTT_US {
                 c.set_wan_mode(true);
             }
             c
@@ -883,16 +883,37 @@ impl Follow {
         }
     }
 
-    /// The client's `configure`: the host applied its ceiling itself, and the picture may have
-    /// started afresh at it, so the target starts again from there. Gaming-only updates leave
-    /// the adapted rate controller intact.
-    fn configured(&mut self, bitrate: Option<u32>, reset: bool) {
+    /// The host applies an explicit ceiling itself. A mode change without one must also
+    /// restore the encoder's target, even when the picture keeps running.
+    fn configured(&mut self, bitrate: Option<u32>, reset: bool, gaming: Option<bool>) -> Option<u32> {
+        let changed = gaming.is_some_and(|on| on != self.gaming);
+        if let Some(on) = gaming {
+            self.gaming = on;
+        }
         if let Some(b) = bitrate {
             self.asked = b;
-            self.rebuild();
-        } else if reset {
-            self.rebuild();
         }
+        if !changed && !reset && bitrate.is_none() {
+            return None;
+        }
+        let previous = self.control.as_ref().map(RateController::target);
+        self.rebuild();
+        let target = self.control.as_ref()?.target();
+        (bitrate.is_none() && previous != Some(target)).then_some(target)
+    }
+
+    fn network(&mut self, sig: NetworkSignal, now: Instant) -> Option<u32> {
+        if sig.min_rtt_us > 0 {
+            self.last_min_rtt_us = sig.min_rtt_us;
+        }
+        // A quiet desktop sends very little. Its delivery rate says nothing about the
+        // available bandwidth when the next window opens. Keep following loss and tick.
+        if !self.gaming {
+            return None;
+        }
+        let control = self.control.as_mut()?;
+        let start = control.apply_wan_gentle_start(sig.min_rtt_us);
+        control.observe_network(sig, now).or(start)
     }
 
     /// Put a new target into effect: the host's encoder, and the client's `status`.
@@ -1034,13 +1055,9 @@ impl Host {
                     input.dequeued();
                 }
                 let now = clock.elapsed().as_millis() as u64;
-                // Legacy bitrate climb fallback before periodic transport telemetry takes over.
-                let mut step = if follow.has_network_observations {
-                    None
-                } else {
-                    follow.control.as_mut().and_then(|c| c.tick(now))
-                };
+                let mut step = None;
                 let Some(call) = call else {
+                    let step = follow.control.as_mut().and_then(|c| c.tick(now));
                     follow.apply(step, &mut *handler, &hook, &link);
                     continue;
                 };
@@ -1066,24 +1083,15 @@ impl Host {
                         {
                             active_link.set_target_bps(follow.current_target());
                         }
-                        step = None;
                         let _ = reply.send(answer);
                     }
                     Call::Keyframe => handler.keyframe(),
                     Call::Lost(first, last) => {
                         handler.lost(first, last);
-                        step = follow.control.as_mut().and_then(|c| c.loss(now)).or(step);
+                        step = follow.control.as_mut().and_then(|c| c.loss(now));
                     }
                     Call::Network(sig) => {
-                        follow.has_network_observations = true;
-                        if sig.min_rtt_us > 0 {
-                            follow.last_min_rtt_us = sig.min_rtt_us;
-                        }
-                        if let Some(c) = follow.control.as_mut() {
-                            let gentle = c.apply_wan_gentle_start(sig.min_rtt_us);
-                            let obs = c.observe_network(sig, Instant::now());
-                            step = obs.or(gentle).or(step);
-                        }
+                        step = follow.network(sig, Instant::now());
                     }
                     Call::RttUs(rtt_us) => {
                         handler.rtt_us(rtt_us);
@@ -1104,7 +1112,7 @@ impl Host {
                         let _resume = fence.map(Fence::wait);
                         handler.message(&message);
                         if let Message::Configure { display, bitrate, decoders, gaming, .. } = &message {
-                            follow.configured(*bitrate, display.is_some() || decoders.is_some());
+                            step = follow.configured(*bitrate, display.is_some() || decoders.is_some(), *gaming);
                             if let Some(active_link) = link.lock().unwrap().as_ref() {
                                 active_link.set_target_bps(follow.current_target());
                             }
@@ -1136,12 +1144,13 @@ impl Host {
                         held = input::Held::default();
                         handler.left();
                         follow = Follow::default();
-                        step = None;
                     }
                     Call::MayJoin(lead_fp, join_fp, reply) => {
                         let _ = reply.send(handler.may_join(&lead_fp, &join_fp));
                     }
                 }
+                // Process configure/loss first so a recovery tick cannot undo it.
+                let step = step.or_else(|| follow.control.as_mut().and_then(|c| c.tick(now)));
                 follow.apply(step, &mut *handler, &hook, &link);
             }
             // Nothing more will come: whatever the handler still holds is let go of here,
@@ -3325,6 +3334,87 @@ async fn read_events(
 mod tests {
     use super::*;
     use remoteman_proto::input::Button;
+
+    fn desktop_rate() -> Follow {
+        let mut f = Follow { follows: true, default: 150_000_000, ..Follow::default() };
+        f.configured(Some(300_000_000), false, None);
+        f
+    }
+
+    #[test]
+    fn an_idle_desktop_ignores_bandwidth_estimates_but_still_follows_loss() {
+        let mut f = desktop_rate();
+        let start = Instant::now();
+        let mut ms = 0;
+        // A quiet desktop, occasionally busy, with RTT straddling both old thresholds.
+        for rtt in [7_076, 2_896, 8_938, 3_500, 7_300, 3_700, 36_300, 6_000].into_iter().cycle().take(80) {
+            let sig = NetworkSignal {
+                min_rtt_us: rtt,
+                smoothed_rtt_us: rtt + 18_000,
+                estimated_bps: 4_000_000,
+                packets_sent_delta: 2,
+                actual_bps: 60_000,
+                app_limited: true,
+                ..NetworkSignal::default()
+            };
+            assert_eq!(f.network(sig, start + Duration::from_millis(ms)), None);
+            ms += 400;
+        }
+        assert_eq!(f.current_target(), 300_000_000);
+        let c = f.control.as_mut().unwrap();
+        assert!(!c.is_wan_mode());
+        assert_eq!(c.floor(), 45_000_000);
+        assert_eq!(c.loss(ms), Some(240_000_000));
+        assert_eq!(c.tick(ms + 1_999), None);
+        assert_eq!(c.tick(ms + 2_000), Some(247_200_000));
+    }
+
+    #[test]
+    fn a_gaming_hint_changes_rate_policy_only_until_switched_off() {
+        let mut f = desktop_rate();
+        let now = Instant::now();
+        let wan = NetworkSignal { min_rtt_us: 32_000, ..NetworkSignal::default() };
+        assert_eq!(f.network(wan, now), None);
+        assert_eq!(f.configured(None, false, Some(true)), None);
+        assert_eq!(f.network(wan, now), Some(30_000_000));
+        // A repeat hint cannot restart probing. An unrelated configure keeps the mode.
+        assert_eq!(f.configured(None, false, Some(true)), None);
+        assert_eq!(f.configured(None, false, None), None);
+        assert_eq!(f.current_target(), 30_000_000);
+        assert_eq!(f.network(wan, now + Duration::from_millis(400)), Some(33_600_000));
+        assert_eq!(f.configured(None, false, Some(false)), Some(300_000_000));
+        assert_eq!(f.network(wan, now + Duration::from_secs(1)), None);
+        assert_eq!(f.current_target(), 300_000_000);
+        assert!(!f.control.as_ref().unwrap().is_wan_mode());
+        assert_eq!(f.control.as_mut().unwrap().loss(1_000), Some(240_000_000));
+        assert_eq!(f.control.as_mut().unwrap().tick(3_000), Some(247_200_000));
+    }
+
+    #[test]
+    fn mode_and_ceiling_can_change_in_one_message_or_separately() {
+        let mut f = desktop_rate();
+        let now = Instant::now();
+        let wan = NetworkSignal { min_rtt_us: 32_000, ..NetworkSignal::default() };
+        f.configured(Some(80_000_000), true, Some(true));
+        assert_eq!(f.network(wan, now), Some(30_000_000));
+        f.configured(Some(50_000_000), false, None);
+        assert_eq!(f.network(wan, now), Some(30_000_000));
+        f.configured(None, true, None);
+        assert_eq!(f.network(wan, now), Some(30_000_000));
+        // An omitted ceiling stays at the most recent request. Zero restores the host default.
+        assert_eq!(f.configured(None, false, Some(false)), Some(50_000_000));
+        f.configured(Some(0), true, None);
+        assert_eq!(f.current_target(), 150_000_000);
+        assert_eq!(f.network(wan, now), None);
+        f.configured(Some(25_000_000), false, Some(true));
+        assert_eq!(f.network(wan, now), None);
+        let c = f.control.as_mut().unwrap();
+        assert_eq!(c.loss(1_000), Some(20_000_000));
+        assert_eq!(c.tick(6_000), None, "gaming recovery runs on telemetry");
+        assert_eq!(f.configured(Some(12_000_000), true, Some(false)), None);
+        assert_eq!(f.current_target(), 12_000_000);
+        assert_eq!(f.network(wan, now), None);
+    }
 
     #[test]
     fn button_at_needs_an_explicit_offer_and_negotiated_absolute_motion() {

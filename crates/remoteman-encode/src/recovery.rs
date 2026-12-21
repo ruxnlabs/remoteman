@@ -18,22 +18,22 @@ const MAX_LTR_SLOTS: usize = 4;
 /// RTT threshold (in microseconds) at or above which [`Recovery`] treats the link as WAN.
 pub const WAN_RTT_THRESHOLD_US: u64 = 6_000;
 
-/// Recommended `(short_term, long_term)` DPB reference counts for a codec, picture size, and link.
+/// Recommended `(short_term, long_term)` reference counts for the requested picture profile.
 ///
-/// - AV1 (8 DPB slots): `(4, 3)` on WAN, `(4, 2)` on LAN.
-/// - HEVC at or below 1440p (`width * height <= 4_200_000`): `(4, 3)` on WAN (fits within Level
-///   5.1's DPB budget), `(4, 2)` on LAN.
+/// - AV1 (8 DPB slots): `(4, 3)` for gaming, `(4, 2)` for desktop.
+/// - HEVC at or below 1440p (`width * height <= 4_200_000`): `(4, 3)` for gaming (fits within
+///   Level 5.1's DPB budget), `(4, 2)` for desktop.
 /// - HEVC above 6.68M pixels (e.g. 4K, `> 6_680_000`): `(3, 2)` to stay within Level 5.1's
 ///   6-frame DPB cap.
 /// - HEVC between 4.2M and 6.68M pixels (e.g. 3440x1440): `(4, 2)`.
-pub fn recommended_dpb(codec_is_av1: bool, width: u32, height: u32, wan: bool) -> (u32, u32) {
+pub fn recommended_dpb(codec_is_av1: bool, width: u32, height: u32, gaming: bool) -> (u32, u32) {
     if codec_is_av1 {
-        return if wan { (4, 3) } else { (4, 2) };
+        return if gaming { (4, 3) } else { (4, 2) };
     }
     let pixels = width as u64 * height as u64;
     if pixels > 6_680_000 {
         (3, 2)
-    } else if wan && pixels <= 4_200_000 {
+    } else if gaming && pixels <= 4_200_000 {
         (4, 3)
     } else {
         (4, 2)
@@ -49,8 +49,8 @@ pub struct Plan {
     /// Per-frame VBV budget multiplier for the encoder:
     /// - `1.0` for normal P-frames and short-term recoveries
     /// - `1.75` for LTR recovery frames (`how.refer != 0`)
-    /// - `2.0` (WAN) or `4.0` (LAN) for the stream's first IDR (`how.first`)
-    /// - `1.25` (WAN) or `1.0` (LAN) for mid-stream IDRs (`how.idr && !how.first`)
+    /// - `2.0` (gaming) or `4.0` (desktop) for the stream's first IDR (`how.first`)
+    /// - `1.25` (gaming) or `1.0` (desktop) for mid-stream IDRs (`how.idr && !how.first`)
     pub vbv_scale: f32,
 }
 
@@ -126,13 +126,13 @@ impl Recovery {
         self.every = compute_every(self.fps, self.slots, self.rtt_us, self.wan_mode);
     }
 
-    /// Explicitly enable or disable WAN recovery cadence and WAN VBV policy.
+    /// Enable the gaming keyframe budgets and force the shorter recovery cadence.
     pub fn set_wan_mode(&mut self, wan: bool) {
         self.wan_mode = wan;
         self.every = compute_every(self.fps, self.slots, self.rtt_us, self.wan_mode);
     }
 
-    /// Whether WAN cadence and VBV policy are currently active.
+    /// Whether WAN recovery cadence is currently active.
     pub fn is_wan(&self) -> bool {
         self.wan_mode || self.rtt_us >= WAN_RTT_THRESHOLD_US
     }
@@ -219,11 +219,11 @@ impl Recovery {
             // Replace the older one (or fill an empty place).
             how.mark = (0..self.slots).min_by_key(|&i| self.kept[i]).map(|i| i as u32);
         }
-        let wan = self.is_wan();
+        // RTT may change the spacing of references. Only gaming changes the picture budget.
         let vbv_scale = if how.first {
-            if wan { 2.0 } else { 4.0 }
+            if self.wan_mode { 2.0 } else { 4.0 }
         } else if how.idr {
-            if wan { 1.25 } else { 1.0 }
+            if self.wan_mode { 1.25 } else { 1.0 }
         } else if how.refer != 0 {
             1.75
         } else {
@@ -485,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn vbv_scale_policy_lan_vs_wan() {
+    fn vbv_scale_policy_desktop_vs_gaming() {
         // LAN first IDR -> 4.0, normal P -> 1.0, mid-stream IDR -> 1.0, LTR recovery -> 1.75.
         let mut lan = Recovery::new(4, 2, 120);
         let first = lan.plan(true, None, &mut |_| Ok(()));
@@ -515,8 +515,9 @@ mod tests {
         assert!(mid_lan.how.idr && !mid_lan.how.first);
         assert_eq!(mid_lan.vbv_scale, 1.0);
 
-        // WAN first IDR -> 2.0, mid-stream IDR -> 1.25, LTR recovery -> 1.75, normal P -> 1.0.
+        // Gaming first IDR -> 2.0, mid-stream IDR -> 1.25, LTR recovery -> 1.75, normal P -> 1.0.
         let mut wan = Recovery::new(4, 3, 120);
+        wan.set_wan_mode(true);
         wan.set_rtt_us(32_000);
         let first_wan = wan.plan(true, None, &mut |_| Ok(()));
         assert!(first_wan.how.first);
@@ -536,6 +537,26 @@ mod tests {
         let mid_wan = wan.plan(true, None, &mut |_| Ok(()));
         assert!(mid_wan.how.idr && !mid_wan.how.first);
         assert_eq!(mid_wan.vbv_scale, 1.25);
+        wan.made(&mid_wan, true, mid_wan.how.mark, 0);
+        wan.set_wan_mode(false);
+        assert!(wan.is_wan(), "reference cadence still follows the link");
+        assert_eq!(wan.plan(true, None, &mut |_| Ok(())).vbv_scale, 1.0);
+    }
+
+    #[test]
+    fn desktop_keyframes_keep_their_budget_at_high_rtt() {
+        let mut r = Recovery::new(4, 2, 240);
+        r.set_rtt_us(8_938);
+        assert!(r.is_wan());
+        let first = r.plan(true, None, &mut |_| Ok(()));
+        assert_eq!(first.vbv_scale, 4.0);
+        r.made(&first, true, first.how.mark, 0);
+        for rtt in [2_896, 6_000, 7_076, 32_000] {
+            r.set_rtt_us(rtt);
+            let mid = r.plan(true, None, &mut |_| Ok(()));
+            assert_eq!(mid.vbv_scale, 1.0);
+            r.made(&mid, true, mid.how.mark, 0);
+        }
     }
 
     #[test]
