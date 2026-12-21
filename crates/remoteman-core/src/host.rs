@@ -59,6 +59,10 @@ pub struct InputConfig {
     /// understands `FastToDaemon::{Sound, Rumble}` over the fast socket. Defaults to `false`
     /// when talking to an older daemon.
     pub fast_media: bool,
+    /// Daemon->agent IPC flag (bit 7 of `ClientV2`'s flags byte): true only when the daemon
+    /// understands `ToDaemon::RequestUhid` and `ToAgent::{UhidGranted, UhidDenied, RevokeInput}`.
+    /// Defaults to `false` when talking to an older daemon.
+    pub uhid_ipc: bool,
 }
 
 pub struct HostOptions {
@@ -263,6 +267,22 @@ pub trait HostHandler: Send + 'static {
     fn rtt_us(&mut self, _rtt_us: u64) {}
     /// Client display Vsync-phase feedback (`VsyncDatagram`) for capture-phase locking.
     fn vsync_phase(&mut self, _phase: VsyncDatagram) {}
+    /// Provides a non-blocking handle to request privileged `/dev/uhid` FDs from `remotemand`.
+    #[cfg(unix)]
+    fn attach_uhid_requester(&mut self, _requester: crate::relay::UhidRequester) {}
+    /// Called immediately after `Accepted` / `AcceptedFast` has been written to `remotemand`
+    /// (so the daemon now considers this agent `st.current`). Safe place to trigger `RequestUhid`.
+    #[cfg(unix)]
+    fn accepted(&mut self) {}
+    /// Delivers `/dev/uhid` FDs granted by `remotemand` for `roles` (ordered canonically).
+    #[cfg(unix)]
+    fn uhid_granted(&mut self, _roles: u8, _fds: Vec<std::os::fd::OwnedFd>) {}
+    /// Reports that `remotemand` denied or failed a `/dev/uhid` request.
+    #[cfg(unix)]
+    fn uhid_denied(&mut self, _reason: String) {}
+    /// Called when `remotemand` revokes input permission mid-session (`ToAgent::RevokeInput`).
+    #[cfg(unix)]
+    fn revoke_uhid(&mut self) {}
 }
 
 /// One encoded frame on its way to the client.
@@ -2136,7 +2156,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
             probe: std::env::var("RM_CURSOR_PROBE").as_deref() == Ok("1"),
         })),
     }));
-    let input = InputConfig { input_mode, absolute_motion, button_at, pointer_curve, click_feedback, fast_media: false };
+    let input = InputConfig { input_mode, absolute_motion, button_at, pointer_curve, click_feedback, fast_media: false, uhid_ipc: false };
     let link = Link {
         frames: frame_tx, cursor: cursor_tx, clock,
         clock_origin_us: clock_origin_us.clone(),
