@@ -536,7 +536,7 @@ From one run and one version: `remoteman-host-setup-X.Y.Z.exe` (`scripts\win-hos
 `FILE.sha256` beside it (`<lower-case hex>  <name>` and a line end, as `sha256sum` writes and
 `sha256sum -c` reads). The zip and the viewer's installer are made from **one folder, staged
 once**, so they can't differ: `scripts\win-viewer-app.ps1`'s folder plus `version.txt` and
-`licences\` (remoteman's `LICENSE`, RUXN Personal Use License 1.0; FFmpeg's licence text from `-Ffmpeg`'s `LICENSE.txt`;
+`licences\` (remoteman's `LICENSE`, RUXN Personal Use License 1.1; FFmpeg's licence text from `-Ffmpeg`'s `LICENSE.txt`;
 `FFmpeg-SOURCE.txt`, which says the DLLs are FFmpeg's, unchanged, where its source is, and which
 build they are, from that folder's `ffmpeg.exe -version`). The zip holds it as
 `remoteman-viewer-windows-X.Y.Z\`; the installer installs its files.
