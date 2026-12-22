@@ -31,7 +31,7 @@
 # the files' names, in each installer's archive (what its pages and Settings > Apps show) and in
 # the viewer folder's version.txt.
 #
-# The viewer's folder carries remoteman's LICENSE (RUXN Personal Use License 1.0) and FFmpeg's: FFmpeg is LGPL, as shared
+# The viewer's folder carries remoteman's LICENSE (RUXN Personal Use License 1.1) and FFmpeg's: FFmpeg is LGPL, as shared
 # DLLs taken from -Ffmpeg (avcodec, avutil, swresample), so its licence text (-Ffmpeg's
 # LICENSE.txt) goes beside them in licences\, with where its source is and which build it is (from
 # that folder's ffmpeg.exe -version). One run signs nothing. Needs what the two scripts it runs need:

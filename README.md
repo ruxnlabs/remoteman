@@ -13,7 +13,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/rN3VARayZV)
 [![Google Play](https://img.shields.io/badge/Android%20%26%20TV-Google%20Play-01875f?style=flat-square&logo=googleplay&logoColor=white)](https://play.google.com/store/apps/details?id=com.ruxn.remoteman)
 [![TestFlight](https://img.shields.io/badge/iPhone%20%26%20iPad-TestFlight%20beta-0d96f6?style=flat-square&logo=apple&logoColor=white)](https://testflight.apple.com/join/5wRbTvXB)
-[![Licence](https://img.shields.io/badge/licence-RUXN%20Personal%20Use%201.0-555?style=flat-square)](LICENSE)
+[![Licence](https://img.shields.io/badge/licence-RUXN%20Personal%20Use%201.1-555?style=flat-square)](LICENSE)
 
 <br>
 
@@ -114,7 +114,7 @@ Teams using remoteman for remote workstations, headless GPU hosts or embedded st
 
 Copyright (C) 2026 RUXN LLC.
 
-Licensed under the **RUXN Personal Use License 1.0** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including a strict prohibition on Anthropic, PBC and on knowingly coding, modifying, training or bundling with Claude models or tools; personal MCP control of your own VM or host via ruxn-mcp is allowed).
+Licensed under the **RUXN Personal Use License 1.1** ([LICENSE](LICENSE)): free for individual personal, non-commercial use only, subject to the conditions and restrictions in `LICENSE` (including no scraping for datasets and no training AI models on the code or docs).
 
 - **Commercial / business use:** requires a separate commercial license from RUXN LLC ([x@ruxn.com](mailto:x@ruxn.com)).
 - **Separate open-source components:** Separate components (windows/display-driver under MIT and MS-PL, vendor/nv-codec-headers under MIT, optional ropus under BSD-3-Clause, KWin patches under GPL-2.0-or-later, and dynamically linked FFmpeg under LGPL-2.1-or-later) keep their own licenses as listed in REUSE.toml and LICENSES/.
