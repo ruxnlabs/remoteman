@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 pub use gaming_cc::{GamingCcFactory, TelemetrySnapshot, TransportTelemetry};
 pub use identity::{Identity, Trust, fingerprint, pair_code, parse_fingerprint};
-pub use magic::{MagicSocket, PeerPath, WanRelay};
+pub use magic::{MagicSocket, PeerPath, RelayState, WanRelay};
 pub use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use remoteman_proto::control::{Message, body_len};
 

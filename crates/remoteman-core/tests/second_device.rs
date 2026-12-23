@@ -118,7 +118,7 @@ fn try_connect(rig: &Rig, who: &str, decoders: Vec<Mode>) -> anyhow::Result<Devi
             cursor: true,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         Seen { cursor: cursor_tx, streams: streams_tx, frames: frames_tx, closed: closed_tx },
     )?;

@@ -27,8 +27,9 @@ pub mod receive;
 #[cfg(unix)]
 pub mod relay;
 pub mod wan_input;
+pub mod wan_relay;
+pub use wan_relay::{ConnectionPath, PairLink, RelayConfig, RelayStatus, parse_pair_link};
 
-use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -52,8 +53,8 @@ pub use remoteman_proto::control::Message;
 pub use remoteman_proto::media::{self, Packet};
 pub use remoteman_proto::video::{Frame, FrameTiming};
 use remoteman_transport::{
-    Connection, Endpoint, Expect, Identity, TransportTelemetry, is_tailnet_or_vpn_ip, read_message,
-    safe_max_datagram_payload, write_message,
+    Connection, Endpoint, Expect, Identity, MagicSocket, TransportTelemetry, is_tailnet_or_vpn_ip,
+    read_message, safe_max_datagram_payload, write_message,
 };
 pub use remoteman_transport::{WanRelay, parse_fingerprint};
 
@@ -104,8 +105,10 @@ pub struct Options {
     pub unlock: Option<String>,
     /// Only into a session that is already running on the host: never its login screen.
     pub attach_only: bool,
-    /// Optional blind WAN relay (`remoteman-relay`) to route through instead of direct UDP.
+    /// Optional blind WAN relay (`remoteman-relay`) for automatic LAN-first + relay fallback.
     pub wan_relay: Option<WanRelay>,
+    /// Optional expected host SHA-256 fingerprint for WAN pairing (persisted when `pair` is true).
+    pub expect_fingerprint: Option<String>,
 }
 
 /// What one connection is given instead of what [`Options::state`] keeps
@@ -684,6 +687,8 @@ pub struct Client {
     camera: Arc<CameraPacer>,
     conn: Connection,
     _endpoint: Endpoint,
+    magic: Option<Arc<MagicSocket>>,
+    host_fp_bytes: Option<[u8; 32]>,
     telemetry: Arc<TransportTelemetry>,
     input: tokio::sync::mpsc::UnboundedSender<Event>,
     input_dgram: Arc<std::sync::Mutex<InputDatagramSender>>,
@@ -1046,68 +1051,37 @@ impl Client {
 
     async fn start(o: Options, given: Given, mut handler: Box<dyn Handler>) -> Result<Self> {
         handler.stage(Stage::Lookup);
-        let addrs = if o.wan_relay.is_none() {
-            // Every address the name has, not only the first: a `.local` name lists IPv6 link-local
-            // and VPN addresses before the LAN one, and the hosts listen on IPv4.
-            let list = remoteman_transport::connect_order(o.host.to_socket_addrs().with_context(|| format!("look up {}", o.host))?);
-            anyhow::ensure!(!list.is_empty(), "no such host");
-            list
-        } else {
-            Vec::new()
-        };
-        let identity = match given.identity {
+        let given_id_present = given.identity.is_some();
+        let identity = Arc::new(match given.identity {
             Some((cert, key)) => Identity::from_der(cert, key).context("the identity given")?,
             None => Identity::load_or_create(&o.state.join("client"))?,
-        };
+        });
         let known = known_host(&o.state, &o.host);
         let expected = given.expect.map(|fp| fp.trim().to_ascii_lowercase());
-        let expect = match (&expected, std::fs::read_to_string(&known)) {
-            // Given: that host and no other, whatever is kept for the address or `pair` says.
-            (Some(fp), _) => Expect::Fingerprint(fp.clone()),
-            (None, Ok(fp)) => Expect::Fingerprint(fp.trim().to_owned()),
-            (None, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            // A pairing hello can go to an unpinned host. An unlock hello may only
-            // follow verification against an explicitly supplied or stored fingerprint.
-            (None, Err(_)) if o.pair && o.unlock.as_deref().unwrap_or("").is_empty() => Expect::Anyone,
-            (None, Err(_)) => bail!("{} isn't paired yet", o.host),
+        let opt_expected = o.expect_fingerprint.as_deref().map(|fp| fp.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let persist_opt_pin = expected.is_none() && opt_expected.is_some() && o.pair && !given_id_present;
+        let expect = match (&expected, &opt_expected, std::fs::read_to_string(&known)) {
+            (Some(fp), _, _) => Expect::Fingerprint(fp.clone()),
+            (None, Some(fp), _) => Expect::Fingerprint(fp.clone()),
+            (None, None, Ok(fp)) => Expect::Fingerprint(fp.trim().to_owned()),
+            (None, None, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            (None, None, Err(_)) if o.pair && o.unlock.as_deref().unwrap_or("").is_empty() => Expect::Anyone,
+            (None, None, Err(_)) => bail!("{} isn't paired yet", o.host),
         };
         let pairing = matches!(expect, Expect::Anyone);
         let o_drop = o.test_drop_one_in.filter(|n| *n > 1);
         let o_delay = o.test_delay_lost_ms.filter(|ms| *ms > 0);
         handler.stage(Stage::Handshake);
         let telemetry = Arc::new(TransportTelemetry::new());
-        let is_relayed = o.wan_relay.is_some();
-        let connect_res = match o.wan_relay {
-            Some(wan_relay) => {
-                let fp_hex = match &expect {
-                    Expect::Fingerprint(fp) => fp.clone(),
-                    Expect::Anyone => bail!("connecting via WAN relay requires the host's fingerprint"),
-                };
-                let host_fp = parse_fingerprint(&fp_hex)?;
-                remoteman_transport::connect_via_relay_with_telemetry(
-                    wan_relay,
-                    host_fp,
-                    &identity,
-                    expect,
-                    Arc::clone(&telemetry),
-                )
-                .await
-                .map(|(endpoint, conn, fp, _magic)| (endpoint, conn, fp))
-            }
-            None => {
-                remoteman_transport::connect_any_with_telemetry(
-                    &addrs,
-                    &identity,
-                    expect,
-                    Arc::clone(&telemetry),
-                )
-                .await
-            }
-        };
-        let (endpoint, conn, fingerprint) = connect_res.map_err(|e| match &expected {
+        let (endpoint, conn, fingerprint, magic, is_relayed) = wan_relay::connect_lan_then_relay(
+            &o.host, o.wan_relay, Arc::clone(&identity), expect, Arc::clone(&telemetry),
+        )
+        .await
+        .map_err(|e| match expected.as_ref().or(opt_expected.as_ref()) {
             Some(fp) if format!("{e:#}").contains("isn't the host that was paired") => anyhow::anyhow!("{} isn't the host that was expected: its certificate's fingerprint isn't {fp}", o.host),
             _ => e,
         })?;
+        let host_fp_bytes = parse_fingerprint(&fingerprint).ok();
         let is_tailnet = !is_relayed && is_tailnet_or_vpn_ip(conn.remote_address().ip());
         let safe_max_dgram = safe_max_datagram_payload(is_relayed, is_tailnet);
         let clock = Instant::now();
@@ -1149,7 +1123,7 @@ impl Client {
         }
         // The host sends its hello after accepting this device. A cancelled pairing
         // leaves no pin, and concurrent confirmations cannot replace an existing one.
-        if pairing {
+        if pairing || persist_opt_pin {
             use std::io::Write;
             let dir = known.parent().unwrap();
             std::fs::create_dir_all(dir)?;
@@ -1638,6 +1612,8 @@ impl Client {
             camera,
             conn,
             _endpoint: endpoint,
+            magic,
+            host_fp_bytes,
             telemetry,
             input,
             input_dgram,
@@ -2022,6 +1998,19 @@ impl Client {
             nack_sent: self.counters.nack_sent.load(Ordering::Relaxed),
             nack_repaired: self.counters.nack_repaired.load(Ordering::Relaxed),
         }
+    }
+
+    /// Active transport path (`Direct`, `RelayedUdp`, or `RelayedTls`).
+    pub fn connection_path(&self) -> ConnectionPath {
+        match (self.magic.as_deref(), self.host_fp_bytes) {
+            (Some(magic), Some(fp)) => ConnectionPath::from_peer_path(magic.peer_path(&fp)),
+            (Some(_), None) => ConnectionPath::Unknown,
+            (None, _) => ConnectionPath::Direct,
+        }
+    }
+
+    pub fn relay_status(&self) -> RelayStatus {
+        RelayStatus::from_magic(self.magic.as_deref())
     }
 
     /// Leave. The handler's `closed` is called before this returns or shortly after.
@@ -2427,7 +2416,7 @@ mod wan_client_tests {
                 cursor: true,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
             },
             Noop,
         )
@@ -2621,7 +2610,7 @@ mod wan_client_tests {
                 cursor: false,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
             },
             LossClient { streams: stream_tx, frames: frame_tx },
         )
@@ -2770,7 +2759,7 @@ mod wan_client_tests {
                 cursor: false,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
             },
             NackClient { streams: stream_tx, frames: frame_tx },
         )

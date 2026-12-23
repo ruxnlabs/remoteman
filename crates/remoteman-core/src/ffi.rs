@@ -455,7 +455,7 @@ pub unsafe extern "C" fn rm_client_connect_with_attempt(
     // Keep this exact certificate requirement through TLS, even if the pin file changes again.
     let given = crate::Given { expect: unlock_pin, ..Default::default() };
     let input_mode = if cfg!(target_os = "macos") && callbacks.on_cursor_shape.is_some() { crate::InputMode::Clicks } else { crate::InputMode::Legacy };
-    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, input_mode, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None };
+    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, input_mode, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None, expect_fingerprint: None };
     let result = if let Some(attempt) = unsafe { attempt.as_ref() } {
         let mut rx = attempt.0.subscribe();
         Client::connect_until(options, given, callbacks, async {
@@ -2032,7 +2032,7 @@ mod tests {
                 cursor: false,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
             },
             ClientWatcher(stream_tx),
         )

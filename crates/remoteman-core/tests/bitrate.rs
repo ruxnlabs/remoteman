@@ -67,7 +67,7 @@ fn run(follows: bool) -> (Vec<u32>, Vec<u32>) {
             cursor: false,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         Screen(tx),
     )

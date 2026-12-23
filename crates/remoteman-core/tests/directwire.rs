@@ -154,7 +154,7 @@ fn linux_negotiates_directwire_and_preserves_ordered_ids_through_the_worker() {
     let client = Client::connect(Options {
         input_mode: InputMode::Clicks, host: host.address.to_string(), state: dir.path().join("client"),
         pair: true, name: "viewer".into(), display: info().display, decoders: vec![MODE], cursor: true,
-        unlock: None, attach_only: false, wan_relay: None, test_drop_one_in: None, test_delay_lost_ms: None,
+        unlock: None, attach_only: false, wan_relay: None, expect_fingerprint: None, test_drop_one_in: None, test_delay_lost_ms: None,
     }, Viewer(clicks)).unwrap();
     assert!(matches!(seen.recv_timeout(WAIT).unwrap(), Seen::Connected(CONFIG)));
     for feature in ["input_preview_v1", "cursor_motion_v1", "cursor_absolute_v1", "input_button_at_v1",

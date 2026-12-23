@@ -75,7 +75,7 @@ fn pointer_by_and_analog_gamepad_arrive_via_input_datagrams() {
             cursor: false,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         NoopClient,
     )

@@ -279,7 +279,7 @@ impl Rig {
                 cursor: true,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
             },
             View { ready: start, closed: end, clicks: report },
         )

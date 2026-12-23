@@ -548,7 +548,7 @@ mod jni_bridge {
                 cursor: false,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
             };
             let sound = Arc::new(SoundSlot::default());
             let session = Session {

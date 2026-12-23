@@ -228,7 +228,7 @@ fn exercise(worker: bool, ticks: &mpsc::Receiver<i64>) {
             cursor: true,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         Viewer(clicks),
     )

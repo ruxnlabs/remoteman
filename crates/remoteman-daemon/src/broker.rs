@@ -1951,7 +1951,7 @@ mod tests {
         let client = Client::connect(Options {
             input_mode: InputMode::Clicks, host: host.address.to_string(), state: state.join("viewer"),
             name: "test".into(), pair: true, display: device('a').display, decoders: vec![accept(1280).mode],
-            cursor: true, unlock: None, attach_only: false, wan_relay: None, test_drop_one_in: None, test_delay_lost_ms: None,
+            cursor: true, unlock: None, attach_only: false, wan_relay: None, expect_fingerprint: None, test_drop_one_in: None, test_delay_lost_ms: None,
         }, Viewer(tx)).unwrap();
         assert!(shared.input().unwrap().fast.is_some());
         assert_eq!(client.button_at(0.25, 0.5, Button::Left, true), (1, 1));
@@ -3082,7 +3082,7 @@ mod tests {
                 cursor: false,
                 unlock: None,
                 attach_only: false,
-                wan_relay: None,
+                wan_relay: None, expect_fingerprint: None,
                 test_drop_one_in: None,
                 test_delay_lost_ms: None,
             },

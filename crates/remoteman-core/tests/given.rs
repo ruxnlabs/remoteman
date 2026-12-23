@@ -70,7 +70,7 @@ fn the_keys_given_win_over_the_state_folders() {
         cursor: false,
         unlock: None,
         attach_only: false,
-        wan_relay: None,
+        wan_relay: None, expect_fingerprint: None,
     };
     let given = |expect: &str| Given { identity: Some((cert.clone(), key.clone())), expect: Some(expect.to_owned()) };
 

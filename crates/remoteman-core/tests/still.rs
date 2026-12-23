@@ -152,7 +152,7 @@ fn pair_with(name: &str, drop_one_in: Option<u32>, host_mode: InputMode, input_m
             cursor: name == "cursor" || predict,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         Screen(tx, receipt_tx),
     )

@@ -53,7 +53,7 @@ fn a_new_device_waits_for_the_owners_word() {
         cursor: false,
         unlock: None,
         attach_only: false,
-        wan_relay: None,
+        wan_relay: None, expect_fingerprint: None,
     };
     // The owner's answer comes from another thread while the device waits in `connect`.
     let answer = |host: &Host, shown: &mpsc::Receiver<String>, accept: bool| {
@@ -153,7 +153,7 @@ fn a_device_waiting_to_be_confirmed_ends_no_session() {
         cursor: false,
         unlock: None,
         attach_only: false,
-        wan_relay: None,
+        wan_relay: None, expect_fingerprint: None,
     };
     // The device in use: paired without a question, and connected.
     host.set_confirm(false);
