@@ -290,3 +290,148 @@ fn relay_only_connects_and_given_expect_does_not_persist_pin() {
     client.close();
     host.stop();
 }
+
+struct RelayGuard(std::process::Child);
+impl Drop for RelayGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_udp_addr() -> SocketAddr {
+    std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+}
+
+fn free_tcp_addr() -> SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()
+}
+
+fn wait_relay_state(host: &Host, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.relay_status().state == want {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("host relay did not reach state '{want}': {:?}", host.relay_status());
+}
+
+fn extract_tls_fp(line: &str) -> Option<String> {
+    let idx = line.find("tls_cert_fp=")?;
+    let rest = &line[idx + "tls_cert_fp=".len()..];
+    let token: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).collect();
+    (token.len() == 64).then(|| token.to_ascii_lowercase())
+}
+
+/// Env-gated end-to-end test against a real `remoteman-relay` binary.
+/// Set `REMOTEMAN_RELAY_BIN=/path/to/remoteman-relay` to run.
+#[test]
+fn live_remoteman_relay_udp_and_tls_e2e() {
+    let Ok(bin) = std::env::var("REMOTEMAN_RELAY_BIN") else {
+        return;
+    };
+    let udp_addr = free_udp_addr();
+    let tls_addr = free_tcp_addr();
+    let secret = "test-secret-42";
+    let mut child = std::process::Command::new(&bin)
+        .args([
+            "--listen", &udp_addr.to_string(),
+            "--tls-listen", &tls_addr.to_string(),
+            "--tls-self-signed",
+            "--token-secret", secret,
+        ])
+        .env("NO_COLOR", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn remoteman-relay");
+    let stderr = child.stderr.take().unwrap();
+    let _guard = RelayGuard(child);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(fp) = extract_tls_fp(&line) {
+                let _ = tx.send(fp);
+            }
+        }
+    });
+    let tls_fp = rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for tls_cert_fp from remoteman-relay");
+
+    // 1. Token-gated RMR0 UDP relay: connects cleanly; wrong token is rejected.
+    let dir = tempfile::tempdir().unwrap();
+    let udp_cfg = remoteman_core::RelayConfig { addr: udp_addr.to_string(), token: Some(secret.into()), ..Default::default() }
+        .resolve().unwrap().unwrap();
+    let host_udp = Host::start(HostOptions {
+        input_mode: InputMode::Legacy,
+        listen: "127.0.0.1:0".parse().unwrap(),
+        state: dir.path().join("host-udp"),
+        name: "live-udp".into(),
+        os: "test".into(),
+        features: vec!["video".into()],
+        pair: true,
+        test_drop_one_in: None,
+        wan_relay: Some(udp_cfg.clone()),
+    }, StubHost).unwrap();
+    wait_relay_state(&host_udp, "connected");
+
+    // LAN-first direct wins even with live UDP relay configured.
+    let direct_client = Client::connect(
+        test_opts(host_udp.address.to_string(), dir.path().join("c-direct"), true, Some(udp_cfg.clone()), Some(host_udp.fingerprint.clone())),
+        StubClient,
+    ).unwrap();
+    assert_eq!(direct_client.connection_path(), ConnectionPath::Direct);
+    direct_client.close();
+
+    // Relay-only over real RMR0 UDP connects cleanly (reuse paired identity).
+    let udp_client = Client::connect(
+        test_opts(format!("relay:{}", host_udp.fingerprint), dir.path().join("c-direct"), false, Some(udp_cfg), Some(host_udp.fingerprint.clone())),
+        StubClient,
+    ).unwrap();
+    assert_eq!(udp_client.host_name, "live-udp");
+    assert_eq!(udp_client.host_fingerprint, host_udp.fingerprint);
+    udp_client.close();
+
+    // Wrong token must fail to connect via relay even when pairing is open.
+    host_udp.set_pairing(true);
+    let bad_cfg = remoteman_core::RelayConfig { addr: udp_addr.to_string(), token: Some("wrong-secret".into()), ..Default::default() }
+        .resolve().unwrap().unwrap();
+    let bad_res = Client::connect(
+        test_opts(format!("relay:{}", host_udp.fingerprint), dir.path().join("c-bad"), true, Some(bad_cfg), Some(host_udp.fingerprint.clone())),
+        StubClient,
+    );
+    assert!(bad_res.is_err(), "wrong relay token must be rejected");
+    host_udp.stop();
+
+    // 2. Token-gated TLS-only rm-relay-v0 fallback.
+    let tls_cfg = remoteman_core::RelayConfig {
+        addr: format!("tls://{tls_addr}"),
+        tls_cert_fp: Some(tls_fp),
+        token: Some(secret.into()),
+        ..Default::default()
+    }.resolve().unwrap().unwrap();
+    let host_tls = Host::start(HostOptions {
+        input_mode: InputMode::Legacy,
+        listen: "127.0.0.1:0".parse().unwrap(),
+        state: dir.path().join("host-tls"),
+        name: "live-tls".into(),
+        os: "test".into(),
+        features: vec!["video".into()],
+        pair: true,
+        test_drop_one_in: None,
+        wan_relay: Some(tls_cfg.clone()),
+    }, StubHost).unwrap();
+    wait_relay_state(&host_tls, "connected_tls");
+
+    let tls_client = Client::connect(
+        test_opts(format!("relay:{}", host_tls.fingerprint), dir.path().join("c-tls"), true, Some(tls_cfg), Some(host_tls.fingerprint.clone())),
+        StubClient,
+    ).unwrap();
+    assert_eq!(tls_client.host_name, "live-tls");
+    assert_eq!(tls_client.connection_path(), ConnectionPath::RelayedTls);
+    tls_client.close();
+    host_tls.stop();
+}
