@@ -24,6 +24,8 @@ mod host;
 #[cfg(windows)]
 mod log;
 #[cfg(windows)]
+mod relay_dialog;
+#[cfg(windows)]
 mod system;
 #[cfg(windows)]
 mod tray;

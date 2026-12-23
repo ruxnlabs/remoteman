@@ -164,6 +164,44 @@ pub struct Pending {
 /// How the host's looking for updates stands (its `updater.rs`), as every host's window shows it.
 pub use remoteman_host_ui::Update;
 
+/// Optional WAN relay status reported by `remoteman-host.exe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayInfo {
+    pub addr: String,
+    pub tls_addr: String,
+    pub tls_cert_fp: String,
+    pub has_token: bool,
+    pub state: String,
+    pub observed: Option<String>,
+    pub error: Option<String>,
+    pub client_path: Option<String>,
+    pub restart_needed: bool,
+}
+
+impl RelayInfo {
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        v.is_object().then(|| Self {
+            addr: v["addr"].as_str().unwrap_or_default().to_owned(),
+            tls_addr: v["tls_addr"].as_str().unwrap_or_default().to_owned(),
+            tls_cert_fp: v["tls_cert_fp"].as_str().unwrap_or_default().to_owned(),
+            has_token: v["has_token"].as_bool().unwrap_or(false),
+            state: v["state"].as_str().unwrap_or("off").to_owned(),
+            observed: v["observed"].as_str().map(str::to_owned),
+            error: v["error"].as_str().map(str::to_owned),
+            client_path: v["client_path"].as_str().map(str::to_owned),
+            restart_needed: v["restart_needed"].as_bool().unwrap_or(false),
+        })
+    }
+
+    pub fn path_label(&self) -> Option<&'static str> {
+        match self.client_path.as_deref() {
+            Some("relayed_udp") => Some("Relayed (UDP)"),
+            Some("relayed_tls") => Some("Relayed (TLS)"),
+            _ => None,
+        }
+    }
+}
+
 /// One answer to `status`. Read leniently: a field the host doesn't send is empty or off, so
 /// a host that says more (or less) is still understood.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -198,6 +236,7 @@ pub struct Status {
     pub said: String,
     /// Updates, from a host that looks for them.
     pub update: Option<Update>,
+    pub relay: RelayInfo,
 }
 
 impl Status {
@@ -274,6 +313,7 @@ impl Status {
             sent_ok: b(&sent, "ok"),
             said: s(&sent, "said"),
             update,
+            relay: o.get("relay").and_then(RelayInfo::from_json).unwrap_or_default(),
         })
     }
 
@@ -290,10 +330,11 @@ impl Status {
                 "mirror" => "This PC's display",
                 _ => "Extra display",
             };
+            let path = self.relay.path_label().map(|l| format!(" · {l}")).unwrap_or_default();
             return (
                 "A device is connected".into(),
                 vec![
-                    format!("{} · connected {}", c.name, ago(c.since)),
+                    format!("{} · connected {}{path}", c.name, ago(c.since)),
                     format!("{} × {} at {} Hz · {place}", c.width, c.height, c.refresh),
                     format!("{}{}", c.picture, if c.sound { " · sound on" } else { "" }),
                 ],

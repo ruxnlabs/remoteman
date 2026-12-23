@@ -43,6 +43,7 @@ pub struct HostWindow {
     open_menu: Option<String>,
     /// The state's change count when last drawn.
     seen: u64,
+    relay_dialog: crate::relay_dialog::RelayDialog,
 }
 
 /// Opens the window and runs until it closes (or the app ends).
@@ -69,7 +70,7 @@ pub fn run(ctrl: Controller, theme: ThemeFlavor) {
                 window.set_window_title(TITLE);
                 let view = cx.new(|cx| {
                     cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
-                    HostWindow { ctrl: ctrl.clone(), theme, look, buttons: None, open_menu: None, seen: u64::MAX }
+                    HostWindow { ctrl: ctrl.clone(), theme, look, buttons: None, open_menu: None, seen: u64::MAX, relay_dialog: crate::relay_dialog::RelayDialog::new(cx) }
                 });
                 follow_button_layout(&view, cx);
                 drive::attach(&view, window, cx);
@@ -156,6 +157,20 @@ fn follow_button_layout(view: &gpui::Entity<HostWindow>, cx: &mut gpui::App) {
 }
 
 impl HostWindow {
+    pub(crate) fn close_relay_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.relay_dialog.open = false;
+        cx.notify();
+        window.refresh();
+    }
+
+    pub(crate) fn save_relay_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = self.relay_dialog.save_command(cx);
+        self.relay_dialog.open = false;
+        self.ctrl.act(Action::Tell(cmd));
+        cx.notify();
+        window.refresh();
+    }
+
     /// A button's handler that does `action`.
     fn on(&self, action: Action) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
         let ctrl = self.ctrl.clone();
@@ -249,6 +264,21 @@ impl HostWindow {
             Do::Clipboard(on) => switch("clipboard", on),
             Do::Files(on) => switch("files", on),
             Do::Notify(on) => Action::Notify(on),
+            Do::CopyFingerprint => {
+                if let Some(State::Sharing { fingerprint, .. }) = &self.ctrl.snapshot().state {
+                    crate::relay_dialog::copy_to_clipboard(fingerprint, cx);
+                }
+                return;
+            }
+            Do::EditRelay => {
+                let info = match &self.ctrl.snapshot().state {
+                    Some(State::Sharing { relay, .. }) => relay.clone(),
+                    _ => host::RelayInfo::default(),
+                };
+                self.relay_dialog.open_with(&info, window, cx);
+                return;
+            }
+            Do::ClearRelay => crate::relay_dialog::clear_action(),
             // Not settings this host has: their rows aren't shown.
             Do::SecondDevice(_) | Do::LockOnLeave(_) | Do::Speakers(_) | Do::Permit(..) => return,
         };
@@ -321,7 +351,7 @@ fn host_of(core: &Core) -> Host {
             h.reach = Reach::Paused;
             h.host_line = "Not sharing: no device can connect".into();
         }
-        State::Sharing { fingerprint, port, pairing, clipboard, files, client, devices, .. } => {
+        State::Sharing { fingerprint, port, pairing, clipboard, files, client, devices, relay, .. } => {
             h.reach = Reach::Sharing;
             h.settable = true;
             h.connected = client.is_some();
@@ -333,6 +363,17 @@ fn host_of(core: &Core) -> Host {
             let (name, ip) = host::reach(*port);
             h.address = Some(if ip.is_empty() { name } else { format!("{name}  ·  also {ip}") });
             h.fingerprint = Some(fingerprint.clone());
+            h.relay = Some(shared::RelayDisplay {
+                addr: relay.addr.clone(),
+                tls_addr: relay.tls_addr.clone(),
+                tls_cert_fp: relay.tls_cert_fp.clone(),
+                has_token: relay.has_token,
+                state: relay.state.clone(),
+                observed: relay.observed.clone(),
+                error: relay.error.clone(),
+                client_path: relay.path_label().map(str::to_owned),
+                restart_needed: relay.restart_needed,
+            });
             h.host_line = format!("Running, listening on port {port}");
         }
     }
@@ -387,10 +428,14 @@ impl HostWindow {
         {
             extras.updates = Some(vec![self.own_updates(own, p)]);
         }
-        extras.dialog = match &core.dialog {
-            Some(Dialog::Whole) => Some(self.whole_dialog(core, p)),
-            Some(Dialog::WholeDone { title, body }) => Some(ui::dialog(title, vec![shared::dialog_words(body, p)], vec![ui::button("whole-ok", "OK", BtnKind::Primary, true, p, self.on(Action::CloseDialog))], p)),
-            _ => None,
+        extras.dialog = if self.relay_dialog.open {
+            Some(self.relay_dialog.draw(p, cx))
+        } else {
+            match &core.dialog {
+                Some(Dialog::Whole) => Some(self.whole_dialog(core, p)),
+                Some(Dialog::WholeDone { title, body }) => Some(ui::dialog(title, vec![shared::dialog_words(body, p)], vec![ui::button("whole-ok", "OK", BtnKind::Primary, true, p, self.on(Action::CloseDialog))], p)),
+                _ => None,
+            }
         };
         extras
     }

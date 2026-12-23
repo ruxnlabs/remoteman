@@ -1614,10 +1614,10 @@ fn run_uhid_grant_worker(
 fn control(shared: &Shared, words: &str, uid: u32) -> String {
     let admin = uid == 0 || uid == shared.euid;
     let owner = shared.owner.as_ref().map(|o| o.1);
+    if let Some(ans) = crate::relay_cfg::handle_control(words, admin || owner == Some(uid)) { return ans; }
     let mut words = words.split_whitespace();
     let number = |w: Option<&str>| w.and_then(|w| w.parse::<u32>().ok());
     let word = words.next().unwrap_or("status");
-    // Looking at the agents is for any local user; the rest is not.
     let person = || shared.agent_of(uid).is_some() && (shared.people.contains(&uid) || users::is_person(uid));
     if word != "status" && !(admin || owner == Some(uid) || person()) {
         return "only root, the daemon's own user and people with a desktop session on this computer may do that\n".into();
@@ -1663,8 +1663,7 @@ fn control(shared: &Shared, words: &str, uid: u32) -> String {
                 Err(why) => format!("{why}\n"),
             }
         }
-        // For the owner's programs (the agent in their session, which Remoteman Host asks): how
-        // things stand for the asker, as one line of JSON.
+        // For the owner's programs (Remoteman Host): status for the asker as JSON.
         "owner" => {
             let Some(host) = shared.host() else { return "the daemon isn't listening\n".into() };
             let mut pairing = shared.pairing.lock().unwrap();
@@ -1680,6 +1679,7 @@ fn control(shared: &Shared, words: &str, uid: u32) -> String {
                 "paused": shared.users.off(if admin { None } else { Some(uid) }),
                 "version": env!("CARGO_PKG_VERSION"),
                 "update": crate::updater::status(),
+                "relay": crate::relay_cfg::status_json(&host),
             });
             format!("{status}\n")
         }

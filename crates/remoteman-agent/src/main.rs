@@ -51,6 +51,7 @@ fn main() -> Result<()> {
     let mut control_at = None::<PathBuf>;
     let mut take_output = true;
     let mut input_backend_cli = None::<remoteman_uhid::InputBackendMode>;
+    let (mut r_addr, mut r_tls, mut r_tls_fp, mut r_token) = (None::<String>, None::<String>, None::<String>, None::<String>);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut value = || args.next().with_context(|| format!("{a} needs a value"));
@@ -100,6 +101,10 @@ fn main() -> Result<()> {
             }
             // For tests: lose one video packet in this many.
             "--test-drop-one-in" => drop_one_in = Some(value()?.parse().context("--test-drop-one-in N")?),
+            "--relay" => r_addr = Some(value()?),
+            "--relay-tls" => r_tls = Some(value()?),
+            "--relay-tls-fp" => r_tls_fp = Some(value()?),
+            "--relay-token" => r_token = Some(value()?),
             other => anyhow::bail!("unknown option {other}"),
         }
     }
@@ -215,6 +220,18 @@ fn main() -> Result<()> {
     }
     let name = std::fs::read_to_string("/etc/hostname").map(|s| s.trim().to_owned()).unwrap_or_else(|_| "linux".into());
     let said_name = advertise_as.unwrap_or_else(|| name.clone());
+    let relay_cfg = if r_addr.is_some() || r_tls.is_some() || r_tls_fp.is_some() || r_token.is_some() {
+        remoteman_core::RelayConfig { addr: r_addr.unwrap_or_default(), tls_addr: r_tls, tls_cert_fp: r_tls_fp, token: r_token }.normalized()
+    } else {
+        saved.relay.clone()
+    };
+    let wan_relay = match relay_cfg.resolve() {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("WAN relay configuration could not be resolved (running LAN-only): {e:#}");
+            None
+        }
+    };
     let options = HostOptions {
         listen,
         state,
@@ -224,7 +241,7 @@ fn main() -> Result<()> {
         pair,
         input_mode: remoteman_core::InputMode::Clicks,
         test_drop_one_in: drop_one_in,
-        wan_relay: None,
+        wan_relay,
     };
     let state_dir = options.state.clone();
     let host = std::sync::Arc::new(Host::start(options, session::Agent::new(bitrate * 1_000_000, refs, allowed.clone(), take_output)?)?);

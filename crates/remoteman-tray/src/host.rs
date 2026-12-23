@@ -146,11 +146,49 @@ pub struct Pending {
     pub code: String,
 }
 
+/// Optional self-hosted WAN relay state reported by `remotemand` / standalone `remoteman-agent`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayInfo {
+    pub addr: String,
+    pub tls_addr: String,
+    pub tls_cert_fp: String,
+    pub has_token: bool,
+    pub state: String,
+    pub observed: Option<String>,
+    pub error: Option<String>,
+    pub client_path: Option<String>,
+    pub restart_needed: bool,
+}
+
+impl RelayInfo {
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        v.is_object().then(|| Self {
+            addr: v["addr"].as_str().unwrap_or_default().to_owned(),
+            tls_addr: v["tls_addr"].as_str().unwrap_or_default().to_owned(),
+            tls_cert_fp: v["tls_cert_fp"].as_str().unwrap_or_default().to_owned(),
+            has_token: v["has_token"].as_bool().unwrap_or(false),
+            state: v["state"].as_str().unwrap_or("off").to_owned(),
+            observed: v["observed"].as_str().map(str::to_owned),
+            error: v["error"].as_str().map(str::to_owned),
+            client_path: v["client_path"].as_str().map(str::to_owned),
+            restart_needed: v["restart_needed"].as_bool().unwrap_or(false),
+        })
+    }
+
+    pub fn path_label(&self) -> Option<&'static str> {
+        match self.client_path.as_deref() {
+            Some("relayed_udp") => Some("Relayed (UDP)"),
+            Some("relayed_tls") => Some("Relayed (TLS)"),
+            _ => None,
+        }
+    }
+}
+
 /// How things stand.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     /// The host runs.
-    Sharing { fingerprint: String, port: u16, pairing: bool, clipboard: bool, files: bool, unlock: String, client: Option<Client>, devices: Vec<Device>, sent: Sent, pending: Option<Pending>, graphics: Graphics },
+    Sharing { fingerprint: String, port: u16, pairing: bool, clipboard: bool, files: bool, unlock: String, client: Option<Client>, devices: Vec<Device>, sent: Sent, pending: Option<Pending>, graphics: Graphics, relay: RelayInfo },
     /// The host doesn't run because it was stopped (or never started).
     Paused,
     /// The host doesn't run because it failed; why, as far as systemd says.
@@ -235,6 +273,7 @@ pub fn state() -> State {
             devices,
             pending: status["pending"].as_object().map(|_| Pending { name: text(&status["pending"], "name"), code: text(&status["pending"], "code") }),
             graphics: Graphics { two: status["two_cards"].as_bool().unwrap_or(false), chosen: text(&status, "graphics"), now: text(&status, "encoding_on") },
+            relay: RelayInfo::from_json(&status["relay"]).unwrap_or_default(),
             sent: Sent { answered: number(&status["sent"], "answered"), ok: status["sent"]["ok"].as_bool().unwrap_or(false), said: text(&status["sent"], "said") },
         };
     }

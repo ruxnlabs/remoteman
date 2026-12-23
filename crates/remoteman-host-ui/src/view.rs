@@ -337,7 +337,11 @@ fn devices(frame: &mut Frame, act: &Act, p: &Palette) -> Vec<AnyElement> {
     c.heading("Address and key");
     c.row("Address", Some(host.address.as_deref().unwrap_or("Shown while the host is running")), None);
     let key = host.fingerprint.as_ref().map(|fp| format!("{}\nA device shows the same fingerprint once it is paired", short_key(fp)));
-    c.row("Key fingerprint", Some(key.as_deref().unwrap_or("Shown while the host is running")), None);
+    let copy_btn = host.fingerprint.as_ref().map(|_| ui::button("copy-fp", "Copy full key", BtnKind::Secondary, true, p, on(act, Do::CopyFingerprint)));
+    c.row("Key fingerprint", Some(key.as_deref().unwrap_or("Shown while the host is running")), copy_btn);
+    if let Some(relay) = &host.relay {
+        c.push(crate::relay_card::draw(relay, host.settable, act, p));
+    }
     c.done(p)
 }
 

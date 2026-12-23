@@ -38,6 +38,7 @@ mod broker;
 mod gdm;
 mod greetd;
 mod plasma;
+mod relay_cfg;
 mod standin;
 mod uhid;
 mod updater;
@@ -69,6 +70,7 @@ fn main() -> Result<()> {
     let mut advertise = None::<bool>;
     let (mut user, mut login) = (None::<String>, if root { "screen" } else { "off" }.to_owned());
     let mut people = Vec::<u32>::new();
+    let (mut r_addr, mut r_tls, mut r_tls_fp, mut r_token) = (None::<String>, None::<String>, None::<String>, None::<String>);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         if let Some(words) = &mut ctl {
@@ -118,6 +120,10 @@ fn main() -> Result<()> {
             "--no-advertise" => advertise = Some(false),
             // For tests: lose one video packet in this many.
             "--test-drop-one-in" => drop_one_in = Some(value()?.parse().context("--test-drop-one-in N")?),
+            "--relay" => r_addr = Some(value()?),
+            "--relay-tls" => r_tls = Some(value()?),
+            "--relay-tls-fp" => r_tls_fp = Some(value()?),
+            "--relay-token" => r_token = Some(value()?),
             other => anyhow::bail!("unknown option {other}"),
         }
     }
@@ -196,7 +202,14 @@ fn main() -> Result<()> {
     // tells clients per session, it lists what an agent allowed everything would have.)
     let features = ["video", "input", "cursor", BUTTON_AT, RELATIVE_START, "placement", "mirror", "displays", "way_in", "configure", "sound", "output_volume", "mic", "camera", "files", "clipboard", "gamepad"].map(String::from).to_vec();
     let said_name = name.clone();
-    let options = HostOptions { listen, state: state.clone(), name, os: "linux".into(), features, pair, input_mode: InputMode::Clicks, test_drop_one_in: drop_one_in, wan_relay: None };
+    let cli_relay = (r_addr.is_some() || r_tls.is_some() || r_tls_fp.is_some() || r_token.is_some()).then(|| remoteman_core::RelayConfig {
+        addr: r_addr.unwrap_or_default(),
+        tls_addr: r_tls,
+        tls_cert_fp: r_tls_fp,
+        token: r_token,
+    });
+    let wan_relay = relay_cfg::init(&state, cli_relay);
+    let options = HostOptions { listen, state: state.clone(), name, os: "linux".into(), features, pair, input_mode: InputMode::Clicks, test_drop_one_in: drop_one_in, wan_relay };
     let host = std::sync::Arc::new(Host::start(options, broker::Broker(shared.clone()))?);
     shared.listening(&host);
     updater::start(state, std::sync::Arc::downgrade(&host));

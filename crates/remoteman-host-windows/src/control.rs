@@ -151,6 +151,7 @@ pub struct Saved {
     pub lock_on_leave: bool,
     pub speakers_follow: bool,
     pub notify: bool,
+    pub relay: remoteman_core::RelayConfig,
 }
 
 /// Keep what the core says of a device for the app to show (`Allowed::notices`).
@@ -170,15 +171,27 @@ pub fn load(state: &Path) -> Saved {
 fn parse(text: Option<&str>) -> Saved {
     let saved = text.and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
     let is = |key: &str, otherwise: bool| saved.as_ref().and_then(|v| v.get(key)).and_then(|v| v.as_bool()).unwrap_or(otherwise);
-    Saved { files: is("files", false), clipboard: is("clipboard", false), paused: is("paused", false), lock_on_leave: is("lock_on_leave", false), speakers_follow: is("speakers_follow", true), notify: is("notify", true) }
+    let relay = saved
+        .as_ref()
+        .and_then(|v| v.get("relay"))
+        .and_then(|v| serde_json::from_value::<remoteman_core::RelayConfig>(v.clone()).ok())
+        .map(remoteman_core::RelayConfig::normalized)
+        .unwrap_or_default();
+    Saved { files: is("files", false), clipboard: is("clipboard", false), paused: is("paused", false), lock_on_leave: is("lock_on_leave", false), speakers_follow: is("speakers_follow", true), notify: is("notify", true), relay }
+}
+
+pub(crate) fn save_public(state: &Path, allowed: &Allowed) -> std::io::Result<()> {
+    save(state, allowed)
 }
 
 fn save(state: &Path, allowed: &Allowed) -> std::io::Result<()> {
     let on = |b: &Arc<AtomicBool>| b.load(Ordering::Relaxed);
+    let relay = crate::relay_cfg::current_saved();
     let saved = serde_json::json!({
         "files": on(&allowed.files), "clipboard": on(&allowed.clipboard), "paused": on(&allowed.paused),
         "lock_on_leave": on(&allowed.lock_on_leave), "speakers_follow": on(&allowed.speakers_follow),
         "notify": on(&allowed.notify),
+        "relay": relay,
     });
     std::fs::create_dir_all(state)?;
     std::fs::write(saved_path(state), saved.to_string())
@@ -212,14 +225,14 @@ mod tests {
     #[test]
     fn settings_default_and_round_trip() {
         // Nothing saved: files, clipboard, pause and lock are off; the speakers follow.
-        assert_eq!(parse(None), Saved { files: false, clipboard: false, paused: false, lock_on_leave: false, speakers_follow: true, notify: true });
+        assert_eq!(parse(None), Saved { files: false, clipboard: false, paused: false, lock_on_leave: false, speakers_follow: true, notify: true, relay: Default::default() });
         // A file from before these settings existed.
-        assert_eq!(parse(Some(r#"{"files":true,"clipboard":false,"paused":true}"#)), Saved { files: true, clipboard: false, paused: true, lock_on_leave: false, speakers_follow: true, notify: true });
+        assert_eq!(parse(Some(r#"{"files":true,"clipboard":false,"paused":true}"#)), Saved { files: true, clipboard: false, paused: true, lock_on_leave: false, speakers_follow: true, notify: true, relay: Default::default() });
         let dir = std::env::temp_dir().join(format!("remoteman-settings-{}", std::process::id()));
         let allowed = Allowed::default();
         allowed.lock_on_leave.store(true, Ordering::Relaxed);
         save(&dir, &allowed).unwrap();
-        assert_eq!(load(&dir), Saved { files: false, clipboard: false, paused: false, lock_on_leave: true, speakers_follow: false, notify: false });
+        assert_eq!(load(&dir), Saved { files: false, clipboard: false, paused: false, lock_on_leave: true, speakers_follow: false, notify: false, relay: Default::default() });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -418,6 +431,9 @@ fn send_file(link: Option<remoteman_core::host::Link>, path: &Path) -> Result<()
 }
 
 fn answer(host: &Host, allowed: &Allowed, state: &Path, line: &str) -> String {
+    if let Some(ans) = crate::relay_cfg::handle_control(state, allowed, line) {
+        return ans;
+    }
     // A path may have spaces in it: everything after the word.
     if let Some(path) = line.trim().strip_prefix("send ") {
         if !allowed.files.load(Ordering::Relaxed) {
@@ -474,6 +490,7 @@ fn answer(host: &Host, allowed: &Allowed, state: &Path, line: &str) -> String {
                 "microphone": allowed.microphone.load(Ordering::Relaxed),
                 "client": client,
                 "input": crate::hid::status::json(),
+                "relay": crate::relay_cfg::status_json(host),
                 "sent": sent,
                 "update": crate::updater::status(),
             });

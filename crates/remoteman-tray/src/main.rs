@@ -35,6 +35,7 @@ mod core;
 mod host;
 mod instance;
 mod notify;
+mod relay_dialog;
 mod system;
 mod tray;
 mod window;
