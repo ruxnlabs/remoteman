@@ -151,6 +151,37 @@ impl HostApp {
             Some(shared::value("On", p)),
         );
         let mut picture = Card::new(Some("Picture"));
+        if let Some(s) = s
+            && let Some((labels, values, selected)) = windows_gpu_choices(s)
+        {
+            let enabled = s.client.is_none();
+            let said = if !enabled {
+                "The graphics card that renders and encodes the remote desktop. Disconnect the active device to switch.".to_owned()
+            } else if !s.active_gpu.is_empty() {
+                format!("The graphics card that renders and encodes the remote desktop. Active: {}.", s.active_gpu)
+            } else {
+                "The graphics card that renders and encodes the remote desktop.".to_owned()
+            };
+            let open = self.open_menu.as_deref() == Some("gpu");
+            let view = cx.entity().downgrade();
+            let on_open = move |now: bool, window: &mut Window, cx: &mut gpui::App| {
+                let _ = view.update(cx, |app, cx| {
+                    app.open_menu = if now { Some("gpu".into()) } else { None };
+                    cx.notify();
+                });
+                window.refresh();
+            };
+            let view_pick = cx.entity().downgrade();
+            let on_pick = move |i: usize, window: &mut Window, cx: &mut gpui::App| {
+                if i != selected
+                    && let Some(choice) = values.get(i).cloned()
+                {
+                    let _ = view_pick.update(cx, |app, cx| app.update(AppMessage::Gpu(choice), window, cx));
+                }
+                window.refresh();
+            };
+            picture.row("Graphics card", Some(&said), Some(ui::dropdown("gpu", "Graphics card", &labels, selected, enabled, open, p, on_open, on_pick)));
+        }
         picture.row("Encoder", Some("On the graphics card: AV1 10-bit and HEVC 10-bit; HEVC 4:4:4 and HDR where the card's NVENC has them"), Some(shared::value("Automatic", p)));
         extras.sharing = vec![getting_in, picture];
 
@@ -215,4 +246,59 @@ impl HostApp {
 /// A device's permissions as the shared window shows them.
 fn perms(p: &crate::host::Permissions) -> shared::Permissions {
     shared::Permissions { input: p.input, clipboard: p.clipboard, files: p.files, sound: p.sound, mic: p.mic, camera: p.camera }
+}
+
+/// Build `(labels, values, selected)` for the Windows `Graphics card` dropdown.
+/// Returns `None` when fewer than 2 distinct hardware adapter names exist (since `SETGPU`
+/// matches adapters by friendly name).
+fn windows_gpu_choices(s: &Status) -> Option<(Vec<String>, Vec<String>, usize)> {
+    if s.gpus.len() < 2 {
+        return None;
+    }
+    let mut labels = vec!["Automatic".to_owned()];
+    let mut values = vec!["auto".to_owned()];
+    for g in &s.gpus {
+        if values.iter().any(|v| v.eq_ignore_ascii_case(&g.name)) {
+            continue;
+        }
+        let label = if g.vram_mb >= 1024 {
+            format!("{} ({} GB)", g.name, (g.vram_mb + 512) / 1024)
+        } else {
+            g.name.clone()
+        };
+        labels.push(label);
+        values.push(g.name.clone());
+    }
+    if values.len() < 3 {
+        return None;
+    }
+    let selected = values.iter().position(|v| v.eq_ignore_ascii_case(&s.gpu)).unwrap_or(0);
+    Some((labels, values, selected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Gpu;
+
+    #[test]
+    fn windows_gpu_choices_deduplicates_and_hides_single_model() {
+        let mut s = Status::default();
+        s.gpu = "AMD Radeon(TM) Graphics".into();
+        s.gpus = vec![
+            Gpu { name: "NVIDIA GeForce RTX 4090".into(), vram_mb: 24564 },
+            Gpu { name: "AMD Radeon(TM) Graphics".into(), vram_mb: 512 },
+        ];
+        let (labels, values, selected) = windows_gpu_choices(&s).unwrap();
+        assert_eq!(labels, vec!["Automatic", "NVIDIA GeForce RTX 4090 (24 GB)", "AMD Radeon(TM) Graphics"]);
+        assert_eq!(values, vec!["auto", "NVIDIA GeForce RTX 4090", "AMD Radeon(TM) Graphics"]);
+        assert_eq!(selected, 2);
+
+        // Two identical adapter names cannot be distinguished by SETGPU name matching.
+        s.gpus = vec![
+            Gpu { name: "NVIDIA GeForce RTX 4090".into(), vram_mb: 24564 },
+            Gpu { name: "nvidia geforce rtx 4090".into(), vram_mb: 24564 },
+        ];
+        assert!(windows_gpu_choices(&s).is_none());
+    }
 }

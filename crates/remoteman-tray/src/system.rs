@@ -193,7 +193,7 @@ pub fn set_notifies(on: bool) -> std::io::Result<()> {
 
 /// The graphics card choices, as the host takes them and as they are shown.
 pub const GRAPHICS: [(&str, &str); 2] = [("discrete", "Discrete"), ("integrated", "Integrated")];
-pub const GRAPHICS_SAID: &str = "The card that encodes the picture. Discrete is faster; integrated saves battery. A change applies when sharing next starts.";
+pub const GRAPHICS_SAID: &str = "The card that encodes the picture. A change applies when sharing next starts.";
 
 /// What gets a paired device in while this computer is locked: as the host says it, and as
 /// the window does.

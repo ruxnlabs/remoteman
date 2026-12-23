@@ -564,12 +564,12 @@ mod windows_main {
 
         std::fs::create_dir_all(&state).with_context(|| format!("making {}", state.display()))?;
         let mirror_only = MIRROR_ONLY.load(Ordering::Relaxed);
-        let screen = if mirror_only { Screen::mirror_only() } else { Screen::open(&state)? };
-        let name = name.or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_else(|| "windows".into());
         // What the owner switched on earlier holds until switched off; `--allow` adds to it
         // for this run.
         let allowed = crate::control::Allowed::default();
         let saved = crate::control::load(&state);
+        let screen = if mirror_only { Screen::mirror_only() } else { Screen::open(&state, saved.gpu.as_deref())? };
+        let name = name.or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_else(|| "windows".into());
         allowed.files.store(allow.0 || saved.files, Ordering::Relaxed);
         allowed.clipboard.store(allow.1 || saved.clipboard, Ordering::Relaxed);
         allowed.paused.store(saved.paused, Ordering::Relaxed);
@@ -577,6 +577,11 @@ mod windows_main {
         allowed.speakers_follow.store(saved.speakers_follow, Ordering::Relaxed);
         allowed.notify.store(saved.notify, Ordering::Relaxed);
         allowed.real_screens.store(screen.pc(), Ordering::Relaxed);
+        *allowed.gpu.lock().unwrap() = saved.gpu.clone();
+        *allowed.active_gpu.lock().unwrap() = screen.active_gpu().to_owned();
+        if !mirror_only {
+            *allowed.driver.lock().unwrap() = Some(screen.driver());
+        }
         // A host that died while a device listened left the speakers switched: put them back.
         crate::speakers::init(&state);
         if saved.paused {

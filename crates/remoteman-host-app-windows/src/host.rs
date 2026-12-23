@@ -202,6 +202,13 @@ impl RelayInfo {
     }
 }
 
+/// A hardware graphics adapter reported by `remoteman-host.exe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Gpu {
+    pub name: String,
+    pub vram_mb: u64,
+}
+
 /// One answer to `status`. Read leniently: a field the host doesn't send is empty or off, so
 /// a host that says more (or less) is still understood.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -218,6 +225,12 @@ pub struct Status {
     pub lock_on_leave: bool,
     pub speakers_follow: bool,
     pub microphone: bool,
+    /// Preferred virtual display GPU name (`"auto"` or adapter friendly name).
+    pub gpu: String,
+    /// Active virtual display GPU name reported by the host.
+    pub active_gpu: String,
+    /// Hardware GPUs enumerated on this PC.
+    pub gpus: Vec<Gpu>,
     /// Tell the owner when a device connects (on unless the host says otherwise).
     pub notify: bool,
     /// A code from an authenticator app is asked for on top of a device's key: `Some`, with how
@@ -290,6 +303,20 @@ impl Status {
             can_install: b(u, "can_install"),
             why_not: s(u, "why_not"),
         });
+        let gpus = o
+            .get("gpus")
+            .and_then(|d| d.as_array())
+            .map(|list| {
+                list.iter()
+                    .filter_map(|g| {
+                        let name = s(g, "name");
+                        (!name.is_empty()).then_some(Gpu { name, vram_mb: n(g, "vram_mb") })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let gpu_pref = s(&o, "gpu");
+        let gpu = if gpu_pref.is_empty() { "auto".into() } else { gpu_pref };
         Some(Status {
             address: s(&o, "address"),
             fingerprint: s(&o, "fingerprint"),
@@ -302,6 +329,9 @@ impl Status {
             lock_on_leave: b(&o, "lock_on_leave"),
             speakers_follow: b(&o, "speakers_follow"),
             microphone: b(&o, "microphone"),
+            gpu,
+            active_gpu: s(&o, "active_gpu"),
+            gpus,
             notify: yes(&o, "notify"),
             second_factor: o.get("second_factor").filter(|v| v.is_object()).map(|v| n(v, "remembered") as usize),
             notices: events("notices"),
@@ -434,6 +464,23 @@ mod tests {
         assert_eq!(s.words("DEN-PC").0, "Pairing is open");
         s.paused = true;
         assert_eq!(s.words("DEN-PC").0, "Not sharing DEN-PC");
+    }
+
+    #[test]
+    fn reads_gpu_fields_and_defaults() {
+        let s = Status::parse(r#"{"gpu":"NVIDIA GeForce RTX 4090","active_gpu":"NVIDIA GeForce RTX 4090","gpus":[{"name":"NVIDIA GeForce RTX 4090","vram_mb":24564,"vendor":4318},{"name":"AMD Radeon(TM) Graphics","vram_mb":512,"vendor":4098}]}"#).unwrap();
+        assert_eq!(s.gpu, "NVIDIA GeForce RTX 4090");
+        assert_eq!(s.active_gpu, "NVIDIA GeForce RTX 4090");
+        assert_eq!(
+            s.gpus,
+            vec![
+                Gpu { name: "NVIDIA GeForce RTX 4090".into(), vram_mb: 24564 },
+                Gpu { name: "AMD Radeon(TM) Graphics".into(), vram_mb: 512 },
+            ]
+        );
+        let old = Status::parse(SAID).unwrap();
+        assert_eq!(old.gpu, "auto");
+        assert!(old.active_gpu.is_empty() && old.gpus.is_empty());
     }
 
     #[test]

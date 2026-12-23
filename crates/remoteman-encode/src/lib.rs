@@ -236,6 +236,7 @@ impl HdrLight {
 #[cfg(not(windows))]
 unsafe extern "C" {
     fn rm_cuda_open(err: *mut c_char, errlen: c_int) -> *mut c_void;
+    fn rm_cuda_open_pci(pci_bus_id: *const c_char, err: *mut c_char, errlen: c_int) -> *mut c_void;
     fn rm_cuda_close(c: *mut c_void);
     fn rm_cuda_import(c: *mut c_void, fd: c_int, size: u64, devptr: *mut u64, err: *mut c_char, errlen: c_int) -> c_int;
     fn rm_nvenc_open(cuda: *mut c_void, cfg: *const Cfg, err: *mut c_char, errlen: c_int) -> *mut c_void;
@@ -463,12 +464,25 @@ impl Encoder {
     /// automatic graceful fallback on older GPUs/drivers.
     #[cfg(not(windows))]
     pub fn new_tuned(cfg: &Config, tuning: &WanEncodeTuning) -> Result<Self> {
+        Self::new_tuned_on(None, cfg, tuning)
+    }
+
+    /// As [`Self::new_tuned`], targeting the CUDA device at `pci_bus_id` (e.g. `"0000:01:00.0"`)
+    /// when given, or device `0` when `None`.
+    #[cfg(not(windows))]
+    pub fn new_tuned_on(pci_bus_id: Option<&str>, cfg: &Config, tuning: &WanEncodeTuning) -> Result<Self> {
         let mut err = [0 as c_char; 256];
         let raw = cfg.raw_with_tuning(tuning);
         let raw_tuning = tuning.raw();
-        // SAFETY: the wrapper's contract; `err` is a writable buffer of the given length.
+        let bus = match pci_bus_id.filter(|s| !s.is_empty()) {
+            Some(s) => Some(std::ffi::CString::new(s)?),
+            None => None,
+        };
+        let bus_ptr = bus.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        // SAFETY: the wrapper's contract; `err` is a writable buffer of the given length and
+        // `bus_ptr` (when non-null) outlives `rm_cuda_open_pci`.
         unsafe {
-            let cuda = rm_cuda_open(err.as_mut_ptr(), 256);
+            let cuda = rm_cuda_open_pci(bus_ptr, err.as_mut_ptr(), 256);
             if cuda.is_null() {
                 bail!("{}", text(&err));
             }

@@ -71,6 +71,12 @@ pub struct Allowed {
     pub paused: Arc<AtomicBool>,
     /// The PC has screens of its own: `mirror` shows a device its main screen as it is.
     pub real_screens: Arc<AtomicBool>,
+    /// Preferred virtual display GPU name (`None` = Automatic).
+    pub gpu: Arc<Mutex<Option<String>>>,
+    /// Displayable name of the GPU the virtual display driver is expected to render on.
+    pub active_gpu: Arc<Mutex<String>>,
+    /// Live virtual display driver handle for reloading on `set gpu`.
+    pub driver: Arc<Mutex<Option<Arc<crate::vdd::Driver>>>>,
     pub now: Arc<Mutex<Option<Now>>>,
     /// Tell the owner when a device connects, is refused or is paired (on unless the owner says
     /// otherwise): the app shows a notification for each of `notices`.
@@ -151,6 +157,7 @@ pub struct Saved {
     pub lock_on_leave: bool,
     pub speakers_follow: bool,
     pub notify: bool,
+    pub gpu: Option<String>,
     pub relay: remoteman_core::RelayConfig,
 }
 
@@ -177,7 +184,14 @@ fn parse(text: Option<&str>) -> Saved {
         .and_then(|v| serde_json::from_value::<remoteman_core::RelayConfig>(v.clone()).ok())
         .map(remoteman_core::RelayConfig::normalized)
         .unwrap_or_default();
-    Saved { files: is("files", false), clipboard: is("clipboard", false), paused: is("paused", false), lock_on_leave: is("lock_on_leave", false), speakers_follow: is("speakers_follow", true), notify: is("notify", true), relay }
+    let gpu = saved
+        .as_ref()
+        .and_then(|v| v.get("gpu"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
+        .map(str::to_owned);
+    Saved { files: is("files", false), clipboard: is("clipboard", false), paused: is("paused", false), lock_on_leave: is("lock_on_leave", false), speakers_follow: is("speakers_follow", true), notify: is("notify", true), gpu, relay }
 }
 
 pub(crate) fn save_public(state: &Path, allowed: &Allowed) -> std::io::Result<()> {
@@ -187,10 +201,12 @@ pub(crate) fn save_public(state: &Path, allowed: &Allowed) -> std::io::Result<()
 fn save(state: &Path, allowed: &Allowed) -> std::io::Result<()> {
     let on = |b: &Arc<AtomicBool>| b.load(Ordering::Relaxed);
     let relay = crate::relay_cfg::current_saved();
+    let gpu = allowed.gpu.lock().unwrap().clone();
     let saved = serde_json::json!({
         "files": on(&allowed.files), "clipboard": on(&allowed.clipboard), "paused": on(&allowed.paused),
         "lock_on_leave": on(&allowed.lock_on_leave), "speakers_follow": on(&allowed.speakers_follow),
         "notify": on(&allowed.notify),
+        "gpu": gpu,
         "relay": relay,
     });
     std::fs::create_dir_all(state)?;
@@ -225,14 +241,18 @@ mod tests {
     #[test]
     fn settings_default_and_round_trip() {
         // Nothing saved: files, clipboard, pause and lock are off; the speakers follow.
-        assert_eq!(parse(None), Saved { files: false, clipboard: false, paused: false, lock_on_leave: false, speakers_follow: true, notify: true, relay: Default::default() });
+        assert_eq!(parse(None), Saved { files: false, clipboard: false, paused: false, lock_on_leave: false, speakers_follow: true, notify: true, gpu: None, relay: Default::default() });
         // A file from before these settings existed.
-        assert_eq!(parse(Some(r#"{"files":true,"clipboard":false,"paused":true}"#)), Saved { files: true, clipboard: false, paused: true, lock_on_leave: false, speakers_follow: true, notify: true, relay: Default::default() });
+        assert_eq!(parse(Some(r#"{"files":true,"clipboard":false,"paused":true}"#)), Saved { files: true, clipboard: false, paused: true, lock_on_leave: false, speakers_follow: true, notify: true, gpu: None, relay: Default::default() });
+        assert_eq!(parse(Some(r#"{"gpu":"default"}"#)).gpu, None);
+        assert_eq!(parse(Some(r#"{"gpu":"auto"}"#)).gpu, None);
+        assert_eq!(parse(Some(r#"{"gpu":"NVIDIA GeForce RTX 4090"}"#)).gpu.as_deref(), Some("NVIDIA GeForce RTX 4090"));
         let dir = std::env::temp_dir().join(format!("remoteman-settings-{}", std::process::id()));
         let allowed = Allowed::default();
         allowed.lock_on_leave.store(true, Ordering::Relaxed);
+        *allowed.gpu.lock().unwrap() = Some("NVIDIA GeForce RTX 4090".into());
         save(&dir, &allowed).unwrap();
-        assert_eq!(load(&dir), Saved { files: false, clipboard: false, paused: false, lock_on_leave: true, speakers_follow: false, notify: false, relay: Default::default() });
+        assert_eq!(load(&dir), Saved { files: false, clipboard: false, paused: false, lock_on_leave: true, speakers_follow: false, notify: false, gpu: Some("NVIDIA GeForce RTX 4090".into()), relay: Default::default() });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -430,9 +450,46 @@ fn send_file(link: Option<remoteman_core::host::Link>, path: &Path) -> Result<()
     Ok(())
 }
 
+fn hardware_gpus() -> &'static [crate::mirror::GpuAdapter] {
+    static GPUS: std::sync::OnceLock<Vec<crate::mirror::GpuAdapter>> = std::sync::OnceLock::new();
+    GPUS.get_or_init(|| crate::mirror::hardware_adapters().unwrap_or_default())
+}
+
 fn answer(host: &Host, allowed: &Allowed, state: &Path, line: &str) -> String {
     if let Some(ans) = crate::relay_cfg::handle_control(state, allowed, line) {
         return ans;
+    }
+    if let Some(raw_gpu) = line.trim().strip_prefix("set gpu ") {
+        if allowed.now.lock().unwrap().is_some() {
+            return "disconnect the connected device before changing the graphics card\n".into();
+        }
+        let trimmed = raw_gpu.trim().trim_matches('"').trim();
+        if trimmed.is_empty() {
+            return "set gpu auto|NAME\n".into();
+        }
+        let preferred = if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            let Some(matched) = hardware_gpus().iter().find(|g| g.name.eq_ignore_ascii_case(trimmed)) else {
+                return format!("no hardware graphics card named {trimmed:?}\n");
+            };
+            Some(matched.name.clone())
+        };
+        *allowed.gpu.lock().unwrap() = preferred.clone();
+        let kept = save(state, allowed);
+        let driver = allowed.driver.lock().unwrap().clone();
+        if let Some(driver) = driver
+            && !driver.is_absent()
+        {
+            match crate::display::apply_gpu_preference(&driver, preferred.as_deref(), allowed.real_screens.load(Ordering::Relaxed)) {
+                Ok(active) => *allowed.active_gpu.lock().unwrap() = active,
+                Err(e) => return format!("saved, but the display driver didn't switch: {e:#}\n"),
+            }
+        }
+        return match kept {
+            Ok(()) => "ok\n".into(),
+            Err(e) => format!("done, but it won't be remembered: {e}\n"),
+        };
     }
     // A path may have spaces in it: everything after the word.
     if let Some(path) = line.trim().strip_prefix("send ") {
@@ -488,6 +545,12 @@ fn answer(host: &Host, allowed: &Allowed, state: &Path, line: &str) -> String {
                 "lock_on_leave": allowed.lock_on_leave.load(Ordering::Relaxed),
                 "speakers_follow": allowed.speakers_follow.load(Ordering::Relaxed),
                 "microphone": allowed.microphone.load(Ordering::Relaxed),
+                "gpu": allowed.gpu.lock().unwrap().as_deref().unwrap_or("auto"),
+                "active_gpu": allowed.active_gpu.lock().unwrap().as_str(),
+                "gpus": hardware_gpus()
+                    .iter()
+                    .map(|g| serde_json::json!({ "name": g.name, "vram_mb": g.vram_mb, "vendor": g.vendor }))
+                    .collect::<Vec<_>>(),
                 "client": client,
                 "input": crate::hid::status::json(),
                 "relay": crate::relay_cfg::status_json(host),
@@ -592,7 +655,7 @@ fn answer(host: &Host, allowed: &Allowed, state: &Path, line: &str) -> String {
         }
         (Some("device"), _, _) => device(host, line.trim()["device".len()..].trim()),
         (Some("second-factor"), what, arg) => second_factor(host, what, arg),
-        _ => "status | second-factor on|confirm CODE|off|status|forget | pair on|off|accept|decline | allow clipboard|files on|off | set lock|speakers|notify on|off | set second-device take-over|watch|control | device NAME [view-only on|off | allow clipboard|files|sound|mic|camera on|off] | connections [N] | drop | revoke FINGERPRINT | send PATH | sharing on|off | update [check | install [anyway]] | set updates off|check|install\n".into(),
+        _ => "status | second-factor on|confirm CODE|off|status|forget | pair on|off|accept|decline | allow clipboard|files on|off | set lock|speakers|notify on|off | set gpu auto|NAME | set second-device take-over|watch|control | device NAME [view-only on|off | allow clipboard|files|sound|mic|camera on|off] | connections [N] | drop | revoke FINGERPRINT | send PATH | sharing on|off | update [check | install [anyway]] | set updates off|check|install\n".into(),
     }
 }
 

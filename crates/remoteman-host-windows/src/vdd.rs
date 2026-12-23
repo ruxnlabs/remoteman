@@ -154,7 +154,7 @@ impl Metadata {
 
 /// The driver's control device, open.
 pub struct Driver {
-    handle: HANDLE,
+    handle: std::sync::RwLock<HANDLE>,
     /// The device interface's path, for the log.
     pub path: String,
 }
@@ -163,34 +163,77 @@ pub struct Driver {
 unsafe impl Send for Driver {}
 unsafe impl Sync for Driver {}
 
+fn open_handle() -> Result<(HANDLE, String)> {
+    let path = interface_path().context("looking for the display driver's control interface")?;
+    // SAFETY: plain calls; `wide` outlives the call.
+    let handle = unsafe {
+        let wide = HSTRING::from(path.as_str());
+        // The driver opens this process while impersonating it, to hand it the channel's
+        // handles: say outright that it may.
+        let flags = FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_IMPERSONATION.0);
+        CreateFileW(&wide, (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, flags, None)
+    }
+    .with_context(|| format!("opening {path} (the driver lets in SYSTEM and Administrators only: is this process elevated?)"))?;
+    Ok((handle, path))
+}
+
 impl Driver {
     /// No driver: a handle that opens nothing, for a host that doesn't use it (every call on
     /// it fails).
     pub fn absent() -> Self {
-        Self { handle: windows::Win32::Foundation::INVALID_HANDLE_VALUE, path: String::new() }
+        Self { handle: std::sync::RwLock::new(windows::Win32::Foundation::INVALID_HANDLE_VALUE), path: String::new() }
+    }
+
+    pub fn is_absent(&self) -> bool {
+        let h = *self.handle.read().unwrap();
+        h.is_invalid() || h.0.is_null()
     }
 
     /// Find the driver's control interface and open it. Opening it also wakes the driver.
     pub fn open() -> Result<Self> {
-        let path = interface_path().context("looking for the display driver's control interface")?;
-        // SAFETY: plain calls; `wide` outlives the call.
-        let handle = unsafe {
-            let wide = HSTRING::from(path.as_str());
-            // The driver opens this process while impersonating it, to hand it the channel's
-            // handles: say outright that it may.
-            let flags = FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_IMPERSONATION.0);
-            CreateFileW(&wide, (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, flags, None)
+        let (handle, path) = open_handle()?;
+        Ok(Self { handle: std::sync::RwLock::new(handle), path })
+    }
+
+    /// Ask the driver to switch its render adapter (`SETGPU "<gpu_name>"`), wait for the UMDF
+    /// device to reload, and swap the live control handle in place.
+    pub fn reload_gpu(&self, gpu_name: &str) -> Result<()> {
+        ensure!(!self.is_absent(), "no display driver is open");
+        ensure!(!gpu_name.is_empty() && !gpu_name.contains('"'), "invalid GPU name {gpu_name:?}");
+        self.command(&format!("SETGPU \"{gpu_name}\""))?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Ok((new_handle, _)) = open_handle() {
+                let mut returned = 0u32;
+                // SAFETY: `new_handle` is live and opened exclusively for this probe.
+                let ping_ok = unsafe { DeviceIoControl(new_handle, IOCTL_PING, None, 0, None, 0, Some(&mut returned), None) }.is_ok();
+                if ping_ok {
+                    let old_handle = {
+                        let mut guard = self.handle.write().unwrap();
+                        std::mem::replace(&mut *guard, new_handle)
+                    };
+                    if !old_handle.is_invalid() && !old_handle.0.is_null() {
+                        // SAFETY: replaced handle, no readers remain after acquiring the write lock.
+                        let _ = unsafe { CloseHandle(old_handle) };
+                    }
+                    return Ok(());
+                }
+                // SAFETY: failed ping on the newly opened temporary handle.
+                let _ = unsafe { CloseHandle(new_handle) };
+            }
         }
-        .with_context(|| format!("opening {path} (the driver lets in SYSTEM and Administrators only: is this process elevated?)"))?;
-        Ok(Self { handle, path })
+        bail!("display driver did not reopen within 6 s after SETGPU")
     }
 
     fn ioctl(&self, code: u32, input: Option<&[u8]>, output: Option<&mut [u8]>) -> windows::core::Result<u32> {
         let mut returned = 0u32;
         let (in_ptr, in_len) = input.map_or((None, 0), |b| (Some(b.as_ptr() as *const c_void), b.len() as u32));
         let (out_ptr, out_len) = output.map_or((None, 0), |b| (Some(b.as_mut_ptr() as *mut c_void), b.len() as u32));
+        // Hold the read lock across DeviceIoControl so `reload_gpu` waits before closing the old handle.
+        let handle = self.handle.read().unwrap();
         // SAFETY: the buffers are live for the call and of the lengths given.
-        unsafe { DeviceIoControl(self.handle, code, in_ptr, in_len, out_ptr, out_len, Some(&mut returned), None) }?;
+        unsafe { DeviceIoControl(*handle, code, in_ptr, in_len, out_ptr, out_len, Some(&mut returned), None) }?;
         Ok(returned)
     }
 
@@ -277,9 +320,10 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
-        if !self.handle.is_invalid() && !self.handle.0.is_null() {
+        let handle = *self.handle.get_mut().unwrap();
+        if !handle.is_invalid() && !handle.0.is_null() {
             // SAFETY: ours, and not used again.
-            let _ = unsafe { CloseHandle(self.handle) };
+            let _ = unsafe { CloseHandle(handle) };
         }
     }
 }

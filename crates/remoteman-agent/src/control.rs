@@ -11,7 +11,7 @@
 //! - `revoke FINGERPRINT`: unpair a device (and drop it if it is the one connected).
 //! - `allow clipboard|files on|off`: remembered for the next start, and it takes effect at
 //!   once: the connected device is told, and what is switched off stops.
-//! - `allow graphics discrete|integrated`: which card encodes on a computer with two
+//! - `allow graphics auto|discrete|integrated|PCI_BUS|RENDER_NODE`: which card encodes
 //!   (`gpu.rs`); remembered, and taken from the host's next start.
 //! - `allow input-backend auto|uhid|uhid-full|eis`: Linux input backend preference;
 //!   remembered for the next start and reflected in `status` under `input`.
@@ -45,8 +45,8 @@ pub struct Saved {
     pub clipboard: bool,
     /// What gets a paired device into this computer while it is locked (`session::UNLOCK_*`).
     pub unlock: u8,
-    /// The card to encode on where there are two: `discrete` (the default) or `integrated`.
-    pub graphics: &'static str,
+    /// The card to encode on: `auto`, `discrete`, `integrated`, a PCI bus ID, or a render node.
+    pub graphics: String,
     /// Requested Linux input backend mode (`auto`, `uhid`, `uhid-full`, `eis`).
     pub input_backend: InputBackendMode,
     /// Optional self-hosted WAN relay configuration (standalone mode).
@@ -63,7 +63,7 @@ impl Saved {
             Some("key") => crate::session::UNLOCK_WITH_KEY,
             _ => crate::session::UNLOCK_OFF,
         };
-        let graphics = if text.lines().any(|l| l.trim() == "graphics=integrated") { "integrated" } else { "discrete" };
+        let graphics = val("graphics").unwrap_or_else(|| "auto".into());
         let input_backend = text
             .lines()
             .find_map(|l| l.trim().strip_prefix("input_backend="))
@@ -83,12 +83,13 @@ impl Saved {
         let word = |on: bool| if on { "on" } else { "off" };
         let r = self.relay.clone().normalized();
         std::fs::create_dir_all(state)?;
+        let graphics = if self.graphics.trim().is_empty() { "auto" } else { self.graphics.trim() };
         let mut out = format!(
             "files={}\nclipboard={}\nunlock={}\ngraphics={}\ninput_backend={}\n",
             word(self.files),
             word(self.clipboard),
             unlock_word(self.unlock),
-            self.graphics,
+            graphics,
             self.input_backend,
         );
         if !r.addr.is_empty() {
@@ -301,9 +302,23 @@ fn populate_agent_status(status: &mut serde_json::Value, allowed: &Allowed, stat
     status["files"] = allowed.files.load(Ordering::Relaxed).into();
     status["unlock"] = unlock_word(allowed.unlock.load(Ordering::Relaxed)).into();
     // Which card encodes: as saved (for the next start), and as chosen at this one.
-    status["graphics"] = Saved::load(state).graphics.into();
-    status["two_cards"] = crate::gpu::two_cards().into();
+    let saved_gpu = Saved::load(state).graphics;
+    let cards = crate::gpu::available_cards();
+    status["graphics"] = saved_gpu.into();
+    status["two_cards"] = (crate::gpu::two_cards() || cards.len() > 1).into();
     status["encoding_on"] = crate::gpu::encoding_on().into();
+    status["gpus"] = cards
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "id": c.bus,
+                "node": c.node.to_string_lossy(),
+                "name": c.name,
+                "discrete": c.discrete,
+            })
+        })
+        .collect::<Vec<_>>()
+        .into();
     status["input"] = allowed.input_status.to_json();
     status["client"] = serde_json::to_value(&*allowed.now.lock().unwrap()).unwrap_or_default();
     status["sent"] = sent;
@@ -441,11 +456,17 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
             }
         }
         // Which card encodes, from the host's next start.
-        (Some("allow"), Some("graphics"), Some(word @ ("discrete" | "integrated"))) => {
-            let saved = Saved { graphics: if word == "integrated" { "integrated" } else { "discrete" }, ..Saved::load(state) };
-            match saved.save(state) {
-                Ok(()) => "ok\n".into(),
-                Err(e) => format!("it couldn't be remembered: {e}\n"),
+        (Some("allow"), Some("graphics"), Some(word)) => {
+            let cards = crate::gpu::available_cards();
+            match validate_graphics_choice(word, &cards) {
+                Ok(choice) => {
+                    let saved = Saved { graphics: choice, ..Saved::load(state) };
+                    match saved.save(state) {
+                        Ok(()) => "ok\n".into(),
+                        Err(e) => format!("it couldn't be remembered: {e}\n"),
+                    }
+                }
+                Err(msg) => format!("{msg}\n"),
             }
         }
         // Which Linux input backend to use (`auto`, `uhid`, `uhid-full`, `eis`).
@@ -500,6 +521,35 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
         },
         _ => "status | sharing on|off | pair on|off|accept|decline | drop | revoke FINGERPRINT | allow clipboard|files on|off | allow unlock off|password|key | allow graphics discrete|integrated | allow input-backend auto|uhid|uhid-full|eis | send PATH | update [check | install [anyway]] | set updates off|check|install\n".into(),
     }
+}
+
+fn looks_like_pci_bus(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 12
+        && b[4] == b':'
+        && b[7] == b':'
+        && b[10] == b'.'
+        && [0, 1, 2, 3, 5, 6, 8, 9, 11].iter().all(|&i| b[i].is_ascii_hexdigit())
+}
+
+fn looks_like_render_node(s: &str) -> bool {
+    s.strip_prefix("/dev/dri/renderD")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn validate_graphics_choice(word: &str, cards: &[remoteman_gpu::cards::Card]) -> Result<String, String> {
+    let w = word.trim();
+    match w {
+        "auto" | "discrete" | "integrated" => return Ok(w.to_owned()),
+        _ => {}
+    }
+    if let Some(card) = remoteman_gpu::cards::card_by_selector(w, cards) {
+        return Ok(card.bus.clone());
+    }
+    if cards.is_empty() && (looks_like_pci_bus(w) || looks_like_render_node(w)) {
+        return Ok(w.to_owned());
+    }
+    Err("allow graphics auto|discrete|integrated|PCI_BUS|RENDER_NODE".into())
 }
 
 #[cfg(test)]
@@ -725,8 +775,36 @@ mod tests {
         assert_eq!(answer(&back, &allowed, &dir.0, "allow graphics integrated"), "ok\n");
         assert_eq!(answer(&back, &allowed, &dir.0, "allow unlock key"), "ok\n");
         let after = Saved::load(&dir.0);
+        assert!(status["gpus"].is_array());
         assert_eq!(after.graphics, "integrated");
         assert_eq!(after.unlock, crate::session::UNLOCK_WITH_KEY);
         assert_eq!(after.input_backend, InputBackendMode::UhidFull);
+
+        assert_eq!(answer(&back, &allowed, &dir.0, "allow graphics auto"), "ok\n");
+        assert_eq!(Saved::load(&dir.0).graphics, "auto");
+
+        let mock_cards = [
+            remoteman_gpu::cards::Card {
+                node: PathBuf::from("/dev/dri/renderD128"),
+                vendor: Some(0x10de),
+                bus: "0000:01:00.0".into(),
+                name: "RTX 4090".into(),
+                discrete: true,
+            },
+            remoteman_gpu::cards::Card {
+                node: PathBuf::from("/dev/dri/renderD129"),
+                vendor: Some(0x10de),
+                bus: "0000:0b:00.0".into(),
+                name: "RTX 4070".into(),
+                discrete: true,
+            },
+        ];
+        assert_eq!(validate_graphics_choice("auto", &mock_cards).unwrap(), "auto");
+        assert_eq!(validate_graphics_choice("discrete", &mock_cards).unwrap(), "discrete");
+        assert_eq!(validate_graphics_choice("integrated", &mock_cards).unwrap(), "integrated");
+        assert_eq!(validate_graphics_choice("0000:0b:00.0", &mock_cards).unwrap(), "0000:0b:00.0");
+        assert_eq!(validate_graphics_choice("/dev/dri/renderD128", &mock_cards).unwrap(), "0000:01:00.0");
+        assert!(validate_graphics_choice("0000:99:00.0", &mock_cards).is_err());
+        assert!(validate_graphics_choice("bogus", &mock_cards).is_err());
     }
 }
