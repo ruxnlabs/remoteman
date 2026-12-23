@@ -28,6 +28,8 @@ struct HostWindow {
     news: Option<String>,
     /// Revoke… was pressed on the device with this fingerprint: its question is open.
     revoking: Option<String>,
+    /// Install was pressed while a device is connected: its confirmation is open.
+    installing_confirm: bool,
 }
 
 /// Where the window's look is kept, beside the host's own state.
@@ -44,6 +46,7 @@ pub fn changed(cx: &mut App) {
     let Some(handle) = WINDOW.with(|w| *w.borrow()) else { return };
     if handle.update(cx, |_, _, cx| cx.notify()).is_err() {
         WINDOW.with(|w| *w.borrow_mut() = None);
+        cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
     }
 }
 
@@ -57,6 +60,7 @@ pub fn show(page: Option<Page>, cx: &mut App) {
             cx.notify();
         });
         if shown.is_ok() {
+            cx.set_activation_policy(gpui::ActivationPolicy::Regular);
             cx.activate(true);
             return;
         }
@@ -76,7 +80,7 @@ pub fn show(page: Option<Page>, cx: &mut App) {
             cx.open_window(options, move |window, cx| {
                 cx.new(|cx| {
                     cx.observe_window_appearance(window, |_, window, _| window.refresh()).detach();
-                    HostWindow { page, look, open_menu: None, news: None, revoking: None }
+                    HostWindow { page, look, open_menu: None, news: None, revoking: None, installing_confirm: false }
                 })
             })
         });
@@ -85,11 +89,13 @@ pub fn show(page: Option<Page>, cx: &mut App) {
                 WINDOW.with(|w| *w.borrow_mut() = Some(handle));
                 cx.update(|cx| {
                     let _ = handle.update(cx, |_, window, cx| {
-                        window.on_window_should_close(cx, |_, _| {
+                        window.on_window_should_close(cx, |_, cx| {
                             WINDOW.with(|w| *w.borrow_mut() = None);
+                            cx.set_activation_policy(gpui::ActivationPolicy::Accessory);
                             true
                         });
                     });
+                    cx.set_activation_policy(gpui::ActivationPolicy::Regular);
                     cx.activate(true);
                 });
             }
@@ -166,8 +172,27 @@ impl HostWindow {
             Do::CopyFingerprint => json!({"do": "copyFingerprint"}),
             Do::EditRelay => json!({"do": "editRelay"}),
             Do::ClearRelay => json!({"do": "clearRelay"}),
-            // Not what this host has: no file sending, and its updates come as a new app.
-            Do::SendFile | Do::Install | Do::Installed(_) | Do::CheckUpdates | Do::AutoUpdate(_) => return,
+            Do::CheckUpdates => json!({"do": "checkUpdates"}),
+            Do::AutoUpdate(on) => json!({"do": "autoUpdate", "on": on}),
+            Do::Install => {
+                if mac::read().client.is_some() {
+                    self.installing_confirm = true;
+                    cx.notify();
+                    return;
+                }
+                json!({"do": "installUpdate", "anyway": false})
+            }
+            Do::Installed(yes) => {
+                self.installing_confirm = false;
+                cx.notify();
+                if yes {
+                    json!({"do": "installUpdate", "anyway": true})
+                } else {
+                    return;
+                }
+            }
+            // This host has no file sending.
+            Do::SendFile => return,
         };
         tell(message);
     }
@@ -220,10 +245,14 @@ impl Render for HostWindow {
         if self.revoking.as_ref().is_some_and(|fp| !mac.devices.iter().any(|d| d.fingerprint == *fp)) {
             self.revoking = None;
         }
+        if mac.client.is_none() || mac.update.as_ref().and_then(|u| u.newer.as_ref()).is_none() {
+            self.installing_confirm = false;
+        }
         let host = host_of(&mac);
-        let dialog = match (&mac.pending, &self.revoking) {
-            (Some(pending), _) => Some(shared::Dialog::Pair { name: pending.name.clone(), code: pending.code.clone(), key: (!pending.fingerprint.is_empty()).then(|| short_key(&pending.fingerprint)) }),
-            (None, Some(fp)) => mac.devices.iter().find(|d| d.fingerprint == *fp).map(|d| shared::Dialog::Revoke { name: d.name.clone() }),
+        let dialog = match (&mac.pending, &self.revoking, self.installing_confirm) {
+            (Some(pending), _, _) => Some(shared::Dialog::Pair { name: pending.name.clone(), code: pending.code.clone(), key: (!pending.fingerprint.is_empty()).then(|| short_key(&pending.fingerprint)) }),
+            (None, Some(fp), _) => mac.devices.iter().find(|d| d.fingerprint == *fp).map(|d| shared::Dialog::Revoke { name: d.name.clone() }),
+            (None, None, true) => mac.client.as_ref().zip(mac.update.as_ref().and_then(|u| u.newer.as_ref())).map(|(c, newer)| shared::Dialog::Install { newer: newer.clone(), device: c.name.clone() }),
             _ => None,
         };
         let mut frame = Frame {
@@ -303,6 +332,16 @@ fn host_of(mac: &Mac) -> Host {
         h.address = Some(if mac.addresses.is_empty() { mac.address.clone() } else { format!("{}  ·  also {}", mac.address, mac.addresses.join(", ")) });
     }
     h.fingerprint = (!mac.fingerprint.is_empty()).then(|| mac.fingerprint.clone());
+    h.update = mac.update.as_ref().map(|u| shared::Update {
+        version: u.version.clone(),
+        mode: u.mode.clone(),
+        said: u.said,
+        state: u.state.clone(),
+        words: u.words.clone(),
+        newer: u.newer.clone(),
+        can_install: u.can_install,
+        why_not: u.why_not.clone(),
+    });
     h
 }
 

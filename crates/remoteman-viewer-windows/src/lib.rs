@@ -78,6 +78,8 @@ mod stream;
 #[cfg(windows)]
 mod ui;
 #[cfg(windows)]
+mod updater;
+#[cfg(windows)]
 mod walk;
 #[cfg(windows)]
 mod window;

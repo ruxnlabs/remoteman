@@ -72,6 +72,9 @@ while !args.isEmpty {
         installCamera = yes()
         continue
     }
+    if a == "--update-check" || a == "--update-install" {
+        continue
+    }
     if a.hasPrefix("--") { unattended = true }
     switch a {
     case "--listen": options.listen = value()

@@ -41,6 +41,9 @@ pub struct Kind {
 /// The Windows host's installer, `remoteman-host-setup-X.Y.Z.exe`.
 pub const WINDOWS_HOST: Kind = Kind { prefix: "remoteman-host-setup-", suffix: ".exe" };
 
+/// The Windows viewer's installer, `remoteman-viewer-setup-X.Y.Z.exe`.
+pub const WINDOWS_VIEWER: Kind = Kind { prefix: "remoteman-viewer-setup-", suffix: ".exe" };
+
 /// The Linux host's AppImage, `remoteman-host-X.Y.Z-x86_64.AppImage`.
 pub const LINUX_HOST: Kind = Kind { prefix: "remoteman-host-", suffix: "-x86_64.AppImage" };
 
@@ -377,6 +380,17 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_windows_viewer_installer_is_read_from_the_page() {
+        let r = newest_on_page(PAGE_OF_LINKS, FILES, &WINDOWS_VIEWER).unwrap();
+        assert_eq!(r.version, v("0.1.12"));
+        assert_eq!(r.file, "remoteman-viewer-setup-0.1.12.exe");
+        assert_eq!(r.url, "https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.12.exe");
+        assert_eq!(r.sha256_url(), "https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.12.exe.sha256");
+        assert_eq!(r.signature_url(), "https://files.ruxn.com/p/remoteman/remoteman-viewer-setup-0.1.12.exe.sha256.sig");
+        assert!(newest_on_page("https://files.ruxn.com/p/remoteman/remoteman-host-setup-0.1.10.exe", FILES, &WINDOWS_VIEWER).is_err());
+    }
+
+    #[test]
     fn the_newest_linux_appimage_is_read_from_the_page() {
         // Not the Mac's, the viewer's or the Windows installers, which start alike.
         let r = newest_on_page(PAGE_OF_LINKS, FILES, &LINUX_HOST).unwrap();
@@ -393,7 +407,7 @@ mod tests {
     #[test]
     fn the_sites_own_page_is_read() {
         let page = include_str!("../../../site/public/index.html");
-        for kind in [WINDOWS_HOST, LINUX_HOST] {
+        for kind in [WINDOWS_HOST, WINDOWS_VIEWER, LINUX_HOST] {
             let r = newest_on_page(page, FILES, &kind).unwrap();
             assert!(page.contains(&format!("href=\"{}\"", r.url)), "{}", r.url);
             assert!(page.contains(&r.sha256_url()));
@@ -474,6 +488,9 @@ mod tests {
         let names = strings(&["remoteman-host-0.1.15-x86_64.AppImage", "remoteman-host-0.1.16-x86_64.AppImage", "remoteman-host-0.1.17-x86_64.AppImage.part", "pending.json", "update.log"]);
         assert_eq!(stale(&names, &LINUX_HOST, &v("0.1.15"), None), strings(&["remoteman-host-0.1.15-x86_64.AppImage", "remoteman-host-0.1.17-x86_64.AppImage.part"]));
         assert_eq!(stale(&names, &LINUX_HOST, &v("0.1.16"), None), strings(&["remoteman-host-0.1.15-x86_64.AppImage", "remoteman-host-0.1.16-x86_64.AppImage", "remoteman-host-0.1.17-x86_64.AppImage.part"]));
+        let viewer_names = strings(&["remoteman-viewer-setup-0.1.6.exe", "remoteman-viewer-setup-0.1.7.exe", "remoteman-viewer-setup-0.1.8.exe", "remoteman-viewer-setup-0.1.9.exe.part", "remoteman-host-setup-0.1.6.exe"]);
+        assert_eq!(stale(&viewer_names, &WINDOWS_VIEWER, &v("0.1.7"), None), strings(&["remoteman-viewer-setup-0.1.6.exe", "remoteman-viewer-setup-0.1.7.exe", "remoteman-viewer-setup-0.1.9.exe.part"]));
+        assert_eq!(stale(&viewer_names, &WINDOWS_VIEWER, &v("0.1.7"), Some("remoteman-viewer-setup-0.1.8.exe")), strings(&["remoteman-viewer-setup-0.1.6.exe", "remoteman-viewer-setup-0.1.7.exe", "remoteman-viewer-setup-0.1.9.exe.part"]));
     }
 
     #[test]

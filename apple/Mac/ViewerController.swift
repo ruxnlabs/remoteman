@@ -162,6 +162,7 @@ final class ViewerController {
         if let err = store.storageError {
             showToast(err)
         }
+        updater.automated = Launch.automated
         updater.idle = { [weak self] in self?.activeId == nil && self?.automated == false }
         updater.askedInstall = { [weak self] in self?.installUpdate() }
         updater.start(automatic: !automated)

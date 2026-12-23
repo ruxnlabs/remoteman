@@ -22,6 +22,8 @@ targetTemplates:
     platform: macOS
     sources:
       - Host
+      - Mac/UpdateCheck.swift
+      - Mac/Updater.swift
       - Shared/HIDKeys.swift
       - Shared/Sharing.swift
       - Shared/PairLink.swift

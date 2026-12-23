@@ -119,8 +119,39 @@ enum HostWindow {
             s["pending"] = ["name": p.name, "fingerprint": p.fingerprint, "code": p.code, "seconds": p.seconds]
         }
         if c.pairing, let path = qrPicture(c.pairLink) { s["qr"] = path }
+        s["update"] = buildUpdateState(c)
         guard let data = try? JSONSerialization.data(withJSONObject: s), let text = String(data: data, encoding: .utf8) else { return nil }
         return strdup(text)
+    }
+
+    private static func buildUpdateState(_ c: HostController) -> [String: Any] {
+        let u = c.updater
+        let updated: Bool
+        if case .notYet = u.state, u.updatedFrom != nil { updated = true } else { updated = false }
+        let stateKey = updated ? "updated" : u.state.key
+        var words: String
+        if updated, let from = u.updatedFrom {
+            words = "Updated from \(from.description) to \(u.this.description)."
+        } else {
+            words = u.state.words(this: u.this, appName: u.product.displayName)
+        }
+        if let when = u.lastLooked {
+            words += " Looked " + when.formatted(date: .omitted, time: .shortened) + "."
+        }
+        let why = u.whyCantInstall ?? ""
+        var out: [String: Any] = [
+            "version": u.this.description,
+            "mode": c.unattended ? "off" : (Updater.installs ? "install" : (Updater.looks ? "check" : "off")),
+            "said": c.unattended,
+            "state": stateKey,
+            "words": words,
+            "canInstall": why.isEmpty,
+            "whyNot": why,
+        ]
+        if let newer = u.state.newer ?? (u.installFailed ? u.offered : nil) {
+            out["newer"] = newer.description
+        }
+        return out
     }
 
     /// "iPad connected", "iPad was turned away".
@@ -219,6 +250,12 @@ enum HostWindow {
             c.setRelay(RelayConfig.fromJson(m))
         case "clearRelay":
             c.clearRelay()
+        case "checkUpdates":
+            c.checkUpdates()
+        case "autoUpdate":
+            c.setAutoUpdate(on)
+        case "installUpdate":
+            c.installUpdate(anyway: m["anyway"] as? Bool ?? false)
         default: hostLog("host: the window asked for \(what), which this host doesn't know")
         }
         rm_host_window_changed()

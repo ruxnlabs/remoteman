@@ -62,6 +62,21 @@ pub struct Mac {
     pub port: String,
     /// A picture of the pairing code (PNG), while pairing is open.
     pub qr: Option<String>,
+    /// In-app update state (Updater.swift).
+    pub update: Option<UpdateInfo>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub version: String,
+    pub mode: String,
+    pub said: bool,
+    pub state: String,
+    pub words: String,
+    pub newer: Option<String>,
+    pub can_install: bool,
+    pub why_not: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

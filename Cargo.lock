@@ -5149,6 +5149,7 @@ dependencies = [
  "remoteman-audio",
  "remoteman-core",
  "remoteman-gamepad",
+ "remoteman-update",
  "serde_json",
  "windows 0.62.2",
  "windows-numerics 0.3.1",

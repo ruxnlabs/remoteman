@@ -625,17 +625,24 @@ fn sidebar_update_notice(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -
     if newer.is_empty() {
         return None;
     }
+    let host_kind = if u.b("mac") {
+        "This Mac has"
+    } else if u.b("windows") {
+        "This PC has"
+    } else {
+        "This AppImage is"
+    };
     let busy = u.b("downloading") || u.b("installing");
     let words_text = if u.b("downloading") {
         format!("Downloading {newer}…")
     } else if u.b("installing") {
         format!("Installing {newer}: remoteman quits and opens again.")
     } else if u.b("failed") {
-        format!("This Mac has {}. {}", u.s("version"), u.s("words"))
+        format!("{host_kind} {}. {}", u.s("version"), u.s("words"))
     } else if !u.b("can") {
-        format!("This Mac has {}. {}", u.s("version"), u.s("why"))
+        format!("{host_kind} {}. {}", u.s("version"), u.s("why"))
     } else {
-        format!("This Mac has {}. Installing gets {newer} from remoteman.ruxn.com.", u.s("version"))
+        format!("{host_kind} {}. Installing gets {newer} from remoteman.ruxn.com.", u.s("version"))
     };
     let mut actions: Vec<AnyElement> = Vec::new();
     if !busy && (u.b("can") || u.b("failed")) {
@@ -663,12 +670,20 @@ fn sidebar_update_notice(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -
     )
 }
 
-/// The viewer's own updates, where the platform has them (Linux AppImage or macOS app):
+/// The viewer's own updates, where the platform has them (Linux AppImage, macOS app, or Windows installer):
 /// what is ready or available, Check now, and the switches to check and install automatically.
 fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyElement> {
     let u = u?;
     let mac = u.b("mac");
-    let host_kind = if mac { "This Mac has" } else { "This AppImage is" };
+    let windows = u.b("windows");
+    let restarts = mac || windows;
+    let host_kind = if mac {
+        "This Mac has"
+    } else if windows {
+        "This PC has"
+    } else {
+        "This AppImage is"
+    };
     let mut rows = Vec::new();
     if !u.s("ready").is_empty() {
         let about = if u.b("live") { "It is in place of this AppImage and runs from the next start: restart once the session ends" } else { "It is in place of this AppImage and runs from the next start" };
@@ -683,7 +698,7 @@ fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyEl
             (format!("{host_kind} {}. {}", u.s("version"), u.s("why")), None)
         } else if u.b("failed") {
             (format!("{host_kind} {}. {}", u.s("version"), u.s("words")), Some(label("Try again", "Erneut versuchen")))
-        } else if mac {
+        } else if restarts {
             (format!("{host_kind} {}, and installing gets {newer} from remoteman.ruxn.com. remoteman quits and opens again.", u.s("version")), Some("Install"))
         } else {
             (format!("{host_kind} {}. Installing puts {newer} from remoteman.ruxn.com in its place.", u.s("version")), Some("Install"))
@@ -708,7 +723,7 @@ fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyEl
     }
     let can_auto = u.b("can") && u.get("look").map_or(true, |l| l.as_bool().unwrap_or(true));
     let about = if u.b("can") {
-        if mac {
+        if restarts {
             "When there is a new version and no session is running. remoteman quits and opens again.".to_owned()
         } else {
             format!("New versions are put in place of {}, and run from the next start", u.s("where"))

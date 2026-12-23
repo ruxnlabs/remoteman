@@ -13,6 +13,8 @@ final class HostController: ObservableObject {
     /// Started with options, to run by itself: sharing starts at once, whatever was chosen
     /// in the interface before, and a failure to start ends the app, as it always has.
     let unattended: Bool
+    let updater = Updater(product: .host)
+    private var updaterSink: AnyCancellable?
     private let host: MacHost
 
     @Published private(set) var sharing = false
@@ -374,7 +376,13 @@ final class HostController: ObservableObject {
             if c == nil {
                 self?.fps = 0
                 self?.bitsPerSecond = 0
+                if before != nil {
+                    DispatchQueue.main.async { self?.updater.sessionEnded() }
+                }
             }
+        }
+        updaterSink = updater.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
         }
         // The core's notice of a device connecting is what the owner is told of.
         host.onNotice = { [weak self] m in
@@ -411,6 +419,36 @@ final class HostController: ObservableObject {
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
         RunLoop.main.add(t, forMode: .common)
         timer = t
+        updater.automated = unattended
+        updater.idle = { [weak self] in self?.client == nil }
+        updater.askedInstall = { [weak self] in self?.installUpdateFromMenu() }
+        updater.start(automatic: !unattended && !options.loginWindow)
+    }
+
+    func checkUpdates() { updater.check() }
+
+    func setAutoUpdate(_ on: Bool) {
+        UserDefaults.standard.set(true, forKey: Updater.lookKey)
+        UserDefaults.standard.set(on, forKey: Updater.installKey)
+        updater.lookingChanged()
+        objectWillChange.send()
+    }
+
+    func installUpdate(anyway: Bool) {
+        if anyway && client != nil { disconnectClient() }
+        if anyway || client == nil {
+            updater.installNow()
+        } else {
+            updater.requestInstall()
+        }
+    }
+
+    func installUpdateFromMenu() {
+        if client != nil {
+            HostWindow.show("about")
+        } else {
+            updater.installNow()
+        }
     }
 
     func setSharing(_ on: Bool) {
@@ -719,6 +757,11 @@ final class HostAppDelegate: NSObject, NSMenuDelegate {
             hostLog("host: stopping")
             controller.shutdown()
         }
+        if CommandLine.arguments.contains("--update-check") || CommandLine.arguments.contains("--update-install") {
+            controller.updater.automated = true
+            controller.updater.start(automatic: false)
+            return
+        }
         if controller.options.loginWindow {
             // At the login window there is no menu bar to sit in: only the host.
             controller.launch()
@@ -759,16 +802,25 @@ final class HostAppDelegate: NSObject, NSMenuDelegate {
         return prop.enumCodeValue == DescType(keyAELaunchedAsLogInItem)
     }
 
-    /// ⌘, and ⌘Q work while one of the app's windows has the keyboard.
+    /// The macOS application menu bar (shown when the window is open) with standard shortcuts.
     private func buildMenu() {
         let main = NSMenu()
         let appItem = NSMenuItem()
         let appMenu = NSMenu()
+        let about = NSMenuItem(title: "About remoteman host", action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(about)
+        let updates = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+        updates.target = self
+        appMenu.addItem(updates)
+        appMenu.addItem(.separator())
         let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
         appMenu.addItem(.separator())
-        appMenu.addItem(NSMenuItem(title: "Quit remoteman", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "Hide remoteman host", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "Quit remoteman host", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         appItem.submenu = appMenu
         main.addItem(appItem)
         let windowItem = NSMenuItem()
@@ -870,6 +922,11 @@ final class HostAppDelegate: NSObject, NSMenuDelegate {
         add(sharing ? "Pause Sharing" : "Resume Sharing", #selector(toggleSharing), "")
         if sharing { add("Pair a Device…", #selector(pairFromMenu), "") }
         add("Settings…", #selector(showSettings), ",")
+        if let newer = controller.updater.state.newer, controller.updater.whyCantInstall == nil {
+            add("Install Update \(newer)…", #selector(installUpdateFromMenu), "")
+        } else {
+            add("Check for Updates…", #selector(checkForUpdates), "")
+        }
         menu.addItem(.separator())
         // Said as what it does: the host is this app, so leaving ends the sharing too.
         add(sharing ? "Stop Sharing and Quit" : "Quit", #selector(quit), "q")
@@ -878,6 +935,9 @@ final class HostAppDelegate: NSObject, NSMenuDelegate {
     @objc private func disconnect() { controller.disconnectClient() }
     @objc private func toggleSharing() { controller.setSharing(!controller.sharing) }
     @objc private func pairFromMenu() { showPairing() }
+    @objc private func showAbout() { HostWindow.show("about") }
+    @objc private func checkForUpdates() { controller.updater.checkFromMenu() }
+    @objc private func installUpdateFromMenu() { controller.installUpdateFromMenu() }
     @objc private func quit() { NSApp.terminate(nil) }
 
     // MARK: The window (HostWindow.swift)

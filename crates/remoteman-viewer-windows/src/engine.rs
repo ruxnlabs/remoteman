@@ -298,6 +298,7 @@ pub fn stop() -> i32 {
     e.pacer.clear();
     scene.quit.store(true, Ordering::Relaxed);
     e.stop_drawing(&scene);
+    crate::updater::stop();
     let app = e.app.borrow();
     if let Some(s) = &app.summary {
         say!(
@@ -456,6 +457,12 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
             e.hook.set(hook.0 as isize);
         }
     }
+    let automatic = {
+        let app = e.app.borrow();
+        app.args.ui.is_none() && app.args.given.is_none() && app.args.seconds.is_none()
+    };
+    let state_dir = e.app.borrow().args.state.clone();
+    crate::updater::start(state_dir, e.hwnd, automatic);
     say!("engine: started");
     Ok(())
 }
@@ -1196,6 +1203,10 @@ impl Engine {
         let effects = {
             let Ok(mut app) = self.app.try_borrow_mut() else { return false };
             app.end_connect_run();
+            crate::updater::set_live(app.session.is_some());
+            if crate::updater::take_quit_requested() {
+                app.effects.push(Effect::Quit);
+            }
             // GPUI draws all UI (pages, dialogs, and the session overlay); no Direct2D frame is built.
             app.dirty = false;
             std::mem::take(&mut app.effects)
@@ -1356,6 +1367,16 @@ impl Engine {
             "pair" => Msg::Pair(v.get("address").and_then(Value::as_str).map(str::to_owned)),
             "set-relay" => { crate::relay_cmds::handle_set_relay(&mut app.store, v); return true; }
             "set-computer-relay" => { crate::relay_cmds::handle_set_computer_relay(&mut app.store, v); return true; }
+            "update-check" => { crate::updater::check(); return true; }
+            "update-install" => {
+                if !crate::updater::request_install(app.session.is_none()) {
+                    app.toast = Some(("Update will install when this session ends.".into(), Instant::now()));
+                }
+                return true;
+            }
+            "update-later" => { crate::updater::put_away(); return true; }
+            "update-look" => { crate::updater::toggle_look(); return true; }
+            "update-auto" => { crate::updater::toggle_auto(); return true; }
             "pair-go" => { field(&mut app, "pair.address", &s("address")); field(&mut app, "pair.fp", &s("fingerprint")); Msg::DialogOk }
             "second-factor-go" => {
                 field(&mut app, "second.code", &s("code"));
@@ -1628,6 +1649,7 @@ fn state_of(app: &App) -> Value {
         "controls": options(app, &Choice::Controls), "default_quality": options(app, &Choice::DefaultQuality),
         "scroll": options(app, &Choice::Scroll), "windows_key": options(app, &Choice::WindowsKey), "pointer": options(app, &Choice::Pointer),
         "touch": st.touch, "gamepad": st.gamepad, "allow_microphone": st.allow_microphone, "allow_camera": st.allow_camera, "relay": crate::relay_cmds::settings_json(&st.relay),
+        "updates": crate::updater::state_json(app.session.is_some()),
     });
     // The drop-downs of one computer: the one whose page is open, or the session's.
     let address = match &app.screen {

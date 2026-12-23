@@ -1,9 +1,10 @@
-// Updates of the Mac viewer: looking for a newer release by itself (a minute after the app opens,
-// then every 12 hours, and on Check Now), saying so in Settings, in the window's sidebar and once
-// as a notification, and installing it with one click, or by itself when that is switched on and
-// no session is running. Like the Windows host's updates, from remoteman's own download page:
-// the disk image and the .sha256 beside it (UpdateCheck.swift), then the app inside it is
-// checked to be signed with remoteman's Developer ID before it replaces this one.
+// Updates of a Mac app (viewer or host): looking for a newer release by itself (a minute after
+// the app opens, then every 12 hours, and on Check Now), saying so in Settings/About, in the
+// window's sidebar and once as a notification, and installing it with one click, or by itself
+// when that is switched on and no session is running. Like the Windows host's updates, from
+// remoteman's own download page: the disk image and the .sha256 beside it (UpdateCheck.swift),
+// then the app inside it is checked to be signed with remoteman's Developer ID before it replaces
+// this one.
 //
 // For a test without the window: `--update-check` looks and prints what it found; `--update-install`
 // also installs. REMOTEMAN_PRETEND_VERSION=0.1.0 makes the app take itself for that version.
@@ -26,6 +27,10 @@ final class Updater: ObservableObject {
     static let firstLook: TimeInterval = 60
     static let every: TimeInterval = 12 * 3600
 
+    /// Which macOS app this updater updates (viewer or host).
+    let product: UpdateProduct
+    /// Suppress modal alerts when running automated tests.
+    var automated = false
     /// This app's version (CFBundleShortVersionString).
     let this: UpdateVersion
     @Published private(set) var state: UpdateState = .notYet
@@ -50,7 +55,8 @@ final class Updater: ObservableObject {
     private var sayOutcome = false
     private let work = DispatchQueue(label: "remoteman.updates")
 
-    init() {
+    init(product: UpdateProduct = .viewer) {
+        self.product = product
         let pretend = ProcessInfo.processInfo.environment["REMOTEMAN_PRETEND_VERSION"].flatMap(UpdateVersion.init)
         let own = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String).flatMap(UpdateVersion.init)
         this = pretend ?? own ?? UpdateVersion("0")!
@@ -93,7 +99,7 @@ final class Updater: ObservableObject {
             let found = Result { try self.fetch(UpdateSource.page) }
                 .mapError { UpdateFailure("remoteman.ruxn.com couldn't be read: \($0.localizedDescription)") }
                 .flatMap { data in
-                    UpdateCheck.newest(onPage: String(decoding: data, as: UTF8.self))
+                    UpdateCheck.newest(onPage: String(decoding: data, as: UTF8.self), product: self.product)
                 }
             DispatchQueue.main.async { self.looked(found) }
         }
@@ -104,7 +110,7 @@ final class Updater: ObservableObject {
         sayOutcome = true
         if state.busy {
             if case .checking = state { return }
-            return say(state.words(this: this), informative: nil)
+            return say(state.words(this: this, appName: product.displayName), informative: nil)
         }
         check()
     }
@@ -131,7 +137,7 @@ final class Updater: ObservableObject {
             if let v = state.newer {
                 askToInstall(v)
             } else {
-                say(state.words(this: this), informative: nil)
+                say(state.words(this: this, appName: product.displayName), informative: nil)
             }
         }
     }
@@ -144,10 +150,10 @@ final class Updater: ObservableObject {
         center.requestAuthorization(options: [.alert]) { ok, _ in
             guard ok else { return }
             let content = UNMutableNotificationContent()
-            content.title = "remoteman \(v) is available"
+            content.title = "\(self.product.displayName) \(v) is available"
             content.body = Self.installs
                 ? "It is installed by itself when no session is running."
-                : "This Mac has \(self.this). Install it from the remoteman window or Settings."
+                : "This Mac has \(self.this). Install it from the \(self.product.displayName) window or Settings."
             center.add(UNNotificationRequest(identifier: "update-\(v)", content: content, trigger: nil))
         }
     }
@@ -165,11 +171,11 @@ final class Updater: ObservableObject {
     var whyCantInstall: String? {
         let here = Bundle.main.bundleURL
         if here.path.contains("/AppTranslocation/") || here.path.hasPrefix("/Volumes/") {
-            return "remoteman is running from the disk image or a place macOS moved it to. Drag it to Applications, open it from there, and it can install updates."
+            return "\(product.displayName) is running from the disk image or a place macOS moved it to. Drag it to Applications, open it from there, and it can install updates."
         }
         let parent = here.deletingLastPathComponent().path
         if !FileManager.default.isWritableFile(atPath: parent) {
-            return "This Mac's user can't change \(parent), so remoteman can't replace itself there."
+            return "This Mac's user can't change \(parent), so \(product.displayName) can't replace itself there."
         }
         return nil
     }
@@ -178,6 +184,13 @@ final class Updater: ObservableObject {
     func requestInstall() {
         guard state.newer != nil || installFailed, !state.busy else { return }
         if idle() { install(asked: true) } else { afterSession = true }
+    }
+
+    /// Start installing immediately (e.g. after the user confirmed disconnecting a client).
+    func installNow() {
+        guard state.newer != nil || installFailed, !state.busy else { return }
+        afterSession = false
+        install(asked: true)
     }
 
     /// The session ended: an install that waited for it, or one that is to happen by itself.
@@ -212,7 +225,7 @@ final class Updater: ObservableObject {
                 DispatchQueue.main.async {
                     self.state = .failed(words)
                     self.installFailed = true
-                    if asked { self.say("remoteman \(r.version) wasn't installed", informative: words) }
+                    if asked { self.say("\(self.product.displayName) \(r.version) wasn't installed", informative: words) }
                 }
             }
         }
@@ -220,13 +233,13 @@ final class Updater: ObservableObject {
 
     private var folder: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        return caches.appendingPathComponent(UpdateSource.identifier).appendingPathComponent("Updates")
+        return caches.appendingPathComponent(product.identifier).appendingPathComponent("Updates")
     }
 
     /// Unfinished downloads and ones that are no newer than this app go.
     private func clean(keep: String?) {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        for name in UpdateCheck.stale(names, current: this, keep: keep) {
+        for name in UpdateCheck.stale(names, current: this, keep: keep, product: product) {
             try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
         }
     }
@@ -255,22 +268,22 @@ final class Updater: ObservableObject {
     /// The new app copied out of the disk image, beside this one, once it is shown to be
     /// remoteman's: signed with its Developer ID, accepted by Gatekeeper, the version asked for.
     private func stage(_ image: URL, _ r: UpdateRelease) throws -> URL {
-        let mount = FileManager.default.temporaryDirectory.appendingPathComponent("remoteman-update-\(UUID().uuidString)")
+        let mount = FileManager.default.temporaryDirectory.appendingPathComponent("\(product.userAgent)-update-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: mount, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: mount) }
         try run("/usr/bin/hdiutil", ["attach", image.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path], what: "the disk image couldn't be opened")
         defer { _ = try? run("/usr/bin/hdiutil", ["detach", mount.path, "-force"], what: "") }
-        let app = mount.appendingPathComponent(UpdateSource.app)
-        guard let info = Bundle(url: app)?.infoDictionary else { throw UpdateFailure("the disk image holds no \(UpdateSource.app)") }
-        guard info["CFBundleIdentifier"] as? String == UpdateSource.identifier else {
-            throw UpdateFailure("the app in the disk image is \(info["CFBundleIdentifier"] as? String ?? "unnamed"), not remoteman's viewer")
+        let app = mount.appendingPathComponent(product.app)
+        guard let info = Bundle(url: app)?.infoDictionary else { throw UpdateFailure("the disk image holds no \(product.app)") }
+        guard info["CFBundleIdentifier"] as? String == product.identifier else {
+            throw UpdateFailure("the app in the disk image is \(info["CFBundleIdentifier"] as? String ?? "unnamed"), not \(product.displayName)")
         }
         guard (info["CFBundleShortVersionString"] as? String).flatMap(UpdateVersion.init) == r.version else {
             throw UpdateFailure("the app in the disk image says it is \(info["CFBundleShortVersionString"] as? String ?? "no version"), not \(r.version)")
         }
         try checkSignature(app)
         try run("/usr/sbin/spctl", ["--assess", "--type", "execute", app.path], what: "macOS's Gatekeeper doesn't accept the app in the disk image")
-        let staged = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent(".remoteman-\(r.version)-new.app")
+        let staged = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("\(product.stagingPrefix)\(r.version)-new.app")
         try? FileManager.default.removeItem(at: staged)
         try run("/usr/bin/ditto", [app.path, staged.path], what: "the new app couldn't be copied next to this one")
         try checkSignature(staged)
@@ -279,7 +292,7 @@ final class Updater: ObservableObject {
 
     /// Signed with remoteman's Developer ID, sealed, nothing in it changed.
     private func checkSignature(_ app: URL) throws {
-        let requirement = "anchor apple generic and identifier \"\(UpdateSource.identifier)\" and certificate leaf[subject.OU] = \"\(UpdateSource.team)\""
+        let requirement = "anchor apple generic and identifier \"\(product.identifier)\" and certificate leaf[subject.OU] = \"\(UpdateSource.team)\""
         var code: SecStaticCode?
         var req: SecRequirement?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
@@ -297,8 +310,8 @@ final class Updater: ObservableObject {
     /// new one can't be put there, the old one goes back.
     private func swap(_ staged: URL, version: UpdateVersion) throws {
         let here = Bundle.main.bundleURL
-        let old = here.deletingLastPathComponent().appendingPathComponent(".remoteman-\(this)-old.app")
-        let log = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/remoteman-update.log")
+        let old = here.deletingLastPathComponent().appendingPathComponent("\(product.stagingPrefix)\(this)-old.app")
+        let log = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/\(product.logName)")
         let script = """
             pid=$1; here=$2; new=$3; old=$4
             echo "$(date): replacing $here with $new once process $pid has quit"
@@ -328,9 +341,10 @@ final class Updater: ObservableObject {
 
     /// The menu's check found something: install it now?
     private func askToInstall(_ v: UpdateVersion) {
+        NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
-        a.messageText = "remoteman \(v) is available"
-        a.informativeText = whyCantInstall ?? "This Mac has \(this). Installing downloads it from remoteman.ruxn.com, and remoteman quits and opens again."
+        a.messageText = "\(product.displayName) \(v) is available"
+        a.informativeText = whyCantInstall ?? "This Mac has \(this). Installing downloads it from remoteman.ruxn.com, and \(product.displayName) quits and opens again."
         if whyCantInstall == nil {
             a.addButton(withTitle: "Install")
             a.addButton(withTitle: "Later")
@@ -344,7 +358,8 @@ final class Updater: ObservableObject {
     var askedInstall: (() -> Void)?
 
     private func say(_ message: String, informative: String?) {
-        guard !Launch.automated else { return }
+        guard !automated else { return }
+        NSApp.activate(ignoringOtherApps: true)
         let a = NSAlert()
         a.messageText = message
         if let informative { a.informativeText = informative }
@@ -355,7 +370,7 @@ final class Updater: ObservableObject {
 
     private func fetch(_ url: URL) throws -> Data {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-        req.setValue("remoteman-viewer-macos/\(this)", forHTTPHeaderField: "User-Agent")
+        req.setValue("\(product.userAgent)/\(this)", forHTTPHeaderField: "User-Agent")
         var result: Result<Data, Error> = .failure(UpdateFailure("no answer from \(url.host ?? "the site")"))
         let done = DispatchSemaphore(value: 0)
         URLSession.shared.dataTask(with: req) { data, response, error in
@@ -374,7 +389,7 @@ final class Updater: ObservableObject {
 
     private func fetch(_ url: URL, to file: URL) throws {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
-        req.setValue("remoteman-viewer-macos/\(this)", forHTTPHeaderField: "User-Agent")
+        req.setValue("\(product.userAgent)/\(this)", forHTTPHeaderField: "User-Agent")
         var failure: Error?
         let done = DispatchSemaphore(value: 0)
         URLSession.shared.downloadTask(with: req) { temp, response, error in
@@ -429,7 +444,7 @@ final class Updater: ObservableObject {
         work.async {
             let found = Result { try self.fetch(UpdateSource.page) }
                 .mapError { UpdateFailure("remoteman.ruxn.com couldn't be read: \($0.localizedDescription)") }
-                .flatMap { UpdateCheck.newest(onPage: String(decoding: $0, as: UTF8.self)) }
+                .flatMap { UpdateCheck.newest(onPage: String(decoding: $0, as: UTF8.self), product: self.product) }
             switch found {
             case .failure(let f):
                 print("update-test: failed: \(f.words)")
@@ -445,7 +460,7 @@ final class Updater: ObservableObject {
                     let staged = try self.stage(image, r)
                     print("update-test: signature and Gatekeeper accepted, staged at \(staged.path)")
                     try self.swap(staged, version: r.version)
-                    print("update-test: quitting; the new app opens in a moment (log in ~/Library/Logs/remoteman-update.log)")
+                    print("update-test: quitting; the new app opens in a moment (log in ~/Library/Logs/\(self.product.logName))")
                 } catch {
                     print("update-test: failed: \((error as? UpdateFailure)?.words ?? error.localizedDescription)")
                     exit(1)
