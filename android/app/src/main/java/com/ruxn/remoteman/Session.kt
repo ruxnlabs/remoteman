@@ -68,6 +68,7 @@ data class StatsSnapshot(
     val wanFreezeMs: Long = 0L,
     val wanEstimatedBps: Long = 0L,
     val gamingActive: Boolean = false,
+    val connectionPath: ConnectionPath = ConnectionPath.Unknown,
 ) {
     val fpsLabel: String get() = if (decoded > 0) "$fps" else "–"
     val ageLabel: String get() = if (ageUs >= 0) "%.1f ms".format(ageUs / 1000.0) else "–"
@@ -156,6 +157,7 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         private set
     var sentCodec: CodecChoice = CodecChoice.Auto
         private set
+    var globalRelay: RelayConfig = RelayConfig()
 
     /** The live connection's handle (0 none); main thread only. */
     var handle by mutableStateOf(0L)
@@ -183,9 +185,14 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         val decoders = Decoders.list(codec)
         Decoders.choose()
         val listener = Conn(gen)
+        val relay = RelayConfig.effective(c.relayConfig, globalRelay)
         Thread {
-            Log.i(TAG, "connecting to ${c.address} as ${display.width}x${display.height} at ${display.refresh} Hz, scale ${display.scale}, $placement, decoders $decoders")
-            val h = Core.connect(c.address, stateDir, device, true, display.width, display.height, display.scale, display.refresh, decoders, placement.core, surface, listener)
+            Log.i(TAG, "connecting to ${c.address} as ${display.width}x${display.height} at ${display.refresh} Hz, scale ${display.scale}, $placement, decoders $decoders, relay=${relay != null}")
+            val h = Core.connectWithRelay(
+                c.address, stateDir, device, true, display.width, display.height, display.scale, display.refresh,
+                decoders, placement.core, surface, listener,
+                relay?.addr, relay?.tlsAddr, relay?.tlsCertFp, relay?.token, c.expect,
+            )
             main.post { connected(gen, h) }
         }.start()
     }
@@ -398,6 +405,7 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
                 wanFreezeMs = wStats?.get(6) ?: 0L,
                 wanEstimatedBps = wStats?.get(7) ?: 0L,
                 gamingActive = gamingOn,
+                connectionPath = ConnectionPath.fromCode(Core.connectionPath(h)),
             )
             val age = if (s[5] >= 0) "%.1f ms".format(s[5] / 1000.0) else "–"
             stats = "shown $decoded · dropped ${s[4]} · lost ${s[0]} · keyframes ${s[1]} · round trip %.1f ms · age $age".format(s[2] / 1000.0)

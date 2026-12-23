@@ -41,6 +41,20 @@ object Core {
         surface: Surface, listener: Listener,
     ): Long
 
+    /** Same as [connect] with optional self-hosted WAN relay parameters and expected host key pin. */
+    external fun connectWithRelay(
+        host: String, stateDir: String, name: String, pair: Boolean,
+        width: Int, height: Int, scale: Float, refresh: Int,
+        decoders: String,
+        placement: Int,
+        surface: Surface, listener: Listener,
+        relayAddr: String?, relayTls: String?, relayTlsFp: String?,
+        relayToken: String?, expectFp: String?,
+    ): Long
+
+    /** Active transport path: 0 unknown, 1 direct, 2 relayed UDP, 3 relayed TLS. */
+    external fun connectionPath(handle: Long): Int
+
     external fun close(handle: Long)
 
     /**

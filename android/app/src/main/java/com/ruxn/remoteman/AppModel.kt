@@ -79,6 +79,7 @@ class AppModel(
         nearby.changed = ::rememberCards
         session.soundWanted = prefs.sound
         session.gamingWanted = prefs.gamingMode
+        session.globalRelay = prefs.relayConfig
         session.gamepads.rumbleEnabled = prefs.rumble
     }
 
@@ -86,6 +87,11 @@ class AppModel(
     fun sound(on: Boolean) {
         prefs.sound(on)
         session.soundWanted = on
+    }
+
+    fun relay(cfg: RelayConfig) {
+        prefs.relay(cfg)
+        session.globalRelay = prefs.relayConfig
     }
 
     /** Enable or disable game controller vibration feedback. */
@@ -180,15 +186,22 @@ class AppModel(
         return false
     }
 
-    fun add(name: String, address: String, expect: String? = null) {
-        val c = store.add(name.trim(), address.trim(), expect)
+    fun add(name: String, address: String, expect: String? = null, relay: RelayConfig? = null) {
+        val trimmed = address.trim()
+        val parsed = PairLink.parse(trimmed)
+        val c = if (parsed != null) {
+            store.add(name.trim().ifBlank { parsed.name }, parsed.primaryAddress, parsed.fingerprint, parsed.relayConfig)
+        } else {
+            val cleanFp = expect?.trim()?.lowercase()?.ifEmpty { null }
+            store.add(name.trim(), trimmed, cleanFp, relay)
+        }
         stack.removeAll { it == Screen.Add || it == Screen.Scan }
         connect(c)
     }
 
     /** A pairing link, scanned or opened: add the computer and connect. */
     fun pairLink(link: PairLink) {
-        add(link.name, link.addresses.first(), link.fingerprint)
+        add(link.name, link.primaryAddress, link.fingerprint, link.relayConfig)
     }
 
     fun connect(c: Computer) {

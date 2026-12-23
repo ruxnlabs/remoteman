@@ -311,6 +311,28 @@ fun SettingsScreen(model: AppModel) {
             )
         }
 
+        SettingsGroup("WAN Relay", footer = "Self-hosted remoteman-relay for reaching computers outside your home network. Direct LAN is always tried first.") {
+            var rAddr by remember { mutableStateOf(prefs.relayAddr) }
+            var rTls by remember { mutableStateOf(prefs.relayTls) }
+            var rFp by remember { mutableStateOf(prefs.relayTlsFp) }
+            var rTok by remember { mutableStateOf(prefs.relayToken) }
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(value = rAddr, onValueChange = { rAddr = it }, label = { Text("Relay address") }, placeholder = { Text("host:3478 or tls://host:443") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = rTls, onValueChange = { rTls = it }, label = { Text("TLS/TCP 443 fallback (optional)") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = rFp, onValueChange = { rFp = it }, label = { Text("TLS cert SHA-256 pin (optional)") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = rTok, onValueChange = { rTok = it }, label = { Text("Relay token (optional)") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = {
+                        rAddr = ""; rTls = ""; rFp = ""; rTok = ""
+                        model.relay(com.ruxn.remoteman.RelayConfig())
+                    }) { Text("Clear", color = p.subtext) }
+                    TextButton(onClick = {
+                        model.relay(com.ruxn.remoteman.RelayConfig(rAddr, rTls, rFp, rTok))
+                    }) { Text("Save", color = p.accent, fontWeight = FontWeight.SemiBold) }
+                }
+            }
+        }
+
         SettingsGroup("Appearance") {
             ChoiceRow("Theme", subtitle = "Matches desktop remoteman", value = prefs.theme, choices = ThemeChoice.entries, label = { it.title }) { prefs.theme(it) }
             GroupDivider()
@@ -415,7 +437,36 @@ fun ComputerScreen(model: AppModel, id: String) {
             }
         }
 
+        SettingsGroup("WAN Relay", footer = "Leave blank to use the global WAN relay setting.") {
+            var ovAddr by remember(id) { mutableStateOf(c.relayAddr.orEmpty()) }
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = ovAddr,
+                    onValueChange = {
+                        ovAddr = it
+                        val t = it.trim()
+                        model.store.update(c.copy(relayAddr = t.ifEmpty { null }))
+                    },
+                    label = { Text("Relay override") },
+                    placeholder = { Text("Global relay") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
         SettingsGroup("Pairing") {
+            val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
+            val fp = c.fingerprint
+            if (!fp.isNullOrEmpty()) {
+                SettingsRow(
+                    title = "Copy full key",
+                    subtitle = fp.take(16) + "…",
+                    onClick = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(fp)) },
+                ) { Text("Copy", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.accent) }
+                GroupDivider()
+            }
             SettingsRow(
                 title = "Forget this computer…",
                 subtitle = "Removes this device's pairing key for ${c.name}",

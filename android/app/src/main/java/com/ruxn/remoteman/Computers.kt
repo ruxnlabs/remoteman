@@ -30,7 +30,13 @@ data class Computer(
     val expect: String? = null,
     /** Its network cards' hardware addresses (comma-separated), as last seen advertised: for waking it. */
     val cards: String? = null,
+    /** Optional per-computer WAN relay override (without token). */
+    val relayAddr: String? = null,
+    val relayTls: String? = null,
+    val relayTlsFp: String? = null,
 ) {
+    val relayConfig: RelayConfig?
+        get() = RelayConfig(relayAddr.orEmpty(), relayTls, relayTlsFp).normalized().takeIf { it.isConfigured }
     val cardList: List<String> get() = cards?.split(',')?.filter { it.isNotBlank() }.orEmpty()
 
     val osLine: String
@@ -71,6 +77,9 @@ data class Computer(
         fingerprint?.let { put("fingerprint", it) }
         expect?.let { put("expect", it) }
         cards?.let { put("cards", it) }
+        relayAddr?.let { put("relayAddr", it) }
+        relayTls?.let { put("relayTls", it) }
+        relayTlsFp?.let { put("relayTlsFp", it) }
     }
 
     companion object {
@@ -86,6 +95,9 @@ data class Computer(
             fingerprint = o.optString("fingerprint").ifEmpty { null },
             expect = o.optString("expect").ifEmpty { null },
             cards = o.optString("cards").ifEmpty { null },
+            relayAddr = o.optString("relayAddr").ifEmpty { null },
+            relayTls = o.optString("relayTls").ifEmpty { null },
+            relayTlsFp = o.optString("relayTlsFp").ifEmpty { null },
         )
     }
 }
@@ -137,15 +149,25 @@ class ComputerStore(context: Context) {
         prefs.edit().putString("list", a.toString()).apply()
     }
 
-    fun add(name: String, address: String, expect: String? = null): Computer {
+    fun add(name: String, address: String, expect: String? = null, relay: RelayConfig? = null): Computer {
+        val rc = relay?.normalized()?.takeIf { it.isConfigured }
         // The same address again is the same computer: use the entry there is.
         computers.firstOrNull { it.address.equals(address, ignoreCase = true) }?.let { old ->
             val named = if (name.isNotBlank() && (old.name == old.address || expect == null)) name else old.name
-            val c = old.copy(name = named, expect = expect ?: old.expect)
+            val c = old.copy(
+                name = named,
+                expect = expect ?: old.expect,
+                relayAddr = rc?.addr ?: old.relayAddr,
+                relayTls = rc?.tlsAddr ?: old.relayTls,
+                relayTlsFp = rc?.tlsCertFp ?: old.relayTlsFp,
+            )
             update(c)
             return c
         }
-        val c = Computer(name = name.ifBlank { address }, address = address, expect = expect)
+        val c = Computer(
+            name = name.ifBlank { address }, address = address, expect = expect,
+            relayAddr = rc?.addr?.ifEmpty { null }, relayTls = rc?.tlsAddr, relayTlsFp = rc?.tlsCertFp,
+        )
         computers += c
         save()
         return c
@@ -174,15 +196,29 @@ class ComputerStore(context: Context) {
  * The device adds the computer at the first address and connects with pairing on; the
  * fingerprint turns away any other computer answering there.
  */
-data class PairLink(val name: String, val addresses: List<String>, val fingerprint: String) {
+data class PairLink(
+    val name: String,
+    val addresses: List<String>,
+    val fingerprint: String,
+    val relay: String? = null,
+    val relayTls: String? = null,
+    val relayTlsFp: String? = null,
+) {
+    val primaryAddress: String get() = addresses.firstOrNull() ?: "relay:$fingerprint"
+    val relayConfig: RelayConfig?
+        get() = RelayConfig(relay.orEmpty(), relayTls, relayTlsFp).normalized().takeIf { it.isConfigured }
+
     companion object {
         fun parse(text: String): PairLink? {
             val uri = runCatching { Uri.parse(text.trim()) }.getOrNull() ?: return null
             if (uri.scheme != "remoteman" || uri.host != "pair") return null
             val addresses = uri.getQueryParameter("addr").orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
             val fp = uri.getQueryParameter("fp").orEmpty().lowercase()
-            if (addresses.isEmpty() || fp.length < 32 || !fp.all { it in '0'..'9' || it in 'a'..'f' }) return null
-            return PairLink(uri.getQueryParameter("name").orEmpty(), addresses, fp)
+            val relay = uri.getQueryParameter("relay")?.trim()?.ifEmpty { null }
+            val relayTls = uri.getQueryParameter("relay_tls")?.trim()?.ifEmpty { null }
+            val relayTlsFp = uri.getQueryParameter("relay_tls_fp")?.trim()?.lowercase()?.ifEmpty { null }
+            if ((addresses.isEmpty() && relay == null && relayTls == null) || fp.length < 32 || !fp.all { it in '0'..'9' || it in 'a'..'f' }) return null
+            return PairLink(uri.getQueryParameter("name").orEmpty(), addresses, fp, relay, relayTls, relayTlsFp)
         }
     }
 }
