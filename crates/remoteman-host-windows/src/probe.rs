@@ -171,7 +171,7 @@ pub fn run(picture: bool) -> Result<()> {
     for name in crate::mf::names() {
         say!("Media Foundation hardware encoder: {name}");
     }
-    match encode::library() {
+    match encode::library_for(&gpu) {
         Ok(from) => say!("encoder library: {from}"),
         Err(e) => say!("FAILED: {e:#}"),
     }

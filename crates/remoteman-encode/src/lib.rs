@@ -7,6 +7,7 @@
 //! a client's loss reports is [`recovery::Recovery`]; neither knows about NVIDIA, so another
 //! encoder (AMF, QSV, Direct3D 12 Video Encode, VA-API) goes behind the same two.
 
+pub mod amf;
 pub mod recovery;
 
 pub use recovery::recommended_dpb;

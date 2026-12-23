@@ -2,7 +2,7 @@
 # Run by the installer (remoteman-host-setup.exe, or remoteman-host.iss), elevated, hidden; never
 # by hand except to repair:
 #   powershell -ExecutionPolicy Bypass -File setup.ps1 install|uninstall|steam
-#              [-Trust FILE] [-Encoder auto|nvenc|mf|d3d12] [-NoPair]      (install only)
+#              [-Trust FILE] [-Encoder auto|nvenc|amf|mf|d3d12] [-NoPair]  (install only)
 #              [-RefineQp QP] [-RateBufferFps N]                          (install only)
 # -Trust FILE:  the host's trust list (one line per viewer: the SHA-256 of its certificate in hex,
 #               a space, its name), put in place of the host's own (STATE\host\trusted) before
@@ -39,7 +39,7 @@ param(
   [Parameter(Mandatory)][ValidateSet('install', 'uninstall', 'steam')][string]$Verb,
   [string]$Trust = '',
   # The names remoteman-host.exe's --encoder takes (crates/remoteman-host-windows/src/main.rs).
-  [ValidateSet('auto', 'nvenc', 'mf', 'd3d12')][string]$Encoder,
+  [ValidateSet('auto', 'nvenc', 'amf', 'mf', 'd3d12')][string]$Encoder,
   [switch]$NoPair,
   # Numbers as remoteman-host.exe takes them (crates/remoteman-host-windows/src/main.rs); empty is
   # not given, as 0 means something for --rate-buffer-fps.

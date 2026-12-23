@@ -3,7 +3,7 @@
 //!
 //!     remoteman-host [--listen ADDR:PORT] [--state DIR] [--pair | --ask | --no-pair] [--name NAME]
 //!                    [--log FILE] [--bitrate MBIT] [--mode keep|listed|any] [--allow files,clipboard]
-//!                    [--encoder auto|nvenc|mf|d3d12] [--d3d12-av1] [--refine yes|no]
+//!                    [--encoder auto|nvenc|amf|mf|d3d12] [--d3d12-av1] [--refine yes|no]
 //!                    [--refine-qp QP] [--rate-buffer-fps N] [--fast-display yes|no] [--seconds N]
 //!                    [--updates off|check|install]
 //!     remoteman-host --probe | --probe-picture | --probe-av1 [--log FILE]
@@ -337,9 +337,10 @@ mod windows_main {
                     match value()?.as_str() {
                         "auto" => crate::encode::AUTO,
                         "nvenc" => crate::encode::NVENC,
+                        "amf" => crate::encode::AMF,
                         "mf" => crate::encode::ANY_MAKERS,
                         "d3d12" => crate::encode::D3D12,
-                        other => anyhow::bail!("--encoder {other}: auto, nvenc, mf, d3d12"),
+                        other => anyhow::bail!("--encoder {other}: auto, nvenc, amf, mf, d3d12"),
                     },
                     Ordering::Relaxed,
                 ),

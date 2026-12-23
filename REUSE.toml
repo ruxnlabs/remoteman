@@ -19,6 +19,12 @@ SPDX-FileCopyrightText = "NVIDIA Corporation"
 SPDX-License-Identifier = "MIT"
 
 [[annotations]]
+path = "vendor/amf/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Advanced Micro Devices, Inc."
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
 path = "packaging/linux/kwin-vrr/**"
 precedence = "override"
 SPDX-FileCopyrightText = "KDE contributors"
