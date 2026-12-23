@@ -1439,14 +1439,8 @@ impl Host {
         self.link.lock().unwrap().clone()
     }
 
-    pub fn relay_status(&self) -> crate::RelayStatus {
-        crate::RelayStatus::from_magic(self.magic.as_deref())
-    }
-
-    pub fn client_connection_path(&self) -> crate::ConnectionPath {
-        let fp = self.who.lock().unwrap().as_ref().map(|g| g.fingerprint.clone());
-        crate::ConnectionPath::for_peer(self.magic.as_deref(), fp.as_deref())
-    }
+    pub fn relay_status(&self) -> crate::RelayStatus { crate::RelayStatus::from_magic(self.magic.as_deref()) }
+    pub fn client_connection_path(&self) -> crate::ConnectionPath { crate::ConnectionPath::for_peer(self.magic.as_deref(), self.who.lock().unwrap().as_ref().map(|g| g.fingerprint.as_str())) }
 
     /// Stop listening and drop the client.
     pub fn stop(mut self) {

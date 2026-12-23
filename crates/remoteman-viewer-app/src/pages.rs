@@ -574,6 +574,9 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     if let Some(look) = look {
         page.insert(1, look);
     }
+    if let Some(relay_sec) = crate::relay_ui::settings_section(v, cx, &p) {
+        page.push(relay_sec);
+    }
     if s.get("require_auth").is_some() {
         page.push(section(
             Some("Security"),
@@ -750,20 +753,29 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
         "mirror" => label("Shows one of its own monitors as it is", "Spiegelt einen vorhandenen Monitor"),
         _ => label("Beside the computer's own displays, which stay on", "Zusatzbildschirm neben den vorhandenen Monitoren"),
     };
+    let copy_key = crate::relay_ui::copy_full_key_button(&c, &p);
     let key_row = div()
         .py(px(10.0))
         .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child({
-            drive::text(label("Its key", "Schlüssel des Computers"));
-            label("Its key", "Schlüssel des Computers")
-        }))
-        .child({
-            let line = format!("{} · {} {}", c.s("key"), label("the same is shown on", "zum Vergleich mit"), c.s("name"));
-            drive::text(&line);
-            div().text_size(px(12.0)).font_family(remoteman_ui::theme::monospace_family()).text_color(p.subtext).child(line)
-        })
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child({
+                    drive::text(label("Its key", "Schlüssel des Computers"));
+                    label("Its key", "Schlüssel des Computers")
+                }))
+                .child({
+                    let line = format!("{} · {} {}", c.s("key"), label("the same is shown on", "zum Vergleich mit"), c.s("name"));
+                    drive::text(&line);
+                    div().text_size(px(12.0)).font_family(remoteman_ui::theme::monospace_family()).text_color(p.subtext).child(line)
+                }),
+        )
+        .children(copy_key)
         .into_any_element();
     let forget = button_named("forget", label("Forget…", "Entfernen …"), label("Forget this computer", "Computer entfernen"), BtnKind::Danger, true, &p, Viewer::act(cx, "forget", json!({"address": address})));
     let name = setting("Name", "", Some(name_box), true, true, &p);
@@ -794,6 +806,7 @@ fn computer(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) -> V
                 setting(label("Getting in", "Sitzungsanmeldung"), label("Joins your session there if you are logged in, otherwise shows its login screen. A computer with one way in takes no notice", "An eine bestehende Sitzung anschließen oder den Anmeldebildschirm öffnen"), Some(choice(v, cx, opts.o("way_in"), label("Getting in", "Sitzungsanmeldung"), "way-in", a, f.b("way_in"))), f.b("way_in"), false, &p),
             ]
             .into_iter()
+            .chain(crate::relay_ui::computer_relay_row(v, &address, &c, cx, &p))
             .chain(opts.get("touch_id").map(|touch| {
                 setting("Require Touch ID to connect", "", Some(choice(v, cx, touch, "Require Touch ID to connect", "touch-id", a, true)), true, false, &p)
             }))

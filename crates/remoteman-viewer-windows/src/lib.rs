@@ -60,6 +60,8 @@ mod nearby;
 #[cfg(windows)]
 mod pages;
 #[cfg(windows)]
+mod relay_cmds;
+#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod shot;

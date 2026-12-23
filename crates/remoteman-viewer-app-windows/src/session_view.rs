@@ -353,8 +353,9 @@ fn figures_pill(s: &Value, p: &remoteman_ui::Palette) -> gpui::Div {
     } else {
         String::new()
     };
+    let path_part = match f.s("path") { "relayed_udp" => "Relayed (UDP) · ", "relayed_tls" => "Relayed (TLS) · ", _ => "" };
     let text = format!(
-        "{}{} · {:.0} fps of {:.0} Hz · {}decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {:.0} lost · {:.0} replaced",
+        "{path_part}{}{} · {:.0} fps of {:.0} Hz · {}decode {:.1} ms · {:.1} Mb/s · rtt {:.1} ms · {:.0} lost · {:.0} replaced",
         f.s("decoder"),
         if f.b("hdr") { " HDR" } else { "" },
         f.n("shown"),

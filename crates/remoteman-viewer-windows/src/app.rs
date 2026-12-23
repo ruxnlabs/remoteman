@@ -859,7 +859,8 @@ impl App {
             unlock: self.unlock.take(),
             // "Getting in": only a session already running, never a login screen.
             attach_only: self.store.find(&target.address).is_some_and(|c| c.attach_only),
-            wan_relay: None, expect_fingerprint: None,
+            wan_relay: crate::relay_cmds::resolve_for(&self.store, &target.address, self.args.relay.as_ref()),
+            expect_fingerprint: self.store.find(&target.address).and_then(|c| c.expect_fingerprint.clone()),
         };
         *shared.folder.lock().unwrap() = self.store.receive_folder();
         // `remoteman connect`: its keys for the computer it names, every time it is tried.
@@ -1929,13 +1930,11 @@ impl App {
     fn dialog_ok(&mut self) {
         match self.dialog.clone() {
             Some(Dialog::Pair { waiting: None, .. }) => {
-                let typed = self.fields.get(&id("pair.address")).map(|f| f.string()).unwrap_or_default();
-                let typed = typed.trim();
-                if typed.is_empty() {
-                    self.dialog = Some(Dialog::Pair { waiting: None, problem: Some("Enter the computer's address first.".into()) });
-                    return;
-                }
-                let address = with_port(typed);
+                let (raw_addr, raw_fp) = (self.fields.get(&id("pair.address")).map(|f| f.string()).unwrap_or_default(), self.fields.get(&id("pair.fp")).map(|f| f.string()));
+                let (address, fp) = match crate::relay_cmds::parse_pair_go(&mut self.store, &raw_addr, raw_fp.as_deref()) {
+                    Ok(res) => res, Err(msg) => { self.dialog = Some(Dialog::Pair { waiting: None, problem: Some(msg) }); return; }
+                };
+                if let Some(f) = fp { self.store.ensure_computer(&address, ""); self.store.update(&address, |c| c.expect_fingerprint = Some(f)); }
                 let target = self.target_of(&address);
                 self.dialog = Some(Dialog::Pair { waiting: Some(host_part(&address).to_owned()), problem: None });
                 self.start_attempt(target, true, true);

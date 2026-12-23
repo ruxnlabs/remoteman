@@ -28,10 +28,14 @@ pub fn kind_of(key: &str) -> &str {
 
 fn pair_command(what: &str, v: &Viewer, cx: &Context<Viewer>) -> Value {
     let address = v.pair_input.read(cx).text().trim();
+    let fp = v.relay.pair_fp.read(cx).text().trim();
     #[cfg(target_os = "macos")]
-    let fields = json!({"address": address, "name": v.pair_name_input.read(cx).text().trim()});
+    let mut fields = json!({"address": address, "name": v.pair_name_input.read(cx).text().trim()});
     #[cfg(not(target_os = "macos"))]
-    let fields = json!({"address": address});
+    let mut fields = json!({"address": address});
+    if !fp.is_empty() {
+        fields["fingerprint"] = Value::String(fp.to_owned());
+    }
     cmd(what, fields)
 }
 
@@ -77,6 +81,7 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
                 words(label("Put the other computer in pairing mode, then enter its address here.", "Zum sofortigen Koppeln muss die Kopplung auf dem Computer aktiviert sein."), &p),
                 text_input::field(&v.pair_input, label("Address", "Adresse"), &p, cx).into_any_element(),
                 caption(label("A name or an IP address. Add a colon and the port if it is not 7791.", "Hostname oder IP-Adresse. Gib einen vom Standardport 7791 abweichenden Port nach einem Doppelpunkt an."), &p),
+                text_input::field(&v.relay.pair_fp, label("Host key (optional, for WAN)", "Host-Schlüssel (optional, für WAN)"), &p, cx).into_any_element(),
             ];
             #[cfg(target_os = "macos")]
             body.push(text_input::field(&v.pair_name_input, label("Display name (optional)", "Anzeigename (optional)"), &p, cx).into_any_element());

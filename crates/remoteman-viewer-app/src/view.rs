@@ -196,6 +196,7 @@ pub struct Viewer {
     pub address_input: Entity<TextInput>,
     pub password_input: Entity<TextInput>,
     pub name_input: Entity<TextInput>,
+    pub relay: crate::relay_ui::RelayInputs,
     pub remember: Option<bool>,
     /// The computer the name being typed is for, and how many times it was typed into (a rename
     /// goes to the engine when the typing has stopped for a moment).
@@ -397,6 +398,7 @@ impl Viewer {
             address_input: input(if cfg!(target_os = "macos") { "192.168.1.20" } else { "Address" }, cx),
             password_input: input(label("Password", "Passwort"), cx),
             name_input,
+            relay: crate::relay_ui::RelayInputs::new(cx),
             remember: None,
             name_for: String::new(),
             name_typed: 0,
@@ -543,6 +545,7 @@ impl Viewer {
                 self.pair_input.update(cx, |i, cx| i.set_text(&address, cx));
                 #[cfg(target_os = "macos")]
                 if now == "pair" { self.pair_name_input.update(cx, |i, cx| i.set_text("", cx)); }
+                if now == "pair" { self.relay.clear_pair_fp(cx); }
                 let short = address.strip_suffix(":7791").unwrap_or(&address).to_owned();
                 self.address_input.update(cx, |i, cx| i.set_text(&short, cx));
                 match now.as_str() {

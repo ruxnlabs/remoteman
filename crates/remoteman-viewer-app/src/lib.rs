@@ -6,6 +6,8 @@ mod dialogs;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod pages;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+mod relay_ui;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 mod view;
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

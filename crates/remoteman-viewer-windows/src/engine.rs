@@ -1354,10 +1354,9 @@ impl Engine {
         let msg = match what.as_str() {
             "back" => Msg::Back,
             "pair" => Msg::Pair(v.get("address").and_then(Value::as_str).map(str::to_owned)),
-            "pair-go" => {
-                field(&mut app, "pair.address", &s("address"));
-                Msg::DialogOk
-            }
+            "set-relay" => { crate::relay_cmds::handle_set_relay(&mut app.store, v); return true; }
+            "set-computer-relay" => { crate::relay_cmds::handle_set_computer_relay(&mut app.store, v); return true; }
+            "pair-go" => { field(&mut app, "pair.address", &s("address")); field(&mut app, "pair.fp", &s("fingerprint")); Msg::DialogOk }
             "second-factor-go" => {
                 field(&mut app, "second.code", &s("code"));
                 app.remember = b("remember");
@@ -1608,7 +1607,7 @@ fn state_of(app: &App) -> Value {
                 "last": if c.used > 0 { when(c.used) } else { String::new() },
                 "paired": if c.paired > 0 { when(c.paired) } else { String::new() },
                 "reach": reach_word(reach),
-                "key": app.store.key(&c.address).map(|k| key_words(&k, 4)).unwrap_or_default(),
+                "key": app.store.key(&c.address).map(|k| key_words(&k, 4)).unwrap_or_default(), "full_key": app.store.key(&c.address).unwrap_or_default(), "relay": crate::relay_cmds::computer_json(c),
                 "placement": placement_key(c.placement), "sound": c.sound, "clipboard": c.clipboard,
                 "connected": app.session.as_ref().is_some_and(|s| s.target.address == c.address),
                 // Seen on this network now; may be sent the waking packet; "Wake it over the
@@ -1628,7 +1627,7 @@ fn state_of(app: &App) -> Value {
         "folder": app.store.receive_folder().display().to_string(),
         "controls": options(app, &Choice::Controls), "default_quality": options(app, &Choice::DefaultQuality),
         "scroll": options(app, &Choice::Scroll), "windows_key": options(app, &Choice::WindowsKey), "pointer": options(app, &Choice::Pointer),
-        "touch": st.touch, "gamepad": st.gamepad, "allow_microphone": st.allow_microphone, "allow_camera": st.allow_camera,
+        "touch": st.touch, "gamepad": st.gamepad, "allow_microphone": st.allow_microphone, "allow_camera": st.allow_camera, "relay": crate::relay_cmds::settings_json(&st.relay),
     });
     // The drop-downs of one computer: the one whose page is open, or the session's.
     let address = match &app.screen {
@@ -1658,7 +1657,7 @@ fn state_of(app: &App) -> Value {
             "shown": s.shared.presented_total.load(Ordering::Relaxed) > 0,
             "hdr": s.shared.hdr.load(Ordering::Relaxed),
             "figures": {
-                "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms,
+                "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "path": s.client.as_ref().map_or("unknown", |c| c.connection_path().as_str()),
                 "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms,
                 "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder,
                 "hdr": s.shared.hdr.load(Ordering::Relaxed), "refresh": app.monitor.2,

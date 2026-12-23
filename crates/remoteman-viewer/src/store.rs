@@ -105,7 +105,10 @@ pub struct Computer {
     pub adapt: bool,
     /// The hardware addresses of its network cards, as it last advertised them on this
     /// network (comma-separated; empty: never seen): what waking it needs.
-    pub cards: String,
+    /// Optional per-computer WAN relay override (empty = use global setting).
+    pub relay: remoteman_core::RelayConfig,
+    /// Expected 64-hex host key fingerprint for first-time WAN pairing.
+    pub expect_fingerprint: Option<String>,
 }
 
 /// What a session starts with switched on: the computer's sound played here, this device's
@@ -253,6 +256,8 @@ pub struct Settings {
     pub hdr: bool,
     /// How the app's own window looks: light or dark, what is behind it, its accent colour.
     pub look: Look,
+    /// Global self-hosted WAN relay configuration.
+    pub relay: remoteman_core::RelayConfig,
 }
 
 /// The window's look, as the keys of `remoteman_ui`'s theme (`theme.rs`): kept as chosen, and
@@ -320,6 +325,12 @@ impl Store {
                 accent: Look::at(&Look::ACCENTS, &get("accent").unwrap_or_default()),
             },
             media: Media { sound: yes("sound", false), microphone: yes("microphone", false), camera: yes("camera", false), clipboard: yes("clipboard", false) },
+            relay: remoteman_core::RelayConfig {
+                addr: get("relay_addr").unwrap_or_default(),
+                tls_addr: get("relay_tls").filter(|s| !s.is_empty()),
+                tls_cert_fp: get("relay_tls_fp").filter(|s| !s.is_empty()),
+                token: get("relay_token").filter(|s| !s.is_empty()),
+            }.normalized(),
             input: Input {
                 super_key: Stand::from_key(&get("super-key").unwrap_or_default()),
                 ctrl_key: Stand::from_key(&get("ctrl-key").unwrap_or_default()),
@@ -336,7 +347,7 @@ impl Store {
             Ok(text) => {
                 for line in text.lines() {
                     if line == "[computer]" {
-                        store.computers.push(Computer { name: String::new(), address: String::new(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: Quality::Automatic, media: Media::default(), cards: String::new(), attach_only: false, second_side: Side::Right, max_height: 0, bitrate: 0, adapt: true });
+                        store.computers.push(Computer { name: String::new(), address: String::new(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: Quality::Automatic, media: Media::default(), cards: String::new(), attach_only: false, second_side: Side::Right, max_height: 0, bitrate: 0, adapt: true, relay: Default::default(), expect_fingerprint: None });
                         continue;
                     }
                     let (Some(c), Some((key, value))) = (store.computers.last_mut(), line.split_once('=')) else { continue };
@@ -354,6 +365,10 @@ impl Store {
                         "smaller-picture" => c.adapt = value != "no",
                         "picture-lines" => c.max_height = picture_lines(value),
                         "second-side" => c.second_side = SIDES.iter().find(|(_, key)| *key == value).map_or(Side::Right, |(side, _)| *side),
+                        "relay_addr" => c.relay.addr = value.to_owned(),
+                        "relay_tls" => c.relay.tls_addr = (!value.is_empty()).then(|| value.to_owned()),
+                        "relay_tls_fp" => c.relay.tls_cert_fp = (!value.is_empty()).then(|| value.to_owned()),
+                        "expect_fingerprint" => c.expect_fingerprint = (!value.is_empty()).then(|| value.to_owned()),
                         other => {
                             if let Some(field) = c.media.field(other) {
                                 *field = value == "yes";
@@ -370,7 +385,7 @@ impl Store {
                 let last = last.trim();
                 if !last.is_empty() && store.known(last).exists() {
                     let paired = std::fs::metadata(store.known(last)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-                    store.computers.push(Computer { name: host_part(last).to_owned(), address: last.to_owned(), os: String::new(), paired, used: paired, placement: store.settings.placement, quality: store.settings.quality, media: store.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true });
+                    store.computers.push(Computer { name: host_part(last).to_owned(), address: last.to_owned(), os: String::new(), paired, used: paired, placement: store.settings.placement, quality: store.settings.quality, media: store.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true, relay: Default::default(), expect_fingerprint: None });
                 }
             }
         }
@@ -408,6 +423,14 @@ impl Store {
     }
 
     /// A session with this computer has just started: put it in the list, or note the use.
+    pub fn ensure_computer(&mut self, address: &str, name: &str) {
+        if self.find(address).is_none() {
+            let label = if name.is_empty() { host_part(address) } else { name };
+            self.computers.push(Computer { name: label.to_owned(), address: address.to_owned(), os: String::new(), paired: 0, used: 0, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true, relay: Default::default(), expect_fingerprint: None });
+            self.save_computers();
+        }
+    }
+
     pub fn used(&mut self, address: &str, host_name: &str, os: &str) {
         let now = now();
         match self.computers.iter_mut().find(|c| c.address == address) {
@@ -421,7 +444,7 @@ impl Store {
             }
             None => {
                 let name = if host_name.is_empty() { host_part(address) } else { host_name };
-                self.computers.push(Computer { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true });
+                self.computers.push(Computer { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: self.settings.quality, media: self.settings.media, cards: String::new(), attach_only: false, second_side: Side::Right, max_height: WINDOW, bitrate: 0, adapt: true, relay: Default::default(), expect_fingerprint: None });
             }
         }
         self.sort();
@@ -491,6 +514,11 @@ impl Store {
                 if c.adapt { "yes" } else { "no" },
                 c.media.lines()
             );
+            let r = c.relay.clone().normalized();
+            if !r.addr.is_empty() { out += &format!("relay_addr={}\n", clean(&r.addr)); }
+            if let Some(v) = r.tls_addr { out += &format!("relay_tls={}\n", clean(&v)); }
+            if let Some(v) = r.tls_cert_fp { out += &format!("relay_tls_fp={}\n", clean(&v)); }
+            if let Some(v) = &c.expect_fingerprint { out += &format!("expect_fingerprint={}\n", clean(v)); }
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(self.dir.join("viewer-computers"), out);
@@ -499,7 +527,7 @@ impl Store {
     pub fn save_settings(&self) {
         let s = &self.settings;
         let yes = |b: bool| if b { "yes" } else { "no" };
-        let out = format!(
+        let mut out = format!(
             "placement={}\nhover-bar={}\nfigures={}\nfullscreen={}\nshortcuts={}\nquality={}\n{}super-key={}\nctrl-key={}\nctrl-as-command={}\nscroll-reversed={}\ndraw-pointer={}\ncapture-pointer={}\ntouch={}\ngame-controllers={}\nmatch-refresh={}\ngraphics-card={}\npicture-timing={}\nvariable-refresh={}\nhdr={}\ntheme={}\nbackdrop={}\naccent={}\nfolder={}\n",
             placement_key(s.placement),
             yes(s.hover_bar),
@@ -526,6 +554,11 @@ impl Store {
             Look::ACCENTS[s.look.accent].0,
             s.folder.replace(['\n', '\r'], " ")
         );
+        let r = s.relay.clone().normalized();
+        if !r.addr.is_empty() { out += &format!("relay_addr={}\n", r.addr.replace(['\n', '\r'], " ")); }
+        if let Some(v) = r.tls_addr { out += &format!("relay_tls={}\n", v.replace(['\n', '\r'], " ")); }
+        if let Some(v) = r.tls_cert_fp { out += &format!("relay_tls_fp={}\n", v.replace(['\n', '\r'], " ")); }
+        if let Some(v) = r.token { out += &format!("relay_token={}\n", v.replace(['\n', '\r'], " ")); }
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(self.dir.join("viewer-settings"), out);
     }

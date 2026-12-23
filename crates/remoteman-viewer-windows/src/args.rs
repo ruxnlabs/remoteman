@@ -99,6 +99,7 @@ pub struct Args {
     /// For tests: browse for this DNS-SD service instead of remoteman's (`_name._udp.local`),
     /// so what a test advertises shows as nearby without a remoteman host on the network.
     pub browse: Option<String>,
+    pub relay: Option<remoteman_core::RelayConfig>,
 }
 
 const USAGE: &str = "usage: remoteman [HOST:PORT] [--pair] [--state DIR] [--size WxH] [--refresh HZ] [--decoders av1,hevc] [--seconds N] [--fullscreen] [--shot FILE.png] [--stats] [--input-demo] [--log FILE] [--sound] [--ui STEPS --shots DIR [--dark|--light]] [--profiles] [--vrr-probe SECONDS] [--watch-vblank] [--screen-hdr yes|no] [--play FILE [--play-colour bt709|bt2020-pq] [--play-mode hevc|hevc444] [--play-rate N] [--play-features mic,camera] [--play-cursor]] [--browse _name._udp.local]\n       remoteman connect ADDRESS:PORT --expect FINGERPRINT --identity CERT.der KEY.der [--placement extend|main|only|mirror] [the same options]";
@@ -164,7 +165,9 @@ pub fn parse_from(words: Vec<String>) -> Result<Args> {
         play_features: Vec::new(),
         play_cursor: false,
         browse: None,
+        relay: None,
     };
+    let (mut r_addr, mut r_tls, mut r_tls_fp, mut r_token) = (None::<String>, None::<String>, None::<String>, None::<String>);
     while let Some(arg) = words.next() {
         let mut value = || words.next().ok_or_else(|| anyhow!("{arg} needs a value"));
         match arg.as_str() {
@@ -206,6 +209,10 @@ pub fn parse_from(words: Vec<String>) -> Result<Args> {
             "--watch-vblank" => args.watch_vblank = true,
             "--vrr-probe" => args.vrr_probe = Some(value()?.parse()?),
             "--browse" => args.browse = Some(value()?),
+            "--relay" => r_addr = Some(value()?),
+            "--relay-tls" => r_tls = Some(value()?),
+            "--relay-tls-fp" => r_tls_fp = Some(value()?),
+            "--relay-token" => r_token = Some(value()?),
             "--play-cursor" => args.play_cursor = true,
             "--play-features" => args.play_features = value()?.split(',').map(str::to_owned).filter(|f| !f.is_empty()).collect(),
             "--expect" | "--identity" | "--placement" if !connect => bail!("{arg} is for remoteman connect: {CONNECT_USAGE}"),
@@ -218,6 +225,9 @@ pub fn parse_from(words: Vec<String>) -> Result<Args> {
     anyhow::ensure!(args.ui.is_none() || args.shots.is_some(), "--ui needs --shots DIR");
     if connect {
         args.given = Some(given(args.host.as_deref(), expect, identity, placement)?);
+    }
+    if r_addr.is_some() || r_tls.is_some() || r_tls_fp.is_some() || r_token.is_some() {
+        args.relay = Some(remoteman_core::RelayConfig { addr: r_addr.unwrap_or_default(), tls_addr: r_tls, tls_cert_fp: r_tls_fp, token: r_token }.normalized());
     }
     Ok(args)
 }
