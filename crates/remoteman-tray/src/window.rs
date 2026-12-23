@@ -191,8 +191,7 @@ impl HostWindow {
 
     /// A drop-down whose choice becomes words for the host: `words[i]` for choice `i`.
     #[allow(clippy::too_many_arguments, reason = "a drop-down and what its choices tell the host")]
-    fn dropdown(&self, id: &str, name: &str, options: &[&str], selected: usize, enabled: bool, words: Vec<String>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+    fn dropdown(&self, id: &str, name: &str, options: &[String], selected: usize, enabled: bool, words: Vec<String>, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let key = id.to_owned();
         let open = self.open_menu.as_deref() == Some(id);
         let view = cx.entity().downgrade();
@@ -398,13 +397,13 @@ impl HostWindow {
             extras.sharing.push(card);
         }
         if let Some(State::Sharing { graphics, .. }) = &core.state
-            && graphics.two
+            && (graphics.two || graphics.cards.len() > 1)
         {
             let mut picture = Card::new(Some("Picture"));
             let said = if graphics.now.is_empty() { GRAPHICS_SAID.to_owned() } else { format!("{GRAPHICS_SAID} Now: {}.", graphics.now) };
-            let selected = GRAPHICS.iter().position(|g| g.0 == graphics.chosen).unwrap_or(0);
-            let words = GRAPHICS.iter().map(|g| format!("allow graphics {}", g.0)).collect();
-            picture.row("Graphics card", Some(&said), Some(self.dropdown("graphics", "Graphics card", &GRAPHICS.map(|g| g.1), selected, true, words, p, cx)));
+            let (labels, values, selected) = graphics_choices(graphics);
+            let words = values.into_iter().map(|v| format!("allow graphics {v}")).collect();
+            picture.row("Graphics card", Some(&said), Some(self.dropdown("graphics", "Graphics card", &labels, selected, true, words, p, cx)));
             extras.sharing.push(picture);
         }
 
@@ -413,11 +412,12 @@ impl HostWindow {
             _ => None,
         };
         let mut locked = Card::new(Some("When this computer is locked"));
+        let unlock_labels: Vec<String> = UNLOCKS.iter().map(|u| u.1.to_owned()).collect();
         let words = UNLOCKS.iter().map(|u| format!("allow unlock {}", u.0)).collect();
         locked.row(
             "A paired device",
             Some("Unlocked for a device, this computer's own screens stay off unless the device mirrors them, and it locks again when the device leaves"),
-            Some(self.dropdown("unlock", "A paired device", &UNLOCKS.map(|u| u.1), unlock.unwrap_or(0), unlock.is_some(), words, p, cx)),
+            Some(self.dropdown("unlock", "A paired device", &unlock_labels, unlock.unwrap_or(0), unlock.is_some(), words, p, cx)),
         );
         extras.devices_end.push(locked);
 
@@ -533,5 +533,76 @@ impl HostWindow {
         };
         c.row("Install updates by themselves", Some(&about), Some(ui::switch("own-auto", "Install updates by themselves", auto, own.can_install(), p, toggled)));
         c
+    }
+}
+
+/// Build `(labels, values, selected)` for the Linux `Graphics card` dropdown.
+/// When the agent reports 2+ GPUs, offers `Automatic` plus each card (disambiguating duplicate
+/// names by PCI bus ID). Otherwise falls back to the legacy `Discrete` / `Integrated` pair.
+fn graphics_choices(graphics: &host::Graphics) -> (Vec<String>, Vec<String>, usize) {
+    if graphics.cards.len() > 1 {
+        let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+        for c in &graphics.cards {
+            *counts.entry(c.name.as_str()).or_default() += 1;
+        }
+        let mut labels = vec!["Automatic".to_owned()];
+        let mut values = vec!["auto".to_owned()];
+        for c in &graphics.cards {
+            let duplicate = counts.get(c.name.as_str()).copied().unwrap_or(0) > 1;
+            let label = if duplicate { format!("{} ({})", c.name, c.id) } else { c.name.clone() };
+            labels.push(label);
+            values.push(c.id.clone());
+        }
+        let chosen = graphics.chosen.trim();
+        let selected = if chosen.is_empty() || chosen.eq_ignore_ascii_case("auto") || chosen.eq_ignore_ascii_case("discrete") {
+            0
+        } else if chosen.eq_ignore_ascii_case("integrated") {
+            graphics.cards.iter().position(|c| !c.discrete).map_or(0, |i| i + 1)
+        } else {
+            graphics
+                .cards
+                .iter()
+                .position(|c| c.id.eq_ignore_ascii_case(chosen) || c.node == chosen)
+                .map_or(0, |i| i + 1)
+        };
+        return (labels, values, selected);
+    }
+    let labels = GRAPHICS.iter().map(|g| g.1.to_owned()).collect();
+    let values = GRAPHICS.iter().map(|g| g.0.to_owned()).collect();
+    let selected = GRAPHICS.iter().position(|g| g.0 == graphics.chosen).unwrap_or(0);
+    (labels, values, selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{GpuOption, Graphics};
+
+    #[test]
+    fn graphics_choices_disambiguates_duplicates_and_matches_modes() {
+        let g = |chosen: &str| Graphics {
+            two: true,
+            chosen: chosen.into(),
+            now: String::new(),
+            cards: vec![
+                GpuOption { id: "0000:01:00.0".into(), node: "/dev/dri/renderD128".into(), name: "RTX 4090".into(), discrete: true },
+                GpuOption { id: "0000:0b:00.0".into(), node: "/dev/dri/renderD129".into(), name: "RTX 4090".into(), discrete: true },
+                GpuOption { id: "0000:0e:00.0".into(), node: "/dev/dri/renderD130".into(), name: "Radeon 610M".into(), discrete: false },
+            ],
+        };
+        let (labels, values, selected) = graphics_choices(&g("auto"));
+        assert_eq!(labels, vec!["Automatic", "RTX 4090 (0000:01:00.0)", "RTX 4090 (0000:0b:00.0)", "Radeon 610M"]);
+        assert_eq!(values, vec!["auto", "0000:01:00.0", "0000:0b:00.0", "0000:0e:00.0"]);
+        assert_eq!(selected, 0);
+        assert_eq!(graphics_choices(&g("discrete")).2, 0);
+        assert_eq!(graphics_choices(&g("integrated")).2, 3);
+        assert_eq!(graphics_choices(&g("0000:0B:00.0")).2, 2);
+        assert_eq!(graphics_choices(&g("/dev/dri/renderD128")).2, 1);
+
+        let legacy = Graphics { two: true, chosen: "integrated".into(), now: String::new(), cards: Vec::new() };
+        let (labels, values, selected) = graphics_choices(&legacy);
+        assert_eq!(labels, vec!["Discrete", "Integrated"]);
+        assert_eq!(values, vec!["discrete", "integrated"]);
+        assert_eq!(selected, 1);
     }
 }

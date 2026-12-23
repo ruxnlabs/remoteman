@@ -68,6 +68,7 @@ pub enum AppMessage {
     Files(bool),
     LockOnLeave(bool),
     Speakers(bool),
+    Gpu(String),
     /// What a second device that connects does: the choice's index (0 takes over, 1 watches,
     /// 2 controls too).
     SecondDevice(usize),
@@ -608,6 +609,11 @@ impl HostApp {
             AppMessage::Speakers(on) => {
                 if matches!(&self.status, Ok(s) if s.speakers_follow != on) {
                     self.tell(format!("set speakers {}", if on { "on" } else { "off" }));
+                }
+            }
+            AppMessage::Gpu(choice) => {
+                if matches!(&self.status, Ok(s) if !s.gpu.eq_ignore_ascii_case(&choice)) {
+                    self.tell(format!("set gpu {choice}"));
                 }
             }
             AppMessage::Notify(on) => {

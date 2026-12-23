@@ -149,15 +149,47 @@ impl Converter {
 
     /// Create a converter for `chroma` at `depth` bits (`8` for `NV12` 4:2:0, `10` for `P010`/4:4:4).
     pub fn new_with_depth(width: u32, height: u32, chroma: Chroma, depth: u8, slots: usize) -> Result<Self> {
+        Self::new_on_device_with_depth(None, width, height, chroma, depth, slots)
+    }
+
+    /// Create a converter pinned to the DRM render node `node` when given (or the first NVIDIA
+    /// Vulkan device when `None`).
+    pub fn new_on_device_with_depth(node: Option<&std::path::Path>, width: u32, height: u32, chroma: Chroma, depth: u8, slots: usize) -> Result<Self> {
         let surface = surface_layout(width, height, chroma, depth)?;
         // SAFETY: plain Vulkan setup; every handle created here is owned by the returned value.
         unsafe {
             let (entry, instance) = crate::vulkan()?.clone();
-            let pdev = instance
-                .enumerate_physical_devices()?
-                .into_iter()
-                .find(|&p| instance.get_physical_device_properties(p).vendor_id == 0x10de)
-                .context("no NVIDIA GPU in Vulkan")?;
+            let pdev = match node {
+                Some(path) => {
+                    use std::os::unix::fs::MetadataExt;
+                    let rdev = std::fs::metadata(path).with_context(|| format!("{}", path.display()))?.rdev();
+                    let (major, minor) = (libc::major(rdev) as i64, libc::minor(rdev) as i64);
+                    instance
+                        .enumerate_physical_devices()?
+                        .into_iter()
+                        .find(|&p| {
+                            if instance.get_physical_device_properties(p).vendor_id != 0x10de {
+                                return false;
+                            }
+                            let Ok(exts) = instance.enumerate_device_extension_properties(p) else {
+                                return false;
+                            };
+                            if !exts.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::ext::physical_device_drm::NAME)) {
+                                return false;
+                            }
+                            let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
+                            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
+                            instance.get_physical_device_properties2(p, &mut props);
+                            drm.has_render == vk::TRUE && (drm.render_major, drm.render_minor) == (major, minor)
+                        })
+                        .with_context(|| format!("no NVIDIA Vulkan device for {}", path.display()))?
+                }
+                None => instance
+                    .enumerate_physical_devices()?
+                    .into_iter()
+                    .find(|&p| instance.get_physical_device_properties(p).vendor_id == 0x10de)
+                    .context("no NVIDIA GPU in Vulkan")?,
+            };
             let family = instance
                 .get_physical_device_queue_family_properties(pdev)
                 .iter()

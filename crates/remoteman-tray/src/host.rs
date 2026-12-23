@@ -195,15 +195,26 @@ pub enum State {
     Failed(String),
 }
 
-/// Which graphics card encodes, on a computer with two.
+/// One GPU reported by the Linux host agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GpuOption {
+    pub id: String,
+    pub node: String,
+    pub name: String,
+    pub discrete: bool,
+}
+
+/// Which graphics card encodes, on a computer with two or more.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Graphics {
-    /// The computer has two cards to choose between.
+    /// The computer has two or more cards to choose between.
     pub two: bool,
-    /// `discrete` or `integrated`, as saved: taken when the host next starts.
+    /// `auto`, `discrete`, `integrated`, a PCI bus ID, or a render node, as saved: taken when the host next starts.
     pub chosen: String,
     /// What encodes now, in words; empty before the first session.
     pub now: String,
+    /// Enumerated GPUs available for selection.
+    pub cards: Vec<GpuOption>,
 }
 
 /// How the whole-computer host's updates stand, as its daemon says it
@@ -272,7 +283,30 @@ pub fn state() -> State {
             client,
             devices,
             pending: status["pending"].as_object().map(|_| Pending { name: text(&status["pending"], "name"), code: text(&status["pending"], "code") }),
-            graphics: Graphics { two: status["two_cards"].as_bool().unwrap_or(false), chosen: text(&status, "graphics"), now: text(&status, "encoding_on") },
+            graphics: Graphics {
+                two: status["two_cards"].as_bool().unwrap_or(false),
+                chosen: text(&status, "graphics"),
+                now: text(&status, "encoding_on"),
+                cards: status["gpus"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|g| {
+                                let id = text(g, "id");
+                                if id.is_empty() {
+                                    return None;
+                                }
+                                Some(GpuOption {
+                                    id,
+                                    node: text(g, "node"),
+                                    name: text(g, "name"),
+                                    discrete: g["discrete"].as_bool().unwrap_or(true),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
             relay: RelayInfo::from_json(&status["relay"]).unwrap_or_default(),
             sent: Sent { answered: number(&status["sent"], "answered"), ok: status["sent"]["ok"].as_bool().unwrap_or(false), said: text(&status["sent"], "said") },
         };

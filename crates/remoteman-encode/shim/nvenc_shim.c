@@ -117,13 +117,31 @@ static int cuda_fail(rm_cuda *c, CUresult r, const char *what, char *err, int er
     return -1;
 }
 
-rm_cuda *rm_cuda_open(char *err, int errlen) {
+rm_cuda *rm_cuda_open_pci(const char *pci_bus_id, char *err, int errlen) {
     rm_cuda *c = calloc(1, sizeof *c);
     CUdevice dev;
     CUresult r;
     if (cuda_load_functions(&c->cu, NULL) < 0) { snprintf(err, errlen, "libcuda not found"); free(c); return NULL; }
-    if ((r = c->cu->cuInit(0)) || (r = c->cu->cuDeviceGet(&dev, 0)) || (r = c->cu->cuCtxCreate(&c->ctx, 0, dev))) {
+    if ((r = c->cu->cuInit(0))) {
+        cuda_fail(c, r, "CUDA init", err, errlen);
+        cuda_free_functions(&c->cu);
+        free(c);
+        return NULL;
+    }
+    if (pci_bus_id && pci_bus_id[0]) {
+        if (!c->cu->cuDeviceGetByPCIBusId) {
+            snprintf(err, errlen, "cuDeviceGetByPCIBusId not available in libcuda");
+            cuda_free_functions(&c->cu);
+            free(c);
+            return NULL;
+        }
+        r = c->cu->cuDeviceGetByPCIBusId(&dev, pci_bus_id);
+    } else {
+        r = c->cu->cuDeviceGet(&dev, 0);
+    }
+    if (r || (r = c->cu->cuCtxCreate(&c->ctx, 0, dev))) {
         cuda_fail(c, r, "CUDA context", err, errlen);
+        cuda_free_functions(&c->cu);
         free(c);
         return NULL;
     }
@@ -131,6 +149,10 @@ rm_cuda *rm_cuda_open(char *err, int errlen) {
     CUcontext dummy;
     c->cu->cuCtxPopCurrent(&dummy);
     return c;
+}
+
+rm_cuda *rm_cuda_open(char *err, int errlen) {
+    return rm_cuda_open_pci(NULL, err, errlen);
 }
 
 // Import memory exported by Vulkan (an opaque fd; CUDA takes the fd over) and return a device

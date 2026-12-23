@@ -81,29 +81,47 @@ pub fn adapter_info_of(device: &str) -> Result<((u32, i32), String)> {
     bail!("DXGI lists no output {device}")
 }
 
-/// The hardware DXGI adapter with the largest dedicated video memory (what Session-0 UMDF
-/// `CompareGPUs` selects when `vdd_settings.xml` says `<friendlyname>default</friendlyname>`
-/// and `EnumOutputs` returns empty in Session 0).
-pub fn highest_vram_hardware_adapter() -> Result<Option<((u32, i32), String)>> {
+/// A hardware DXGI graphics adapter present on this PC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuAdapter {
+    pub name: String,
+    pub luid: (u32, i32),
+    pub vram_mb: u64,
+    pub vendor: u32,
+}
+
+/// All hardware DXGI adapters on this PC, deduplicated by LUID and sorted by dedicated VRAM
+/// descending. Software adapters (such as Microsoft Basic Render Driver / WARP) are skipped.
+pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
     use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
     // SAFETY: plain DXGI enumeration calls.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
-        let mut best: Option<(usize, (u32, i32), String)> = None;
+        let mut out: Vec<GpuAdapter> = Vec::new();
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
             let Ok(ad) = adapter.GetDesc1() else { continue };
             if ad.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || ad.VendorId == 0x1414 {
                 continue;
             }
-            let vram = ad.DedicatedVideoMemory;
-            if best.as_ref().is_none_or(|b| vram > b.0) {
-                let gpu = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').trim().to_owned();
-                best = Some((vram, (ad.AdapterLuid.LowPart, ad.AdapterLuid.HighPart), gpu));
+            let luid = (ad.AdapterLuid.LowPart, ad.AdapterLuid.HighPart);
+            if out.iter().any(|g| g.luid == luid) {
+                continue;
             }
+            let name = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').trim().to_owned();
+            let vram_mb = (ad.DedicatedVideoMemory / (1024 * 1024)) as u64;
+            out.push(GpuAdapter { name, luid, vram_mb, vendor: ad.VendorId });
         }
-        Ok(best.map(|(_, luid, gpu)| (luid, gpu)))
+        out.sort_by(|a, b| b.vram_mb.cmp(&a.vram_mb));
+        Ok(out)
     }
+}
+
+/// The hardware DXGI adapter with the largest dedicated video memory (what Session-0 UMDF
+/// `CompareGPUs` selects when `vdd_settings.xml` says `<friendlyname>default</friendlyname>`
+/// and `EnumOutputs` returns empty in Session 0).
+pub fn highest_vram_hardware_adapter() -> Result<Option<((u32, i32), String)>> {
+    Ok(hardware_adapters()?.into_iter().next().map(|g| (g.luid, g.name)))
 }
 
 /// The screen as Desktop Duplication has it.

@@ -134,7 +134,7 @@ fn main() -> Result<()> {
     allowed.set_input_backend_mode(input_backend);
     allowed.input_status.set_requested(input_backend);
     tracing::debug!(input_backend = %allowed.input_backend_mode(), "configured input backend mode");
-    gpu::set_choice(saved.graphics == "integrated");
+    gpu::set_choice(&saved.graphics);
     let features = control::features(&allowed);
     if daemon {
         // Explicit --socket stays fixed; otherwise prefer the system daemon socket whenever it

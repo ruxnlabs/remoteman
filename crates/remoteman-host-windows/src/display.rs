@@ -720,6 +720,8 @@ pub struct Screen {
     /// Only mirrors: the driver isn't used at all, and nothing here touches the desktop (a test
     /// host that isn't elevated).
     mirror_only: bool,
+    /// The GPU name the display driver is expected to render on (for status reporting).
+    active_gpu: String,
 }
 
 /// On a PC with screens of its own, between devices: every few seconds, take the driver's
@@ -774,20 +776,26 @@ fn watch_between_devices(layout: std::path::PathBuf, busy: Arc<std::sync::atomic
 
 impl Screen {
     /// Open the driver. `state` is the host's state folder, where the PC's screens are written
-    /// down while a device's monitor is on the desktop.
-    pub fn open(state: &std::path::Path) -> Result<Self> {
-        let mut driver = Driver::open()?;
+    /// down while a device's monitor is on the desktop. `preferred_gpu` is an optional explicit
+    /// DXGI adapter friendly name from the host settings (`None` = Automatic).
+    pub fn open(state: &std::path::Path, preferred_gpu: Option<&str>) -> Result<Self> {
+        let driver = Driver::open()?;
         driver.ping()?;
         let layout = state.join("screens.txt");
         let driver_list = driver_names();
         // A PC with screens of its own; or one whose screens a dead host left off (its layout
         // file says so).
         let pc = outputs().iter().any(|o| !driver_list.contains(&o.device)) || layout.exists();
-        if pc {
-            if let Some(reopened) = align_driver_gpu_to_primary_display(&driver, &driver_list) {
-                driver = reopened;
+        let active_gpu = match apply_gpu_preference(&driver, preferred_gpu, pc) {
+            Ok(name) => name,
+            Err(e) => {
+                tracing::warn!("could not apply GPU preference: {e:#}");
+                configured_vdd_gpu()
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .or_else(|| crate::mirror::highest_vram_hardware_adapter().ok().flatten().map(|(_, n)| n))
+                    .unwrap_or_default()
             }
-        }
+        };
         let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         if pc {
             {
@@ -809,11 +817,11 @@ impl Screen {
             // (A driver that unplugs its monitors between devices may list none now.)
             let first = driver_output(0).map(|o| o.device).unwrap_or_default();
             tracing::info!(driver = %driver.path, first = %first, "display driver; this PC has screens of its own, so the driver's monitors are plugged in only while a device is here");
-            return Ok(Self { driver: Arc::new(driver), pc, layout, device: first, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false });
+            return Ok(Self { driver: Arc::new(driver), pc, layout, device: first, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false, active_gpu });
         }
         let (output, sure) = find_output()?;
-        tracing::info!(driver = %driver.path, output = %output.device, adapter = %output.description, recognised = sure, "display driver");
-        Ok(Self { driver: Arc::new(driver), pc, layout, device: output.device, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false })
+        tracing::info!(driver = %driver.path, output = %output.device, adapter = %output.description, gpu = %active_gpu, recognised = sure, "display driver");
+        Ok(Self { driver: Arc::new(driver), pc, layout, device: output.device, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false, active_gpu })
     }
 
     // Join outside ARRANGING: the observer can be waiting to acquire it.
@@ -844,7 +852,12 @@ impl Screen {
             had_third: false,
             mirrored: false,
             mirror_only: true,
+            active_gpu: String::new(),
         }
+    }
+
+    pub fn active_gpu(&self) -> &str {
+        &self.active_gpu
     }
 
     pub fn only_mirrors(&self) -> bool {
@@ -1541,6 +1554,8 @@ pub fn nudge(at: (i32, i32)) {
     }
 }
 
+pub const VDD_SETTINGS_PATH: &str = r"C:\ProgramData\remoteman\display\vdd_settings.xml";
+
 /// Extracts the trimmed `<friendlyname>...</friendlyname>` value from `vdd_settings.xml`.
 fn vdd_friendly_gpu(xml: &str) -> Option<&str> {
     let open = "<friendlyname>";
@@ -1550,53 +1565,60 @@ fn vdd_friendly_gpu(xml: &str) -> Option<&str> {
     Some(xml[start..end].trim())
 }
 
-/// On multi-GPU PCs where a secondary compute/AI GPU has more VRAM than the GPU driving the
-/// primary monitor, the UMDF display driver runs in Session 0 where `IDXGIAdapter::EnumOutputs`
-/// returns empty, so `<friendlyname>default</friendlyname>` falls back to highest-VRAM and lands
-/// on the wrong GPU. From Console Session 1 (where DXGI sees physical outputs), if the driver's
-/// settings file still says `default` and the primary physical monitor's GPU differs from the
-/// highest-VRAM hardware GPU, issue `SETGPU "<primary GPU>"` once and reopen the driver.
-fn align_driver_gpu_to_primary_display(driver: &Driver, driver_list: &[String]) -> Option<Driver> {
-    const SETTINGS_PATH: &str = r"C:\ProgramData\remoteman\display\vdd_settings.xml";
-    let xml = std::fs::read_to_string(SETTINGS_PATH).ok()?;
-    let configured = vdd_friendly_gpu(&xml)?;
-    if !configured.eq_ignore_ascii_case("default") && !configured.is_empty() {
-        return None;
-    }
-    let primary = outputs().into_iter().find(|o| o.primary && !driver_list.contains(&o.device))?;
-    let (primary_luid, primary_name) = crate::mirror::adapter_info_of(&primary.device).ok()?;
-    if primary_name.is_empty() || primary_name.contains('"') {
-        return None;
-    }
-    let Some((highest_luid, highest_name)) = crate::mirror::highest_vram_hardware_adapter().ok().flatten() else {
-        return None;
-    };
-    if primary_luid == highest_luid {
-        return None;
-    }
-    tracing::info!(
-        primary_display = %primary.device,
-        primary_gpu = %primary_name,
-        highest_vram_gpu = %highest_name,
-        "vdd_settings.xml uses default GPU on a multi-GPU PC; selecting the primary-display GPU"
-    );
-    if let Err(e) = driver.command(&format!("SETGPU \"{primary_name}\"")) {
-        tracing::warn!("SETGPU failed: {e:#}");
-        return None;
-    }
-    // SETGPU updates vdd_settings.xml and reloads the UMDF device; wait for the interface to return.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(250));
-        if let Ok(reopened) = Driver::open()
-            && reopened.ping().is_ok()
-        {
-            tracing::info!(gpu = %primary_name, "display driver reloaded on primary-display GPU");
-            return Some(reopened);
+/// Returns the `<friendlyname>` currently configured in `vdd_settings.xml`, if readable.
+pub fn configured_vdd_gpu() -> Option<String> {
+    let xml = std::fs::read_to_string(VDD_SETTINGS_PATH).ok()?;
+    vdd_friendly_gpu(&xml).map(str::to_owned)
+}
+
+/// Applies the requested GPU preference (`None` = Automatic, `Some(name)` = explicit adapter name)
+/// to the virtual display driver via `SETGPU` when it differs from `vdd_settings.xml`.
+/// Returns the displayable name of the GPU the driver is expected to render on.
+pub fn apply_gpu_preference(driver: &Driver, preferred: Option<&str>, pc: bool) -> Result<String> {
+    let explicit = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"));
+    let (target, active_name) = if let Some(name) = explicit {
+        anyhow::ensure!(!name.contains('"'), "invalid GPU name {name:?}");
+        (name.to_owned(), name.to_owned())
+    } else if pc {
+        let driver_list = driver_names();
+        let primary = outputs().into_iter().find(|o| o.primary && !driver_list.contains(&o.device));
+        let primary_info = primary.and_then(|p| crate::mirror::adapter_info_of(&p.device).ok());
+        let highest = crate::mirror::highest_vram_hardware_adapter().ok().flatten();
+        match (primary_info, highest) {
+            (Some((primary_luid, primary_name)), Some((highest_luid, _)))
+                if !primary_name.is_empty() && !primary_name.contains('"') && primary_luid != highest_luid =>
+            {
+                (primary_name.clone(), primary_name)
+            }
+            (Some((_, primary_name)), _) if !primary_name.is_empty() => ("default".to_owned(), primary_name),
+            (_, Some((_, highest_name))) => ("default".to_owned(), highest_name),
+            _ => ("default".to_owned(), String::new()),
         }
+    } else {
+        let highest_name = crate::mirror::highest_vram_hardware_adapter()
+            .ok()
+            .flatten()
+            .map(|(_, n)| n)
+            .unwrap_or_default();
+        ("default".to_owned(), highest_name)
+    };
+
+    let current = configured_vdd_gpu().unwrap_or_default();
+    if current.eq_ignore_ascii_case(&target) || (target == "default" && current.is_empty()) {
+        return Ok(active_name);
     }
-    tracing::warn!("display driver did not reopen within 6 s after SETGPU");
-    None
+
+    tracing::info!(from = %current, to = %target, "switching virtual display driver GPU via SETGPU");
+    driver.reload_gpu(&target)?;
+    if pc {
+        let _alone = arranging();
+        crate::desk::follow();
+        let _ = ccd::drop_driver(None);
+    }
+    tracing::info!(gpu = %active_name, target = %target, "display driver reloaded on selected GPU");
+    Ok(active_name)
 }
 
 /// The frame channel of the driver's monitor, if it is there yet (see [`Driver::open_channel`]).

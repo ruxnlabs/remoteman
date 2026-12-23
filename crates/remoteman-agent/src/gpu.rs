@@ -15,8 +15,7 @@
 
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use remoteman_core::{self as control, Mode};
@@ -28,37 +27,56 @@ use remoteman_gpu::{Chroma, Converter};
 #[derive(Debug)]
 pub enum Backend {
     /// `across`: the compositor is on another card, and its buffers are linear.
-    Nvenc { across: bool },
-    Vaapi { node: PathBuf, caps: Caps, across: bool },
+    Nvenc { node: Option<PathBuf>, bus: Option<String>, name: String, across: bool },
+    Vaapi { node: PathBuf, caps: Caps, name: String, across: bool },
 }
 
 impl Backend {
     fn across(&self) -> bool {
         match self {
-            Backend::Nvenc { across } | Backend::Vaapi { across, .. } => *across,
+            Backend::Nvenc { across, .. } | Backend::Vaapi { across, .. } => *across,
         }
     }
 }
 
-static INTEGRATED: AtomicBool = AtomicBool::new(false);
+static CHOICE: Mutex<String> = Mutex::new(String::new());
 
-/// The owner's choice, from the saved settings: the integrated card where there are two.
-/// Before the first session (the encoder is chosen then, once).
-pub fn set_choice(integrated: bool) {
-    INTEGRATED.store(integrated, Ordering::Relaxed);
+/// The owner's choice, from the saved settings (`auto`, `discrete`, `integrated`, a PCI bus ID,
+/// or a DRM render node). Must be set before the first session (the encoder is chosen then, once).
+pub fn set_choice(choice: &str) {
+    let trimmed = choice.trim();
+    *CHOICE.lock().unwrap() = if trimmed.is_empty() { "auto".into() } else { trimmed.to_owned() };
 }
 
-fn integrated_chosen() -> bool {
-    match std::env::var("REMOTEMAN_GPU").as_deref() {
-        Ok("integrated") => true,
-        Ok("discrete") => false,
-        _ => INTEGRATED.load(Ordering::Relaxed),
+fn chosen_setting() -> String {
+    if let Ok(env) = std::env::var("REMOTEMAN_GPU") {
+        let trimmed = env.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
     }
+    let stored = CHOICE.lock().unwrap().clone();
+    if stored.is_empty() { "auto".into() } else { stored }
 }
 
 /// Whether this computer has more than one graphics card (for the window to offer a choice).
 pub fn two_cards() -> bool {
     std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("renderD")).count() > 1
+}
+
+/// The graphics cards present on this machine, cached so 1 Hz status polling never wakes a
+/// sleeping discrete GPU repeatedly. On single-GPU machines this skips Vulkan enumeration.
+pub fn available_cards() -> Vec<Card> {
+    static CARDS: OnceLock<Vec<Card>> = OnceLock::new();
+    CARDS
+        .get_or_init(|| {
+            if two_cards() {
+                cards::cards()
+            } else {
+                cards::cards_quietly()
+            }
+        })
+        .clone()
 }
 
 /// The encoder chosen, in words, for the window; empty before the first session.
@@ -67,8 +85,14 @@ pub fn encoding_on() -> String {
     match CHOSEN.get() {
         Some(b) => CHOSEN_WORDS
             .get_or_init(|| match b {
-                Backend::Nvenc { across } => format!("NVENC{}", if *across { ", reading the integrated card's pictures" } else { "" }),
-                Backend::Vaapi { node, caps, across } => format!("VA-API on {} ({}){}", node.display(), caps.vendor, if *across { ", reading the integrated card's pictures" } else { "" }),
+                Backend::Nvenc { name, across, .. } => {
+                    let base = if name.is_empty() { "NVENC".to_owned() } else { format!("NVENC on {name}") };
+                    format!("{base}{}", if *across { " (cross-GPU)" } else { "" })
+                }
+                Backend::Vaapi { node, caps, name, across } => {
+                    let label = if name.is_empty() { node.display().to_string() } else { name.clone() };
+                    format!("VA-API on {label} ({}){}", caps.vendor, if *across { " (cross-GPU)" } else { "" })
+                }
             })
             .clone(),
         None => String::new(),
@@ -86,9 +110,9 @@ pub fn backend() -> &'static Backend {
     })
 }
 
-fn vaapi_on(node: PathBuf, across: bool) -> Option<Backend> {
+fn vaapi_on(node: PathBuf, name: String, across: bool) -> Option<Backend> {
     match vaapi::probe(&node) {
-        Some(caps) if caps.convert && (caps.hevc8 || caps.hevc10 || caps.av1_8 || caps.av1_10) => Some(Backend::Vaapi { node, caps, across }),
+        Some(caps) if caps.convert && (caps.hevc8 || caps.hevc10 || caps.av1_8 || caps.av1_10) => Some(Backend::Vaapi { node, caps, name, across }),
         Some(caps) => {
             tracing::warn!(node = %node.display(), ?caps, "this GPU encodes nothing remoteman sends through VA-API");
             None
@@ -97,15 +121,74 @@ fn vaapi_on(node: PathBuf, across: bool) -> Option<Backend> {
     }
 }
 
+fn open_card(target: &Card, main: Option<&Card>) -> Option<Backend> {
+    let across = main.is_some_and(|m| m.bus != target.bus);
+    if target.vendor == Some(cards::NVIDIA) {
+        if across {
+            let main = main?;
+            if let Err(e) = try_nvenc_across(main, target) {
+                tracing::warn!(
+                    desktop = %main.node.display(),
+                    target = %target.node.display(),
+                    "selected NVIDIA GPU can't take the desktop GPU's pictures ({e:#})"
+                );
+                return None;
+            }
+        }
+        return Some(Backend::Nvenc {
+            node: Some(target.node.clone()),
+            bus: Some(target.bus.clone()),
+            name: target.name.clone(),
+            across,
+        });
+    }
+    let backend = vaapi_on(target.node.clone(), target.name.clone(), across)?;
+    if across {
+        let main = main?;
+        if let Err(e) = try_vaapi_across(main, target) {
+            tracing::warn!(
+                desktop = %main.node.display(),
+                target = %target.node.display(),
+                "selected VA-API GPU can't take the desktop GPU's pictures ({e:#})"
+            );
+            return None;
+        }
+    }
+    Some(backend)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetPlan {
+    Explicit(String),
+    Integrated,
+    Auto,
+}
+
+fn plan_choice(choice: &str, all: &[Card]) -> TargetPlan {
+    let trimmed = choice.trim();
+    if let Some(card) = cards::card_by_selector(trimmed, all) {
+        return TargetPlan::Explicit(card.bus.clone());
+    }
+    if trimmed.eq_ignore_ascii_case("integrated") {
+        TargetPlan::Integrated
+    } else {
+        TargetPlan::Auto
+    }
+}
+
 fn choose() -> Backend {
     match std::env::var("REMOTEMAN_ENCODER").ok().as_deref() {
-        Some("nvenc") => return Backend::Nvenc { across: false },
+        Some("nvenc") => return Backend::Nvenc { node: None, bus: None, name: "NVIDIA".into(), across: false },
         Some(v) if v.starts_with("vaapi") => {
+            let all = cards::cards();
             let nodes = match v.strip_prefix("vaapi:") {
                 Some(node) => vec![PathBuf::from(node)],
                 None => vaapi::render_nodes().into_iter().filter(|n| vendor(n) != Some(0x10de)).collect(),
             };
-            if let Some(b) = nodes.into_iter().find_map(|n| vaapi_on(n, false)) {
+            if let Some(b) = nodes.into_iter().find_map(|n| {
+                let name = all.iter().find(|c| c.node == n).map(|c| c.name.clone()).unwrap_or_default();
+                vaapi_on(n, name, false)
+            }) {
                 return b;
             }
             tracing::warn!("REMOTEMAN_ENCODER={v}, but no GPU here encodes through VA-API");
@@ -113,46 +196,68 @@ fn choose() -> Backend {
         Some(v) => tracing::warn!("REMOTEMAN_ENCODER={v} is not nvenc, vaapi or vaapi:NODE; ignored"),
         None => {}
     }
-    let Some(node) = primary() else { return Backend::Nvenc { across: false } };
-    if !integrated_chosen() && let Some(b) = discrete_across(&node) {
+    let Some(primary_node) = primary() else {
+        return Backend::Nvenc { node: None, bus: None, name: "NVIDIA".into(), across: false };
+    };
+    let all = cards::cards();
+    let main = all.iter().find(|c| c.node == primary_node);
+    let choice = chosen_setting();
+    match plan_choice(&choice, &all) {
+        TargetPlan::Explicit(bus) => {
+            if let Some(target) = all.iter().find(|c| c.bus == bus) {
+                tracing::info!(
+                    choice = %choice,
+                    target = %target.node.display(),
+                    bus = %target.bus,
+                    "trying explicitly selected GPU"
+                );
+                if let Some(b) = open_card(target, main) {
+                    return b;
+                }
+                tracing::warn!(target = %target.node.display(), "selected GPU could not be used; falling back to the desktop GPU");
+            }
+        }
+        TargetPlan::Integrated => {
+            if let Some(main) = main
+                && main.discrete
+                && let Some(igpu) = all.iter().find(|c| !c.discrete)
+            {
+                tracing::info!(desktop = %main.node.display(), integrated = %igpu.node.display(), "the desktop is on a discrete card; trying the integrated one");
+                if let Some(b) = open_card(igpu, Some(main)) {
+                    return b;
+                }
+                tracing::warn!("the integrated card can't take the discrete card's pictures; encoding on the desktop GPU");
+            }
+        }
+        TargetPlan::Auto => {
+            if let Some(main) = main
+                && let Some(other) = cards::discrete_instead_of(main, &all)
+            {
+                tracing::info!(desktop = %main.node.display(), discrete = %other.node.display(), "the desktop is on the integrated card; trying the discrete one");
+                if let Some(b) = open_card(&other, Some(main)) {
+                    return b;
+                }
+                tracing::warn!("the discrete card can't take the integrated card's pictures; encoding on the integrated card");
+            }
+        }
+    }
+    if let Some(main) = main
+        && let Some(b) = open_card(main, Some(main))
+    {
         return b;
     }
-    if vendor(&node) == Some(0x10de) {
-        return Backend::Nvenc { across: false };
+    if vendor(&primary_node) == Some(0x10de) {
+        return Backend::Nvenc { node: Some(primary_node), bus: None, name: "NVIDIA".into(), across: false };
     }
-    vaapi_on(node, false).unwrap_or(Backend::Nvenc { across: false })
-}
-
-/// The discrete card, reading the compositor's pictures across, when the compositor is on
-/// the integrated one and the discrete card can take them.
-fn discrete_across(primary: &Path) -> Option<Backend> {
-    let all = cards::cards();
-    let main = all.iter().find(|c| c.node == primary)?;
-    let other = cards::discrete_instead_of(main, &all)?;
-    tracing::info!(desktop = %main.node.display(), discrete = %other.node.display(), "the desktop is on the integrated card; trying the discrete one");
-    let tried = if other.vendor == Some(cards::NVIDIA) {
-        try_nvenc_across(main).map(|()| Backend::Nvenc { across: true })
-    } else {
-        match vaapi_on(other.node.clone(), true) {
-            Some(b) => try_vaapi_across(main, &other).map(|()| b),
-            None => Err(anyhow::anyhow!("no VA-API encoding there")),
-        }
-    };
-    match tried {
-        Ok(b) => Some(b),
-        Err(e) => {
-            tracing::warn!("the discrete card can't take the integrated card's pictures ({e:#}); encoding on the integrated card");
-            None
-        }
-    }
+    vaapi_on(primary_node, String::new(), false).unwrap_or(Backend::Nvenc { node: None, bus: None, name: "NVIDIA".into(), across: false })
 }
 
 const TRY: (u32, u32) = (256, 256);
 
-/// Make a linear picture on the compositor's card and have the NVIDIA converter read it.
-fn try_nvenc_across(main: &Card) -> Result<()> {
+/// Make a linear picture on the compositor's card and have the target NVIDIA converter read it.
+fn try_nvenc_across(main: &Card, target: &Card) -> Result<()> {
     let pic = remoteman_gpu::cross::linear_on(&main.node, TRY.0, TRY.1)?;
-    let mut conv = Converter::new(TRY.0, TRY.1, Chroma::C420, 1).context("Vulkan converter")?;
+    let mut conv = Converter::new_on_device_with_depth(Some(&target.node), TRY.0, TRY.1, Chroma::C420, 10, 1).context("Vulkan converter")?;
     let out = conv.convert(std::os::fd::AsRawFd::as_raw_fd(&pic.fd), remoteman_gpu::cross::LINEAR, pic.offset, pic.stride, 0);
     for s in &mut conv.slots {
         if s.fd >= 0 {
@@ -285,18 +390,18 @@ impl Conv {
 
 /// What the encoder thread opens its encoder from.
 pub enum Opener {
-    Nv { inputs: Vec<(OwnedFd, u64)>, pitch: u32, depth: u8 },
+    Nv { inputs: Vec<(OwnedFd, u64)>, pitch: u32, depth: u8, bus: Option<String> },
     Va(vaapi::Encoder),
 }
 
 impl Opener {
     pub fn open_tuned(self, cfg: &Config, tuning: &WanEncodeTuning) -> Result<Enc> {
         match self {
-            Opener::Nv { inputs, pitch, depth } => {
+            Opener::Nv { inputs, pitch, depth, bus } => {
                 // Keep NVENC's registered surface format (`NV12` vs `P010`/4:4:4) locked to the
                 // converter slot depth; `OwnedFd` closes any unused fds on early error.
                 let tuning = (*tuning).with_depth(depth);
-                let mut enc = Encoder::new_tuned(cfg, &tuning)?;
+                let mut enc = Encoder::new_tuned_on(bus.as_deref(), cfg, &tuning)?;
                 for (fd, size) in inputs {
                     enc.add_input(fd.into_raw_fd(), size, pitch)?;
                 }
@@ -431,13 +536,13 @@ pub fn open(
         control::Codec::Av1 => Codec::Av1,
     };
     let (conv, mut modifiers, opener) = match backend() {
-        Backend::Nvenc { .. } => {
+        Backend::Nvenc { node, bus, .. } => {
             validate_nvenc_mode(mode)?;
             let chroma = match mode.chroma {
                 control::Chroma::C420 => Chroma::C420,
                 control::Chroma::C444 => Chroma::C444,
             };
-            let mut conv = Converter::new_with_depth(width, height, chroma, mode.depth, slots).context("Vulkan converter")?;
+            let mut conv = Converter::new_on_device_with_depth(node.as_deref(), width, height, chroma, mode.depth, slots).context("Vulkan converter")?;
             let modifiers = conv.modifiers()?;
             let pitch = conv.pitch;
             let inputs: Vec<(OwnedFd, u64)> = conv
@@ -451,7 +556,7 @@ pub fn open(
                     Ok((unsafe { OwnedFd::from_raw_fd(raw) }, s.size))
                 })
                 .collect::<Result<_>>()?;
-            (Conv::Nv(conv), modifiers, Opener::Nv { inputs, pitch, depth: mode.depth })
+            (Conv::Nv(conv), modifiers, Opener::Nv { inputs, pitch, depth: mode.depth, bus: bus.clone() })
         }
         Backend::Vaapi { node, caps, .. } => {
             anyhow::ensure!(mode.chroma == control::Chroma::C420 && caps.encodes(codec, mode.depth), "{} doesn't encode {mode:?}", node.display());
@@ -480,7 +585,7 @@ mod tests {
     fn nvenc_modes_advertise_8bit_sdr_420_only_and_never_444() {
         use control::{Chroma::*, Codec::*};
         let m = |codec, chroma, depth| Mode { codec, chroma, depth };
-        let modes = modes_for_backend(&Backend::Nvenc { across: false });
+        let modes = modes_for_backend(&Backend::Nvenc { node: None, bus: None, name: "NVIDIA".into(), across: false });
         assert_eq!(
             modes,
             vec![
@@ -512,6 +617,7 @@ mod tests {
         let hevc_only = Backend::Vaapi {
             node: PathBuf::from("/dev/dri/renderD128"),
             caps: Caps { hevc8: true, hevc10: true, av1_8: false, av1_10: false, convert: true, vendor: "test".into() },
+            name: "test".into(),
             across: false,
         };
         assert_eq!(modes_for_backend(&hevc_only), vec![m(Hevc, C420, 10), m(Hevc, C420, 8)]);
@@ -520,6 +626,7 @@ mod tests {
         let full = Backend::Vaapi {
             node: PathBuf::from("/dev/dri/renderD128"),
             caps: Caps { hevc8: true, hevc10: true, av1_8: true, av1_10: true, convert: true, vendor: "test".into() },
+            name: "test".into(),
             across: false,
         };
         assert_eq!(
@@ -531,6 +638,7 @@ mod tests {
         let eight_only = Backend::Vaapi {
             node: PathBuf::from("/dev/dri/renderD128"),
             caps: Caps { hevc8: true, hevc10: false, av1_8: true, av1_10: false, convert: true, vendor: "test".into() },
+            name: "test".into(),
             across: false,
         };
         assert_eq!(modes_for_backend(&eight_only), vec![m(Av1, C420, 8), m(Hevc, C420, 8)]);
@@ -539,9 +647,25 @@ mod tests {
         let no_vpp = Backend::Vaapi {
             node: PathBuf::from("/dev/dri/renderD128"),
             caps: Caps { hevc8: true, hevc10: true, av1_8: true, av1_10: true, convert: false, vendor: "test".into() },
+            name: "test".into(),
             across: false,
         };
         assert!(modes_for_backend(&no_vpp).is_empty());
+    }
+
+    #[test]
+    fn plan_choice_handles_modes_and_selectors() {
+        let all = [
+            Card { node: PathBuf::from("/dev/dri/renderD128"), vendor: Some(0x10de), bus: "0000:01:00.0".into(), name: "RTX 4090".into(), discrete: true },
+            Card { node: PathBuf::from("/dev/dri/renderD129"), vendor: Some(0x10de), bus: "0000:0b:00.0".into(), name: "RTX 4070".into(), discrete: true },
+        ];
+        assert_eq!(plan_choice("auto", &all), TargetPlan::Auto);
+        assert_eq!(plan_choice("discrete", &all), TargetPlan::Auto);
+        assert_eq!(plan_choice("integrated", &all), TargetPlan::Integrated);
+        assert_eq!(plan_choice("0000:0b:00.0", &all), TargetPlan::Explicit("0000:0b:00.0".into()));
+        assert_eq!(plan_choice("/dev/dri/renderD128", &all), TargetPlan::Explicit("0000:01:00.0".into()));
+        assert_eq!(plan_choice("renderD129", &all), TargetPlan::Explicit("0000:0b:00.0".into()));
+        assert_eq!(plan_choice("unknown", &all), TargetPlan::Auto);
     }
 
     /// On a computer with two cards: the cards as told apart, and whether each can read a
@@ -557,7 +681,7 @@ mod tests {
         println!("compositor's (Mutter's rule): {:?}", primary());
         for from in &all {
             for to in all.iter().filter(|c| c.bus != from.bus) {
-                let tried = if to.vendor == Some(cards::NVIDIA) { try_nvenc_across(from) } else { try_vaapi_across(from, to) };
+                let tried = if to.vendor == Some(cards::NVIDIA) { try_nvenc_across(from, to) } else { try_vaapi_across(from, to) };
                 println!("{} -> {}: {:?}", from.node.display(), to.node.display(), tried.map_err(|e| format!("{e:#}")));
             }
         }

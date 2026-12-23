@@ -20,12 +20,14 @@ pub struct Card {
     pub vendor: Option<u32>,
     /// Its device's name in sysfs, e.g. `0000:01:00.0` for a PCI card.
     pub bus: String,
+    /// Human-readable device name (from Vulkan when available, else vendor fallback).
+    pub name: String,
     pub discrete: bool,
 }
 
 /// Every card with a render node, one per device, in render node order.
 pub fn cards() -> Vec<Card> {
-    list(vulkan_types())
+    list(vulkan_info())
 }
 
 /// The same without asking Vulkan, which loads every card's driver and can wake a discrete
@@ -34,7 +36,16 @@ pub fn cards_quietly() -> Vec<Card> {
     list(Vec::new())
 }
 
-fn list(types: Vec<((i64, i64), vk::PhysicalDeviceType)>) -> Vec<Card> {
+fn fallback_name(vendor: Option<u32>) -> String {
+    match vendor {
+        Some(NVIDIA) => "NVIDIA GPU".into(),
+        Some(0x1002) => "AMD GPU".into(),
+        Some(0x8086) => "Intel GPU".into(),
+        _ => "GPU".into(),
+    }
+}
+
+fn list(info: Vec<((i64, i64), vk::PhysicalDeviceType, String)>) -> Vec<Card> {
     let mut nodes: Vec<PathBuf> = std::fs::read_dir("/sys/class/drm").into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("renderD"))).collect();
     nodes.sort();
     let mut all: Vec<Card> = Vec::new();
@@ -46,15 +57,35 @@ fn list(types: Vec<((i64, i64), vk::PhysicalDeviceType)>) -> Vec<Card> {
             continue;
         }
         let node = Path::new("/dev/dri").join(&name);
+        let vendor = hex(&device.join("vendor"));
         let rdev = std::fs::metadata(&node).map(|m| m.rdev()).ok();
-        let said = rdev.and_then(|r| types.iter().find(|t| t.0 == (libc::major(r) as i64, libc::minor(r) as i64)).map(|t| t.1));
+        let said = rdev.and_then(|r| info.iter().find(|t| t.0 == (libc::major(r) as i64, libc::minor(r) as i64)));
         let discrete = match said {
-            Some(kind) => kind == vk::PhysicalDeviceType::DISCRETE_GPU,
+            Some((_, kind, _)) => *kind == vk::PhysicalDeviceType::DISCRETE_GPU,
             None => std::fs::read_to_string(device.join("boot_vga")).map_or(true, |s| s.trim() != "1"),
         };
-        all.push(Card { node, vendor: hex(&device.join("vendor")), bus, discrete });
+        let label = said
+            .map(|(_, _, dev_name)| dev_name.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| fallback_name(vendor));
+        all.push(Card { node, vendor, bus, name: label, discrete });
     }
     all
+}
+
+/// Find a card matching a user selector: PCI bus ID (case-insensitive, e.g. `0000:01:00.0`),
+/// full render node path (e.g. `/dev/dri/renderD128`), or render node basename (`renderD128`).
+pub fn card_by_selector<'a>(selector: &str, all: &'a [Card]) -> Option<&'a Card> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return None;
+    }
+    all.iter().find(|c| {
+        c.bus.eq_ignore_ascii_case(sel)
+            || c.node.to_string_lossy() == sel
+            || c.node.file_name().is_some_and(|n| n.to_string_lossy() == sel)
+    })
 }
 
 /// The card a DRM device number (a render or primary node) belongs to.
@@ -81,8 +112,8 @@ fn hex(path: &Path) -> Option<u32> {
     u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
 }
 
-/// Each Vulkan device's render node number and type.
-fn vulkan_types() -> Vec<((i64, i64), vk::PhysicalDeviceType)> {
+/// Each Vulkan device's render node number, type, and device name.
+fn vulkan_info() -> Vec<((i64, i64), vk::PhysicalDeviceType, String)> {
     let Ok((_, instance)) = crate::vulkan() else { return Vec::new() };
     // SAFETY: plain queries on the program's instance.
     unsafe {
@@ -99,7 +130,8 @@ fn vulkan_types() -> Vec<((i64, i64), vk::PhysicalDeviceType)> {
                 instance.get_physical_device_properties2(p, &mut props);
                 // Copied out first: `props` holds `drm` borrowed until its last use.
                 let kind = props.properties.device_type;
-                (drm.has_render == vk::TRUE).then_some(((drm.render_major, drm.render_minor), kind))
+                let dev_name = std::ffi::CStr::from_ptr(props.properties.device_name.as_ptr()).to_string_lossy().trim().to_owned();
+                (drm.has_render == vk::TRUE).then_some(((drm.render_major, drm.render_minor), kind, dev_name))
             })
             .collect()
     }
@@ -110,7 +142,7 @@ mod tests {
     use super::*;
 
     fn card(n: u32, vendor: u32, bus: &str, discrete: bool) -> Card {
-        Card { node: PathBuf::from(format!("/dev/dri/renderD{n}")), vendor: Some(vendor), bus: bus.into(), discrete }
+        Card { node: PathBuf::from(format!("/dev/dri/renderD{n}")), vendor: Some(vendor), bus: bus.into(), name: fallback_name(Some(vendor)), discrete }
     }
 
     #[test]
@@ -128,5 +160,18 @@ mod tests {
         assert_eq!(discrete_instead_of(&nvidia, &[amd_apu.clone(), nvidia.clone()]), None);
         // Only one card.
         assert_eq!(discrete_instead_of(&intel, std::slice::from_ref(&intel)), None);
+    }
+
+    #[test]
+    fn selector_matches_bus_path_and_basename() {
+        let c1 = card(128, NVIDIA, "0000:01:00.0", true);
+        let c2 = card(129, NVIDIA, "0000:0b:00.0", true);
+        let all = [c1.clone(), c2.clone()];
+        assert_eq!(card_by_selector("0000:01:00.0", &all), Some(&c1));
+        assert_eq!(card_by_selector("0000:0B:00.0", &all), Some(&c2));
+        assert_eq!(card_by_selector(" /dev/dri/renderD129 ", &all), Some(&c2));
+        assert_eq!(card_by_selector("renderD128", &all), Some(&c1));
+        assert_eq!(card_by_selector("0000:99:00.0", &all), None);
+        assert_eq!(card_by_selector("", &all), None);
     }
 }
