@@ -60,6 +60,8 @@ impl BlobSender {
 /// Carry one blob out: open a stream, write the kind, the header and whatever `rx` yields.
 pub(crate) async fn send(conn: Connection, kind: u8, header: String, mut rx: tokio::sync::mpsc::Receiver<Chunk>) {
     let Ok(mut stream) = conn.open_uni().await else { return };
+    // Keep bulk clipboard/file transfers below control and input streams.
+    let _ = stream.set_priority(-10);
     let mut head = Vec::with_capacity(5 + header.len());
     head.push(kind);
     head.extend_from_slice(&(header.len() as u32).to_le_bytes());

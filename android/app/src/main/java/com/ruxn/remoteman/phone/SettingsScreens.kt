@@ -260,6 +260,13 @@ fun SettingsScreen(model: AppModel) {
                 detail = { it.detail },
                 tinted = true,
             ) { model.codec(it) }
+            GroupDivider()
+            ToggleRow(
+                title = "Gaming Mode",
+                subtitle = "Low-latency WAN profile: AV1 / 8-bit SDR and adaptive bitrate cap",
+                checked = prefs.gamingMode,
+                onToggle = { model.gamingMode(it) },
+            )
         }
 
         SettingsGroup("Input & Controllers") {

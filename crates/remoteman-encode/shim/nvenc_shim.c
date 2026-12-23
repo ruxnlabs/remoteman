@@ -19,6 +19,12 @@
 
 #define RM_MAX_INPUTS 8
 
+// Default multiplier for the stream's first keyframe on LAN: nothing waits behind it yet, and at
+// one frame's worth it came out starved (38 KiB / 27-32 dB PSNR vs 141 KiB / 34-39 dB at 4x on
+// RTX 3080 Ti at 3440x1440 20 Mbit/s). WAN tuning lowers this to 2 to cut initial burst in half;
+// mid-stream keyframes keep to key_scale unless scaled per frame.
+#define RM_FIRST_KEY_SCALE 4
+
 typedef struct rm_cuda {
     CudaFunctions *cu;
     CUcontext ctx;
@@ -51,6 +57,18 @@ typedef struct rm_nvenc_cfg {
     uint32_t split;
 } rm_nvenc_cfg;
 
+// Extended quality and WAN rate-control tuning passed to rm_nvenc_open_v2 /
+// rm_nvenc_open_d3d11_v2 / rm_nvenc_set_tuning without changing rm_nvenc_cfg's ABI.
+typedef struct rm_nvenc_tuning {
+    uint32_t multi_pass;                // 0 = disabled, 1 = quarter-res 2-pass, 2 = full-res 2-pass
+    uint32_t spatial_aq;                // 0 = off, 1 = enableAQ = 1
+    uint32_t aq_strength;               // 1..15 when spatial_aq != 0 (0 = driver auto)
+    uint32_t bitstream_restriction_vui; // HEVC: 1 = set bitstreamRestrictionFlag = 1 in VUI
+    uint32_t first_key_scale;           // 0 = default (RM_FIRST_KEY_SCALE), else 1..16 (e.g. 2 WAN, 4 LAN)
+    uint32_t vbv_div;                   // for rm_nvenc_set_tuning: 0 = leave unchanged, else VBV divisor
+    uint32_t depth;                     // 0 or 10 = 10-bit (default), 8 = 8-bit SDR NV12 (4:2:0 !hdr_pq only)
+} rm_nvenc_tuning;
+
 typedef struct rm_nvenc {
     rm_cuda *cuda;
     NvencFunctions *nv;
@@ -64,6 +82,10 @@ typedef struct rm_nvenc {
     uint32_t long_term;   // long-term frames: what the encoder agreed to
     uint32_t engines;     // the card's encoder engines for this codec
     uint32_t split;       // the split mode the encoder was opened with (NV_ENC_SPLIT_ENCODE_MODE)
+    uint32_t preset_used;     // preset (1..7) actually accepted by the driver
+    uint32_t multi_pass_used; // NV_ENC_MULTI_PASS actually accepted by the driver
+    uint32_t spatial_aq_used; // active AQ strength (0 when Spatial AQ is off)
+    uint32_t depth_used;      // active encoded bit depth (8 or 10)
     uint32_t pitch;
     NV_ENC_REGISTERED_PTR inputs[RM_MAX_INPUTS];
     int n_inputs;
@@ -80,7 +102,8 @@ typedef struct rm_nvenc {
     NV_ENC_AV1_OBU_PAYLOAD obus[2];
     int hdr_sei;          // whether to hand it over
     int sent_first;       // the first picture, a keyframe whatever is asked, has gone
-    uint8_t key_scale;    // lowDelayKeyFrameScale for keyframes after the stream's first
+    uint8_t key_scale;       // lowDelayKeyFrameScale for keyframes after the stream's first
+    uint8_t first_key_scale; // lowDelayKeyFrameScale for the stream's first keyframe
     char err[256];
 } rm_nvenc;
 
@@ -223,35 +246,59 @@ static void av1_metadata(rm_nvenc *e, const rm_nvenc_cfg *cfg) {
     e->obus[1].payloadType = 1; e->obus[1].payloadSize = 4; e->obus[1].payload = c + 1;
 }
 
-static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void *device, const rm_nvenc_cfg *cfg, char *err, int errlen) {
-    rm_nvenc *e = calloc(1, sizeof *e);
-    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = { NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER };
-    NV_ENC_PRESET_CONFIG preset = { NV_ENC_PRESET_CONFIG_VER, 0, { NV_ENC_CONFIG_VER } };
-    NV_ENC_CREATE_BITSTREAM_BUFFER bs = { NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
+static int is_param_err(NVENCSTATUS s) {
+    return s == NV_ENC_ERR_UNSUPPORTED_PARAM || s == NV_ENC_ERR_INVALID_PARAM;
+}
+
+// 8-bit SDR fast-path (NV12) is active only when explicitly requested (tuning->depth == 8)
+// for 4:2:0 SDR streams; 4:4:4, BT.2020 PQ HDR, and legacy callers (tuning == NULL or depth == 0)
+// always stay 10-bit.
+static uint32_t effective_depth(const rm_nvenc_cfg *cfg, const rm_nvenc_tuning *tuning) {
+    if (tuning && tuning->depth == 8 && !cfg->chroma444 && !cfg->hdr_pq) {
+        return 8;
+    }
+    return 10;
+}
+
+static NV_ENC_BUFFER_FORMAT resolve_buffer_format(const rm_nvenc_cfg *cfg, uint32_t depth, int is_directx) {
+    if (cfg->chroma444) {
+        return is_directx ? NV_ENC_BUFFER_FORMAT_ABGR10 : NV_ENC_BUFFER_FORMAT_YUV444_10BIT;
+    }
+    return (depth == 8) ? NV_ENC_BUFFER_FORMAT_NV12 : NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+}
+
+static NVENCSTATUS try_init_encoder(
+    rm_nvenc *e,
+    GUID codec,
+    const rm_nvenc_cfg *cfg,
+    const rm_nvenc_tuning *tuning,
+    uint32_t depth,
+    uint32_t preset_num,
+    NV_ENC_MULTI_PASS multi_pass,
+    int use_aq,
+    uint32_t aq_strength,
+    NV_ENC_SPLIT_ENCODE_MODE split_mode
+) {
     /* Not static: the presets are const variables, not constant expressions, which MSVC's C
        compiler refuses in a static initializer (clang accepts it). */
-    const GUID presets[] = { NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID,
-                                    NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID };
-    GUID codec = cfg->codec == 1 ? NV_ENC_CODEC_AV1_GUID : NV_ENC_CODEC_HEVC_GUID;
-    GUID preset_guid = presets[(cfg->preset >= 1 && cfg->preset <= 7 ? cfg->preset : 1) - 1];
+    const GUID presets[] = {
+        NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P2_GUID, NV_ENC_PRESET_P3_GUID, NV_ENC_PRESET_P4_GUID,
+        NV_ENC_PRESET_P5_GUID, NV_ENC_PRESET_P6_GUID, NV_ENC_PRESET_P7_GUID
+    };
+    NV_ENC_PRESET_CONFIG preset;
+    GUID preset_guid = presets[(preset_num >= 1 && preset_num <= 7 ? preset_num : 1) - 1];
+    NV_ENC_BIT_DEPTH bit_depth = (depth == 8) ? NV_ENC_BIT_DEPTH_8 : NV_ENC_BIT_DEPTH_10;
+    uint32_t prim = cfg->hdr_pq ? NV_ENC_VUI_COLOR_PRIMARIES_BT2020 : NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+    uint32_t trc = cfg->hdr_pq ? NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084 : NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+    uint32_t mat = cfg->hdr_pq ? NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL : NV_ENC_VUI_MATRIX_COEFFS_BT709;
     NVENCSTATUS s;
-    e->cuda = cuda;
-#define FAIL(what) do { nv_fail(e, s, what); snprintf(err, errlen, "%s", e->err); goto fail; } while (0)
-    if (nvenc_load_functions(&e->nv, NULL) < 0) { snprintf(err, errlen, "NVIDIA's encoder library (libnvidia-encode, or nvEncodeAPI64.dll) not found"); free(e); return NULL; }
-    e->f.version = NV_ENCODE_API_FUNCTION_LIST_VER;
-    if ((s = e->nv->NvEncodeAPICreateInstance(&e->f))) FAIL("create API instance");
-    open.deviceType = device_type;
-    open.device = device;
-    open.apiVersion = NVENCAPI_VERSION;
-    if ((s = e->f.nvEncOpenEncodeSessionEx(&open, &e->enc))) FAIL("open session");
 
-    if (!cap(e, codec, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)) { snprintf(err, errlen, "no 10-bit encode for this codec"); goto fail; }
-    // Direct3D has no planar 10-bit 4:4:4 format, and NVENC refuses an R16 texture with the
-    // planes stacked (UNORM or UINT: NV_ENC_ERR_UNSUPPORTED_PARAM on registering, 2026-11-19).
-    // So from Direct3D 4:4:4 is 10-bit RGB that NVENC converts itself (see below).
-    if (cfg->chroma444 && !cap(e, codec, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)) { snprintf(err, errlen, "no 4:4:4 encode for this codec"); goto fail; }
+    memset(&preset, 0, sizeof preset);
+    preset.version = NV_ENC_PRESET_CONFIG_VER;
+    preset.presetCfg.version = NV_ENC_CONFIG_VER;
+    s = e->f.nvEncGetEncodePresetConfigEx(e->enc, codec, preset_guid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset);
+    if (s) return s;
 
-    if ((s = e->f.nvEncGetEncodePresetConfigEx(e->enc, codec, preset_guid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset))) FAIL("preset");
     e->config = preset.presetCfg;
     e->config.version = NV_ENC_CONFIG_VER;
     e->config.gopLength = NVENC_INFINITE_GOPLENGTH;
@@ -267,14 +314,127 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
     e->config.rcParams.vbvInitialDelay = e->config.rcParams.vbvBufferSize;
     e->config.rcParams.enableLookahead = 0;
     e->config.rcParams.zeroReorderDelay = 1;
+    if (tuning) {
+        e->config.rcParams.multiPass = multi_pass;
+        e->config.rcParams.enableAQ = use_aq ? 1 : 0;
+        e->config.rcParams.aqStrength = use_aq ? (aq_strength > 15 ? 15 : aq_strength) : 0;
+        e->config.rcParams.enableTemporalAQ = 0;
+    }
     // What a keyframe keeps to in the stream: ultra-low-latency's own, one frame's worth (1). The
-    // stream's first keyframe is given more for itself alone (RM_FIRST_KEY_SCALE).
+    // stream's first keyframe is given more for itself alone (e->first_key_scale).
     e->key_scale = e->config.rcParams.lowDelayKeyFrameScale;
 
-    uint32_t prim = cfg->hdr_pq ? NV_ENC_VUI_COLOR_PRIMARIES_BT2020 : NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-    uint32_t trc = cfg->hdr_pq ? NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084 : NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-    uint32_t mat = cfg->hdr_pq ? NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL : NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    if (cfg->codec == 1) {
+        NV_ENC_CONFIG_AV1 *a = &e->config.encodeCodecConfig.av1Config;
+        e->config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+        a->chromaFormatIDC = 1;
+        a->inputBitDepth = a->outputBitDepth = bit_depth;
+        a->idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        a->repeatSeqHdr = 1;
+        // The encoder refers back four frames at most whatever this says; the rest is room for
+        // the long-term ones.
+        a->maxNumRefFramesInDPB = e->short_term + e->long_term;
+        a->enableLTR = e->long_term > 0;
+        a->ltrNumFrames = e->long_term;
+        a->colorPrimaries = prim; a->transferCharacteristics = trc; a->matrixCoefficients = mat;
+        a->colorRange = 0;
+    } else {
+        NV_ENC_CONFIG_HEVC *h = &e->config.encodeCodecConfig.hevcConfig;
+        e->config.profileGUID = cfg->chroma444
+            ? NV_ENC_HEVC_PROFILE_FREXT_GUID
+            : (depth == 8 ? NV_ENC_HEVC_PROFILE_MAIN_GUID : NV_ENC_HEVC_PROFILE_MAIN10_GUID);
+        h->chromaFormatIDC = cfg->chroma444 ? 3 : 1;
+        h->inputBitDepth = h->outputBitDepth = bit_depth;
+        h->idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        h->repeatSPSPPS = 1;
+        h->maxNumRefFramesInDPB = e->short_term + e->long_term;
+        h->enableLTR = e->long_term > 0;
+        h->ltrTrustMode = 0;
+        h->ltrNumFrames = e->long_term;
+        h->hevcVUIParameters.videoSignalTypePresentFlag = 1;
+        h->hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+        h->hevcVUIParameters.videoFullRangeFlag = 0;
+        h->hevcVUIParameters.colourDescriptionPresentFlag = 1;
+        h->hevcVUIParameters.colourPrimaries = prim;
+        h->hevcVUIParameters.transferCharacteristics = trc;
+        h->hevcVUIParameters.colourMatrix = mat;
+        if (tuning && tuning->bitstream_restriction_vui) {
+            // NV_ENC_CONFIG_HEVC_VUI_PARAMETERS exposes bitstreamRestrictionFlag; NVENC emits the
+            // HEVC Annex E bitstream restriction parameters (including zero-reorder/MV bounds).
+            h->hevcVUIParameters.bitstreamRestrictionFlag = 1;
+        }
+        if (e->hdr_sei) { h->outputMasteringDisplay = 1; h->outputMaxCll = 1; }
+        if (cfg->slices > 1) { h->sliceMode = 3; h->sliceModeData = cfg->slices; }
+        if (!cfg->chroma444) {
+            // The conversion averages each 2x2 block, so chroma sits in the block's centre.
+            h->hevcVUIParameters.chromaSampleLocationFlag = 1;
+            h->hevcVUIParameters.chromaSampleLocationTop = 1;
+            h->hevcVUIParameters.chromaSampleLocationBot = 1;
+        }
+    }
+
+    memset(&e->init, 0, sizeof e->init);
+    e->init.version = NV_ENC_INITIALIZE_PARAMS_VER;
+    e->init.encodeGUID = codec;
+    e->init.presetGUID = preset_guid;
+    e->init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+    e->init.encodeWidth = e->init.darWidth = e->init.maxEncodeWidth = cfg->width;
+    e->init.encodeHeight = e->init.darHeight = e->init.maxEncodeHeight = cfg->height;
+    e->init.frameRateNum = cfg->fps;
+    e->init.frameRateDen = 1;
+    e->init.enablePTD = 1;
+    e->init.encodeConfig = &e->config;
+    e->init.splitEncodeMode = split_mode;
+
+    s = e->f.nvEncInitializeEncoder(e->enc, &e->init);
+    if (!s) {
+        e->split = e->init.splitEncodeMode;
+        e->preset_used = (preset_num >= 1 && preset_num <= 7) ? preset_num : 1;
+        e->multi_pass_used = (uint32_t)e->config.rcParams.multiPass;
+        e->spatial_aq_used = e->config.rcParams.enableAQ
+            ? (e->config.rcParams.aqStrength ? e->config.rcParams.aqStrength : 1u)
+            : 0u;
+        e->depth_used = depth;
+    }
+    return s;
+}
+
+static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void *device, const rm_nvenc_cfg *cfg, const rm_nvenc_tuning *tuning, char *err, int errlen) {
+    rm_nvenc *e = calloc(1, sizeof *e);
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS open = { NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER };
+    NV_ENC_CREATE_BITSTREAM_BUFFER bs = { NV_ENC_CREATE_BITSTREAM_BUFFER_VER };
+    GUID codec = cfg->codec == 1 ? NV_ENC_CODEC_AV1_GUID : NV_ENC_CODEC_HEVC_GUID;
+    NV_ENC_SPLIT_ENCODE_MODE req_split = NV_ENC_SPLIT_AUTO_MODE;
+    uint32_t depth = effective_depth(cfg, tuning);
+    uint32_t req_preset = (cfg->preset >= 1 && cfg->preset <= 7) ? cfg->preset : 1;
+    NV_ENC_MULTI_PASS req_mp = NV_ENC_MULTI_PASS_DISABLED;
+    int req_aq = 0;
+    uint32_t req_aq_str = 0;
+    int split_passes;
+    int sp;
+    NVENCSTATUS s = NV_ENC_ERR_GENERIC;
+    if (!e) { snprintf(err, errlen, "out of memory"); return NULL; }
+    e->cuda = cuda;
+#define FAIL(what) do { nv_fail(e, s, what); snprintf(err, errlen, "%s", e->err); goto fail; } while (0)
+    if (nvenc_load_functions(&e->nv, NULL) < 0) { snprintf(err, errlen, "NVIDIA's encoder library (libnvidia-encode, or nvEncodeAPI64.dll) not found"); free(e); return NULL; }
+    e->f.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+    if ((s = e->nv->NvEncodeAPICreateInstance(&e->f))) FAIL("create API instance");
+    open.deviceType = device_type;
+    open.device = device;
+    open.apiVersion = NVENCAPI_VERSION;
+    if ((s = e->f.nvEncOpenEncodeSessionEx(&open, &e->enc))) FAIL("open session");
+
+    if (depth == 10 && !cap(e, codec, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE)) { snprintf(err, errlen, "no 10-bit encode for this codec"); goto fail; }
+    // Direct3D has no planar 10-bit 4:4:4 format, and NVENC refuses an R16 texture with the
+    // planes stacked (UNORM or UINT: NV_ENC_ERR_UNSUPPORTED_PARAM on registering, 2026-11-19).
+    // So from Direct3D 4:4:4 is 10-bit RGB that NVENC converts itself (see below).
+    if (cfg->chroma444 && !cap(e, codec, NV_ENC_CAPS_SUPPORT_YUV444_ENCODE)) { snprintf(err, errlen, "no 4:4:4 encode for this codec"); goto fail; }
+    if (cfg->codec == 1 && cfg->chroma444) { snprintf(err, errlen, "AV1 4:4:4 isn't supported by NVENC"); goto fail; }
+
     e->av1 = cfg->codec == 1;
+    e->first_key_scale = (tuning && tuning->first_key_scale >= 1 && tuning->first_key_scale <= 16)
+        ? (uint8_t)tuning->first_key_scale
+        : RM_FIRST_KEY_SCALE;
     if (cfg->hdr_pq && cfg->hdr_light) {
         CHROMA_POINTS *pts[4] = { &e->mastering.g, &e->mastering.b, &e->mastering.r, &e->mastering.whitePoint };
         int i;
@@ -300,84 +460,71 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
     // Said outright (for trying layouts out): as said, whatever level that makes.
     if (cfg->short_term) { e->short_term = cfg->short_term; e->long_term = cfg->long_term; }
     if (e->long_term > (uint32_t)cap(e, codec, NV_ENC_CAPS_NUM_MAX_LTR_FRAMES)) e->long_term = cap(e, codec, NV_ENC_CAPS_NUM_MAX_LTR_FRAMES);
-    if (cfg->codec == 1) {
-        NV_ENC_CONFIG_AV1 *a = &e->config.encodeCodecConfig.av1Config;
-        if (cfg->chroma444) { snprintf(err, errlen, "AV1 4:4:4 isn't supported by NVENC"); goto fail; }
-        e->config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
-        a->chromaFormatIDC = 1;
-        a->inputBitDepth = a->outputBitDepth = NV_ENC_BIT_DEPTH_10;
-        a->idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        a->repeatSeqHdr = 1;
-        // The encoder refers back four frames at most whatever this says; the rest is room for
-        // the long-term ones.
-        a->maxNumRefFramesInDPB = e->short_term + e->long_term;
-        a->enableLTR = e->long_term > 0;
-        a->ltrNumFrames = e->long_term;
-        a->colorPrimaries = prim; a->transferCharacteristics = trc; a->matrixCoefficients = mat;
-        a->colorRange = 0;
-    } else {
-        NV_ENC_CONFIG_HEVC *h = &e->config.encodeCodecConfig.hevcConfig;
-        e->config.profileGUID = cfg->chroma444 ? NV_ENC_HEVC_PROFILE_FREXT_GUID : NV_ENC_HEVC_PROFILE_MAIN10_GUID;
-        h->chromaFormatIDC = cfg->chroma444 ? 3 : 1;
-        h->inputBitDepth = h->outputBitDepth = NV_ENC_BIT_DEPTH_10;
-        h->idrPeriod = NVENC_INFINITE_GOPLENGTH;
-        h->repeatSPSPPS = 1;
-        h->maxNumRefFramesInDPB = e->short_term + e->long_term;
-        h->enableLTR = e->long_term > 0;
-        h->ltrTrustMode = 0;
-        h->ltrNumFrames = e->long_term;
-        h->hevcVUIParameters.videoSignalTypePresentFlag = 1;
-        h->hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-        h->hevcVUIParameters.videoFullRangeFlag = 0;
-        h->hevcVUIParameters.colourDescriptionPresentFlag = 1;
-        h->hevcVUIParameters.colourPrimaries = prim;
-        h->hevcVUIParameters.transferCharacteristics = trc;
-        h->hevcVUIParameters.colourMatrix = mat;
-        if (e->hdr_sei) { h->outputMasteringDisplay = 1; h->outputMaxCll = 1; }
-        if (cfg->slices > 1) { h->sliceMode = 3; h->sliceModeData = cfg->slices; }
-        if (!cfg->chroma444) {
-            // The conversion averages each 2x2 block, so chroma sits in the block's centre.
-            h->hevcVUIParameters.chromaSampleLocationFlag = 1;
-            h->hevcVUIParameters.chromaSampleLocationTop = 1;
-            h->hevcVUIParameters.chromaSampleLocationBot = 1;
-        }
-    }
 
-    e->init.version = NV_ENC_INITIALIZE_PARAMS_VER;
-    e->init.encodeGUID = codec;
-    e->init.presetGUID = preset_guid;
-    e->init.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-    e->init.encodeWidth = e->init.darWidth = e->init.maxEncodeWidth = cfg->width;
-    e->init.encodeHeight = e->init.darHeight = e->init.maxEncodeHeight = cfg->height;
-    e->init.frameRateNum = cfg->fps;
-    e->init.frameRateDen = 1;
-    e->init.enablePTD = 1;
-    e->init.encodeConfig = &e->config;
     // Split encoding: the picture cut into strips, each encoded by one of the card's encoder
     // engines at the same time. Left to itself the driver does it for large pictures only and
     // with two engines (measured 2026-12-16 on an RTX 5090, which has three: nothing below 4K,
     // two strips at 4K). A card with one engine encodes as ever whatever is asked.
     e->engines = (uint32_t)cap(e, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
-    if (cfg->split == 1) e->init.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
-    else if (cfg->split >= 2 && cfg->split <= 4) e->init.splitEncodeMode = cfg->split;
-    s = e->f.nvEncInitializeEncoder(e->enc, &e->init);
-    // A driver that will not split this way: as it likes, then.
-    if (s && e->init.splitEncodeMode) { e->init.splitEncodeMode = NV_ENC_SPLIT_AUTO_MODE; s = e->f.nvEncInitializeEncoder(e->enc, &e->init); }
-    if (s) FAIL("initialize encoder");
-    e->split = e->init.splitEncodeMode;
+    if (cfg->split == 1) req_split = NV_ENC_SPLIT_DISABLE_MODE;
+    else if (cfg->split >= 2 && cfg->split <= 4) req_split = (NV_ENC_SPLIT_ENCODE_MODE)cfg->split;
 
-    e->fmt = cfg->chroma444 ? NV_ENC_BUFFER_FORMAT_YUV444_10BIT : NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+    if (tuning) {
+        if (tuning->multi_pass == 1) req_mp = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+        else if (tuning->multi_pass == 2) req_mp = NV_ENC_TWO_PASS_FULL_RESOLUTION;
+        req_aq = tuning->spatial_aq != 0;
+        req_aq_str = tuning->aq_strength > 15 ? 15 : tuning->aq_strength;
+    }
+
+    split_passes = (req_split != NV_ENC_SPLIT_AUTO_MODE) ? 2 : 1;
+    for (sp = 0; sp < split_passes; sp++) {
+        NV_ENC_SPLIT_ENCODE_MODE try_split = (sp == 0) ? req_split : NV_ENC_SPLIT_AUTO_MODE;
+        s = try_init_encoder(e, codec, cfg, tuning, depth, req_preset, req_mp, req_aq, req_aq_str, try_split);
+        if (!s) break;
+        // Graceful fallback if the GPU/driver rejects 2-pass, Spatial AQ, or a higher preset.
+        if (tuning && is_param_err(s)) {
+            if (req_mp != NV_ENC_MULTI_PASS_DISABLED && req_aq) {
+                s = try_init_encoder(e, codec, cfg, tuning, depth, req_preset, NV_ENC_MULTI_PASS_DISABLED, req_aq, req_aq_str, try_split);
+                if (!s) break;
+            }
+            if (is_param_err(s) && req_aq) {
+                s = try_init_encoder(e, codec, cfg, tuning, depth, req_preset, req_mp, 0, 0, try_split);
+                if (!s) break;
+            }
+            if (is_param_err(s) && req_mp != NV_ENC_MULTI_PASS_DISABLED) {
+                s = try_init_encoder(e, codec, cfg, tuning, depth, req_preset, NV_ENC_MULTI_PASS_DISABLED, 0, 0, try_split);
+                if (!s) break;
+            }
+            if (is_param_err(s) && req_preset != 1) {
+                s = try_init_encoder(e, codec, cfg, tuning, depth, 1, NV_ENC_MULTI_PASS_DISABLED, 0, 0, try_split);
+                if (!s) break;
+            }
+        }
+    }
+    if (s) FAIL("initialize encoder");
+
+    // 4:2:0 uses NV12 for 8-bit SDR and YUV420_10BIT (P010) for 10-bit SDR/HDR.
     // 4:4:4 from Direct3D: an R10G10B10A2 texture of R'G'B' (DXGI's R in the low bits is
     // NVENC's ABGR10), converted by NVENC. Its conversion was measured to be BT.709's matrix in
     // limited range (the same mean Y, Cb, Cr as this host's own 4:2:0 conversion of one frame,
     // to half a code value); and with the VUI saying BT.2020 NCL (hdr_pq) it converts with
     // BT.2020's (measured 2026-11-19 on colour bars: Y, Cb, Cr of red, green, blue and white exact
     // to the code value), so 4:4:4 HDR is the same RGB of PQ with BT.2020 primaries.
-    if (cfg->chroma444 && device_type == NV_ENC_DEVICE_TYPE_DIRECTX) e->fmt = NV_ENC_BUFFER_FORMAT_ABGR10;
+    e->fmt = resolve_buffer_format(cfg, depth, device_type == NV_ENC_DEVICE_TYPE_DIRECTX);
     if ((s = e->f.nvEncCreateBitstreamBuffer(e->enc, &bs))) FAIL("bitstream buffer");
     e->bitstream = bs.bitstreamBuffer;
-    snprintf(err, errlen, "ref invalidation %s, %u long-term frames",
-             cap(e, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) ? "supported" : "NOT supported", e->long_term);
+    if (tuning) {
+        const char *mp_name = e->multi_pass_used == NV_ENC_TWO_PASS_FULL_RESOLUTION ? "2pass-full"
+                            : e->multi_pass_used == NV_ENC_TWO_PASS_QUARTER_RESOLUTION ? "2pass-qres"
+                            : "1pass";
+        snprintf(err, errlen, "ref invalidation %s, %u long-term frames, %u-bit P%u %s aq=%u key=%ux",
+                 cap(e, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) ? "supported" : "NOT supported",
+                 e->long_term, e->depth_used, e->preset_used, mp_name, e->spatial_aq_used, (unsigned)e->first_key_scale);
+    } else {
+        snprintf(err, errlen, "ref invalidation %s, %u long-term frames",
+                 cap(e, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) ? "supported" : "NOT supported",
+                 e->long_term);
+    }
     return e;
 fail:
     rm_nvenc_close(e);
@@ -387,17 +534,25 @@ fail:
 
 #ifndef _WIN32
 rm_nvenc *rm_nvenc_open(rm_cuda *cuda, const rm_nvenc_cfg *cfg, char *err, int errlen) {
-    return nvenc_open(cuda, NV_ENC_DEVICE_TYPE_CUDA, cuda->ctx, cfg, err, errlen);
+    return nvenc_open(cuda, NV_ENC_DEVICE_TYPE_CUDA, cuda->ctx, cfg, NULL, err, errlen);
+}
+
+rm_nvenc *rm_nvenc_open_v2(rm_cuda *cuda, const rm_nvenc_cfg *cfg, const rm_nvenc_tuning *tuning, char *err, int errlen) {
+    return nvenc_open(cuda, NV_ENC_DEVICE_TYPE_CUDA, cuda->ctx, cfg, tuning, err, errlen);
 }
 #else
 // `device` is an ID3D11Device*. The encoder works on that device from its own threads, so the
 // caller must have switched on the device's multithread protection.
 rm_nvenc *rm_nvenc_open_d3d11(void *device, const rm_nvenc_cfg *cfg, char *err, int errlen) {
-    return nvenc_open(NULL, NV_ENC_DEVICE_TYPE_DIRECTX, device, cfg, err, errlen);
+    return nvenc_open(NULL, NV_ENC_DEVICE_TYPE_DIRECTX, device, cfg, NULL, err, errlen);
 }
 
-// Register one ID3D11Texture2D* of the encoder's size as an encoder input: P010 for 4:2:0, and
-// R10G10B10A2 (R'G'B') for 4:4:4.
+rm_nvenc *rm_nvenc_open_d3d11_v2(void *device, const rm_nvenc_cfg *cfg, const rm_nvenc_tuning *tuning, char *err, int errlen) {
+    return nvenc_open(NULL, NV_ENC_DEVICE_TYPE_DIRECTX, device, cfg, tuning, err, errlen);
+}
+
+// Register one ID3D11Texture2D* of the encoder's size as an encoder input: NV12 (8-bit) or
+// P010 (10-bit) for 4:2:0, and R10G10B10A2 (R'G'B') for 4:4:4.
 int rm_nvenc_register_d3d11(rm_nvenc *e, void *texture) {
     NV_ENC_REGISTER_RESOURCE r = { NV_ENC_REGISTER_RESOURCE_VER };
     NVENCSTATUS s;
@@ -445,40 +600,168 @@ uint32_t rm_nvenc_short_term(rm_nvenc *e) { return e->short_term; }
 uint32_t rm_nvenc_long_term(rm_nvenc *e) { return e->long_term; }
 uint32_t rm_nvenc_engines(rm_nvenc *e) { return e->engines; }
 uint32_t rm_nvenc_split(rm_nvenc *e) { return e->split == NV_ENC_SPLIT_DISABLE_MODE ? 1 : e->split; }
-
-// The stream's first keyframe may be up to this many times the bits the rate buffer gives a frame.
-// Nothing waits behind it then (the client has no picture yet), and at one frame's worth it came
-// out starved: on an RTX 3080 Ti at 3440x1440 and 20 Mbit/s the keyframe was 38 KiB and the next
-// four frames 27 to 32 dB PSNR; with 4 they were 34 to 39 dB for a keyframe of 141 KiB (58 ms on
-// the wire), and no later frame went over a frame's worth (a rate buffer of four frames instead
-// got 33 to 36 dB and let later frames run to 1.6 frames' worth). At 150 Mbit/s the keyframe went
-// from 287 to 388 KiB, 16 to 21 ms. A keyframe later in the stream keeps to key_scale: the frames
-// after it would wait for a big one to go.
-#define RM_FIRST_KEY_SCALE 4
+uint32_t rm_nvenc_preset(rm_nvenc *e) { return e->preset_used; }
+uint32_t rm_nvenc_multi_pass(rm_nvenc *e) { return e->multi_pass_used; }
+uint32_t rm_nvenc_spatial_aq(rm_nvenc *e) { return e->spatial_aq_used; }
+uint32_t rm_nvenc_first_key_scale(rm_nvenc *e) { return e->first_key_scale; }
+uint32_t rm_nvenc_depth(rm_nvenc *e) { return e->depth_used; }
+uint32_t rm_nvenc_cfg_size(void) { return (uint32_t)sizeof(rm_nvenc_cfg); }
+uint32_t rm_nvenc_tuning_size(void) { return (uint32_t)sizeof(rm_nvenc_tuning); }
+uint32_t rm_nvenc_resolve_depth(const rm_nvenc_cfg *cfg, const rm_nvenc_tuning *tuning) {
+    return cfg ? effective_depth(cfg, tuning) : 10u;
+}
+uint32_t rm_nvenc_resolve_format(const rm_nvenc_cfg *cfg, const rm_nvenc_tuning *tuning, int is_directx) {
+    if (!cfg) return (uint32_t)NV_ENC_BUFFER_FORMAT_UNDEFINED;
+    return (uint32_t)resolve_buffer_format(cfg, effective_depth(cfg, tuning), is_directx);
+}
 
 static int reconfigure_now(rm_nvenc *e);
 
-// Encode input `idx`. `first`: it is the stream's first frame (see RM_FIRST_KEY_SCALE). `mark`
-// >= 0 keeps this frame as long-term frame number `mark`; `use`, if not 0, is the set of
-// long-term frames (bit i: frame i) this frame must be built from instead of recent ones. On
-// return *data/*size is this frame's bitstream (valid until the next call), *key says whether it
-// is a keyframe, and *long_term what the encoder did: bit 31 set if it kept the frame as a
-// long-term one, bits 16 to 23 which, and in the low 16 bits the long-term frames it built this
-// one from.
-int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int first, int mark, uint32_t use, const uint8_t **data, uint32_t *size, int *key, uint32_t *long_term) {
+static float sanitize_vbv_scale(float s) {
+    // Reject NaN, non-positive values, and +Inf without pulling in <math.h>.
+    if (!(s > 0.0f) || !(s < 1e9f)) return 0.0f;
+    if (s < 0.25f) return 0.25f;
+    if (s > 8.0f) return 8.0f;
+    return s;
+}
+
+static int near_int_scale(float s, uint8_t *out) {
+    uint32_t rounded;
+    float diff;
+    if (s < 1.95f || s > 16.05f) return 0;
+    rounded = (uint32_t)(s + 0.5f);
+    diff = s - (float)rounded;
+    if (diff < 0.0f) diff = -diff;
+    if (diff <= 0.05f && rounded >= 2 && rounded <= 16) {
+        *out = (uint8_t)rounded;
+        return 1;
+    }
+    return 0;
+}
+
+static uint32_t scale_u32(uint32_t v, float scale) {
+    double scaled = (double)v * (double)scale + 0.5;
+    if (scaled >= (double)0xffffffffu) return 0xffffffffu;
+    if (scaled < 1.0) return v ? 1u : 0u;
+    return (uint32_t)scaled;
+}
+
+// Update live-adjustable tuning (first_key_scale, VBV divisor, Spatial AQ) on an open session.
+int rm_nvenc_set_tuning(rm_nvenc *e, const rm_nvenc_tuning *tuning) {
+    int need_reconfig = 0;
+    NV_ENC_RC_PARAMS saved_rc;
+    uint32_t saved_vbv_div;
+    uint32_t want_aq;
+    uint32_t want_str;
+    if (!e || !tuning) return -1;
+    if (tuning->first_key_scale >= 1 && tuning->first_key_scale <= 16) {
+        e->first_key_scale = (uint8_t)tuning->first_key_scale;
+    } else if (tuning->first_key_scale == 0) {
+        e->first_key_scale = RM_FIRST_KEY_SCALE;
+    }
+    if (e->boost_from) return 0;
+    saved_rc = e->config.rcParams;
+    saved_vbv_div = e->vbv_div;
+    if (tuning->vbv_div > 0 && tuning->vbv_div != e->vbv_div) {
+        e->vbv_div = tuning->vbv_div;
+        e->config.rcParams.vbvBufferSize = e->config.rcParams.averageBitRate / e->vbv_div;
+        e->config.rcParams.vbvInitialDelay = e->config.rcParams.vbvBufferSize;
+        need_reconfig = 1;
+    }
+    want_aq = tuning->spatial_aq ? 1u : 0u;
+    want_str = want_aq ? (tuning->aq_strength > 15 ? 15u : tuning->aq_strength) : 0u;
+    if (e->config.rcParams.enableAQ != want_aq || e->config.rcParams.aqStrength != want_str) {
+        e->config.rcParams.enableAQ = want_aq;
+        e->config.rcParams.aqStrength = want_str;
+        need_reconfig = 1;
+    }
+    if (!need_reconfig) return 0;
+    if (reconfigure_now(e)) {
+        // Live AQ toggle may be refused by some drivers; retry VBV-only update if VBV changed.
+        e->config.rcParams = saved_rc;
+        if (tuning->vbv_div > 0 && tuning->vbv_div != saved_vbv_div) {
+            e->vbv_div = tuning->vbv_div;
+            e->config.rcParams.vbvBufferSize = e->config.rcParams.averageBitRate / e->vbv_div;
+            e->config.rcParams.vbvInitialDelay = e->config.rcParams.vbvBufferSize;
+            if (!reconfigure_now(e)) return 0;
+        }
+        e->config.rcParams = saved_rc;
+        e->vbv_div = saved_vbv_div;
+        return -1;
+    }
+    e->spatial_aq_used = e->config.rcParams.enableAQ
+        ? (e->config.rcParams.aqStrength ? e->config.rcParams.aqStrength : 1u)
+        : 0u;
+    return 0;
+}
+
+// Encode input `idx` with an optional per-frame VBV scale (`vbv_scale`).
+// `vbv_scale <= 0`: default policy (e->first_key_scale for the stream's first keyframe, 1.0x
+// otherwise). For `first` IDR, integer scales >= 2 (e.g. 2.0 WAN, 4.0 LAN) use NVENC's
+// lowDelayKeyFrameScale; non-unit scales on P-frames (e.g. 1.75x LTR recovery) or mid-stream IDRs
+// (e.g. 1.25x WAN IDR) temporarily scale CBR bitrate & VBV for that single frame without reset.
+int rm_nvenc_encode_scaled(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int first, int mark, uint32_t use, float vbv_scale, const uint8_t **data, uint32_t *size, int *key, uint32_t *long_term) {
     NV_ENC_MAP_INPUT_RESOURCE map = { NV_ENC_MAP_INPUT_RESOURCE_VER };
     NV_ENC_PIC_PARAMS pic = { NV_ENC_PIC_PARAMS_VER };
     NV_ENC_LOCK_BITSTREAM lock = { NV_ENC_LOCK_BITSTREAM_VER };
+    NV_ENC_RC_PARAMS saved_rc;
     NVENCSTATUS s;
     int rc = -1;
-    // Room for this keyframe alone: raised before it and put back after it, with no keyframe and
-    // no reset of the rate control (as a new bitrate is given). Not while a refining frame has the
-    // rate control parameters. An encoder that won't take it makes the keyframe without.
-    int room = first && (force_idr || !e->sent_first) && !e->boost_from && e->key_scale != RM_FIRST_KEY_SCALE;
+    int is_first_key = first && (force_idr || !e->sent_first);
+    int room_key = 0;
+    int room_rc = 0;
+    float scale = sanitize_vbv_scale(vbv_scale);
+    memset(&saved_rc, 0, sizeof saved_rc);
     if (idx < 0 || idx >= e->n_inputs) { snprintf(e->err, sizeof e->err, "encode: no input %d", idx); return -1; }
-    if (room) {
-        e->config.rcParams.lowDelayKeyFrameScale = RM_FIRST_KEY_SCALE;
-        if (reconfigure_now(e)) { e->config.rcParams.lowDelayKeyFrameScale = e->key_scale; room = 0; }
+    // Per-frame budget adjustment: raised before this picture and put back immediately after, with
+    // no keyframe and no rate-control reset. Skipped while a refining boost owns RC params.
+    if (!e->boost_from) {
+        if (is_first_key) {
+            uint8_t target_key_scale = 0;
+            if (scale == 0.0f) {
+                target_key_scale = e->first_key_scale ? e->first_key_scale : RM_FIRST_KEY_SCALE;
+            } else {
+                near_int_scale(scale, &target_key_scale);
+            }
+            if (target_key_scale > 0 && target_key_scale != e->key_scale) {
+                e->config.rcParams.lowDelayKeyFrameScale = target_key_scale;
+                if (!reconfigure_now(e)) {
+                    room_key = 1;
+                } else {
+                    e->config.rcParams.lowDelayKeyFrameScale = e->key_scale;
+                }
+            } else if (target_key_scale == 0 && scale > 0.0f) {
+                float delta = scale - 1.0f;
+                if (delta < 0.0f) delta = -delta;
+                if (delta > 0.01f) {
+                    saved_rc = e->config.rcParams;
+                    e->config.rcParams.averageBitRate = scale_u32(saved_rc.averageBitRate, scale);
+                    e->config.rcParams.maxBitRate = scale_u32(saved_rc.maxBitRate, scale);
+                    e->config.rcParams.vbvBufferSize = scale_u32(saved_rc.vbvBufferSize, scale);
+                    e->config.rcParams.vbvInitialDelay = scale_u32(saved_rc.vbvInitialDelay, scale);
+                    if (!reconfigure_now(e)) {
+                        room_rc = 1;
+                    } else {
+                        e->config.rcParams = saved_rc;
+                    }
+                }
+            }
+        } else if (scale > 0.0f) {
+            float delta = scale - 1.0f;
+            if (delta < 0.0f) delta = -delta;
+            if (delta > 0.01f) {
+                saved_rc = e->config.rcParams;
+                e->config.rcParams.averageBitRate = scale_u32(saved_rc.averageBitRate, scale);
+                e->config.rcParams.maxBitRate = scale_u32(saved_rc.maxBitRate, scale);
+                e->config.rcParams.vbvBufferSize = scale_u32(saved_rc.vbvBufferSize, scale);
+                e->config.rcParams.vbvInitialDelay = scale_u32(saved_rc.vbvInitialDelay, scale);
+                if (!reconfigure_now(e)) {
+                    room_rc = 1;
+                } else {
+                    e->config.rcParams = saved_rc;
+                }
+            }
+        }
     }
     ctx_push(e);
     map.registeredResource = e->inputs[idx];
@@ -539,11 +822,19 @@ int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int
     rc = 0;
 out:
     ctx_pop(e);
-    if (room) {
+    if (room_key) {
         e->config.rcParams.lowDelayKeyFrameScale = e->key_scale;
+        if (reconfigure_now(e)) rc = -1;
+    } else if (room_rc) {
+        e->config.rcParams = saved_rc;
         if (reconfigure_now(e)) rc = -1;
     }
     return rc;
+}
+
+// Legacy entrypoint preserved unchanged for existing callers.
+int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int first, int mark, uint32_t use, const uint8_t **data, uint32_t *size, int *key, uint32_t *long_term) {
+    return rm_nvenc_encode_scaled(e, idx, timestamp, force_idr, first, mark, use, 0.0f, data, size, key, long_term);
 }
 
 // Change the target bitrate on the running encoder, with no keyframe.

@@ -2,7 +2,7 @@ import AppKit
 import Combine
 
 enum StatsTarget: Hashable {
-    case fps, rtt, latency, details, close, expert, loss, presentation, cadence
+    case fps, rtt, latency, details, close, expert, loss, presentation, cadence, wan
     static let metrics: [Self] = [.fps, .rtt, .latency]
     static let buttons: [Self] = metrics + [.details, .expert, .close]
     var explanation: [String] {
@@ -175,7 +175,8 @@ final class MetalStats {
         guard area.width > 16, area.height > 72 else { return hide() }
         let next = StatsLayout()
         let data = ConnectionValues(latest, history, hdr: renderer.hdr, details: details,
-                                    diagnostics: expert ? renderer.presentationDiagnostics.snapshot() : nil)
+                                    diagnostics: expert ? renderer.presentationDiagnostics.snapshot() : nil,
+                                    wan: session.wanStats)
         summary = data.summary
         guard let image = fastCard.render(data: data, history: history, details: details, expert: expert,
             explanation: explanation, scale: scale, layout: next, focus: focus, hdr: renderer.hdr, available: area.size)
@@ -221,8 +222,9 @@ final class MetalStats {
             .details: details ? "Hide details" : "Show details",
             .expert: expert ? "Back to details" : "Advanced statistics",
             .loss: "New losses over the last 30 seconds or since connecting.",
-            .presentation: "Longest time from GPU completion to display in this session.",
+            .presentation: "GPU completion to display over the last 10 seconds (P50 / P95 / max) and session maximum.",
             .cadence: "Runs of at least 30 presentation intervals aligned to a fixed display refresh rate.",
+            .wan: "WAN transport telemetry: RTT P95, jitter, MTU, FEC repaired packets, reordered packets, and total freeze time.",
         ]
         for key in StatsTarget.metrics { names[key] = key.explanation.joined(separator: " ") }
         return names

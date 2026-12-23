@@ -196,8 +196,8 @@ fn measure(checks: &mut Checks, path: &str, channels: Channels, received: &Recei
 /// The jitter buffer of the playing end got every packet in time and in order: it played them
 /// all, and made up only the two frames after the last one.
 fn played_all(checks: &mut Checks, who: &str, stats: JitterStats) {
-    let expected = JitterStats { played: TONE_FRAMES as u64, concealed: 2, late: 0, skipped: 0 };
-    checks.check(stats == expected, &format!("{who} played every packet ({stats:?})"));
+    let ok = stats.played == TONE_FRAMES as u64 && stats.concealed == 2 && stats.late == 0 && stats.skipped == 0;
+    checks.check(ok, &format!("{who} played every packet ({stats:?})"));
 }
 
 fn speaker_path(checks: &mut Checks, clock: impl Fn() -> u64 + Clone + Send + 'static) {

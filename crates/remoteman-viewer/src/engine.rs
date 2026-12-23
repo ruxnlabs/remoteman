@@ -126,6 +126,8 @@ pub struct Live {
     hdr: bool,
     /// The picture's size the window was last given the shape of.
     fitted: Option<(u32, u32)>,
+    /// Active Gaming Mode 2.0 override and pre-gaming restore snapshot.
+    pub gaming: Option<crate::store::GamingSnapshot>,
 }
 
 impl Live {
@@ -150,6 +152,7 @@ pub struct Figures {
     pub lost: u64,
     pub replaced: u32,
     pub decoder: String,
+    pub wan: crate::status::WanTelemetry,
 }
 
 /// The monitor the window is on: its size in pixels, its scale and its refresh rate.
@@ -280,6 +283,8 @@ pub struct Engine {
     /// What the picture's surface last said, and how many pictures it had put on the display.
     pub on_screen: crate::present::Shown,
     presented: u64,
+    /// When the last `vsync_phase_v1` feedback datagram was sent (~250 ms cadence).
+    last_vsync_report: Option<Instant>,
     /// The computer named on the command line, connected to at the first tick, once the
     /// monitor the window is on is known.
     first: Option<String>,
@@ -340,6 +345,7 @@ impl Engine {
             changed: true,
             on_screen: Default::default(),
             presented: 0,
+            last_vsync_report: None,
             first: None,
             pads: None,
             args,
@@ -635,11 +641,11 @@ impl Engine {
         // The bitrate ceiling chosen for this computer, if one was.
         let bitrate = self.store.find(&target.address).map_or(0, |c| c.bitrate);
         if bitrate > 0 && session.offers("configure") {
-            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None });
+            session.client.send_message(Message::Configure { display: None, bitrate: Some(bitrate * 1_000_000), decoders: None, adapt: None, gaming: None });
         }
         // A computer that makes the picture smaller by itself is told if that isn't wanted.
         if session.offers("adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
-            session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+            session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false), gaming: None });
         }
         let mut live = Live {
             session,
@@ -655,6 +661,7 @@ impl Engine {
             said_no_444: false,
             fitted: None,
             hdr: self.display_for(Some(&target.address), placement).hdr,
+            gaming: None,
         };
         // What this computer's sessions start with, as its settings say.
         if (self.store.settings.media.clipboard || media.clipboard) && live.offers("clipboard") {
@@ -685,6 +692,8 @@ impl Engine {
             shortcuts: self.store.settings.shortcuts,
         });
         self.live = Some(live);
+        self.last_vsync_report = None;
+        crate::input::reset_coalescer();
         self.ended.clear();
         self.screen = Screen::Session;
         if self.refull || self.store.settings.fullscreen {
@@ -704,7 +713,9 @@ impl Engine {
         }
         STATE_INPUT.lock().unwrap().target = None;
         *crate::present::LIGHT.lock().unwrap() = None;
+        crate::input::reset_coalescer();
         crate::input::wake();
+        self.last_vsync_report = None;
         let _ = live.session.set_sound(false, None);
         let _ = live.session.set_microphone(false, None);
         live.session.set_camera(false, None);
@@ -779,7 +790,7 @@ impl Engine {
         }
         // Sharp text asked for, and the computer sends 4:2:0 all the same: say so, once.
         if let Some(mode) = live.session.shared.stream_mode.lock().unwrap().take() {
-            let wanted = live.quality == Quality::Sharp && self.args.decoders.iter().any(|m| m.chroma == Chroma::C444);
+            let wanted = live.quality == Quality::Sharp && live.gaming.is_none() && self.args.decoders.iter().any(|m| m.chroma == Chroma::C444);
             if wanted && mode.chroma != Chroma::C444 && !live.said_no_444 {
                 live.said_no_444 = true;
                 news.push(format!("This computer can't send 4:4:4 for sharp text, so the picture is {}", mode_name(&mode)));
@@ -830,6 +841,7 @@ impl Engine {
         let Some(live) = self.live.as_ref() else { return };
         let s = &live.session.shared;
         let stats = live.session.client.stats();
+        let wan = crate::status::WanTelemetry::from_wan_stats(&live.session.client.wan_stats());
         self.figures = Figures {
             shown,
             decoded: s.decoded.swap(0, Ordering::Relaxed),
@@ -848,11 +860,14 @@ impl Engine {
             lost: stats.lost as u64,
             replaced: s.replaced.load(Ordering::Relaxed),
             decoder: s.decoder.lock().unwrap().clone(),
+            wan,
         };
         if self.args.quit_after.is_some() {
             let f = &self.figures;
             let split = if f.host_ms > 0.0 { format!(" (computer {:.1}, network {:.1})", f.host_ms, f.network_ms) } else { String::new() };
-            println!("{} | {} shown, {} decoded a second · {:.1} ms old{split} · decode up to {:.1} ms · on screen {:.1} ms after arriving | {} lost, {} replaced unseen · round trip {:.1} ms", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, self.on_screen.latency_us as f64 / 1000.0, f.lost, f.replaced, f.round_trip_ms);
+            let wan_line = f.wan.format_line();
+            let wan_suffix = if wan_line.is_empty() { String::new() } else { format!(" | {wan_line}") };
+            println!("{} | {} shown, {} decoded a second · {:.1} ms old{split} · decode up to {:.1} ms · on screen {:.1} ms after arriving | {} lost, {} replaced unseen · round trip {:.1} ms{wan_suffix}", f.decoder, f.shown, f.decoded, f.age_ms, f.decode_ms, self.on_screen.latency_us as f64 / 1000.0, f.lost, f.replaced, f.round_trip_ms);
         }
         // Where the picture stops, if it does: said once when a stage has given nothing for three
         // seconds, and once when pictures are back. (A desktop where nothing moves sends nothing,
@@ -913,9 +928,25 @@ impl Engine {
         if let Some((w, h)) = self.asked {
             (display.width, display.height) = (w, h);
         }
+        let decoders = if let Some(g) = live.gaming.as_mut() {
+            if let Some(restore) = g.restore_display.as_mut() {
+                restore.hdr = display.hdr;
+                restore.headroom = display.headroom;
+            }
+            if g.downscaled.is_some() {
+                display.scale = 1.0;
+            }
+            Some(remoteman_core::wan_input::GamingModePolicy::prioritize_decoders(
+                &self.args.decoders,
+                display.hdr,
+                true,
+            ))
+        } else {
+            None
+        };
         self.say(&format!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom));
         if let Some(live) = self.live.as_ref() {
-            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+            live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders, adapt: None, gaming: None });
         }
     }
 
@@ -924,6 +955,9 @@ impl Engine {
     /// not when maximized or full screen, or when the picture follows the window anyway.
     fn fit_window(&mut self, window: &mut Window, cx: &App, frame: (f32, f32)) {
         let Some(live) = self.live.as_mut() else { return };
+        if live.gaming.is_some() {
+            return;
+        }
         let Some((pw, ph, _)) = *live.session.shared.format.lock().unwrap() else { return };
         if pw == 0 || ph == 0 || live.fitted == Some((pw, ph)) {
             return;
@@ -956,7 +990,11 @@ impl Engine {
     fn follow_window(&mut self) {
         let Some(live) = self.live.as_ref() else { return };
         let address = live.target.address.clone();
-        if self.args.size.is_some() || live.placement == Placement::Mirror || !live.offers("configure") {
+        if self.args.size.is_some()
+            || live.placement == Placement::Mirror
+            || !live.offers("configure")
+            || live.gaming.as_ref().is_some_and(|g| g.downscaled.is_some())
+        {
             return;
         }
         let display = self.display_for(Some(&address), live.placement);
@@ -969,7 +1007,7 @@ impl Engine {
             self.asked = Some(now);
             self.say(&format!("asking for a display of {} x {}", now.0, now.1));
             if let Some(live) = self.live.as_ref() {
-                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+                live.session.client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
             }
         }
     }
@@ -1170,11 +1208,117 @@ impl Engine {
     pub fn set_bitrate(&mut self, megabits: u32) {
         let Some(live) = self.live.as_mut() else { return };
         live.bitrate = megabits;
+        let wire_bps = match live.gaming.as_mut() {
+            Some(g) => {
+                let capped = if megabits > 0 { megabits.saturating_mul(1_000_000).min(g.ceiling_bps) } else { g.ceiling_bps };
+                g.active_bitrate_bps = capped;
+                capped
+            }
+            None => megabits.saturating_mul(1_000_000),
+        };
         if live.offers("configure") {
-            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
+            live.session.client.send_message(Message::Configure { display: None, bitrate: Some(wire_bps), decoders: None, adapt: None, gaming: None });
         }
         let address = live.target.address.clone();
         self.store.update(&address, |c| c.bitrate = megabits);
+    }
+
+    /// Toggle live Gaming Mode 2.0 on or off for the active session, using
+    /// `remoteman_core::wan_input::compute_gaming_plan` on enable and restoring the original
+    /// display geometry, bitrate cap, and decoder list on disable.
+    pub fn toggle_gaming_mode(&mut self) {
+        if self.live.as_ref().is_some_and(|l| l.gaming.is_some()) {
+            let Some(live) = self.live.as_mut() else { return };
+            let Some(snapshot) = live.gaming.take() else { return };
+            if let Some(d) = snapshot.restore_display {
+                self.asked = Some((d.width, d.height));
+                self.wanted = (d.width, d.height);
+            }
+            let msg = store::build_gaming_restore(snapshot, live.bitrate);
+            live.session.client.send_message(msg);
+            self.say("Gaming Mode off: restored previous picture settings");
+            return;
+        }
+
+        let Some((address, placement, quality, user_bitrate, hdr, stream_format, rtt_us, offers_configure)) = self.live.as_ref().map(|l| {
+            (
+                l.target.address.clone(),
+                l.placement,
+                l.quality,
+                l.bitrate,
+                l.hdr || crate::present::LIGHT.lock().unwrap().is_some(),
+                *l.session.shared.format.lock().unwrap(),
+                crate::input::live_rtt_us(&l.session.client),
+                l.offers("configure"),
+            )
+        }) else {
+            return;
+        };
+        if !offers_configure {
+            self.toast("This computer can't switch to Gaming Mode during a session.");
+            return;
+        }
+        let mut base_display = self.display_for(Some(&address), placement);
+        if let Some((aw, ah)) = self.asked {
+            base_display.width = aw;
+            base_display.height = ah;
+        }
+        let original_decoders = self.decoders(quality);
+        let Some((msg, snapshot)) = store::build_gaming_enable(
+            base_display,
+            stream_format,
+            rtt_us,
+            user_bitrate,
+            &self.args.decoders,
+            original_decoders,
+            hdr,
+        ) else {
+            self.toast("Gaming Mode needs a 4:2:0 decoder.");
+            return;
+        };
+        if let Some((dw, dh)) = snapshot.downscaled {
+            self.asked = Some((dw, dh));
+            self.wanted = (dw, dh);
+        }
+        let downscale_note = match snapshot.downscaled {
+            Some((dw, dh)) => format!(", {dw}x{dh}"),
+            None => String::new(),
+        };
+        let target_mbps = snapshot.active_bitrate_bps as f64 / 1e6;
+        if let Some(live) = self.live.as_mut() {
+            live.session.client.send_message(msg);
+            live.gaming = Some(snapshot);
+        }
+        self.say(&format!("Gaming Mode on (up to {target_mbps:.0} Mb/s{downscale_note}, rtt {:.1} ms)", rtt_us as f64 / 1000.0));
+    }
+
+    /// Periodically (~every 250 ms) project the most recent Wayland scanout / frame callback
+    /// timestamp onto the host session clock and send a `VsyncDatagram` (`vsync_phase_v1`).
+    fn maybe_report_vsync_phase(&mut self) {
+        if self.screen != Screen::Session {
+            return;
+        }
+        if self.last_vsync_report.is_some_and(|t| t.elapsed() < crate::present::VSYNC_REPORT_INTERVAL) {
+            return;
+        }
+        let Some(live) = self.live.as_ref() else { return };
+        if !live.session.client.host_has_vsync_phase() || self.on_screen.last_presented_us <= 0 {
+            return;
+        }
+        let now_mono_us = crate::monotonic_us();
+        let Some(host_now_us) = client_host_clock_us(&live.session.client) else { return };
+        let Some((next_vsync_host_us, period_us)) = crate::present::compute_vsync_phase(
+            self.on_screen.last_presented_us,
+            now_mono_us,
+            self.on_screen.refresh_ns,
+            self.monitor.refresh,
+            host_now_us,
+        ) else {
+            return;
+        };
+        if live.session.client.send_vsync_phase(next_vsync_host_us, period_us, crate::present::VSYNC_PHASE_MARGIN_US) {
+            self.last_vsync_report = Some(Instant::now());
+        }
     }
 
     pub fn state(&mut self) -> Value {
@@ -1262,12 +1406,14 @@ impl Engine {
                 "size": self.store.find(&l.target.address).and_then(|c| SIZES.iter().position(|s| s.0 == c.max_height)).unwrap_or(0),
                 "size_can": self.args.size.is_none() && l.placement != Placement::Mirror && l.offers("configure"),
                 "adapt": self.store.find(&l.target.address).is_none_or(|c| c.adapt), "adapt_can": l.offers("adapt"),
+                "gaming_mode": l.gaming.is_some(),
+                "gaming_can": l.offers("configure") && self.args.decoders.iter().any(|m| m.chroma == Chroma::C420),
                 "bitrate_step": BITRATES.iter().position(|b| *b == l.bitrate).unwrap_or(BITRATES.len() - 1),
                 "sound": l.sound_on, "clipboard": l.clipboard_on, "second": false, "mic": l.mic_on, "camera": l.camera_on,
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
                 "format": *l.session.shared.format.lock().unwrap(),
                 "shown": self.shown_total != l.shown_before,
-                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder},
+                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder, "rtt_p95_ms": f.wan.rtt_p95_ms(), "rtt_jitter_ms": f.wan.rtt_jitter_ms(), "mtu": f.wan.max_datagram_size, "fec_repaired": f.wan.repaired, "nack_repaired": f.wan.nack_repaired, "reorder_saved": f.wan.reorder_saved, "freeze_ms_total": f.wan.freeze_ms_total, "wan_line": f.wan.format_line()},
             })
         });
         let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);
@@ -1467,11 +1613,19 @@ impl Engine {
             // The Picture menu's sizes: kept for this computer, and asked of it at the next
             // look (`follow_window`), with no new session.
             "picture-size" => {
-                let Some(a) = self.live.as_ref().map(|l| l.target.address.clone()) else { return true };
+                let Some((a, placement)) = self.live.as_ref().map(|l| (l.target.address.clone(), l.placement)) else { return true };
                 let most = SIZES[(v.n("n") as usize).min(SIZES.len() - 1)].0;
                 self.store.update(&a, |c| c.max_height = most);
+                let updated_display = self.display_for(Some(&a), placement);
+                if let Some(live) = self.live.as_mut()
+                    && let Some(g) = live.gaming.as_mut()
+                    && g.restore_display.is_some()
+                {
+                    g.restore_display = Some(updated_display);
+                }
                 self.say(&format!("picture size: {}", SIZES.iter().find(|s| s.0 == most).map_or("", |s| s.1)));
             }
+            "gaming-mode" => self.toggle_gaming_mode(),
             // The Picture menu's tick: whether this computer may send a smaller picture while
             // its encoder can't keep up. Said to it at once.
             "adapt" => {
@@ -1479,7 +1633,7 @@ impl Engine {
                 let a = live.target.address.clone();
                 let on = !self.store.find(&a).is_none_or(|c| c.adapt);
                 if live.offers("adapt") {
-                    live.session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                    live.session.client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on), gaming: None });
                 }
                 self.store.update(&a, |c| c.adapt = on);
                 self.say(&format!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" }));
@@ -1632,6 +1786,7 @@ impl Engine {
             "print" => &[0x46],
             _ => return,
         };
+        crate::input::flush_pointer();
         for k in keys {
             live.session.client.send(remoteman_core::Event::Key { usage: *k, down: true });
         }
@@ -1692,7 +1847,7 @@ impl Engine {
                 p.hide();
             }
             p.set_timing(self.store.settings.timing);
-            p.set_game(self.store.settings.variable_refresh);
+            p.set_game(self.store.settings.variable_refresh || self.live.as_ref().is_some_and(|l| l.gaming.is_some()));
             if let Some(rate) = p.refresh() {
                 self.monitor.refresh = rate;
             }
@@ -1702,6 +1857,7 @@ impl Engine {
         let presented = self.on_screen.presented;
         let new = presented.saturating_sub(std::mem::replace(&mut self.presented, presented));
         self.pictures_shown(new);
+        self.maybe_report_vsync_phase();
         if let Some(display) = window.display(cx) {
             let b = display.bounds();
             let scale = window.scale_factor();
@@ -1748,6 +1904,10 @@ impl Engine {
         if crate::input::FULLSCREEN_ASKED.swap(false, Ordering::Relaxed) {
             self.want_fullscreen = Some(!self.fullscreen);
         }
+        if let Some(live) = self.live.as_ref() {
+            crate::input::set_rtt_us(crate::input::live_rtt_us(&live.session.client));
+        }
+        crate::input::poll_coalescer();
         // Game controllers: the computer's while it lists `gamepad`, the setting is on, and its
         // session has the keyboard with nothing of the app's own in front (docs/PROTOCOL.md,
         // "Game controllers"). They are read from the first time that is so.
@@ -1972,6 +2132,16 @@ impl Platform for Linux {
     fn as_any(&mut self) -> &mut dyn std::any::Any {
         self
     }
+}
+
+/// Current host session clock in microseconds via `remoteman_core::ffi::rm_client_input_clock`
+/// (returns `None` before clock sync completes or if pings have expired).
+fn client_host_clock_us(client: &Client) -> Option<u64> {
+    let mut rtt_us = 0u64;
+    // SAFETY: `client` is a valid shared reference to a live `Client`, and `rtt_us` is a valid
+    // stack-allocated out-parameter.
+    let host_us = unsafe { remoteman_core::ffi::rm_client_input_clock(client as *const Client, &mut rtt_us) };
+    (host_us > 0).then_some(host_us)
 }
 
 /// Words as a sentence: a capital first, a full stop last.

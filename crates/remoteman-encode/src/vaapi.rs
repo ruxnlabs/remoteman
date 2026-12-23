@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
-use crate::Codec;
+use crate::{Codec, WanEncodeTuning};
 
 #[repr(C)]
 struct Cfg {
@@ -26,6 +26,8 @@ struct Cfg {
     fps: u32,
     bitrate: u32,
     slots: u32,
+    low_latency: u32,
+    vbv_div: u32,
 }
 
 unsafe extern "C" {
@@ -39,6 +41,8 @@ unsafe extern "C" {
     fn rm_va_fill(r: *mut c_void, slot: u32, bgrx: *const u8, stride: u32) -> c_int;
     fn rm_va_encode(r: *mut c_void, slot: u32, ts: i64, idr: c_int, data: *mut *const u8, size: *mut u32, key: *mut c_int) -> c_int;
     fn rm_va_set_bitrate(r: *mut c_void, bitrate: u32) -> c_int;
+    #[cfg(test)]
+    fn rm_va_cfg_size() -> u32;
 }
 
 /// What a GPU encodes through VA-API.
@@ -133,11 +137,19 @@ impl Drop for Raw {
     }
 }
 
-/// Open the GPU behind `node`: returns the converter half (for the capture thread) and the
-/// encoder half (for the encoder thread).
-pub fn open(node: &Path, cfg: &Config) -> Result<(Converter, Encoder)> {
+fn open_raw(node: &Path, cfg: &Config, depth: u8, low_latency: bool, vbv_div: u32) -> Result<(Converter, Encoder)> {
     let path = CString::new(node.as_os_str().as_encoded_bytes())?;
-    let c = Cfg { codec: (cfg.codec == Codec::Av1) as u32, depth: cfg.depth as u32, width: cfg.width, height: cfg.height, fps: cfg.fps, bitrate: cfg.bitrate, slots: cfg.slots as u32 };
+    let c = Cfg {
+        codec: (cfg.codec == Codec::Av1) as u32,
+        depth: depth as u32,
+        width: cfg.width,
+        height: cfg.height,
+        fps: cfg.fps,
+        bitrate: cfg.bitrate,
+        slots: cfg.slots as u32,
+        low_latency: low_latency as u32,
+        vbv_div,
+    };
     let mut err = [0 as c_char; 256];
     // SAFETY: the wrapper's contract; `err` is a writable buffer of the given length.
     let raw = unsafe { rm_va_open(path.as_ptr(), &c, err.as_mut_ptr(), 256) };
@@ -146,7 +158,30 @@ pub fn open(node: &Path, cfg: &Config) -> Result<(Converter, Encoder)> {
     }
     let raw = Arc::new(Raw(raw));
     let note = text(&err);
-    Ok((Converter { raw: raw.clone(), surfaces: HashMap::new(), width: cfg.width, height: cfg.height }, Encoder { raw, note }))
+    Ok((
+        Converter { raw: raw.clone(), surfaces: HashMap::new(), width: cfg.width, height: cfg.height },
+        Encoder { raw, depth, note },
+    ))
+}
+
+/// Open the GPU behind `node`: returns the converter half (for the capture thread) and the
+/// encoder half (for the encoder thread).
+pub fn open(node: &Path, cfg: &Config) -> Result<(Converter, Encoder)> {
+    open_raw(node, cfg, cfg.depth, false, 0)
+}
+
+/// As [`open`], applying [`WanEncodeTuning`] so WAN/gaming sessions tighten VA-API's VBV to one
+/// frame's worth (`bitrate / vbv_fps`) alongside strict zero-reorder low-delay flags.
+pub fn open_tuned(node: &Path, cfg: &Config, tuning: &WanEncodeTuning) -> Result<(Converter, Encoder)> {
+    let depth = if cfg.depth == 8 || cfg.depth == 10 {
+        cfg.depth
+    } else if tuning.depth == 8 {
+        8
+    } else {
+        10
+    };
+    let low_latency = !tuning.allow_refine;
+    open_raw(node, cfg, depth, low_latency, tuning.vbv_fps)
 }
 
 /// The capture thread's half: the compositor's buffers, imported once each, converted into
@@ -210,11 +245,16 @@ impl Drop for Converter {
 /// The encoder thread's half.
 pub struct Encoder {
     raw: Arc<Raw>,
+    depth: u8,
     /// What the encoder said about itself when it opened.
     pub note: String,
 }
 
 impl Encoder {
+    /// Active encoded bit depth (`8` for NV12, `10` for P010).
+    pub fn depth(&self) -> u8 {
+        self.depth
+    }
     /// Encode slot `slot`; returns the bitstream and whether it is a keyframe.
     pub fn encode(&mut self, slot: usize, timestamp: u64, idr: bool) -> Result<(&[u8], bool)> {
         let (mut data, mut size, mut key) = (std::ptr::null(), 0u32, 0);
@@ -278,6 +318,12 @@ mod tests {
             }
         }
         types
+    }
+
+    #[test]
+    fn va_cfg_abi_matches_c_shim() {
+        // SAFETY: pure size query with no side effects.
+        assert_eq!(std::mem::size_of::<Cfg>() as u32, unsafe { rm_va_cfg_size() });
     }
 
     #[test]

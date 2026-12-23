@@ -1,6 +1,7 @@
 package com.ruxn.remoteman
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -102,5 +103,36 @@ class TrackpadAndParityTest {
     fun rumbleClampsToByteRange() {
         assertEquals(0 to 0, Gamepads.clampRumble(-10, -1))
         assertEquals(128 to 255, Gamepads.clampRumble(128, 300))
+    }
+
+    @Test
+    fun wanTelemetrySnapshotLabelsFormatCleanly() {
+        val empty = StatsSnapshot()
+        assertFalse(empty.hasWanTelemetry)
+        assertEquals("–", empty.wanRttP95Label)
+        assertEquals("–", empty.wanJitterLabel)
+        assertEquals("–", empty.wanP95JitterLabel)
+        assertEquals("0/0", empty.wanRecoveryLabel)
+        assertEquals("–", empty.wanEstBpsLabel)
+        assertEquals("0 ms", empty.wanFreezeLabel)
+
+        val live = StatsSnapshot(
+            wanRepaired = 10L,
+            wanNackRepaired = 3L,
+            wanReorderSaved = 5L,
+            wanMaxDatagram = 1200L,
+            wanRttP95Us = 32_500L,
+            wanJitterUs = 2_400L,
+            wanFreezeMs = 18L,
+            wanEstimatedBps = 28_500_000L,
+            gamingActive = true,
+        )
+        assertTrue(live.hasWanTelemetry)
+        assertEquals("32.5 ms", live.wanRttP95Label)
+        assertEquals("2.4 ms", live.wanJitterLabel)
+        assertEquals("32.5/2.4", live.wanP95JitterLabel)
+        assertEquals("13/5", live.wanRecoveryLabel)
+        assertEquals("28.5 Mb/s", live.wanEstBpsLabel)
+        assertEquals("18 ms", live.wanFreezeLabel)
     }
 }

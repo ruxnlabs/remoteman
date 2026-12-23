@@ -10,6 +10,7 @@ import Combine
 import CoreMedia
 import Foundation
 import Network
+import QuartzCore
 import RemotemanCore
 import VideoToolbox
 
@@ -263,6 +264,19 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var statsText = ""
     /// The latest half-second of figures, for an app that draws them itself.
     @Published private(set) var stats = Snapshot()
+    /// Extended WAN transport, FEC, reorder, RTT percentile, and freeze telemetry.
+    @Published var wanStats = CoreClient.WanStats()
+    private var _wanRttUs: UInt64 = 0
+    /// Current WAN round-trip time estimate in microseconds (thread-safe).
+    var wanRttUs: UInt64 {
+        get { statsLock.withLock { _wanRttUs } }
+        set { statsLock.withLock { _wanRttUs = newValue } }
+    }
+    /// Active live gaming mode state; suppresses automatic second-display reopen on format restarts.
+    var isGamingMode = false
+    /// Primary stream dimensions and refresh rate from the latest `on_stream`.
+    var primarySize: (width: Int, height: Int, refresh: Int)?
+    private var lastVsyncReportTime: CFTimeInterval = 0
     @Published var showStats = true
     /// A text report filling the window instead of the stream (the decode benchmark).
     @Published var report: String?
@@ -277,6 +291,7 @@ final class ViewerSession: ObservableObject {
     private var decoder2: VideoDecoder?
     /// Connection allowed to install a second decoder. Read on the core thread under pipeLock.
     private var secondGeneration: Int?
+    private let aimLock = NSLock()
     private var aimed: UInt8 = 0
     /// Which display this device's own screen sends its pointer and touches to: 0 the picture
     /// it shows, 1 the second display (an iPad as the touch surface for its external monitor).
@@ -294,6 +309,9 @@ final class ViewerSession: ObservableObject {
             client.secondDisplay(on: false)
             endSecond()
         }
+        #if os(macOS)
+            syncInputViews()
+        #endif
     }
 
     private func endSecond() {
@@ -307,18 +325,35 @@ final class ViewerSession: ObservableObject {
         pipeLock.unlock()
         d?.invalidate()
         renderer2?.clear()
-        if aimed != 0 {
+        let resetAim: Bool = aimLock.withLock {
+            guard aimed != 0 else { return false }
             aimed = 0
+            return true
+        }
+        if resetAim {
             input?.pointerOn(0)
         }
+        #if os(macOS)
+            syncInputViews()
+        #endif
     }
 
     /// Pointer and touch events after this are on that display (0 the first, 1 the second).
     /// Said to the computer only when it changes.
     func aim(_ index: UInt8) {
-        guard index != aimed, index == 0 || secondOn, let c = input else { return }
-        aimed = index
-        c.pointerOn(index)
+        guard index == 0 || secondOn, let c = input else { return }
+        aim(index, on: c)
+    }
+
+    /// Thread-safe display target switch for high-priority input threads (`FastDesktopInput`).
+    /// Only sends `Event::Display` when the target index actually changes.
+    func aim(_ index: UInt8, on client: CoreClient) {
+        let shouldSend: Bool = aimLock.withLock {
+            guard index != aimed else { return false }
+            aimed = index
+            return true
+        }
+        if shouldSend { client.pointerOn(index) }
     }
 
     private func stream2Started(_ info: StreamInfo, generation gen: Int) {
@@ -329,7 +364,7 @@ final class ViewerSession: ObservableObject {
             renderer2?.headroom = { ViewerSession.headroomNow }
             renderer2?.setHDR(info.hdr)
             // Recreating the host monitor on resize resets its input target to the first display.
-            if aimed == 1 { input?.pointerOn(1) }
+            if self.aimLock.withLock({ self.aimed == 1 }) { self.input?.pointerOn(1) }
         }
         let d = VideoDecoder(
             info: info,
@@ -363,7 +398,14 @@ final class ViewerSession: ObservableObject {
     var leaveRequested: (() -> Void)?
 
     /// Look, don't touch: with this on, no pointer, key or touch event leaves the app.
-    @Published var viewOnly = false
+    @Published var viewOnly = false {
+        didSet {
+            syncInputState()
+            #if os(macOS)
+                syncInputViews()
+            #endif
+        }
+    }
     /// Set while a modifier is latched on the key strip: text typed on the on-screen keyboard
     /// then goes as keys, so that Ctrl held and "c" typed is Ctrl-C rather than the letter c.
     var modifiersLatched = false
@@ -372,7 +414,70 @@ final class ViewerSession: ObservableObject {
     @Published private(set) var interactionActive = true
     #if os(macOS)
         let inputViews = NSHashTable<ViewerView>.weakObjects()
+        private func syncInputViews() {
+            for view in inputViews.allObjects { view.syncFastInputIfNeeded() }
+        }
     #endif
+
+    private let inputStateLock = NSLock()
+    private var cachedInputClient: CoreClient?
+    private var cachedHostOS = ""
+    private var cachedPcKeyboard = false
+    private var cachedCanGamepad = false
+    private var flushRawBeforeKey: (() -> Void)?
+
+    private func syncInputState() {
+        let activeClient = (interactionActive && !viewOnly && has("input")) ? client : nil
+        let hostOS = activeClient?.host.os ?? ""
+        let pc = pcKeyboard
+        let canPad = interactionActive && has("gamepad") && client != nil
+        inputStateLock.withLock {
+            cachedInputClient = activeClient
+            cachedHostOS = hostOS
+            cachedPcKeyboard = pc
+            cachedCanGamepad = canPad
+        }
+    }
+
+    var gamepadAllowed: Bool {
+        inputStateLock.withLock { cachedCanGamepad }
+    }
+
+    func setFlushRawBeforeKey(_ handler: (() -> Void)?) {
+        inputStateLock.withLock { flushRawBeforeKey = handler }
+    }
+
+    /// Compute the viewer-side decode + present Vsync margin in microseconds from the live
+    /// decode median (`decodeMedianUs + 2_500`, clamped to `3_500..=10_000 µs`; defaults to
+    /// `4_500 µs` before decode timings have been observed).
+    static func vsyncMarginUs(decodeMedianMs: Double) -> UInt32 {
+        guard decodeMedianMs.isFinite, decodeMedianMs > 0 else { return 4_500 }
+        let decodeUs = (decodeMedianMs * 1_000.0).rounded()
+        return UInt32(min(max(decodeUs + 2_500.0, 3_500.0), 10_000.0))
+    }
+
+    /// Report the viewer's next display Vsync target onto the host session clock (~4 Hz) so
+    /// the host capture loop can phase-lock to scanout (`vsync_phase_v1`).
+    func reportVsyncPhase(targetTimestamp: CFTimeInterval, duration: CFTimeInterval) {
+        guard case .streaming = state, let client, has("vsync_phase_v1"),
+              targetTimestamp.isFinite, duration.isFinite, duration > 0.001, duration < 0.2 else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastVsyncReportTime >= 0.25 else { return }
+        let (hostNowUs, _) = client.inputClock()
+        guard hostNowUs > 0 else { return }
+        var deltaSec = targetTimestamp - now
+        if deltaSec < 0 {
+            let steps = floor((-deltaSec) / duration) + 1
+            deltaSec += steps * duration
+        }
+        guard deltaSec >= 0, deltaSec < 0.5 else { return }
+        let nextVsyncHostUs = hostNowUs &+ UInt64((deltaSec * 1_000_000.0).rounded())
+        let periodUs = UInt32(min(max((duration * 1_000_000.0).rounded(), 1_000.0), 100_000.0))
+        let decodeMedianMs = statsLock.withLock { recentDecodeMedianMs }
+        let marginUs = Self.vsyncMarginUs(decodeMedianMs: decodeMedianMs)
+        lastVsyncReportTime = now
+        client.sendVsyncPhase(nextVsyncHostUs: nextVsyncHostUs, periodUs: periodUs, marginUs: marginUs)
+    }
 
     func setInteractionActive(_ active: Bool) {
         guard active != interactionActive else { return }
@@ -383,6 +488,10 @@ final class ViewerSession: ObservableObject {
             gamepads?.stop()
         }
         interactionActive = active
+        syncInputState()
+        #if os(macOS)
+            syncInputViews()
+        #endif
         updateMedia()
         if active { gamepads?.start() }
     }
@@ -413,15 +522,27 @@ final class ViewerSession: ObservableObject {
     }
 
     /// A key of this device's own keyboard, sent as the settings say (InputSettings).
+    /// Thread-safe: may be called from SystemKeys' dedicated background event-tap thread.
     func hardKey(_ usage: UInt16, down: Bool) {
-        guard let c = input else { return }
-        c.key(usage: InputSettings.map(usage, hostOS: c.host.os, pc: pcKeyboard), down: down)
+        let state: (client: CoreClient, hostOS: String, pc: Bool, flush: (() -> Void)?)? = inputStateLock.withLock {
+            guard let c = cachedInputClient else { return nil }
+            return (c, cachedHostOS, cachedPcKeyboard, flushRawBeforeKey)
+        }
+        guard let state else { return }
+        state.flush?()
+        state.client.key(usage: InputSettings.map(usage, hostOS: state.hostOS, pc: state.pc), down: down)
     }
 
     /// This computer has the keys as on a PC keyboard (and, in full screen, all of them).
     var pcKeyboard: Bool {
         get { !target.isEmpty && UserDefaults.standard.bool(forKey: InputSettings.windowsKeyboardKey(target)) }
-        set { if !target.isEmpty { UserDefaults.standard.set(newValue, forKey: InputSettings.windowsKeyboardKey(target)) } }
+        set {
+            if !target.isEmpty { UserDefaults.standard.set(newValue, forKey: InputSettings.windowsKeyboardKey(target)) }
+            syncInputState()
+            #if os(macOS)
+                syncInputViews()
+            #endif
+        }
     }
 
     /// Keys pressed together and let go: a shortcut this device's own keyboard can't send.
@@ -605,11 +726,15 @@ final class ViewerSession: ObservableObject {
     private var mic: MicSender?
     private var sharing: Sharing?
 
+    /// Live jitter buffer stats from the Rust pull-based audio receiver.
+    var soundJitterStats: SoundPlayer.JitterStats { sound.jitterStats() }
+
     /// For tests: what the sound player has taken since the host announced the format.
     var soundReport: String {
         let t = sound.totals
+        let j = sound.jitterStats()
         return sound.running
-            ? "\(sound.format): \(t.packets) packets, \(t.bytes) bytes, \(t.starts) starts after a pause, \(t.concealed) concealed, \(t.dropped) left out, ran dry \(t.underruns) times; \(sound.tone)"
+            ? "\(sound.format): \(t.packets) packets, \(t.bytes) bytes, \(t.starts) starts after a pause, \(j.redRecovered) RED recovered, \(t.concealed) concealed, \(t.dropped) left out, jitter \(String(format: "%.1f", j.jitterMs)) ms, rate \(j.ratePpm) ppm; \(sound.tone)"
             : "no sound_format received (or sound is off)"
     }
 
@@ -840,9 +965,7 @@ final class ViewerSession: ObservableObject {
     func setBitrateLimit(_ bits: Int) {
         guard sendBitrateLimit(bits) else { return }
         manualBitrate = true
-        #if os(macOS)
-            limitBeforeOverride = nil
-        #endif
+        limitBeforeOverride = nil
     }
 
     @discardableResult private func sendBitrateLimit(_ bits: Int) -> Bool {
@@ -859,31 +982,96 @@ final class ViewerSession: ObservableObject {
         return client.send(["t": "configure", "adapt": on])
     }
 
-    #if os(macOS)
-        private(set) var initialDecoders: [String] = []
-        private(set) var primaryChroma: Int?
-        private var limitBeforeOverride: Int?
+    private(set) var initialDecoders: [String] = []
+    private(set) var primaryChroma: Int?
+    private(set) var primaryDepth: Int?
+    private(set) var primaryCodec: String?
+    /// Whether the active primary stream is HDR (BT.2020 PQ).
+    var primaryHdr: Bool { streamHDR }
+    private var limitBeforeOverride: Int?
+    private var displayBeforeOverride: Display?
 
-        /// Change format and ceiling together without touching the display.
-        /// Only commit local state once the entire configure has been sent.
-        func configurePicture(decoders: [[String: Any]]?, temporaryLimit: Int?) -> Bool {
-            guard case .streaming = state, has("configure"), let client else { return false }
-            var message: [String: Any] = ["t": "configure"]
-            if let decoders { message["decoders"] = decoders }
-            var limit = temporaryLimit
-            if temporaryLimit == nil, let previous = limitBeforeOverride {
-                limit = previous
-                if !manualBitrate, let sentDisplay { limit = preferredBitrate(for: sentDisplay) }
-            }
-            if let limit { message["bitrate"] = limit }
-            // With a manually chosen rate and no change of format there is nothing to undo.
-            guard limit != nil || decoders != nil else { return true }
-            guard client.send(message) else { return false }
-            limitBeforeOverride = temporaryLimit == nil ? nil : (limitBeforeOverride ?? bitrateLimit)
-            if let limit { bitrateLimit = limit }
-            return true
+    /// Change format and ceiling together without touching the display.
+    /// Only commit local state once the entire configure has been sent.
+    func configurePicture(decoders: [[String: Any]]?, temporaryLimit: Int?) -> Bool {
+        configurePicture(decoders: decoders, temporaryLimit: temporaryLimit, gaming: nil, displayOverride: nil)
+    }
+
+    /// Change format, ceiling, gaming hint, and optional display override in one configure message.
+    /// Saves the original display when `displayOverride` is active and automatically restores it
+    /// when `gaming == false` or `temporaryLimit == nil`.
+    func configurePicture(
+        decoders: [[String: Any]]?,
+        temporaryLimit: Int?,
+        gaming: Bool?,
+        displayOverride: (width: Int, height: Int, scale: Float, refresh: Int)?
+    ) -> Bool {
+        guard case .streaming = state, has("configure"), let client else { return false }
+        var message: [String: Any] = ["t": "configure"]
+        if let decoders { message["decoders"] = decoders }
+        if let gaming { message["gaming"] = gaming }
+
+        var limit = temporaryLimit
+        if temporaryLimit == nil, let previous = limitBeforeOverride {
+            limit = previous
+            if !manualBitrate, let sentDisplay { limit = preferredBitrate(for: sentDisplay) }
         }
-    #endif
+
+        var nextSentDisplay: Display?
+        var nextDisplayBeforeOverride = displayBeforeOverride
+        if let ov = displayOverride {
+            let overrideDisplay = Display(width: ov.width, height: ov.height, scale: ov.scale, refresh: ov.refresh)
+            if nextDisplayBeforeOverride == nil {
+                nextDisplayBeforeOverride = sentDisplay ?? display
+            }
+            var dispMsg: [String: Any] = [
+                "width": overrideDisplay.width,
+                "height": overrideDisplay.height,
+                "scale": Double(overrideDisplay.scale),
+                "refresh": overrideDisplay.refresh,
+                "placement": placement.rawValue,
+            ]
+            if let headroom = currentHDRAsk {
+                dispMsg["hdr"] = true
+                dispMsg["headroom"] = Double(headroom)
+            }
+            message["display"] = dispMsg
+            nextSentDisplay = overrideDisplay
+        } else if (gaming == false || temporaryLimit == nil), let saved = displayBeforeOverride {
+            var dispMsg: [String: Any] = [
+                "width": saved.width,
+                "height": saved.height,
+                "scale": Double(saved.scale),
+                "refresh": saved.refresh,
+                "placement": placement.rawValue,
+            ]
+            if let headroom = currentHDRAsk {
+                dispMsg["hdr"] = true
+                dispMsg["headroom"] = Double(headroom)
+            }
+            message["display"] = dispMsg
+            nextSentDisplay = saved
+            nextDisplayBeforeOverride = nil
+            if temporaryLimit == nil, limitBeforeOverride != nil, !manualBitrate {
+                limit = preferredBitrate(for: saved)
+            }
+        }
+
+        if let limit { message["bitrate"] = limit }
+        // With no fields to change there is nothing to send or undo.
+        guard limit != nil || decoders != nil || gaming != nil || nextSentDisplay != nil else { return true }
+        guard client.send(message) else { return false }
+
+        limitBeforeOverride = temporaryLimit == nil ? nil : (limitBeforeOverride ?? bitrateLimit)
+        if let limit { bitrateLimit = limit }
+        if let gaming { isGamingMode = gaming }
+        displayBeforeOverride = nextDisplayBeforeOverride
+        if let nextSentDisplay {
+            sentDisplay = nextSentDisplay
+            sentHeadroom = currentHDRAsk
+        }
+        return true
+    }
 
     private func preferredBitrate(for d: Display) -> Int {
         let chosen = BitrateCap.saved(for: target) * 1_000_000
@@ -899,9 +1087,7 @@ final class ViewerSession: ObservableObject {
 
     private func applyPreferredBitrate(for d: Display) {
         guard !manualBitrate, has("configure") else { return }
-        #if os(macOS)
-            guard limitBeforeOverride == nil else { return }
-        #endif
+        guard limitBeforeOverride == nil else { return }
         let bits = preferredBitrate(for: d)
         if bits != bitrateLimit { sendBitrateLimit(bits) }
     }
@@ -926,6 +1112,7 @@ final class ViewerSession: ObservableObject {
             sentDisplay = ask
             sentHeadroom = headroom
             placement = p
+            displayBeforeOverride = nil
         }
         display = d
         applyPreferredBitrate(for: ask)
@@ -1000,6 +1187,10 @@ final class ViewerSession: ObservableObject {
                 guard generation == gen, client != nil else { return }
                 let canConfigure = has("configure")
                 features = list
+                syncInputState()
+                #if os(macOS)
+                    syncInputViews()
+                #endif
                 if !canRequestVolume && !usesLocalVolume { resetOutputVolume() }
                 else if canRequestVolume && hostOutput == nil { refreshOutputVolume() }
                 if !canConfigure, let sentDisplay { applyPreferredBitrate(for: sentDisplay) }
@@ -1088,6 +1279,8 @@ final class ViewerSession: ObservableObject {
     private var received = 0
     private var receivedBytes = 0
     private var decodeTimes: [Double] = []
+    /// Most recent measured decode median (ms), preserved across quiet intervals for Vsync margin.
+    private var recentDecodeMedianMs = Double.nan
     /// Frames' ages when they arrived (ms), since the last figures.
     private var arrivalAges: [Double] = []
     private var decodeErrors = 0
@@ -1195,9 +1388,7 @@ final class ViewerSession: ObservableObject {
         sentHeadroom = headroom
         // Unless given (a test), in the order this computer's picture profile wants them.
         let decoders = decoders ?? Self.decoderList(for: profile)
-        #if os(macOS)
-            initialDecoders = decoders.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        #endif
+        initialDecoders = decoders.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let config = CoreClient.Config(
             host: target, stateDir: Self.stateDir, name: name, pair: pair, width: display.width,
             height: display.height, scale: display.scale, refresh: display.refresh, decoders: decoders,
@@ -1232,17 +1423,18 @@ final class ViewerSession: ObservableObject {
                         DispatchQueue.main.async { if let self, self.generation == gen { self.pairingCode = code } }
                     }
                     c.onMessage = { [weak self] m in self?.message(m, sharing: sharing, generation: gen) }
-                    c.onSound = { [weak self] data, start, seq, timeUs in
+                    c.onSoundPacket = { [weak self] data, flags, seq, timeUs in
                         guard let self else { return }
+                        let arrivedUs = DispatchTime.now().uptimeNanoseconds / 1000
                         // The packet's age on arrival, on the host's clock as the frames give it.
                         self.statsLock.lock()
                         if let off = self.hostOffsetUs {
-                            let age = Double(Int64(DispatchTime.now().uptimeNanoseconds / 1000) + off - Int64(timeUs)) / 1000
+                            let age = Double(Int64(arrivedUs) + off - Int64(timeUs)) / 1000
                             self.soundAges.append(age)
                             if self.soundAges.count > 400 { self.soundAges.removeFirst(200) }
                         }
                         self.statsLock.unlock()
-                        self.sound.packet(data, start: start, seq: seq, connection: gen)
+                        self.sound.packet(data, flags: flags, seq: seq, arrivalUs: arrivedUs, connection: gen)
                     }
                     c.onBlob = { what, id, kind, header, data, complete in
                         sharing.blob(what: what, id: id, kind: kind, header: header, data: data, complete: complete)
@@ -1340,7 +1532,7 @@ final class ViewerSession: ObservableObject {
                         self.closed(reason, generation: gen)
                         return
                     }
-                    client.onSecondFactor { [weak self, weak client] left in
+                    client.onSecondFactor { [weak self, weak client = client] left in
                         DispatchQueue.main.async {
                             guard let self, let client, self.generation == gen else { return }
                             if let code = Self.automaticCode {
@@ -1362,10 +1554,15 @@ final class ViewerSession: ObservableObject {
                     self.pairingCode = nil
                     self.loggingIn = false
                     self.state = .streaming(hostName.isEmpty ? target : hostName)
+                    self.syncInputState()
+                    #if os(macOS)
+                        self.syncInputViews()
+                    #endif
                     self.startStats()
-                    let pads = Gamepads(wanted: { [weak self] in self?.interactionActive == true && self?.has("gamepad") == true }) { [weak self] pad, flags, buttons, lt, rt, lx, ly, rx, ry in
+                    let pads = Gamepads(wanted: { [weak self] in self?.gamepadAllowed == true }) { [weak self] pad, flags, buttons, lt, rt, lx, ly, rx, ry in
                         self?.client?.gamepad(pad: pad, flags: flags, buttons: buttons, lt: lt, rt: rt, lx: lx, ly: ly, rx: rx, ry: ry) ?? false
                     }
+                    pads.setRoundTripUs(self.wanRttUs)
                     self.gamepads?.stop()
                     self.gamepads = pads
                     client.onRumble { [weak pads] pad, large, small in
@@ -1529,10 +1726,17 @@ final class ViewerSession: ObservableObject {
         renderer2?.clear()
         secondOn = false
         secondDisplay = nil
-        aimed = 0
+        aimLock.withLock { aimed = 0 }
         sharing?.stop()
         sharing = nil
         features = []
+        syncInputState()
+        wanRttUs = 0
+        statsLock.withLock { recentDecodeMedianMs = .nan }
+        wanStats = CoreClient.WanStats()
+        isGamingMode = false
+        primarySize = nil
+        lastVsyncReportTime = 0
         resetOutputVolume()
         lastVolumePoll = -Double.infinity
         volumeMaximum = 1
@@ -1547,10 +1751,14 @@ final class ViewerSession: ObservableObject {
         hostBitrate = 0
         hostUs = 0
         bitrateLimit = 0
+        initialDecoders = []
+        primaryChroma = nil
+        primaryDepth = nil
+        primaryCodec = nil
+        limitBeforeOverride = nil
+        displayBeforeOverride = nil
         #if os(macOS)
-            initialDecoders = []
-            primaryChroma = nil
-            limitBeforeOverride = nil
+            syncInputViews()
         #endif
         hostCursor = nil
         hostCursorAt = nil
@@ -1578,15 +1786,20 @@ final class ViewerSession: ObservableObject {
             self.renderer?.headroom = { [weak self] in self?.currentHeadroomNow() ?? ViewerSession.headroomNow }
             self.renderer?.setHDR(info.hdr)
             self.streamHDR = info.hdr
-            #if os(macOS)
-                // Windows and Linux hosts tear down the second display on a primary format restart.
-                if let old = self.primaryChroma, old != info.chroma,
-                   self.client?.host.os == "windows" || self.client?.host.os == "linux",
-                   self.secondOn, let second = self.secondDisplay {
-                    self.setSecondDisplay(second)
-                }
-                self.primaryChroma = info.chroma
-            #endif
+            self.primarySize = (width: info.width, height: info.height, refresh: info.refresh)
+            // Windows and Linux hosts tear down the second display on a primary format restart.
+            // Never auto-reopen the second display while Gaming Mode is active.
+            let formatChanged = (self.primaryChroma != nil && self.primaryChroma != info.chroma)
+                || (self.primaryDepth != nil && self.primaryDepth != info.depth)
+            if !self.isGamingMode,
+               formatChanged,
+               self.client?.host.os == "windows" || self.client?.host.os == "linux",
+               self.secondOn, let second = self.secondDisplay {
+                self.setSecondDisplay(second)
+            }
+            self.primaryChroma = info.chroma
+            self.primaryDepth = info.depth
+            self.primaryCodec = info.codec == .av1 ? "av1" : "hevc"
         }
         let d = VideoDecoder(
             info: info,
@@ -1838,11 +2051,14 @@ final class ViewerSession: ObservableObject {
         var arrivalMs = Double.nan
         var hostMs = Double.nan
         var networkMs = Double.nan
-        /// Sound, while it plays: what is waiting to be played, and what was patched over.
+        /// Sound, while it plays: live jitter buffer telemetry and recovery counts.
         var soundOn = false
         var soundBufferMs = 0.0
         var soundConcealed = 0
+        var soundRedRecovered = 0
         var soundDropped = 0
+        var soundJitterMs = 0.0
+        var soundRatePpm: Int32 = 0
 
         var text: String {
             func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "–" : String(format: "%.\(digits)f", x) }
@@ -1852,12 +2068,12 @@ final class ViewerSession: ObservableObject {
             s += "decode \(f(decodeMedianMs, 2)) ms (max \(f(decodeMaxMs, 2))) · age \(f(ageMs)) ms\n"
             s += "lost \(lost) · loss reports \(keyframeRequests) · round trip \(f(roundTripMs, 2)) ms"
             if soundOn {
-                s += "\nsound buffer \(f(soundBufferMs, 0)) ms · concealed \(soundConcealed) · left out \(soundDropped)"
+                s += "\nsound buffer \(f(soundBufferMs, 0)) ms · jitter \(f(soundJitterMs, 1)) ms · RED \(soundRedRecovered) · concealed \(soundConcealed) · left out \(soundDropped)"
                 #if os(iOS)
                     // What the device itself adds after the buffer, and where the sound goes.
                     let a = AVAudioSession.sharedInstance()
                     let route = a.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
-                    s += "\nsound out \(route) · output \(f(a.outputLatency * 1000, 0)) ms · I/O \(f(a.ioBufferDuration * 1000, 1)) ms · \(wifiPausing ? "deep" : "shallow")"
+                    s += "\nsound out \(route) · output \(f(a.outputLatency * 1000, 0)) ms · I/O \(f(a.ioBufferDuration * 1000, 1)) ms"
                 #endif
             }
             if decodeErrors > 0 { s += "\ndecode errors \(decodeErrors): \(lastError)" }
@@ -1892,6 +2108,7 @@ final class ViewerSession: ObservableObject {
         if !times.isEmpty {
             s.decodeMedianMs = times[times.count / 2] * 1000
             s.decodeMaxMs = times[times.count - 1] * 1000
+            statsLock.withLock { recentDecodeMedianMs = s.decodeMedianMs }
         }
         s.replaced = counters.1
         if counters.2 >= 0 { s.ageMs = Double(counters.2) / 1000 }
@@ -1912,6 +2129,23 @@ final class ViewerSession: ObservableObject {
         pipeLock.unlock()
         if let c = client {
             let cs = c.stats
+            let ws = c.wanStats()
+            wanStats = ws
+            let rttUs: UInt64
+            if ws.rttP50Us > 0 {
+                rttUs = ws.rttP50Us
+            } else if cs.latestRoundTripUs > 0 {
+                rttUs = UInt64(cs.latestRoundTripUs)
+            } else if cs.roundTripUs > 0 {
+                rttUs = UInt64(cs.roundTripUs)
+            } else {
+                rttUs = ws.rttMinUs
+            }
+            wanRttUs = rttUs
+            gamepads?.setRoundTripUs(rttUs)
+            #if os(macOS)
+                for view in inputViews.allObjects { view.updateWanRttUs(rttUs) }
+            #endif
             s.lost = cs.lost
             s.keyframeRequests = cs.keyframeRequests
             if cs.roundTripUs > 0 { s.roundTripMs = Double(cs.roundTripUs) / 1000 }
@@ -1926,12 +2160,13 @@ final class ViewerSession: ObservableObject {
         }
         s.soundOn = soundOn
         if soundOn {
-            // A link that pauses at intervals gets a deeper buffer, so the pauses aren't heard.
-            sound.deep = s.wifiPausing
             let c = sound.takeCounters()
-            s.soundBufferMs = c.queuedMs
+            s.soundBufferMs = c.bufferMs
             s.soundConcealed = c.concealed
+            s.soundRedRecovered = c.redRecovered
             s.soundDropped = c.dropped
+            s.soundJitterMs = c.jitterMs
+            s.soundRatePpm = c.ratePpm
         }
         return s
     }

@@ -44,13 +44,13 @@ use remoteman_encode::{FrameEncoder, HdrLight, How, Made};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, ID3D11Texture2D};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_P010, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::Interface;
 
 use crate::capture::Gpu;
-use crate::d3d12enc::{Waiter, buffer_desc, cbr_params, check, d3d12_device, drop_barrier, env_flag, first_frame_flags, heap, rate_control, readable_heap, texture_desc, transition};
+use crate::d3d12enc::{Waiter, buffer_desc, cbr_params, check, d3d12_device, drop_barrier, env_flag, first_frame_flags, heap, input_format_for, rate_control, readable_heap, texture_desc, transition};
 use crate::encode::Settings;
 
 /// AV1's reference slots (NUM_REF_FRAMES).
@@ -213,6 +213,8 @@ struct Sequence {
     /// 1: high tier.
     tier: u32,
     features: i32,
+    /// `true`: 10-bit (`P010`, `high_bitdepth = 1`); `false`: 8-bit SDR (`NV12`, `high_bitdepth = 0`).
+    ten_bit: bool,
     hdr: bool,
     light: Option<HdrLight>,
 }
@@ -273,7 +275,7 @@ impl Sequence {
         b.flag(self.has(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_CDEF_FILTERING));
         b.flag(self.has(D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_LOOP_RESTORATION_FILTER)); // enable_restoration
         // color_config()
-        b.flag(true); // high_bitdepth: 10 bits (Main profile reads no twelve_bit)
+        b.flag(self.ten_bit); // high_bitdepth: 10 bits when true, 8 bits when false (Main profile reads no twelve_bit)
         b.flag(false); // mono_chrome
         b.flag(true); // color_description_present_flag
         let (primaries, transfer, matrix) = if self.hdr { (9, 16, 9) } else { (1, 1, 1) };
@@ -643,8 +645,10 @@ struct Chosen {
     note: String,
 }
 
-fn choose(video: &ID3D12VideoDevice3, amd: bool, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Chosen> {
+fn choose(video: &ID3D12VideoDevice3, amd: bool, w: u32, h: u32, fps: u32, bitrate: u32, depth: u8) -> Result<Chosen> {
     let codec_id = D3D12_VIDEO_ENCODER_CODEC_AV1;
+    let input_format = input_format_for(depth);
+    let format_name = if depth == 8 { "NV12" } else { "P010" };
     let mut profile = D3D12_VIDEO_ENCODER_AV1_PROFILE_MAIN;
     let profile_ptr: *mut D3D12_VIDEO_ENCODER_AV1_PROFILE = &mut profile;
     let profile_desc = || D3D12_VIDEO_ENCODER_PROFILE_DESC { DataSize: std::mem::size_of::<D3D12_VIDEO_ENCODER_AV1_PROFILE>() as u32, Anonymous: D3D12_VIDEO_ENCODER_PROFILE_DESC_0 { pAV1Profile: profile_ptr } };
@@ -670,9 +674,9 @@ fn choose(video: &ID3D12VideoDevice3, amd: bool, w: u32, h: u32, fps: u32, bitra
     let tier = if level > 7 && max_l.Tier == D3D12_VIDEO_ENCODER_AV1_TIER_HIGH { D3D12_VIDEO_ENCODER_AV1_TIER_HIGH } else { D3D12_VIDEO_ENCODER_AV1_TIER_MAIN };
     let level = D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS { Level: D3D12_VIDEO_ENCODER_AV1_LEVELS(level), Tier: tier };
 
-    let mut fmt = D3D12_FEATURE_DATA_VIDEO_ENCODER_INPUT_FORMAT { Codec: codec_id, Profile: profile_desc(), Format: DXGI_FORMAT_P010, ..Default::default() };
+    let mut fmt = D3D12_FEATURE_DATA_VIDEO_ENCODER_INPUT_FORMAT { Codec: codec_id, Profile: profile_desc(), Format: input_format, ..Default::default() };
     check(video, D3D12_FEATURE_VIDEO_ENCODER_INPUT_FORMAT, &mut fmt)?;
-    ensure!(fmt.IsSupported.as_bool(), "the AV1 encoder takes no P010 input");
+    ensure!(fmt.IsSupported.as_bool(), "the AV1 encoder takes no {format_name} input");
 
     // The size: AV1 can't crop, so it has to be one the encoder takes as it is.
     let mut r = D3D12_FEATURE_DATA_VIDEO_ENCODER_OUTPUT_RESOLUTION { Codec: codec_id, ..Default::default() };
@@ -737,7 +741,7 @@ fn choose(video: &ID3D12VideoDevice3, amd: bool, w: u32, h: u32, fps: u32, bitra
         pc.MaxUniqueReferencesPerFrame
     );
 
-    let sequence = Sequence { width: w, height: h, level: level.Level.0 as u32, tier: tier.0 as u32, features, hdr: false, light: None };
+    let sequence = Sequence { width: w, height: h, level: level.Level.0 as u32, tier: tier.0 as u32, features, ten_bit: depth == 10, hdr: false, light: None };
     ensure!(sequence.one_tile(), "{w}x{h} doesn't fit one AV1 tile (4096 wide, 4096x2304 in all), and this encoder makes one");
     let (sb_cols, sb_rows) = sequence.superblocks();
 
@@ -756,7 +760,7 @@ fn choose(video: &ID3D12VideoDevice3, amd: bool, w: u32, h: u32, fps: u32, bitra
         let mut limits = D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOLUTION_SUPPORT_LIMITS::default();
         let mut s = D3D12_FEATURE_DATA_VIDEO_ENCODER_SUPPORT1 {
             Codec: codec_id,
-            InputFormat: DXGI_FORMAT_P010,
+            InputFormat: input_format,
             CodecConfiguration: D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION { DataSize: std::mem::size_of_val(&config) as u32, Anonymous: D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_0 { pAV1Config: &mut config } },
             CodecGopSequence: D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE { DataSize: std::mem::size_of_val(&gop) as u32, Anonymous: D3D12_VIDEO_ENCODER_SEQUENCE_GOP_STRUCTURE_0 { pAV1SequenceStructure: &mut gop } },
             RateControl: rate_control(&cbr, fps, true),
@@ -772,7 +776,7 @@ fn choose(video: &ID3D12VideoDevice3, amd: bool, w: u32, h: u32, fps: u32, bitra
         };
         let said = check(video, D3D12_FEATURE_VIDEO_ENCODER_SUPPORT1, &mut s);
         if said.is_ok() && s.SupportFlags.0 & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_GENERAL_SUPPORT_OK.0 != 0 {
-            let mut rr = D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOURCE_REQUIREMENTS { Codec: codec_id, Profile: profile_desc(), InputFormat: DXGI_FORMAT_P010, PictureTargetResolution: res, ..Default::default() };
+            let mut rr = D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOURCE_REQUIREMENTS { Codec: codec_id, Profile: profile_desc(), InputFormat: input_format, PictureTargetResolution: res, ..Default::default() };
             check(video, D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS, &mut rr)?;
             ensure!(rr.IsSupported.as_bool(), "no resource requirements for this size");
             let note = format!(
@@ -843,17 +847,22 @@ pub struct Encoder {
 unsafe impl Send for Encoder {}
 
 impl Encoder {
-    /// An encoder for pictures in `input`, a P010 texture of `gpu`'s device.
+    /// An encoder for pictures in `input`, an NV12 (8-bit SDR) or P010 (10-bit SDR/HDR) texture
+    /// of `gpu`'s device.
     pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings) -> Result<Self> {
         ensure!(s.mode.codec == remoteman_core::Codec::Av1 && s.mode.chroma == remoteman_core::Chroma::C420, "Direct3D 12 AV1 encoding here is 4:2:0 only");
+        ensure!(s.mode.depth == 8 || s.mode.depth == 10, "Direct3D 12 AV1 encoding expects 8-bit or 10-bit, not {}-bit", s.mode.depth);
+        ensure!(!s.hdr || s.mode.depth == 10, "HDR requires 10-bit AV1");
         ensure!(enabled(), "Direct3D 12 AV1 encoding is off (--d3d12-av1 or REMOTEMAN_D3D12_AV1=1 turns it on)");
+        let depth = s.mode.depth;
+        let input_format = input_format_for(depth);
         let (w, h, fps) = (s.width, s.height, s.fps.max(1));
         // SAFETY: Direct3D 12 calls as documented, with live arguments and out-parameters.
         unsafe {
             let device = d3d12_device(gpu)?;
             let video: ID3D12VideoDevice3 = device.cast().context("ID3D12VideoDevice3 (no Direct3D 12 video on this GPU or driver)")?;
-            let mut chosen = choose(&video, amd_ways(gpu.vendor), w, h, fps, s.bitrate)?;
-            let seq = Sequence { width: w, height: h, level: chosen.level.Level.0 as u32, tier: chosen.level.Tier.0 as u32, features: chosen.config.FeatureFlags.0, hdr: s.hdr, light: s.light };
+            let mut chosen = choose(&video, amd_ways(gpu.vendor), w, h, fps, s.bitrate, depth)?;
+            let seq = Sequence { width: w, height: h, level: chosen.level.Level.0 as u32, tier: chosen.level.Tier.0 as u32, features: chosen.config.FeatureFlags.0, ten_bit: depth == 10, hdr: s.hdr, light: s.light };
             let support = chosen.support_flags;
             let vbv = support & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RATE_CONTROL_VBV_SIZE_CONFIG_AVAILABLE.0 != 0 && env_flag("REMOTEMAN_D3D12_VBV", true);
             let reconfigurable = support & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RATE_CONTROL_RECONFIGURATION_AVAILABLE.0 != 0 && env_flag("REMOTEMAN_D3D12_RECONFIG", true);
@@ -866,7 +875,7 @@ impl Encoder {
                 Flags: D3D12_VIDEO_ENCODER_FLAG_NONE,
                 EncodeCodec: D3D12_VIDEO_ENCODER_CODEC_AV1,
                 EncodeProfile: profile_desc(&mut profile),
-                InputFormat: DXGI_FORMAT_P010,
+                InputFormat: input_format,
                 CodecConfiguration: D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION { DataSize: std::mem::size_of::<D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION>() as u32, Anonymous: D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_0 { pAV1Config: &mut chosen.config } },
                 MaxMotionEstimationPrecision: D3D12_VIDEO_ENCODER_MOTION_ESTIMATION_PRECISION_MODE_QUARTER_PIXEL,
             };
@@ -890,14 +899,14 @@ impl Encoder {
             let list: ID3D12VideoEncodeCommandList2 = device4.CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE, D3D12_COMMAND_LIST_FLAG_NONE).context("the video encode command list")?;
 
             // The input, as `d3d12enc.rs` has it: a texture both APIs open (made in Direct3D 11,
-            // which shares P010 more readily), the converter's output copied into it, and a fence
-            // both see.
+            // which shares NV12/P010 more readily), the converter's output copied into it, and a
+            // fence both see.
             let sd = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_P010,
+                Format: input_format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
                 BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_SHADER_RESOURCE.0 as u32,
@@ -929,7 +938,7 @@ impl Encoder {
             for _ in 0..if recon_array { 1 } else { PICTURES } {
                 let mut texture: Option<ID3D12Resource> = None;
                 device
-                    .CreateCommittedResource(&heap(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &texture_desc(w, h, if recon_array { PICTURES as u16 } else { 1 }, recon_flags), D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
+                    .CreateCommittedResource(&heap(D3D12_HEAP_TYPE_DEFAULT), D3D12_HEAP_FLAG_NONE, &texture_desc(w, h, input_format, if recon_array { PICTURES as u16 } else { 1 }, recon_flags), D3D12_RESOURCE_STATE_COMMON, None, &mut texture)
                     .context("the reconstructed pictures")?;
                 recon.push(texture.context("no reconstruction texture")?);
             }
@@ -951,7 +960,7 @@ impl Encoder {
             let d12fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
 
-            let note = format!("Direct3D 12 AV1 Main 10-bit on {}: {}, vbv {vbv}, reconfig {reconfigurable}, {w}x{h}", gpu.adapter, chosen.note);
+            let note = format!("Direct3D 12 AV1 Main {depth}-bit on {}: {}, vbv {vbv}, reconfig {reconfigurable}, {w}x{h}", gpu.adapter, chosen.note);
             Ok(Self {
                 note,
                 seq,
@@ -1186,10 +1195,11 @@ impl Encoder {
                 transition(&self.input, 1, D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ, D3D12_RESOURCE_STATE_COMMON),
             ];
             self.list.ResourceBarrier(&after);
+            let input_format = input_format_for(if self.seq.ten_bit { 10 } else { 8 });
             let resolve_in = D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS {
                 EncoderCodec: D3D12_VIDEO_ENCODER_CODEC_AV1,
                 EncoderProfile: D3D12_VIDEO_ENCODER_PROFILE_DESC { DataSize: std::mem::size_of::<D3D12_VIDEO_ENCODER_AV1_PROFILE>() as u32, Anonymous: D3D12_VIDEO_ENCODER_PROFILE_DESC_0 { pAV1Profile: &mut profile } },
-                EncoderInputFormat: DXGI_FORMAT_P010,
+                EncoderInputFormat: input_format,
                 EncodedPictureEffectiveResolution: res,
                 HWLayoutMetadata: D3D12_VIDEO_ENCODER_ENCODE_OPERATION_METADATA_BUFFER { pBuffer: ManuallyDrop::new(Some(self.meta.clone())), Offset: 0 },
             };
@@ -1530,4 +1540,37 @@ pub fn probe(dir: &std::path::Path, w: u32, h: u32, frames: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_header_obu_sets_high_bitdepth_flag_by_depth() {
+        let make = |ten_bit: bool| {
+            let seq = Sequence { width: 1920, height: 1088, level: 12, tier: 0, features: 0, ten_bit, hdr: false, light: None };
+            let obu_bytes = seq.header();
+            assert_eq!(obu_bytes[0], (OBU_SEQUENCE_HEADER << 3) | 0x02);
+            // Payload starts after header (1 byte) + single-byte LEB128 size (< 128).
+            let payload_len = obu_bytes[1] as usize;
+            assert_eq!(obu_bytes.len(), 2 + payload_len);
+            let mut bits = Vec::with_capacity(payload_len * 8);
+            for &byte in &obu_bytes[2..] {
+                for shift in (0..8).rev() {
+                    bits.push((byte >> shift) & 1);
+                }
+            }
+            // Bit offset of `high_bitdepth` in `sequence_header_obu()` with level > 7:
+            // seq_profile(3) + still(1) + reduced(1) + timing(1) + disp_delay(1) + op_cnt(5)
+            // + op_idc(12) + seq_level_idx(5) + seq_tier(1) + width_bits(4) + height_bits(4)
+            // + max_w(16) + max_h(16) + frame_id_nums(1) + 13 tool flags = 84 bits.
+            assert_eq!(bits[84], ten_bit as u8);
+            // mono_chrome(0), color_description_present(1) immediately follow.
+            assert_eq!(bits[85], 0);
+            assert_eq!(bits[86], 1);
+        };
+        make(false);
+        make(true);
+    }
 }

@@ -15,9 +15,18 @@ struct ConnectionHistory {
     enum Warning {
         case none, elevated, high
 
+        /// Normal Internet WAN links run at 20-65 ms RTT; only warn amber at >= 80 ms
+        /// (and red at >= 150 ms) so healthy WAN links don't show permanent false warnings.
         static func latency(_ ms: Double) -> Self {
             guard ms.isFinite else { return .none }
-            return ms >= 100 ? .high : ms >= 50 ? .elevated : .none
+            return ms >= 150 ? .high : ms >= 80 ? .elevated : .none
+        }
+
+        /// Elevated WAN RTT jitter (ms) flags queuing or route instability even when
+        /// median RTT looks acceptable.
+        static func jitter(_ ms: Double) -> Self {
+            guard ms.isFinite, ms > 0 else { return .none }
+            return ms >= 30 ? .high : ms >= 15 ? .elevated : .none
         }
     }
 

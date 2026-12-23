@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use super::guard;
 
 const FULL_REVERIFY_INTERVAL: Duration = Duration::from_millis(500);
+const FAST_RECHECK_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct LogonId {
@@ -43,6 +44,7 @@ pub(super) trait SessionChecks {
 struct ActiveScope {
     logon: LogonId,
     watcher_epoch: Option<u64>,
+    last_fast_check: Instant,
     last_full_check: Instant,
 }
 
@@ -68,24 +70,35 @@ impl<C: SessionChecks> ScopeMachine<C> {
             state: Cell::new(Some(ActiveScope {
                 logon,
                 watcher_epoch: epoch_before,
+                last_fast_check: now,
                 last_full_check: now,
             })),
             checks,
         })
     }
 
-    /// Hot-path check for every input event. Avoids synchronous WTS RPCs while
-    /// the WTS session-change watcher is alive and unchanged.
-    pub(super) fn valid_fast(&self) -> bool {
-        let Some(active) = self.state.get() else {
+    /// Hot-path check for every input event. Always checks the lock-free WTS
+    /// session-change epoch, and caches the Win32 station/desktop + console
+    /// syscalls for `FAST_RECHECK_INTERVAL` (20 ms) while the epoch is unchanged.
+    pub(super) fn valid_fast(&self, now: Instant) -> bool {
+        let Some(mut active) = self.state.get() else {
             return false;
         };
         let ok = match active.watcher_epoch {
             Some(expected_epoch) => match self.checks.session_epoch() {
                 Some(now_epoch) if now_epoch == expected_epoch => {
-                    self.checks.console_fast(active.logon.id)
-                        && self.checks.input_desktop()
-                        && self.checks.session_epoch() == Some(expected_epoch)
+                    if now.saturating_duration_since(active.last_fast_check) < FAST_RECHECK_INTERVAL {
+                        true
+                    } else {
+                        let checked = self.checks.console_fast(active.logon.id)
+                            && self.checks.input_desktop()
+                            && self.checks.session_epoch() == Some(expected_epoch);
+                        if checked {
+                            active.last_fast_check = now;
+                            self.state.set(Some(active));
+                        }
+                        checked
+                    }
                 }
                 // A WTS session-change event fired: revoke immediately.
                 Some(_) => false,
@@ -119,6 +132,7 @@ impl<C: SessionChecks> ScopeMachine<C> {
                 .watcher_epoch
                 .is_none_or(|e| self.checks.session_epoch().is_none_or(|n| n == e));
         if ok {
+            active.last_fast_check = now;
             active.last_full_check = now;
             self.state.set(Some(active));
         } else {
@@ -136,7 +150,7 @@ impl<C: SessionChecks> ScopeMachine<C> {
         if now.saturating_duration_since(active.last_full_check) >= FULL_REVERIFY_INTERVAL {
             self.valid_full(now)
         } else {
-            self.valid_fast()
+            self.valid_fast(now)
         }
     }
 
@@ -181,7 +195,7 @@ impl DesktopScope {
     }
 
     pub(super) fn valid(&self) -> bool {
-        self.0.valid_fast()
+        self.0.valid_fast(Instant::now())
     }
 
     pub(super) fn valid_full(&self) -> bool {
@@ -258,13 +272,28 @@ mod tests {
         let scope = ScopeMachine::acquire(f.clone(), t0).expect("acquire");
         assert_eq!(f.wts_calls.get(), 1);
         assert_eq!(f.fast_calls.get(), 0);
+        assert_eq!(f.desktop_calls.get(), 1);
 
-        for _ in 0..100 {
-            assert!(scope.valid_fast());
+        // High-rate mouse ticks within the 20 ms cache window incur zero Win32 syscalls.
+        for i in 0..100u64 {
+            assert!(scope.valid_fast(t0 + Duration::from_micros(i * 150)));
         }
         assert_eq!(f.wts_calls.get(), 1, "no WTS RPCs on hot path");
-        assert_eq!(f.fast_calls.get(), 100);
-        assert_eq!(f.desktop_calls.get(), 101);
+        assert_eq!(f.fast_calls.get(), 0, "cached within 20 ms");
+        assert_eq!(f.desktop_calls.get(), 1, "cached within 20 ms");
+
+        // Once 20 ms elapses, station/desktop and console_fast re-validate once.
+        assert!(scope.valid_fast(t0 + FAST_RECHECK_INTERVAL));
+        assert_eq!(f.wts_calls.get(), 1);
+        assert_eq!(f.fast_calls.get(), 1);
+        assert_eq!(f.desktop_calls.get(), 2);
+
+        // Subsequent ticks within the new 20 ms window stay cached.
+        for _ in 0..50 {
+            assert!(scope.valid_fast(t0 + FAST_RECHECK_INTERVAL + Duration::from_millis(5)));
+        }
+        assert_eq!(f.fast_calls.get(), 1);
+        assert_eq!(f.desktop_calls.get(), 2);
     }
 
     #[test]
@@ -272,55 +301,58 @@ mod tests {
         let f = FakeChecks::new();
         let t0 = Instant::now();
         let scope = ScopeMachine::acquire(f.clone(), t0).expect("acquire");
-        assert!(scope.valid_fast());
+        assert!(scope.valid_fast(t0));
 
-        // Simulate WM_WTSSESSION_CHANGE (e.g. lock then unlock).
+        // Simulate WM_WTSSESSION_CHANGE (e.g. lock then unlock): revokes IMMEDIATELY even within
+        // the 20 ms desktop-name cache window.
         f.epoch.set(Some(8));
-        assert!(!scope.valid_fast());
+        assert!(!scope.valid_fast(t0 + Duration::from_millis(1)));
 
         // Even if the epoch were somehow restored and session unlocked, stay revoked.
         f.epoch.set(Some(7));
-        assert!(!scope.valid_fast());
+        assert!(!scope.valid_fast(t0 + Duration::from_millis(2)));
         assert!(!scope.valid_full(t0 + Duration::from_secs(1)));
     }
 
     #[test]
     fn desktop_switch_or_console_change_revokes_permanently() {
         let f = FakeChecks::new();
-        let scope = ScopeMachine::acquire(f.clone(), Instant::now()).expect("acquire");
+        let t0 = Instant::now();
+        let scope = ScopeMachine::acquire(f.clone(), t0).expect("acquire");
         f.desktop_ok.set(false);
-        assert!(!scope.valid_fast());
+        assert!(!scope.valid_fast(t0 + FAST_RECHECK_INTERVAL));
         f.desktop_ok.set(true);
-        assert!(!scope.valid_fast());
+        assert!(!scope.valid_fast(t0 + FAST_RECHECK_INTERVAL * 2));
 
         let f2 = FakeChecks::new();
-        let scope2 = ScopeMachine::acquire(f2.clone(), Instant::now()).expect("acquire");
+        let scope2 = ScopeMachine::acquire(f2.clone(), t0).expect("acquire");
         f2.fast_ok.set(false);
-        assert!(!scope2.valid_fast());
+        assert!(!scope2.valid_fast(t0 + FAST_RECHECK_INTERVAL));
         f2.fast_ok.set(true);
-        assert!(!scope2.valid_fast());
+        assert!(!scope2.valid_fast(t0 + FAST_RECHECK_INTERVAL * 2));
     }
 
     #[test]
     fn missing_or_dead_watcher_fails_closed_to_synchronous_wts() {
         // Watcher unavailable at acquire().
         let f = FakeChecks::new();
+        let t0 = Instant::now();
         f.epoch.set(None);
-        let scope = ScopeMachine::acquire(f.clone(), Instant::now()).expect("acquire");
+        let scope = ScopeMachine::acquire(f.clone(), t0).expect("acquire");
         assert_eq!(f.wts_calls.get(), 1);
-        assert!(scope.valid_fast());
+        assert!(scope.valid_fast(t0));
         assert_eq!(f.wts_calls.get(), 2, "must fall back to WTS");
 
-        // Watcher dies mid-session.
+        // Watcher dies mid-session: immediately fails closed even inside 20 ms window.
         let f2 = FakeChecks::new();
-        let scope2 = ScopeMachine::acquire(f2.clone(), Instant::now()).expect("acquire");
-        assert!(scope2.valid_fast());
+        let scope2 = ScopeMachine::acquire(f2.clone(), t0).expect("acquire");
+        assert!(scope2.valid_fast(t0));
         assert_eq!(f2.wts_calls.get(), 1);
         f2.epoch.set(None);
-        assert!(scope2.valid_fast());
+        assert!(scope2.valid_fast(t0 + Duration::from_millis(1)));
         assert_eq!(f2.wts_calls.get(), 2, "dead watcher must fall back to WTS");
         f2.logon.set(Some(LOGON_B));
-        assert!(!scope2.valid_fast());
+        assert!(!scope2.valid_fast(t0 + Duration::from_millis(2)));
     }
 
     #[test]
@@ -350,13 +382,13 @@ mod tests {
         let f = FakeChecks::new();
         let t0 = Instant::now();
         let scope1 = ScopeMachine::acquire(f.clone(), t0).expect("initial acquire");
-        assert!(scope1.valid_fast());
+        assert!(scope1.valid_fast(t0));
 
         // Windows locks: WTS epoch bumps, session locked (logon=None), Winlogon desktop.
         f.epoch.set(Some(8));
         f.logon.set(None);
         f.desktop_ok.set(false);
-        assert!(!scope1.valid_fast());
+        assert!(!scope1.valid_fast(t0 + Duration::from_millis(5)));
         assert!(ScopeMachine::acquire(f.clone(), t0 + Duration::from_secs(1)).is_none());
 
         // Windows unlocks back onto WinSta0\Default with a new WTS epoch.
@@ -364,9 +396,9 @@ mod tests {
         f.logon.set(Some(LOGON_A));
         f.desktop_ok.set(true);
         // Old scope stays revoked, but a fresh scope acquires cleanly.
-        assert!(!scope1.valid_fast());
+        assert!(!scope1.valid_fast(t0 + Duration::from_secs(2)));
         let scope2 = ScopeMachine::acquire(f.clone(), t0 + Duration::from_secs(2))
             .expect("re-acquire after unlock");
-        assert!(scope2.valid_fast());
+        assert!(scope2.valid_fast(t0 + Duration::from_secs(2)));
     }
 }

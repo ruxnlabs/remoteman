@@ -229,6 +229,9 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
                 return;
             }
             let s = st.format.size();
+            if let Some(sync) = &st.sync {
+                sync.clear();
+            }
             (st.on_event)(Event::Format { width: s.width, height: s.height, modifier: st.format.modifier() });
             let mut params = Vec::new();
             // Explicit sync first (Mutter on NVIDIA shares DMA-BUFs only so), then without it
@@ -248,6 +251,30 @@ pub fn run(node: u32, want: (u32, u32), fps: u32, scale: Option<f32>, cursor: bo
                 }
             }
             update_params(stream, &params);
+        })
+        .remove_buffer(|_, st, raw_pw| {
+            let Some(sync) = &st.sync else { return };
+            if raw_pw.is_null() {
+                return;
+            }
+            // SAFETY: `raw_pw` is a live `pw_buffer` being removed by PipeWire; its `spa_buffer`
+            // and `datas` slice remain valid for the duration of `remove_buffer`, before PipeWire
+            // closes the underlying fds.
+            unsafe {
+                let spa_buf = (*raw_pw).buffer;
+                if spa_buf.is_null() || (*spa_buf).datas.is_null() || (*spa_buf).n_datas == 0 {
+                    return;
+                }
+                let datas = std::slice::from_raw_parts(
+                    (*spa_buf).datas as *const spa::buffer::Data,
+                    (*spa_buf).n_datas as usize,
+                );
+                for d in datas {
+                    if d.type_().as_raw() == SPA_DATA_SYNCOBJ {
+                        sync.evict(d.fd());
+                    }
+                }
+            }
         })
         .process(|stream, st| {
             struct QueueGuard<'a>(&'a pw::stream::Stream, *mut pw::sys::pw_buffer);

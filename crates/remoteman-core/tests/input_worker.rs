@@ -385,7 +385,7 @@ fn blocked_worker_absolute_burst() {
         tick();
         match barrier {
             "configure" => rig.host.tell_handler(Message::Configure {
-                display: None, bitrate: None, decoders: None, adapt: None,
+                display: None, bitrate: None, decoders: None, adapt: None, gaming: None,
             }),
             "display" => rig.host.tell_handler(Message::Display {
                 index: 1, on: false, display: None, side: Default::default(), message: String::new(),
@@ -467,7 +467,7 @@ fn blocked_worker_absolute_burst() {
         position(6),
         Event::Scroll { dx: 0., dy: 1. },
         position(7),
-        Event::Display(0),
+        Event::Display(1),
         position(8),
         delta.clone(),
         delta,
@@ -478,18 +478,36 @@ fn blocked_worker_absolute_burst() {
     }
     // At least one queued tick per timed event, regardless of which copy
     // won. Keep the worker blocked through the initial drag.
-    for _ in events.iter().filter(|e| !matches!(e, Event::Display(_) | Event::Scroll { .. })) {
+    for _ in events.iter().filter(|e| !matches!(e, Event::Display(_))) {
         tick();
     }
     release.send(()).unwrap();
     assert!(matches!(rig.next(), Seen::Returned("input")));
-    for event in events {
+    let mut i = 0;
+    while i < events.len() {
+        let event = events[i].clone();
+        // Consecutive queued PointerBy deltas coalesce into one summed move with the latest ID.
+        if let Event::PointerBy { dx: mut sdx, dy: mut sdy } = event {
+            seq += 1;
+            while i + 1 < events.len()
+                && let Event::PointerBy { dx, dy } = events[i + 1]
+            {
+                sdx += dx;
+                sdy += dy;
+                seq += 1;
+                i += 1;
+            }
+            expect(Event::PointerBy { dx: sdx, dy: sdy }, seq);
+            i += 1;
+            continue;
+        }
         seq += 1;
         if matches!(event, Event::Display(_) | Event::Scroll { .. }) {
             assert!(matches!(rig.next(), Seen::Input(_, actual, None) if actual == event));
         } else {
             expect(event, seq);
         }
+        i += 1;
     }
     // A view-only transition during a combined drag releases the held
     // modifier and button on the same worker, with no second move.
@@ -530,7 +548,7 @@ fn independent_worker_orders_feedback_stamps_and_both_display_fences() {
     assert!(matches!(rig.next(), Seen::Returned("clipboard")));
 
     for (name, m) in [
-        ("configure", Message::Configure { display: None, bitrate: Some(1_000_000), decoders: None, adapt: None }),
+        ("configure", Message::Configure { display: None, bitrate: Some(1_000_000), decoders: None, adapt: None, gaming: None }),
         (
             "display",
             Message::Display { index: 1, on: false, display: None, side: Default::default(), message: String::new() },
@@ -569,7 +587,7 @@ fn independent_worker_orders_feedback_stamps_and_both_display_fences() {
     assert!(matches!(rig.next(), Seen::Returned("input")));
     assert!(matches!(rig.next(), Seen::Released(id, Event::Key { usage: 4, down: false }) if id == worker));
     assert!(matches!(rig.next(), Seen::Released(id, Event::Button { button: Button::Left, down: false }) if id == worker));
-    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None });
+    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: None });
     rig.blocked("configure").send(()).unwrap();
     assert!(matches!(rig.next(), Seen::Returned("configure")));
     d.client.close();
@@ -604,7 +622,7 @@ fn maintenance_observes_deadlines_fences_and_revocation_on_the_worker() {
     assert!(matches!(rig.next(), Seen::Input(id, KEY, _) if id == worker));
     d.client.send(Event::Text("hold".into()));
     let release = rig.blocked("input");
-    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None });
+    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: None });
     pulses.try_iter().for_each(drop);
     let quiet = || assert_eq!(pulses.recv_timeout(MAINTENANCE * 3), Err(mpsc::RecvTimeoutError::Timeout));
     quiet();
@@ -672,7 +690,7 @@ fn supervised_fence_tracks_holds_and_permanent_revocation() {
     let fp = rig.host.devices().into_iter().find(|d| d.connected).unwrap().fingerprint;
     lead.client.send(KEY);
     let Seen::Input(worker, KEY, _) = rig.next() else { panic!() };
-    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None });
+    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: None });
     let resume = rig.blocked("configure");
     pulses.try_iter().for_each(drop);
     let tick = || rig.fenced.recv_timeout(WAIT).unwrap();
@@ -757,7 +775,7 @@ fn supervised_blocked_worker_discards_backlog_even_if_saving_revocation_fails() 
     tick();
     lead.client.send(Event::Text("last".into()));
     tick();
-    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None });
+    rig.host.tell_handler(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: None });
     release.send(()).unwrap();
     assert!(matches!(rig.next(), Seen::Returned("input")));
     assert!(matches!(rig.next(), Seen::Revoked(id) if id == worker));
@@ -854,8 +872,8 @@ fn control_shares_the_fifo_and_takeover_joins_the_old_worker() {
         assert!(matches!(rig.next(), Seen::Left));
         assert!(matches!(rig.next(), Seen::Connected(_)));
         let replacement = next.join().unwrap();
-        replacement.client.send(Event::Display(0));
-        assert!(matches!(rig.next(), Seen::Input(id, Event::Display(0), _) if id != worker));
+        replacement.client.send(Event::Display(1));
+        assert!(matches!(rig.next(), Seen::Input(id, Event::Display(1), _) if id != worker));
     });
 }
 
@@ -866,7 +884,7 @@ fn overflow_and_panic_close_only_the_failed_session() {
     assert!(matches!(rig.next(), Seen::Connected(_)));
     full.client.send(Event::Text("hold".into()));
     let release = rig.blocked("input");
-    for _ in 0..300 {
+    for _ in 0..1100 {
         full.client.send(Event::Scroll { dx: 0., dy: 1. });
     }
     full.closed.recv_timeout(WAIT).expect("a full worker must close QUIC while still blocked");

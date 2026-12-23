@@ -485,6 +485,14 @@ fun TvSettings(model: AppModel) {
                 }
                 item {
                     ListItem(
+                        selected = false, onClick = { model.gamingMode(!prefs.gamingMode) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
+                        headlineContent = { Text("Gaming Mode") },
+                        supportingContent = { Text("Low-latency WAN profile: AV1 / 8-bit SDR and adaptive bitrate cap") },
+                        trailingContent = { Switch(checked = prefs.gamingMode, onCheckedChange = null) },
+                    )
+                }
+                item {
+                    ListItem(
                         selected = false, onClick = { choosing = "placement" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
                         headlineContent = { Text("On the computer, this TV is") },
                         supportingContent = { Text(prefs.placement.title) },

@@ -119,3 +119,102 @@ async fn the_address_that_answers_is_the_one_kept() {
     let none = remoteman_transport::connect_any(&dead, &client_id, Expect::Anyone).await;
     assert!(none.is_err());
 }
+
+/// Real QUIC loopback session exercising `GamingCc` end-to-end via `listen_with_options` and
+/// `connect_with_telemetry`, verifying live lock-free telemetry updates and fixed-1200 MTU safety.
+#[tokio::test(flavor = "multi_thread")]
+async fn gaming_cc_telemetry_and_fixed_mtu_work_over_live_quic() {
+    let host_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let trust = Arc::new(Trust::in_memory());
+    trust.add(&client_id.fingerprint, "test client").unwrap();
+
+    let host_telemetry = Arc::new(remoteman_transport::TransportTelemetry::new());
+    let (endpoint, _) = remoteman_transport::listen_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &host_id,
+        trust,
+        None,
+        true,
+        Some(Arc::clone(&host_telemetry)),
+    )
+    .unwrap();
+    let addr = endpoint.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let conn = endpoint.accept().await.unwrap().await.unwrap();
+        let max_dgram = conn.max_datagram_size().unwrap();
+        assert!(
+            max_dgram >= remoteman_transport::safe_max_datagram_payload(false, true),
+            "fixed 1200 MTU should carry safe tailnet payload (1156 B), max_datagram_size={max_dgram}"
+        );
+        // Send a small burst of video-sized datagrams to drive ACKs through GamingCc.
+        let payload = vec![0x5Au8; remoteman_transport::safe_max_datagram_payload(false, true)];
+        for _ in 0..32 {
+            conn.send_datagram(payload.clone().into()).unwrap();
+        }
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        assert_eq!(read_message(&mut recv).await.unwrap(), Some(Message::Keyframe));
+        write_message(&mut send, &Message::Pong { id: 42, client_us: 1, host_us: 2 })
+            .await
+            .unwrap();
+        conn.closed().await;
+    });
+
+    let client_telemetry = Arc::new(remoteman_transport::TransportTelemetry::new());
+    let (_ep, conn, fp) = remoteman_transport::connect_with_telemetry(
+        addr,
+        &client_id,
+        Expect::Fingerprint(host_id.fingerprint.clone()),
+        Arc::clone(&client_telemetry),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fp, host_id.fingerprint);
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    write_message(&mut send, &Message::Keyframe).await.unwrap();
+    assert_eq!(
+        read_message(&mut recv).await.unwrap(),
+        Some(Message::Pong { id: 42, client_us: 1, host_us: 2 })
+    );
+
+    // Read several datagrams so both sides have processed ACKs.
+    for _ in 0..16 {
+        let dg = tokio::time::timeout(std::time::Duration::from_secs(2), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dg.len(),
+            remoteman_transport::safe_max_datagram_payload(false, true)
+        );
+    }
+
+    // Give the host's endpoint loop a brief beat to process incoming ACKs.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let host_snap = host_telemetry.snapshot();
+    assert!(
+        host_snap.acked_bytes > 0,
+        "host GamingCc should record acked bytes: {host_snap:?}"
+    );
+    assert!(
+        host_snap.cwnd_bytes >= remoteman_transport::gaming_cc::DEFAULT_MIN_WINDOW,
+        "host CWND should stay above minimum window: {host_snap:?}"
+    );
+    assert_eq!(
+        host_snap.current_mtu, 1200,
+        "fixed-MTU host should stay pinned at 1200 without DPLPMTUD probes: {host_snap:?}"
+    );
+
+    let client_snap = client_telemetry.snapshot();
+    assert!(
+        client_snap.acked_bytes > 0,
+        "client GamingCc should record acked bytes: {client_snap:?}"
+    );
+    assert!(client_snap.cwnd_bytes >= remoteman_transport::gaming_cc::DEFAULT_MIN_WINDOW);
+
+    conn.close(0u32.into(), b"done");
+    server.await.unwrap();
+}

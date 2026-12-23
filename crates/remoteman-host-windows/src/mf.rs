@@ -20,17 +20,22 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoteman_core::Codec;
 use remoteman_encode::{FrameEncoder, How, Made};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI,
-    IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_EVENTS_AVAILABLE, MF_E_SHUTDOWN, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateDXGIDeviceManager,
     MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFStartup, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_HEVC, MFVideoFormat_P010, METransformHaveOutput, METransformNeedInput,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010, METransformHaveOutput, METransformNeedInput,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, IClassFactory};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer, SwitchToThread,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, HSTRING, Interface, PWSTR};
 
@@ -39,6 +44,8 @@ use crate::encode::Settings;
 
 /// `MFVideoInterlace_Progressive`.
 const PROGRESSIVE: u32 = 2;
+/// `eAVEncH265VProfile_Main_420_8`.
+const HEVC_MAIN_8: u32 = 1;
 /// `eAVEncH265VProfile_Main_420_10`.
 const HEVC_MAIN_10: u32 = 2;
 /// `eAVEncCommonRateControlMode_CBR`.
@@ -152,6 +159,41 @@ fn start() {
     }
 }
 
+/// High-resolution Win32 waitable timer (Windows 10 1803+) for sub-millisecond adaptive waits
+/// without busy-spinning or coarse 1–15.6 ms `Sleep` granularity.
+struct WaitTimer(HANDLE);
+
+// SAFETY: a Win32 waitable timer kernel handle is owned exclusively by this struct and closed on drop.
+unsafe impl Send for WaitTimer {}
+
+impl WaitTimer {
+    fn new() -> Option<Self> {
+        // SAFETY: creates an unnamed high-resolution synchronization waitable timer.
+        let handle = unsafe { CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok()?;
+        (!handle.is_invalid()).then_some(Self(handle))
+    }
+
+    fn wait(&self, duration: Duration) -> bool {
+        let us = (duration.as_micros() as i64).max(1);
+        let due_100ns = -us.saturating_mul(10);
+        // SAFETY: `self.0` is a live waitable timer handle; `due_100ns` is a relative negative 100 ns interval.
+        unsafe {
+            if SetWaitableTimer(self.0, &due_100ns, 0, None, None, false).is_err() {
+                return false;
+            }
+            let cap_ms = (duration.as_millis() as u32).saturating_add(50);
+            WaitForSingleObject(self.0, cap_ms) != WAIT_FAILED
+        }
+    }
+}
+
+impl Drop for WaitTimer {
+    fn drop(&mut self) {
+        // SAFETY: owned handle, closed exactly once on drop.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
 pub struct Encoder {
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
@@ -159,6 +201,8 @@ pub struct Encoder {
     /// Kept for as long as the encoder has the device.
     _manager: IMFDXGIDeviceManager,
     input: ID3D11Texture2D,
+    /// Optional high-resolution timer for bounded non-blocking MFT event waits.
+    timer: Option<WaitTimer>,
     /// The encoder brings the memory for its frames itself.
     brings: bool,
     room: u32,
@@ -173,9 +217,21 @@ pub struct Encoder {
     note: String,
 }
 
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: notify the MFT cleanly that streaming has ended before releasing COM objects.
+        unsafe {
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+        }
+    }
+}
+
 impl Encoder {
-    /// An encoder of this GPU's maker for pictures drawn into `input` (P010).
+    /// An encoder of this GPU's maker for pictures drawn into `input` (NV12 for 8-bit SDR, or P010 for 10-bit SDR).
     pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings) -> Result<Self> {
+        ensure!(s.mode.depth == 8 || s.mode.depth == 10, "Media Foundation encoding expects 8-bit or 10-bit, not {}-bit", s.mode.depth);
+        ensure!(!s.hdr, "HDR isn't supported by Media Foundation's encoder");
         start();
         let unlisted = unlisted(s.mode.codec)?;
         let all = if unlisted.is_some() { Vec::new() } else { listed(s.mode.codec)? };
@@ -238,19 +294,20 @@ impl Encoder {
                 t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, 2)
             };
             let hevc = s.mode.codec == Codec::Hevc;
+            let eight_bit = s.mode.depth == 8;
             let out = MFCreateMediaType()?;
             common(&out)?;
             out.SetGUID(&MF_MT_SUBTYPE, if hevc { &MFVideoFormat_HEVC } else { &MFVideoFormat_AV1 })?;
             out.SetUINT32(&MF_MT_AVG_BITRATE, s.bitrate)?;
             let _ = out.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, GOP);
             if hevc {
-                out.SetUINT32(&MF_MT_MPEG2_PROFILE, HEVC_MAIN_10)?;
+                out.SetUINT32(&MF_MT_MPEG2_PROFILE, if eight_bit { HEVC_MAIN_8 } else { HEVC_MAIN_10 })?;
             }
-            transform.SetOutputType(0, &out, 0).with_context(|| format!("\"{name}\" refused {:?} 10-bit at {}x{} and {} Hz", s.mode.codec, s.width, s.height, s.fps))?;
+            transform.SetOutputType(0, &out, 0).with_context(|| format!("\"{name}\" refused {:?} {}-bit at {}x{} and {} Hz", s.mode.codec, s.mode.depth, s.width, s.height, s.fps))?;
             let picture = MFCreateMediaType()?;
             common(&picture)?;
-            picture.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_P010)?;
-            transform.SetInputType(0, &picture, 0).with_context(|| format!("\"{name}\" refused 10-bit pictures (P010)"))?;
+            picture.SetGUID(&MF_MT_SUBTYPE, if eight_bit { &MFVideoFormat_NV12 } else { &MFVideoFormat_P010 })?;
+            transform.SetInputType(0, &picture, 0).with_context(|| format!("\"{name}\" refused {}-bit pictures ({})", s.mode.depth, if eight_bit { "NV12" } else { "P010" }))?;
 
             let info = transform.GetOutputStreamInfo(0).context("the encoder's output")?;
             let events = transform.cast::<IMFMediaEventGenerator>().context("the encoder gives no events (not a hardware encoder?)")?;
@@ -263,7 +320,7 @@ impl Encoder {
             if names.len() > 1 {
                 note += &format!("; listed: {}", names.join(", "));
             }
-            let mut encoder = Self { transform, events, api, _manager: manager, input: input.clone(), brings: info.dwFlags & BRINGS_SAMPLES != 0, room: info.cbSize.max(1 << 20), fps: s.fps.max(1), wanted: 0, ready: 0, header: Vec::new(), hevc, frame: Vec::new(), note };
+            let mut encoder = Self { transform, events, api, _manager: manager, input: input.clone(), timer: WaitTimer::new(), brings: info.dwFlags & BRINGS_SAMPLES != 0, room: info.cbSize.max(1 << 20), fps: s.fps.max(1), wanted: 0, ready: 0, header: Vec::new(), hevc, frame: Vec::new(), note };
             encoder.read_header();
             Ok(encoder)
         }
@@ -282,31 +339,48 @@ impl Encoder {
         }
     }
 
-    /// Take the encoder's next event, if it has one.
-    fn turn(&mut self) -> Result<bool> {
-        // SAFETY: plain calls on live objects.
-        let event = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-            Ok(e) => e,
-            // (MF_E_NO_EVENTS_AVAILABLE, and anything else that means "not now".)
-            Err(_) => return Ok(false),
-        };
-        // SAFETY: as above.
-        let kind = unsafe { event.GetType() }?;
-        if kind == METransformNeedInput.0 as u32 {
-            self.wanted += 1;
-        } else if kind == METransformHaveOutput.0 as u32 {
-            self.ready += 1;
-        }
-        Ok(true)
-    }
-
-    /// Wait until `done` says so, taking the encoder's events meanwhile.
+    /// Wait until `done` says so, polling Media Foundation's event queue with
+    /// `MF_EVENT_FLAG_NO_WAIT` and sub-millisecond adaptive waits so a stalled or frame-holding
+    /// encoder always honors the 1-second deadline and never deadlocks shutdown.
     fn wait(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> Result<()> {
+        const DEADLINE: Duration = Duration::from_secs(1);
+        const SHORT_YIELD_POLLS: u32 = 4;
+        const WAIT_SLICE: Duration = Duration::from_micros(250);
+
         let began = Instant::now();
+        let mut idle_polls = 0u32;
         while !done(self) {
-            if !self.turn()? {
-                ensure!(began.elapsed() < Duration::from_secs(1), "the encoder {what} within a second (it holds frames back, which this host can't use)");
-                std::thread::sleep(Duration::from_micros(200));
+            let remaining = DEADLINE.saturating_sub(began.elapsed());
+            ensure!(!remaining.is_zero(), "the encoder {what} within a second (it holds frames back, which this host can't use)");
+            // SAFETY: plain COM call on a live `IMFMediaEventGenerator`; `MF_EVENT_FLAG_NO_WAIT`
+            // never blocks permanently if the MFT stalls or buffers frames internally.
+            match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(event) => {
+                    idle_polls = 0;
+                    // SAFETY: live `IMFMediaEvent`.
+                    let kind = unsafe { event.GetType() }?;
+                    if kind == METransformNeedInput.0 as u32 {
+                        self.wanted += 1;
+                    } else if kind == METransformHaveOutput.0 as u32 {
+                        self.ready += 1;
+                    }
+                }
+                Err(e) if e.code() == MF_E_SHUTDOWN => {
+                    bail!("the Media Foundation encoder shut down while waiting ({what})");
+                }
+                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    if idle_polls < SHORT_YIELD_POLLS {
+                        // SAFETY: Win32 scheduler yield; no handle or pointer invariants.
+                        let _ = unsafe { SwitchToThread() };
+                    } else {
+                        let slice = WAIT_SLICE.min(remaining);
+                        if !self.timer.as_ref().is_some_and(|t| t.wait(slice)) {
+                            std::thread::sleep(Duration::from_millis(1).min(remaining));
+                        }
+                    }
+                    idle_polls = idle_polls.saturating_add(1);
+                }
+                Err(e) => return Err(e).context("waiting for Media Foundation encoder event"),
             }
         }
         Ok(())

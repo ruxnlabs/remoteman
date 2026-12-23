@@ -1,6 +1,6 @@
-//! Encode: the picture's P010 texture into HEVC or AV1. The rest of the host knows only
-//! [`open`] and the `FrameEncoder` it returns; which vendor's encoder is behind it is decided
-//! here.
+//! Encode: the picture's NV12 (8-bit SDR) or P010 (10-bit SDR/HDR) texture into HEVC or AV1.
+//! The rest of the host knows only [`open`] and the `FrameEncoder` it returns; which vendor's
+//! encoder is behind it is decided here.
 //!
 //! On an NVIDIA card that is NVENC (`remoteman-encode`), which keeps long-term frames and can
 //! be told to stop referring to a lost one, so a loss is answered without a keyframe. On any
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use remoteman_core::{Chroma, Codec, Mode};
-use remoteman_encode::{Config, Encoder, FrameEncoder, How};
+use remoteman_encode::{Config, EncodeTuningInput, Encoder, FrameEncoder, How, WanEncodeTuning, choose_wan_encode_tuning_for_depth, recommended_dpb};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW, LoadLibraryW};
@@ -25,13 +25,15 @@ use windows::core::{HSTRING, Interface, w};
 
 use crate::capture::Gpu;
 
-/// What this host encodes. HEVC 4:4:4 only through NVENC, on a card whose NVENC has it (the
-/// encoder says when it is opened; where it doesn't, the next mode the client offered is
-/// taken), in SDR or HDR.
-pub const MODES: [Mode; 3] = [
+/// What this host encodes: 10-bit 4:2:0/4:4:4 (SDR or HDR) and 8-bit 4:2:0 SDR (`NV12`
+/// fast-path). HEVC 4:4:4 goes only through NVENC, on a card whose NVENC has it (the encoder says
+/// when it is opened; where it doesn't, the next mode the client offered is taken).
+pub const MODES: [Mode; 5] = [
     Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
     Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
     Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+    Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 },
+    Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 },
 ];
 
 pub struct Settings {
@@ -44,6 +46,91 @@ pub struct Settings {
     pub hdr: bool,
     /// What an HDR stream says of the picture's light (mastering display, MaxCLL, MaxFALL).
     pub light: Option<remoteman_encode::HdrLight>,
+}
+
+/// Interactive gaming flag and smoothed path RTT. Only explicit gaming selects the gaming DPB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WanContext {
+    pub gaming: bool,
+    pub rtt_us: u64,
+}
+
+/// Requested NVENC parameters. The driver may grant fewer references; recovery uses the
+/// granted counts, while reopening compares what we would actually request again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NvencSettings {
+    pub tuning: WanEncodeTuning,
+    dpb: (u32, u32),
+}
+
+impl NvencSettings {
+    pub fn for_stream(mode: Mode, width: u32, height: u32, fps: u32, bitrate: u32, wan: WanContext) -> Self {
+        Self {
+            tuning: tuning_for(mode, width, height, fps, bitrate, wan),
+            dpb: recommended_dpb(mode.codec == Codec::Av1, width, height, wan.gaming),
+        }
+    }
+
+    fn default_for(s: &Settings) -> Self {
+        Self::for_stream(s.mode, s.width, s.height, s.fps, s.bitrate, WanContext::default())
+    }
+
+    /// The mode and picture size are fixed for the lifetime of the converter.
+    pub fn needs_reopen(&self, next: &Self) -> bool {
+        self.dpb != next.dpb
+            || self.tuning.preset != next.tuning.preset
+            || self.tuning.multi_pass != next.tuning.multi_pass
+            || self.tuning.bitstream_restriction_vui != next.tuning.bitstream_restriction_vui
+            || self.tuning.split_mode != next.tuning.split_mode
+            || self.tuning.depth != next.tuning.depth
+    }
+
+    /// Keep the open encoder's init parameters while a reopen is pending. Refinement is a
+    /// host decision and takes effect even if the driver declines a live update.
+    pub fn update_live(&mut self, next: &Self, retry: bool, apply: impl FnOnce(&WanEncodeTuning) -> Result<()>) -> Result<()> {
+        self.tuning.allow_refine = next.tuning.allow_refine;
+        let live = WanEncodeTuning {
+            vbv_fps: next.tuning.vbv_fps,
+            first_key_scale: next.tuning.first_key_scale,
+            spatial_aq: next.tuning.spatial_aq,
+            aq_strength: next.tuning.aq_strength,
+            ..self.tuning
+        };
+        // A failed call can already have changed the first-key scale. Reapply the full
+        // live set on retry, even if the user has since switched back to the old profile.
+        if retry || live != self.tuning {
+            apply(&live)?;
+            self.tuning = live;
+        }
+        Ok(())
+    }
+}
+
+/// Compute NVENC quality, multi-pass, Spatial AQ, split-encode, and VBV tuning for the given
+/// picture parameters and link context, honoring any explicit `--split-encode` override.
+pub fn tuning_for(mode: Mode, width: u32, height: u32, fps: u32, bitrate: u32, wan: WanContext) -> WanEncodeTuning {
+    tuning_for_split(SPLIT.load(std::sync::atomic::Ordering::Relaxed), mode, width, height, fps, bitrate, wan)
+}
+
+fn tuning_for_split(split_said: u32, mode: Mode, width: u32, height: u32, fps: u32, bitrate: u32, wan: WanContext) -> WanEncodeTuning {
+    let mut tuning = choose_wan_encode_tuning_for_depth(
+        EncodeTuningInput {
+            codec_is_av1: mode.codec == Codec::Av1,
+            is_444: mode.chroma == Chroma::C444,
+            width,
+            height,
+            fps,
+            bitrate_bps: bitrate,
+            gaming: wan.gaming,
+            wan_rtt_us: wan.rtt_us,
+        },
+        mode.depth,
+    );
+    let split = split_for(split_said, mode, width, height);
+    if split_said != u32::MAX || split != 0 {
+        tuning.split_mode = split;
+    }
+    tuning
 }
 
 /// Whether the encoder this GPU gets can say BT.2020 PQ in its stream: NVENC and Direct3D 12
@@ -90,10 +177,6 @@ pub static SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 /// - 4:4:4: the driver's choice. At 3840x2160 a third strip made it no faster (3.9 ms) and its
 ///   frames larger; below that it is faster (3.3 ms to 1.7 at 2560x1440) but the picture was not
 ///   measured.
-fn split(s: &Settings) -> u32 {
-    split_for(SPLIT.load(std::sync::atomic::Ordering::Relaxed), s.mode, s.width, s.height)
-}
-
 fn split_for(said: u32, mode: Mode, width: u32, height: u32) -> u32 {
     let large = width as u64 * height as u64 >= 3840 * 2160;
     match said {
@@ -106,7 +189,7 @@ fn split_for(said: u32, mode: Mode, width: u32, height: u32) -> u32 {
 
 /// Which encoder backend to open for a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Backend {
+pub enum Backend {
     Nvenc,
     D3D12,
     Mf,
@@ -122,7 +205,8 @@ pub(crate) enum Backend {
 /// therefore gets Direct3D 12 HEVC rather than falling into Media Foundation AV1; an AV1-only
 /// client (or a card where Direct3D 12 fails to open) still falls back to Media Foundation.
 pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[Mode]) -> Vec<(Mode, Backend)> {
-    let valid = |m: &&Mode| MODES.contains(m);
+    // HDR10 always requires 10-bit encoding; never negotiate an 8-bit mode for HDR.
+    let valid = |m: &&Mode| MODES.contains(m) && (!hdr || m.depth == 10);
     let mut out = Vec::new();
     match which {
         NVENC => {
@@ -184,8 +268,9 @@ pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[
 }
 
 fn plan_amd_d3d12(d3d12_av1: bool, hdr: bool, modes: &[Mode], out: &mut Vec<(Mode, Backend)>) {
+    let valid = |m: &&Mode| MODES.contains(m) && (!hdr || m.depth == 10);
     // Pass 1: Direct3D 12 across every offered 4:2:0 mode (AV1 only when `--d3d12-av1` is on).
-    for &mode in modes.iter().filter(|m| MODES.contains(m)) {
+    for &mode in modes.iter().filter(valid) {
         if mode.chroma == Chroma::C444 {
             continue;
         }
@@ -196,7 +281,7 @@ fn plan_amd_d3d12(d3d12_av1: bool, hdr: bool, modes: &[Mode], out: &mut Vec<(Mod
     }
     // Pass 2: Media Foundation fallback (SDR 4:2:0 only) if no Direct3D 12 encoder opened.
     if !hdr {
-        for &mode in modes.iter().filter(|m| MODES.contains(m)) {
+        for &mode in modes.iter().filter(valid) {
             if mode.chroma != Chroma::C444 {
                 out.push((mode, Backend::Mf));
             }
@@ -209,11 +294,12 @@ pub(crate) fn plan_for(gpu: &Gpu, hdr: bool, modes: &[Mode]) -> Vec<(Mode, Backe
     plan(WHICH.load(std::sync::atomic::Ordering::Relaxed), gpu.vendor, crate::d3d12av1::enabled(), hdr, modes)
 }
 
-/// Open one specific `(mode, backend)` encoder for `input`.
-pub(crate) fn open_backend(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend) -> Result<Box<dyn FrameEncoder>> {
+/// Open one specific `(mode, backend)` encoder for `input`, applying WAN/gaming tuning where supported.
+pub(crate) fn open_backend_tuned(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend, nvenc: NvencSettings) -> Result<Box<dyn FrameEncoder>> {
     anyhow::ensure!(MODES.contains(&settings.mode), "this host doesn't encode {:?}", settings.mode);
+    anyhow::ensure!(!settings.hdr || settings.mode.depth == 10, "HDR requires 10-bit encoding, not {:?}", settings.mode);
     match backend {
-        Backend::Nvenc => nvidia::open(gpu, input, settings).with_context(|| format!("NVENC on {}", gpu.adapter)),
+        Backend::Nvenc => nvidia::open(gpu, input, settings, nvenc).with_context(|| format!("NVENC on {}", gpu.adapter)),
         Backend::D3D12 => {
             let e = d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter))?;
             tracing::info!(note = e.note(), "encoder");
@@ -228,22 +314,36 @@ pub(crate) fn open_backend(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settin
     }
 }
 
-/// An encoder for pictures drawn into `input`, a texture of `gpu`'s device (P010, or for 4:4:4 10-bit
-/// R'G'B' that NVENC converts with the matrix the stream says: BT.709, or BT.2020 for HDR). The input's index for `encode_how` is 0.
-pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings) -> Result<Box<dyn FrameEncoder>> {
+/// Open one specific `(mode, backend)` encoder for `input`.
+#[allow(dead_code)]
+pub(crate) fn open_backend(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, backend: Backend) -> Result<Box<dyn FrameEncoder>> {
+    open_backend_tuned(gpu, input, settings, backend, NvencSettings::default_for(settings))
+}
+
+/// An encoder and its selected backend for pictures drawn into `input`, applying WAN/gaming
+/// tuning where supported.
+pub(crate) fn open_tuned(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, nvenc: NvencSettings) -> Result<(Box<dyn FrameEncoder>, Backend)> {
     anyhow::ensure!(MODES.contains(&settings.mode), "this host doesn't encode {:?}", settings.mode);
+    anyhow::ensure!(!settings.hdr || settings.mode.depth == 10, "HDR requires 10-bit encoding, not {:?}", settings.mode);
     let attempts = plan_for(gpu, settings.hdr, std::slice::from_ref(&settings.mode));
     if attempts.is_empty() {
         anyhow::bail!("{:?} (hdr={}) isn't supported on {}", settings.mode, settings.hdr, gpu.adapter);
     }
     let mut errors = Vec::new();
     for (_, backend) in attempts {
-        match open_backend(gpu, input, settings, backend) {
-            Ok(encoder) => return Ok(encoder),
+        match open_backend_tuned(gpu, input, settings, backend, nvenc) {
+            Ok(encoder) => return Ok((encoder, backend)),
             Err(e) => errors.push(format!("{e:#}")),
         }
     }
     anyhow::bail!("{}", errors.join("; and "))
+}
+
+/// An encoder for pictures drawn into `input`, a texture of `gpu`'s device (NV12 for 8-bit SDR,
+/// P010 for 10-bit SDR/HDR, or for 4:4:4 10-bit R'G'B' that NVENC converts with the matrix the
+/// stream says: BT.709, or BT.2020 for HDR). The input's index for `encode_how` is 0.
+pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings) -> Result<Box<dyn FrameEncoder>> {
+    open_tuned(gpu, input, settings, NvencSettings::default_for(settings)).map(|(encoder, _)| encoder)
 }
 
 /// Direct3D 12 Video Encode, given the stream only once it has made a picture: a driver can take
@@ -337,17 +437,42 @@ mod nvidia {
         }
     }
 
-    pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings) -> Result<Box<dyn FrameEncoder>> {
+    pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings, nvenc: NvencSettings) -> Result<Box<dyn FrameEncoder>> {
         let from = load()?;
-        // The Linux host's settings: the fastest preset, two long-term frames, and the usual
-        // number of recent ones for the picture's size.
-        let config = Config { codec: if s.mode.codec == Codec::Av1 { remoteman_encode::Codec::Av1 } else { remoteman_encode::Codec::Hevc }, chroma444: s.mode.chroma == Chroma::C444, width: s.width, height: s.height, fps: s.fps, bitrate: s.bitrate, preset: 1, long_term: 2, short_term: None, slices: if s.mode.codec == Codec::Hevc && s.mode.chroma == Chroma::C444 { hevc444_slices() } else { 0 }, split: super::split(s) };
+        let codec_is_av1 = s.mode.codec == Codec::Av1;
+        let is_444 = s.mode.chroma == Chroma::C444;
+        let NvencSettings { tuning, dpb: (short_term, long_term) } = nvenc;
+        let config = Config {
+            codec: if codec_is_av1 { remoteman_encode::Codec::Av1 } else { remoteman_encode::Codec::Hevc },
+            chroma444: is_444,
+            width: s.width,
+            height: s.height,
+            fps: s.fps,
+            bitrate: s.bitrate,
+            preset: tuning.preset,
+            long_term,
+            short_term: Some(short_term),
+            slices: if s.mode.codec == Codec::Hevc && is_444 { hevc444_slices() } else { 0 },
+            split: tuning.split_mode,
+        };
         // SAFETY: a live device with multithread protection on (`Gpu` sees to that) and a live
         // texture of that device; the pipeline keeps both for longer than the encoder.
-        let mut encoder = unsafe { Encoder::new_d3d11_light(gpu.device.as_raw(), &config, s.hdr, s.light) }?;
+        let mut encoder = unsafe { Encoder::new_d3d11_tuned(gpu.device.as_raw(), &config, s.hdr, s.light, &tuning) }?;
         let index = unsafe { encoder.add_texture(input.as_raw()) }.context("registering the picture's texture")?;
         anyhow::ensure!(index == 0, "the picture's texture became input {index}");
-        tracing::debug!(library = %from, engines = encoder.engines(), split = encoder.split(), "NVENC");
+        tracing::debug!(
+            library = %from,
+            depth = encoder.depth(),
+            engines = encoder.engines(),
+            split = encoder.split(),
+            preset = encoder.preset(),
+            multi_pass = encoder.multi_pass(),
+            spatial_aq = encoder.spatial_aq(),
+            first_key_scale = encoder.first_key_scale(),
+            short_term = encoder.short_term(),
+            long_term = encoder.long_term(),
+            "NVENC"
+        );
         Ok(Box::new(encoder))
     }
 }
@@ -367,6 +492,8 @@ mod tests {
     const AV1: Mode = Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 };
     const HEVC444: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 };
     const HEVC: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 };
+    const AV1_8: Mode = Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 };
+    const HEVC_8: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
     const INTEL: u32 = 0x8086;
 
     #[test]
@@ -445,5 +572,216 @@ mod tests {
                 (HEVC, Backend::Mf),
             ],
         );
+    }
+
+    #[test]
+    fn desktop_rtt_jitter_does_not_reopen_nvenc() {
+        let desktop = |rtt_us| NvencSettings::for_stream(HEVC444, 3440, 1440, 240, 150_000_000, WanContext { gaming: false, rtt_us });
+        let opened = desktop(0);
+        assert_eq!(opened.dpb, (4, 2));
+        for rtt_us in [5_999, 6_000, 6_001, 5_800, 8_000, 32_000, 1_000] {
+            let next = desktop(rtt_us);
+            assert!(!opened.needs_reopen(&next));
+            assert_eq!(next.tuning.vbv_fps, 60);
+            assert!(next.tuning.allow_refine);
+        }
+    }
+
+    #[test]
+    fn only_a_real_dpb_change_requires_a_new_session() {
+        for mode in [HEVC444, HEVC, AV1] {
+            let settings = |gaming, rtt_us| NvencSettings::for_stream(mode, 2560, 1440, 120, 25_000_000, WanContext { gaming, rtt_us });
+            for rtt_us in [0, 5_999, 6_000, 32_000] {
+                assert_eq!(settings(false, rtt_us).dpb, (4, 2));
+                assert_eq!(settings(true, rtt_us).dpb, (4, 3));
+            }
+        }
+        let desktop = NvencSettings::for_stream(HEVC444, 2560, 1440, 120, 25_000_000, WanContext::default());
+        let gaming = NvencSettings::for_stream(HEVC444, 2560, 1440, 120, 25_000_000, WanContext { gaming: true, rtt_us: 0 });
+        assert!(desktop.needs_reopen(&gaming));
+        assert!(gaming.needs_reopen(&desktop));
+        assert!(desktop.needs_reopen(&NvencSettings { dpb: (3, 2), ..desktop }));
+    }
+
+    #[test]
+    fn ultrawide_gaming_switch_updates_live_in_both_directions() {
+        let settings = |gaming| NvencSettings::for_stream(HEVC444, 3440, 1440, 240, 25_000_000, WanContext { gaming, rtt_us: 32_000 });
+        let mut active = settings(false);
+        for gaming in [true, false] {
+            let next = settings(gaming);
+            assert!(!active.needs_reopen(&next));
+            active.update_live(&next, false, |live| {
+                assert_eq!(live.vbv_fps, if gaming { 240 } else { 60 });
+                assert_eq!(live.first_key_scale, next.tuning.first_key_scale);
+                Ok(())
+            }).unwrap();
+            assert_eq!(active, next);
+            active.update_live(&next, false, |_| panic!("already applied")).unwrap();
+        }
+    }
+
+    #[test]
+    fn live_updates_preserve_pending_init_changes_and_retry_declined_values() {
+        let mut active = NvencSettings::for_stream(HEVC, 1920, 1080, 120, 150_000_000, WanContext::default());
+        let opened = active;
+        let mut next = active;
+        next.tuning.multi_pass ^= 1;
+        next.tuning.vbv_fps = 120;
+        next.tuning.first_key_scale = 2;
+        next.tuning.spatial_aq = true;
+        next.tuning.aq_strength = 5;
+        next.tuning.allow_refine = false;
+        assert!(active.needs_reopen(&next));
+        assert!(active.update_live(&next, false, |_| anyhow::bail!("declined")).is_err());
+        assert_eq!(active.tuning.vbv_fps, opened.tuning.vbv_fps);
+        assert!(!active.tuning.allow_refine);
+        let mut restored = active;
+        let mut sent = false;
+        restored.update_live(&opened, true, |live| {
+            assert_eq!(live, &opened.tuning);
+            sent = true;
+            Ok(())
+        }).unwrap();
+        assert!(sent);
+        active.update_live(&next, true, |_| Ok(())).unwrap();
+        assert_eq!(active.tuning, WanEncodeTuning { multi_pass: opened.tuning.multi_pass, ..next.tuning });
+        assert!(active.needs_reopen(&next));
+    }
+
+    #[test]
+    fn wan_gaming_tuning_applies_quality_vbv_and_respects_split_override() {
+        let t_wan = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 60, 25_000_000, WanContext { gaming: true, rtt_us: 32_000 });
+        assert_eq!(t_wan.preset, 3);
+        assert_eq!(t_wan.multi_pass, 0);
+        assert!(t_wan.spatial_aq);
+        assert_eq!(t_wan.aq_strength, 5);
+        assert_eq!(t_wan.split_mode, 3);
+        assert!(t_wan.bitstream_restriction_vui);
+        assert_eq!(t_wan.vbv_fps, 60);
+        assert_eq!(t_wan.first_key_scale, 2);
+        assert!(!t_wan.allow_refine);
+
+        let t_4k = tuning_for_split(u32::MAX, HEVC, 3840, 2160, 120, 40_000_000, WanContext { gaming: true, rtt_us: 20_000 });
+        assert_eq!(t_4k.preset, 2);
+        assert_eq!(t_4k.multi_pass, 0);
+        assert_eq!(t_4k.aq_strength, 5);
+        assert_eq!(t_4k.vbv_fps, 120);
+
+        let t_wan_desktop = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 60, 25_000_000, WanContext { gaming: false, rtt_us: 32_000 });
+        assert_eq!(t_wan_desktop.preset, 4);
+        assert_eq!(t_wan_desktop.multi_pass, 1);
+        assert!(t_wan_desktop.spatial_aq);
+        assert_eq!(t_wan_desktop.aq_strength, 7);
+        assert_eq!(t_wan_desktop.vbv_fps, 60);
+        assert!(t_wan_desktop.allow_refine);
+
+        let t_lan = tuning_for_split(u32::MAX, HEVC, 2560, 1440, 120, 150_000_000, WanContext { gaming: false, rtt_us: 1_000 });
+        assert_eq!(t_lan.preset, 1);
+        assert_eq!(t_lan.multi_pass, 0);
+        assert!(!t_lan.spatial_aq);
+        assert_eq!(t_lan.first_key_scale, 4);
+        assert_eq!(t_lan.vbv_fps, 60);
+        assert!(t_lan.allow_refine);
+
+        let t_override = tuning_for_split(0, HEVC, 2560, 1440, 60, 25_000_000, WanContext { gaming: true, rtt_us: 32_000 });
+        assert_eq!(t_override.split_mode, 0);
+        assert_eq!(t_override.depth, 10);
+
+        let t_hevc8 = tuning_for_split(u32::MAX, HEVC_8, 2560, 1440, 120, 25_000_000, WanContext { gaming: true, rtt_us: 20_000 });
+        assert_eq!(t_hevc8.depth, 8);
+        assert_eq!(t_hevc8.split_mode, 3);
+        assert_eq!(t_hevc8.preset, 2);
+        assert_eq!(t_hevc8.multi_pass, 0);
+
+        let t_av1_8 = tuning_for_split(u32::MAX, AV1_8, 1920, 1080, 120, 20_000_000, WanContext { gaming: true, rtt_us: 20_000 });
+        assert_eq!(t_av1_8.depth, 8);
+        assert_eq!(t_av1_8.split_mode, 0);
+        assert_eq!(t_av1_8.preset, 2);
+        assert_eq!(t_av1_8.multi_pass, 0);
+    }
+
+    #[test]
+    fn eight_bit_sdr_negotiates_when_client_prefers_it_and_hdr_forces_ten_bit() {
+        let gaming_sdr = [HEVC_8, AV1_8, AV1, HEVC];
+        // NVIDIA AUTO: tries 8-bit HEVC NVENC first in SDR.
+        assert_eq!(
+            plan(AUTO, NVIDIA, false, false, &gaming_sdr),
+            vec![
+                (HEVC_8, Backend::Nvenc),
+                (HEVC_8, Backend::Mf),
+                (AV1_8, Backend::Nvenc),
+                (AV1_8, Backend::Mf),
+                (AV1, Backend::Nvenc),
+                (AV1, Backend::Mf),
+                (HEVC, Backend::Nvenc),
+                (HEVC, Backend::Mf),
+            ],
+        );
+        // AMD AUTO without --d3d12-av1: tries D3D12 8-bit HEVC then 10-bit HEVC before MF.
+        assert_eq!(
+            plan(AUTO, AMD, false, false, &gaming_sdr),
+            vec![
+                (HEVC_8, Backend::D3D12),
+                (HEVC, Backend::D3D12),
+                (HEVC_8, Backend::Mf),
+                (AV1_8, Backend::Mf),
+                (AV1, Backend::Mf),
+                (HEVC, Backend::Mf),
+            ],
+        );
+        // AMD AUTO with --d3d12-av1: tries D3D12 8-bit HEVC and 8-bit AV1 first.
+        assert_eq!(
+            plan(AUTO, AMD, true, false, &gaming_sdr),
+            vec![
+                (HEVC_8, Backend::D3D12),
+                (AV1_8, Backend::D3D12),
+                (AV1, Backend::D3D12),
+                (HEVC, Backend::D3D12),
+                (HEVC_8, Backend::Mf),
+                (AV1_8, Backend::Mf),
+                (AV1, Backend::Mf),
+                (HEVC, Backend::Mf),
+            ],
+        );
+        // Intel D3D12: tries D3D12 8-bit HEVC first, with MF fallback.
+        assert_eq!(
+            plan(D3D12, INTEL, false, false, &[HEVC_8, AV1_8, HEVC]),
+            vec![
+                (HEVC_8, Backend::D3D12),
+                (HEVC_8, Backend::Mf),
+                (AV1_8, Backend::Mf),
+                (HEVC, Backend::D3D12),
+                (HEVC, Backend::Mf),
+            ],
+        );
+        // Legacy viewer offering 10-bit first still negotiates 10-bit first.
+        assert_eq!(
+            plan(AUTO, NVIDIA, false, false, &[AV1, HEVC, AV1_8, HEVC_8])[0],
+            (AV1, Backend::Nvenc),
+        );
+        // HDR ALWAYS strips 8-bit modes across every vendor and backend override.
+        assert_eq!(
+            plan(AUTO, NVIDIA, false, true, &gaming_sdr),
+            vec![(AV1, Backend::Nvenc), (HEVC, Backend::Nvenc)],
+        );
+        assert_eq!(
+            plan(NVENC, NVIDIA, false, true, &gaming_sdr),
+            vec![(AV1, Backend::Nvenc), (HEVC, Backend::Nvenc)],
+        );
+        assert_eq!(
+            plan(AUTO, AMD, false, true, &gaming_sdr),
+            vec![(HEVC, Backend::D3D12)],
+        );
+        assert_eq!(
+            plan(AUTO, AMD, true, true, &gaming_sdr),
+            vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12)],
+        );
+        assert_eq!(
+            plan(D3D12, INTEL, true, true, &gaming_sdr),
+            vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12)],
+        );
+        // HDR with only 8-bit modes offered produces no plan.
+        assert!(plan(AUTO, NVIDIA, false, true, &[HEVC_8, AV1_8]).is_empty());
+        assert!(plan(AUTO, AMD, true, true, &[HEVC_8, AV1_8]).is_empty());
     }
 }

@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 
 use anyhow::{Context, Result};
 use ndk::audio::{
@@ -54,6 +54,8 @@ pub struct Figures {
     pub concealed: u64,
     pub late: u64,
     pub skipped: u64,
+    /// Missing packets recovered bit-exact from RFC-2198 RED payloads.
+    pub red_recovered: u64,
     /// Held in the jitter buffer now, in µs.
     pub held_us: i64,
     /// From being handed to AAudio to being heard, in µs (-1 not known yet): AAudio's own
@@ -93,6 +95,13 @@ impl Player {
         }
     }
 
+    /// RED-aware, timestamped ingress using monotonic microseconds since stream start.
+    pub fn push_packet(&self, seq: u32, start: bool, data: &[u8], is_red: bool, arrival_us: u64) {
+        if let Ok(mut j) = self.shared.jitter.lock() {
+            j.push_packet(seq, start, data, is_red, arrival_us);
+        }
+    }
+
     pub fn mute(&self, muted: bool) {
         self.shared.muted.store(muted, Ordering::Relaxed);
     }
@@ -107,6 +116,7 @@ impl Player {
             concealed: stats.concealed,
             late: stats.late,
             skipped: stats.skipped,
+            red_recovered: stats.red_recovered,
             held_us: held as i64 * 1_000_000 / SAMPLE_RATE as i64,
             output_us: -1,
             underruns: 0,
@@ -147,7 +157,14 @@ impl Drop for Player {
             // Dropping it closes it.
         }
         let s = self.shared.jitter.lock().unwrap().stats();
-        log::info!("sound: {} packets played, {} concealed, {} late, {} skipped", s.played, s.concealed, s.late, s.skipped);
+        log::info!(
+            "sound: {} packets played, {} red_recovered, {} concealed, {} late, {} skipped",
+            s.played,
+            s.red_recovered,
+            s.concealed,
+            s.late,
+            s.skipped
+        );
     }
 }
 
@@ -167,7 +184,7 @@ fn stop(s: &AudioStream) {
     }
 }
 
-fn monotonic_ns() -> i64 {
+pub(crate) fn monotonic_ns() -> i64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
     // 32-bit Android (armeabi-v7a) has 32-bit fields here: widen before multiplying.
@@ -191,12 +208,28 @@ fn open_stream(shared: &Arc<Shared>, holder: Weak<Mutex<Option<Stream>>>) -> Res
         .usage(AudioUsage::Game)
         .content_type(AudioContentType::Music)
         .data_callback(Box::new(move |_stream: &AudioStream, out: *mut c_void, frames: i32| {
-            // Called on AAudio's real-time thread. The lock is only ever held as long as it
-            // takes to file a packet or decode one frame.
+            // Called on AAudio's real-time thread: use non-blocking `try_lock()` with up to two
+            // brief yields (matching macOS CoreAudio) so the RT callback never suffers priority
+            // inversion against the network thread; fall back to silence if still contended.
             let out = unsafe { std::slice::from_raw_parts_mut(out as *mut f32, frames.max(0) as usize * channels) };
-            match data.jitter.lock() {
-                Ok(mut j) => j.pull(out),
-                Err(_) => out.fill(0.0),
+            let mut pulled = false;
+            for attempt in 0..3 {
+                match data.jitter.try_lock() {
+                    Ok(mut j) => {
+                        j.pull(out);
+                        pulled = true;
+                        break;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        if attempt < 2 {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Err(TryLockError::Poisoned(_)) => break,
+                }
+            }
+            if !pulled {
+                out.fill(0.0);
             }
             if data.muted.load(Ordering::Relaxed) {
                 out.fill(0.0);

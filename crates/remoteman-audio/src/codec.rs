@@ -3,7 +3,7 @@
 
 use anyhow::{Result, anyhow, ensure};
 #[cfg(not(feature = "ropus"))]
-use opusic_c::{Application, Bitrate, InbandFec, SampleRate, multistream};
+use opusic_c::{Application, Bitrate, SampleRate, multistream};
 
 use crate::{Channels, FRAME_SAMPLES};
 
@@ -72,10 +72,13 @@ enum EncoderInner {
 
 /// Encodes 10 ms frames of interleaved `f32` samples.
 ///
-/// The application is restricted-lowdelay: Opus then uses only its CELT layer, which looks
-/// ahead 2.5 ms instead of 6.5 ms. In-band FEC is switched on as the protocol asks, but it is a
-/// feature of the SILK layer, so in this mode the packets carry no redundancy: a lost packet is
-/// covered by the decoder's concealment alone ([`Decoder::conceal`]).
+/// The application is `OPUS_APPLICATION_RESTRICTED_LOWDELAY`, which forces CELT-only mode
+/// (2.5 ms lookahead instead of 6.5 ms). Opus in-band FEC (LBRR) is a SILK-only feature and
+/// does not exist in CELT-only mode, so `OPUS_SET_INBAND_FEC` is not enabled here; instead,
+/// WAN packet-loss protection is provided by [`crate::red`] (RFC-2198-style single-step RED)
+/// at 0 ms extra latency when the receiver buffers at least 2 frames. `EXPECTED_LOSS_PERCENT`
+/// is still configured so CELT reduces inter-frame prediction dependence and recovers quickly
+/// after [`Decoder::conceal`] (PLC) on multi-packet burst losses.
 pub struct Encoder {
     inner: EncoderInner,
     channels: Channels,
@@ -87,13 +90,11 @@ impl Encoder {
         #[cfg(not(feature = "ropus"))]
         let inner = if channels.streams().is_some() {
             let mut enc = with_config!(channels, |config| multistream::Encoder::new(config, SampleRate::Hz48000, Application::LowDelay)).map_err(|e| opus_error("surround encoder", e))?;
-            enc.set_inband_fec(InbandFec::Mode1).map_err(|e| opus_error("set FEC", e))?;
             enc.set_packet_loss(EXPECTED_LOSS_PERCENT).map_err(|e| opus_error("set expected loss", e))?;
             EncoderInner::Multi(enc)
         } else {
             let mut enc = opusic_c::Encoder::new(opus_channels(channels), SampleRate::Hz48000, Application::LowDelay)
                 .map_err(|e| opus_error("encoder", e))?;
-            enc.set_inband_fec(InbandFec::Mode1).map_err(|e| opus_error("set FEC", e))?;
             enc.set_packet_loss(EXPECTED_LOSS_PERCENT).map_err(|e| opus_error("set expected loss", e))?;
             EncoderInner::Plain(enc)
         };
@@ -101,13 +102,11 @@ impl Encoder {
         let inner = if let Some((streams, coupled, map)) = channels.streams() {
             let mut enc = ropus::OpusMSEncoder::new(crate::SAMPLE_RATE as i32, channels.count() as i32, streams.into(), coupled.into(), map, ropus::OPUS_APPLICATION_RESTRICTED_LOWDELAY)
                 .map_err(|e| opus_error("surround encoder", e))?;
-            ensure!(enc.set_inband_fec(1) == ropus::OPUS_OK, "opus set FEC");
             ensure!(enc.set_packet_loss_perc(EXPECTED_LOSS_PERCENT.into()) == ropus::OPUS_OK, "opus set expected loss");
             EncoderInner::Multi(enc, vec![0; FRAME_SAMPLES * channels.count()])
         } else {
             let mut enc = ropus::OpusEncoder::new(crate::SAMPLE_RATE as i32, channels.count() as i32, ropus::OPUS_APPLICATION_RESTRICTED_LOWDELAY)
                 .map_err(|e| opus_error("encoder", e))?;
-            ensure!(enc.set_inband_fec(1) == ropus::OPUS_OK, "opus set FEC");
             ensure!(enc.set_packet_loss_perc(EXPECTED_LOSS_PERCENT.into()) == ropus::OPUS_OK, "opus set expected loss");
             EncoderInner::Plain(Box::new(enc))
         };
@@ -519,13 +518,11 @@ mod tests {
             #[cfg(not(feature = "ropus"))]
             {
                 assert_eq!(encoder.plain().get_application().unwrap(), Application::LowDelay);
-                assert_eq!(encoder.plain().get_inband_fec().unwrap(), InbandFec::Mode1);
                 assert_eq!(encoder.plain().get_look_ahead().unwrap(), 120);
             }
             #[cfg(feature = "ropus")]
             {
                 assert_eq!(encoder.plain().get_application(), ropus::OPUS_APPLICATION_RESTRICTED_LOWDELAY);
-                assert_eq!(encoder.plain().get_inband_fec(), 1);
                 assert_eq!(encoder.plain().get_lookahead(), 120);
             }
 

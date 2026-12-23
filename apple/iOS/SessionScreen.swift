@@ -1,8 +1,114 @@
 // A live session: the picture, and floating over it the controls of the design. On iPad a bar
 // at the top (tucked away while a hardware keyboard is attached), the performance figures, and
 // a strip of keys above the on-screen keyboard; on iPhone one capsule that opens a sheet.
+import Combine
 import GameController
 import SwiftUI
+
+extension ViewerSession: GamingSession {}
+
+/// Drives shared `GamingMode` on iOS / iPadOS and holds a latency-critical ProcessInfo activity
+/// while Gaming Mode is active.
+final class SessionGamingController: ObservableObject {
+    @Published private(set) var state: GamingMode.State = .off
+    private var gaming = GamingMode()
+    private var activity: NSObjectProtocol?
+    private var sinks: Set<AnyCancellable> = []
+    private weak var boundSession: ViewerSession?
+
+    var isActive: Bool { gaming.isActive }
+
+    deinit {
+        endActivity()
+    }
+
+    func bind(session: ViewerSession) {
+        if boundSession === session, !sinks.isEmpty { return }
+        unbind(session: boundSession)
+        boundSession = session
+        session.$hostBitrate.dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.gaming.bitrateReported()
+            }
+            .store(in: &sinks)
+        session.$stats.dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak session] _ in
+                guard let self, let session else { return }
+                self.update(session: session)
+            }
+            .store(in: &sinks)
+        session.$state
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak session] newState in
+                guard let self else { return }
+                if case .streaming = newState { return }
+                self.reset(session: session)
+            }
+            .store(in: &sinks)
+    }
+
+    func unbind(session: ViewerSession?) {
+        sinks.removeAll()
+        reset(session: session ?? boundSession)
+        boundSession = nil
+    }
+
+    func toggle(session: ViewerSession) {
+        guard session.has("configure") else { return }
+        if let problem = gaming.toggle(session, now: ProcessInfo.processInfo.systemUptime) {
+            session.notice = problem
+            Haptics.failure()
+        } else {
+            Haptics.toggle(gaming.isActive)
+        }
+        sync(session: session)
+    }
+
+    private func update(session: ViewerSession) {
+        guard case .streaming = session.state else { return }
+        guard gaming.state != .off || gaming.pendingRestore else { return }
+        let previous = gaming.state
+        if let problem = gaming.update(session, now: ProcessInfo.processInfo.systemUptime) {
+            session.notice = problem
+            Haptics.failure()
+        }
+        if previous != gaming.state || state != gaming.state {
+            sync(session: session)
+        }
+    }
+
+    private func reset(session: ViewerSession?) {
+        gaming = GamingMode()
+        session?.isGamingMode = false
+        endActivity()
+        if state != .off { state = .off }
+    }
+
+    private func sync(session: ViewerSession) {
+        let active = session.isActive && gaming.isActive
+        session.isGamingMode = active
+        if active {
+            if activity == nil {
+                activity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical],
+                    reason: "RemoteMan Gaming Mode"
+                )
+            }
+        } else {
+            endActivity()
+        }
+        if state != gaming.state { state = gaming.state }
+    }
+
+    private func endActivity() {
+        if let token = activity {
+            ProcessInfo.processInfo.endActivity(token)
+            activity = nil
+        }
+    }
+}
 
 struct SessionScreen: View {
     @EnvironmentObject private var model: AppModel
@@ -30,6 +136,7 @@ struct SessionScreen: View {
     }
     @State private var hint = false
     @StateObject private var keys = KeyStrip()
+    @StateObject private var gaming = SessionGamingController()
     @AppStorage(SessionHandle.shownKey) private var showHandle = true
     @AppStorage(SessionHandle.edgeKey) private var handleEdge = ""
 
@@ -47,6 +154,7 @@ struct SessionScreen: View {
         .environment(\.colorScheme, .dark)
         .onAppear {
             keys.session = session
+            gaming.bind(session: session)
             // A three-finger tap, or the keyboard, asks for the controls from the picture itself.
             session.toggleControls = { withAnimation(.snappy) { expanded.toggle() } }
             session.leaveRequested = { leave() }
@@ -58,6 +166,7 @@ struct SessionScreen: View {
         }
         .onDisappear {
             keys.releaseAll()
+            gaming.unbind(session: session)
             session.toggleControls = nil
             session.leaveRequested = nil
         }
@@ -144,8 +253,13 @@ struct SessionScreen: View {
             text("Display", "display", active: displayMenu) { displayMenu = true }
                 .popover(isPresented: $displayMenu) { DisplayMenu().presentationCompactAdaptation(.popover) }
             text("Picture", "sparkles.tv", active: pictureMenu) { pictureMenu = true }
-                .popover(isPresented: $pictureMenu) { PictureMenu().presentationCompactAdaptation(.popover) }
+                .popover(isPresented: $pictureMenu) { PictureMenu(gaming: gaming).presentationCompactAdaptation(.popover) }
                 .available(Features.bitrateLimit && session.has("configure"))
+            text(gamingLabel, gaming.isActive ? "gamecontroller.fill" : "gamecontroller", active: gaming.isActive) {
+                gaming.toggle(session: session)
+            }
+            .accessibilityLabel(gamingAccessibilityLabel)
+            .available(session.has("configure"))
             text(touchMode == "trackpad" ? "Trackpad" : "Touch", touchMode == "trackpad" ? "rectangle.and.hand.point.up.left" : "hand.point.up.left", active: touchMode == "trackpad") {
                 touchMode = touchMode == "trackpad" ? "direct" : "trackpad"
                 Haptics.toggle(touchMode == "trackpad")
@@ -183,7 +297,33 @@ struct SessionScreen: View {
 
     private var subtitle: String {
         let hz = session.stats.label.split(separator: "@").last.map { " · \($0) Hz" } ?? ""
-        return "Attached" + hz + (session.streamHDR ? " · HDR" : "")
+        let gamingSuffix: String
+        switch gaming.state {
+        case .on: gamingSuffix = " · Gaming"
+        case .turningOn: gamingSuffix = " · Gaming…"
+        case .turningOff: gamingSuffix = " · Restoring…"
+        default: gamingSuffix = ""
+        }
+        return "Attached" + hz + (session.streamHDR ? " · HDR" : "") + gamingSuffix
+    }
+
+    private var gamingLabel: String {
+        switch gaming.state {
+        case .turningOn: return "Gaming…"
+        case .turningOff: return "Restoring…"
+        case .restoreFailed: return "Retry"
+        case .on, .off: return "Gaming"
+        }
+    }
+
+    private var gamingAccessibilityLabel: String {
+        switch gaming.state {
+        case .on: return "Gaming Mode, on"
+        case .turningOn: return "Gaming Mode, turning on"
+        case .turningOff: return "Gaming Mode, turning off"
+        case .restoreFailed: return "Gaming Mode, restore failed"
+        case .off: return "Gaming Mode, off"
+        }
     }
 
     private var separator: some View { Rectangle().fill(.white.opacity(0.22)).frame(width: 1, height: 24).padding(.horizontal, 6) }
@@ -261,6 +401,11 @@ struct SessionScreen: View {
                     keyboardShown.toggle()
                     expanded = false
                 }
+                tile(gaming.isActive ? "gamecontroller.fill" : "gamecontroller", gamingLabel, on: gaming.isActive) {
+                    gaming.toggle(session: session)
+                }
+                .accessibilityLabel(gamingAccessibilityLabel)
+                .available(session.has("configure"))
                 tile(
                     touchMode == "trackpad" ? "rectangle.and.hand.point.up.left" : "hand.point.up.left",
                     touchMode == "trackpad" ? "Trackpad" : "Touch",
@@ -475,9 +620,10 @@ struct SessionHandle: View {
     }
 }
 
-/// "Picture" on the iPad's bar: the most the picture may use.
+/// "Picture" on the iPad's bar: Gaming Mode and the most the picture may use.
 struct PictureMenu: View {
     @EnvironmentObject private var session: ViewerSession
+    @ObservedObject var gaming: SessionGamingController
     @Environment(\.dismiss) private var dismiss
 
     static let limits = [0, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
@@ -485,6 +631,24 @@ struct PictureMenu: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
+            Button {
+                gaming.toggle(session: session)
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint)
+                        .opacity(gaming.isActive ? 1 : 0).frame(width: 20)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Gaming Mode").font(Theme.body).foregroundStyle(Theme.label)
+                        Text(session.streamHDR ? "4:2:0, 10-bit HDR, low latency" : "4:2:0, 8-bit SDR, low latency")
+                            .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12).frame(minHeight: 46)
+            }
+            .buttonStyle(.plain)
+            Divider().padding(.vertical, 4)
             Text("The most the picture may use").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
                 .padding(.horizontal, 12).padding(.vertical, 6)
             ForEach(Self.limits, id: \.self) { bits in
@@ -670,6 +834,14 @@ struct HUD: View {
             if s.soundOn {
                 Text("Sound: \(Int(s.soundBufferMs)) ms waiting" + (s.soundConcealed + s.soundDropped > 0 ? " · \(s.soundConcealed) patched · \(s.soundDropped) left out" : ""))
                     .font(.system(size: 11)).foregroundStyle(.white.opacity(0.8))
+            }
+            if session.wanStats.repaired > 0 || session.wanStats.nackRepaired > 0 {
+                let parts = [
+                    session.wanStats.repaired > 0 ? "FEC \(session.wanStats.repaired)" : nil,
+                    session.wanStats.nackRepaired > 0 ? "NACK \(session.wanStats.nackRepaired)" : nil,
+                ].compactMap { $0 }.joined(separator: " · ")
+                Text("Recovered: \(parts)")
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(.white.opacity(0.8))
             }
             if s.wifiPausing {
                 Text("Wi-Fi is pausing about twice a second").font(.system(size: 11)).foregroundStyle(Color(hex: 0xFFA53D))

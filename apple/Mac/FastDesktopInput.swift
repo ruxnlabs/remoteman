@@ -19,6 +19,8 @@ final class FastDesktopInput {
         var supportsTrackedAbsolute = false
         var supportsButtonAt = false
         var displayIndex: UInt8 = 0
+        /// Current round-trip time in microseconds for RTT-adaptive move coalescing.
+        var rttUs: UInt64 = 0
         var hostOS: String = ""
         var pcKeyboard = false
         var rightCommandAltGr = false
@@ -170,14 +172,39 @@ final class FastDesktopInput {
         pixelWire(at: point, in: videoRect, videoSize: videoSize, clamp: true)
     }
 
+    /// RTT-adaptive mouse coalescing interval in nanoseconds for free-desktop pointer moves:
+    /// LAN (<8 ms): 0 us (immediate); moderate WAN (8..20 ms): 2 ms (500 Hz);
+    /// higher WAN (>=20 ms): 4 ms (250 Hz).
+    static func moveCoalesceNs(forRttUs rttUs: UInt64) -> UInt64 {
+        if rttUs >= 20_000 { return 4_000_000 }
+        if rttUs >= 8_000 { return 2_000_000 }
+        return 0
+    }
+
+    private struct PendingMove {
+        let wire: SIMD2<Float>
+        let displayIndex: UInt8
+        let tracked: Bool
+        let timestampNs: UInt64
+        let sendMove: (SIMD2<Float>, UInt8, Bool) -> Void
+    }
+
+    /// Always acquire `sendLock` before `lock` to guarantee strict wire ordering across the
+    /// event tap thread and the coalescing flush queue without deadlock.
+    private let sendLock = NSLock()
     private let lock = NSLock()
+    private let flushQueue = DispatchQueue(label: "remoteman.fast-input.flush", qos: .userInteractive)
     private var snapshot = Snapshot()
     private var dedup = Deduplicator()
+    private var pendingMove: PendingMove?
+    private var lastMoveSentNs: UInt64 = 0
+    private var moveFlushDueNs: UInt64?
     private var thread: Thread?
     private var runLoop: CFRunLoop?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var started = false
+    private var generation: UInt64 = 0
 
     // SystemKeys shortcuts (Command + Tab/Space/Q/Grave) are owned by SystemKeys when active.
     private static let systemShortcutCodes: Set<Int64> = [48, 49, 12, 50]
@@ -203,6 +230,9 @@ final class FastDesktopInput {
             mutate(&snapshot)
             if !snapshot.active && wasActive {
                 dedup.clearTracking()
+                pendingMove = nil
+                moveFlushDueNs = nil
+                lastMoveSentNs = 0
             }
             return snapshot.active && (snapshot.canSendPointer || snapshot.canSendKeys)
         }
@@ -210,6 +240,32 @@ final class FastDesktopInput {
             ensureStarted()
         } else {
             stop()
+        }
+    }
+
+    /// Lightweight RTT update without restarting the tap or re-evaluating permissions.
+    func setRoundTripUs(_ rttUs: UInt64) {
+        lock.withLock { snapshot.rttUs = rttUs }
+    }
+
+    /// Immediately flush any coalesced pending move (0 us wait).
+    func flushPendingMove() {
+        flushPendingMove(expectedDue: nil)
+    }
+
+    private func flushPendingMove(expectedDue: UInt64?) {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let move: PendingMove? = lock.withLock {
+            if let expectedDue, moveFlushDueNs != expectedDue { return nil }
+            let pm = pendingMove
+            pendingMove = nil
+            moveFlushDueNs = nil
+            if let pm { lastMoveSentNs = pm.timestampNs }
+            return pm
+        }
+        if let move {
+            move.sendMove(move.wire, move.displayIndex, move.tracked)
         }
     }
 
@@ -226,7 +282,14 @@ final class FastDesktopInput {
     }
 
     func releaseHeld(sendButton: (UInt8) -> Void, sendKey: (UInt16) -> Void) {
-        let held = lock.withLock { dedup.takeHeld() }
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let held = lock.withLock {
+            pendingMove = nil
+            moveFlushDueNs = nil
+            lastMoveSentNs = 0
+            return dedup.takeHeld()
+        }
         for b in held.buttons { sendButton(b) }
         for k in held.keys { sendKey(k) }
         for m in held.modifiers { sendKey(m) }
@@ -234,44 +297,53 @@ final class FastDesktopInput {
 
     private func ensureStarted() {
         guard Self.hasPermission else { return }
-        lock.lock()
-        guard !started else { lock.unlock(); return }
-        started = true
-        lock.unlock()
+        let myGen: UInt64? = lock.withLock {
+            guard !started else { return nil }
+            started = true
+            generation &+= 1
+            return generation
+        }
+        guard let myGen else { return }
 
         let worker = Thread { [weak self] in
-            self?.runTapThread()
+            self?.runTapThread(generation: myGen)
         }
         worker.name = "remoteman.fast-input"
         worker.qualityOfService = .userInteractive
-        lock.withLock { thread = worker }
-        worker.start()
+        let shouldStart: Bool = lock.withLock {
+            guard started && generation == myGen else { return false }
+            thread = worker
+            return true
+        }
+        if shouldStart {
+            worker.start()
+        }
     }
 
     func stop() {
-        let state: (CFRunLoop?, CFMachPort?, CFRunLoopSource?) = lock.withLock {
+        let rl: CFRunLoop? = lock.withLock {
+            generation &+= 1
             started = false
             let rl = runLoop
-            let t = tap
-            let s = source
             runLoop = nil
             tap = nil
             source = nil
             thread = nil
+            pendingMove = nil
+            moveFlushDueNs = nil
+            lastMoveSentNs = 0
             dedup.clearTracking()
-            return (rl, t, s)
+            return rl
         }
-        if let t = state.1 {
-            CGEvent.tapEnable(tap: t, enable: false)
-            CFMachPortInvalidate(t)
-        }
-        if let rl = state.0 {
-            if let s = state.2 { CFRunLoopRemoveSource(rl, s, .commonModes) }
-            CFRunLoopStop(rl)
+        if let rl {
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+                CFRunLoopStop(rl)
+            }
+            CFRunLoopWakeUp(rl)
         }
     }
 
-    private func runTapThread() {
+    private func runTapThread(generation myGen: UInt64) {
         let mask: CGEventMask =
             (1 << CGEventType.mouseMoved.rawValue)
             | (1 << CGEventType.leftMouseDragged.rawValue)
@@ -296,10 +368,13 @@ final class FastDesktopInput {
             callback: { _, type, event, me in
                 guard let me else { return Unmanaged.passUnretained(event) }
                 let input = Unmanaged<FastDesktopInput>.fromOpaque(me).takeUnretainedValue()
+                let currentTap: CFMachPort? = input.lock.withLock {
+                    guard input.started, input.runLoop === CFRunLoopGetCurrent() else { return nil }
+                    return input.tap
+                }
+                guard let currentTap else { return Unmanaged.passUnretained(event) }
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let t = input.lock.withLock({ input.tap }) {
-                        CGEvent.tapEnable(tap: t, enable: true)
-                    }
+                    CGEvent.tapEnable(tap: currentTap, enable: true)
                     return Unmanaged.passUnretained(event)
                 }
                 input.handle(type: type, event: event)
@@ -307,30 +382,59 @@ final class FastDesktopInput {
             },
             userInfo: me
         ) else {
-            lock.withLock { started = false; thread = nil }
+            lock.withLock {
+                if self.generation == myGen {
+                    self.started = false
+                    self.thread = nil
+                }
+            }
             return
         }
 
         let rl = CFRunLoopGetCurrent()
-        let src = CFMachPortCreateRunLoopSource(nil, port, 0)
-        let keepRunning: Bool = lock.withLock {
-            guard started else { return false }
+        guard let src = CFMachPortCreateRunLoopSource(nil, port, 0) else {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+            lock.withLock {
+                if self.generation == myGen {
+                    self.started = false
+                    self.thread = nil
+                }
+            }
+            return
+        }
+        let installed: Bool = lock.withLock {
+            guard started && self.generation == myGen else { return false }
             tap = port
             source = src
             runLoop = rl
             return true
         }
-        guard keepRunning, let src else {
+        guard installed else {
             CGEvent.tapEnable(tap: port, enable: false)
             CFMachPortInvalidate(port)
             return
         }
+
         CFRunLoopAddSource(rl, src, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
-        CFRunLoopRun()
-        CFRunLoopRemoveSource(rl, src, .commonModes)
+        let shouldRun: Bool = lock.withLock {
+            started && self.generation == myGen
+        }
+        if shouldRun {
+            CFRunLoopRun()
+        }
         CGEvent.tapEnable(tap: port, enable: false)
+        CFRunLoopRemoveSource(rl, src, .commonModes)
         CFMachPortInvalidate(port)
+        lock.withLock {
+            if self.generation == myGen {
+                self.tap = nil
+                self.source = nil
+                self.runLoop = nil
+                self.thread = nil
+            }
+        }
     }
 
     /// Processes one event on the high-priority input thread (or directly in unit tests).
@@ -365,26 +469,60 @@ final class FastDesktopInput {
     }
 
     func handleMove(location: CGPoint, timestampNs: UInt64) {
-        let action: ((SIMD2<Float>, UInt8, Bool) -> Void, SIMD2<Float>, UInt8, Bool)? = lock.withLock {
+        enum Action {
+            case none
+            case sendNow(PendingMove)
+            case schedule(UInt64)
+        }
+        sendLock.lock()
+        let action: Action = lock.withLock {
             guard snapshot.active, !snapshot.capturing, snapshot.canSendPointer,
-                  let sendMove = snapshot.sendMove else { return nil }
+                  let sendMove = snapshot.sendMove else { return .none }
             let dragging = !dedup.heldButtons.isEmpty
             guard let wire = Self.pixelWire(at: location, in: snapshot.videoCGFrame,
                                             videoSize: snapshot.videoSize,
                                             excluded: snapshot.excludedCGFrames,
-                                            clamp: dragging) else { return nil }
+                                            clamp: dragging) else { return .none }
             let changed = dedup.lastWire != wire
             dedup.recordMove(timestampNs: timestampNs, wire: wire)
-            guard changed else { return nil }
-            return (sendMove, wire, snapshot.displayIndex, snapshot.supportsTrackedAbsolute)
+            guard changed else { return .none }
+            let move = PendingMove(
+                wire: wire, displayIndex: snapshot.displayIndex,
+                tracked: snapshot.supportsTrackedAbsolute, timestampNs: timestampNs, sendMove: sendMove)
+            let intervalNs = Self.moveCoalesceNs(forRttUs: snapshot.rttUs)
+            if intervalNs == 0 || lastMoveSentNs == 0 || timestampNs < lastMoveSentNs || timestampNs &- lastMoveSentNs >= intervalNs {
+                pendingMove = nil
+                moveFlushDueNs = nil
+                lastMoveSentNs = timestampNs
+                return .sendNow(move)
+            }
+            pendingMove = move
+            if moveFlushDueNs == nil {
+                let remainingNs = min(intervalNs, (lastMoveSentNs &+ intervalNs) &- timestampNs)
+                let due = DispatchTime.now().uptimeNanoseconds &+ remainingNs
+                moveFlushDueNs = due
+                return .schedule(due)
+            }
+            return .none
         }
-        if let (sendMove, wire, displayIndex, tracked) = action {
-            sendMove(wire, displayIndex, tracked)
+        switch action {
+        case .none:
+            sendLock.unlock()
+        case .sendNow(let move):
+            move.sendMove(move.wire, move.displayIndex, move.tracked)
+            sendLock.unlock()
+        case .schedule(let due):
+            sendLock.unlock()
+            flushQueue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: due)) { [weak self] in
+                self?.flushPendingMove(expectedDue: due)
+            }
         }
     }
 
     func handleButton(_ button: UInt8, down: Bool, location: CGPoint, timestampNs: UInt64) {
-        let action: ((SIMD2<Float>, UInt8, Bool, UInt8, Bool) -> Void, SIMD2<Float>, UInt8, Bool, UInt8, Bool)? = lock.withLock {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let action: (PendingMove?, (SIMD2<Float>, UInt8, Bool, UInt8, Bool) -> Void, SIMD2<Float>, UInt8, Bool, UInt8, Bool)? = lock.withLock {
             guard snapshot.active, !snapshot.capturing, !snapshot.captureOnClick, snapshot.canSendPointer,
                   let sendButtonAt = snapshot.sendButtonAt else { return nil }
             if !down && !dedup.heldButtons.contains(button) { return nil }
@@ -392,11 +530,21 @@ final class FastDesktopInput {
                                             videoSize: snapshot.videoSize,
                                             excluded: snapshot.excludedCGFrames,
                                             clamp: !down) else { return nil }
+            let queued = pendingMove
+            pendingMove = nil
+            moveFlushDueNs = nil
+            lastMoveSentNs = timestampNs
+            // Flush a queued move on another display; on the same display `sendButtonAt`
+            // atomically delivers the exact final pointer coordinate with 0 us delay.
+            let flushFirst = (queued?.displayIndex != snapshot.displayIndex) ? queued : nil
             dedup.recordMove(timestampNs: timestampNs, wire: wire)
             dedup.recordButton(button, down: down, timestampNs: timestampNs)
-            return (sendButtonAt, wire, button, down, snapshot.displayIndex, snapshot.supportsButtonAt)
+            return (flushFirst, sendButtonAt, wire, button, down, snapshot.displayIndex, snapshot.supportsButtonAt)
         }
-        if let (sendButtonAt, wire, b, isDown, displayIndex, supportsButtonAt) = action {
+        if let (flushFirst, sendButtonAt, wire, b, isDown, displayIndex, supportsButtonAt) = action {
+            if let flushFirst {
+                flushFirst.sendMove(flushFirst.wire, flushFirst.displayIndex, flushFirst.tracked)
+            }
             sendButtonAt(wire, b, isDown, displayIndex, supportsButtonAt)
         }
     }
@@ -404,7 +552,9 @@ final class FastDesktopInput {
     func handleKey(code: Int64, down: Bool, isRepeat: Bool, flags: UInt64, timestampNs: UInt64) {
         guard (0...Int64(UInt16.max)).contains(code),
               let rawUsage = hidUsage(forMacKeyCode: UInt16(code)) else { return }
-        let action: ((UInt16, Bool, Double) -> Void, UInt16, Bool, Double)? = lock.withLock {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let action: (PendingMove?, (UInt16, Bool, Double) -> Void, UInt16, Bool, Double)? = lock.withLock {
             guard snapshot.active, snapshot.canSendKeys, let sendKey = snapshot.sendKey else { return nil }
             let cgFlags = CGEventFlags(rawValue: flags)
             // Leave local app shortcuts and SystemKeys shortcuts to their owners.
@@ -430,10 +580,19 @@ final class FastDesktopInput {
             } else if !dedup.heldKeys.contains(mapped) {
                 return nil
             }
+            let flushFirst = pendingMove
+            if flushFirst != nil {
+                pendingMove = nil
+                moveFlushDueNs = nil
+                lastMoveSentNs = timestampNs
+            }
             dedup.recordKey(usage: mapped, down: down, timestampNs: timestampNs, modifier: false)
-            return (sendKey, mapped, down, Double(timestampNs) / 1e9)
+            return (flushFirst, sendKey, mapped, down, Double(timestampNs) / 1e9)
         }
-        if let (sendKey, usage, isDown, time) = action {
+        if let (flushFirst, sendKey, usage, isDown, time) = action {
+            if let flushFirst {
+                flushFirst.sendMove(flushFirst.wire, flushFirst.displayIndex, flushFirst.tracked)
+            }
             sendKey(usage, isDown, time)
         }
     }
@@ -448,7 +607,9 @@ final class FastDesktopInput {
         }
         guard let mask = Self.modifierMasks[keyCode] else { return }
         let down = (flags & mask) != 0
-        let action: ((UInt16, Bool, Double) -> Void, UInt16, Bool, Double)? = lock.withLock {
+        sendLock.lock()
+        defer { sendLock.unlock() }
+        let action: (PendingMove?, (UInt16, Bool, Double) -> Void, UInt16, Bool, Double)? = lock.withLock {
             guard snapshot.active, snapshot.canSendKeys, let sendKey = snapshot.sendKey else { return nil }
             // Never swallow the ⌃⌥ capture-release chord when capturing.
             let cgFlags = CGEventFlags(rawValue: flags)
@@ -459,10 +620,19 @@ final class FastDesktopInput {
             }
             let mapped = snapshot.mapUsage(rawUsage)
             if down == dedup.heldModifiers.contains(mapped) { return nil }
+            let flushFirst = pendingMove
+            if flushFirst != nil {
+                pendingMove = nil
+                moveFlushDueNs = nil
+                lastMoveSentNs = timestampNs
+            }
             dedup.recordKey(usage: mapped, down: down, timestampNs: timestampNs, modifier: true)
-            return (sendKey, mapped, down, Double(timestampNs) / 1e9)
+            return (flushFirst, sendKey, mapped, down, Double(timestampNs) / 1e9)
         }
-        if let (sendKey, usage, isDown, time) = action {
+        if let (flushFirst, sendKey, usage, isDown, time) = action {
+            if let flushFirst {
+                flushFirst.sendMove(flushFirst.wire, flushFirst.displayIndex, flushFirst.tracked)
+            }
             sendKey(usage, isDown, time)
         }
     }

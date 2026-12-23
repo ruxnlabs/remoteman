@@ -41,7 +41,8 @@ pub trait InputBackend: Send + 'static {
     /// Also drain held keys and buttons at shutdown for a backend that
     /// otherwise sleeps indefinitely between input calls.
     fn release_on_disconnect(&self) -> bool { false }
-    /// An explicit withdrawal of the lead's grant also applies while idle.
+    /// An explicit withdrawal of the lead's grant also applies while idle (for supervised hosts
+    /// and backends with `release_on_disconnect`).
     fn revoke_input(&mut self) {}
     /// Host-initiated cleanup after revocation or disconnect, with no client input stamp.
     fn release_input(&mut self, _up: Event) {}
@@ -281,9 +282,9 @@ fn with_input<H: InputBackend + ?Sized, T>(
     result
 }
 
-// At most 256 records, including configuration fences. Even an all-text
+// At most 1024 records, including configuration fences. Even an all-text
 // backlog is bounded (u16 byte count on the wire).
-const CAPACITY: usize = 256;
+const CAPACITY: usize = 1024;
 
 pub(crate) enum Work {
     Input(Input),
@@ -294,11 +295,19 @@ pub(crate) enum Work {
 }
 
 impl Work {
-    fn run(self, backend: &mut dyn InputBackend, held: &mut Held, fenced: Option<(&Gate, Duration)>) {
+    fn run(
+        self,
+        backend: &mut dyn InputBackend,
+        held: &mut Held,
+        supervised: bool,
+        fenced: Option<(&Gate, Duration)>,
+    ) {
         let mut input = match self {
             Self::Input(input) => input,
-            Self::ReleaseInput(owner, revoke) => {
-                if revoke { backend.revoke_input(); }
+            Self::ReleaseInput(owner, lead_revoked) => {
+                if lead_revoked && (supervised || backend.release_on_disconnect()) {
+                    backend.revoke_input();
+                }
                 return held.release(&owner, backend);
             }
             Self::EndJoinedInput(owner) => return held.end_device(&owner, backend),
@@ -351,6 +360,67 @@ impl Hover {
         if matches!(input.delivery.button(), Some((_, true))) {
             self.pending_downs += 1;
         }
+        // Coalesce consecutive queued relative moves (Plain or contiguous Motion),
+        // whether buttons are pressed or not, preserving 100% of displacement.
+        // Zero-delta capture boundaries `(0.0, 0.0)` and non-finite deltas act as barriers.
+        let relative = match &input.delivery {
+            Delivery::Plain(Event::PointerBy { dx, dy })
+            | Delivery::Motion(Event::PointerBy { dx, dy }, _, _) => {
+                dx.is_finite() && dy.is_finite() && (*dx != 0.0 || *dy != 0.0)
+            }
+            _ => false,
+        };
+        if relative && input.gate.get().input {
+            if let Some(slot) = &self.tail {
+                let mut waiting = slot.lock().unwrap();
+                match &mut *waiting {
+                    Some(previous) if Arc::ptr_eq(&previous.gate, &input.gate) => {
+                        let merged = match (&mut previous.delivery, &input.delivery) {
+                            (
+                                Delivery::Plain(Event::PointerBy { dx: pdx, dy: pdy }),
+                                Delivery::Plain(Event::PointerBy { dx, dy }),
+                            ) => {
+                                let (nx, ny) = (*pdx + *dx, *pdy + *dy);
+                                if nx.is_finite() && ny.is_finite() && (nx != 0.0 || ny != 0.0) {
+                                    *pdx = nx;
+                                    *pdy = ny;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            (
+                                Delivery::Motion(Event::PointerBy { dx: pdx, dy: pdy }, last_id, last_progress),
+                                Delivery::Motion(Event::PointerBy { dx, dy }, id, progress),
+                            ) if Arc::ptr_eq(last_progress, progress) && last_id.checked_add(1) == Some(*id) => {
+                                let (nx, ny) = (*pdx + *dx, *pdy + *dy);
+                                if nx.is_finite() && ny.is_finite() && (nx != 0.0 || ny != 0.0) {
+                                    *pdx = nx;
+                                    *pdy = ny;
+                                    *last_id = *id;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if merged {
+                            previous.stamp = input.stamp;
+                            return None;
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        *waiting = Some(input);
+                        return Some(Work::Hover(slot.clone()));
+                    }
+                }
+            }
+            let slot = Arc::new(Mutex::new(Some(input)));
+            self.tail = Some(slot.clone());
+            return Some(Work::Hover(slot));
+        }
         // Only negotiated, ordered absolute motion has both a position
         // and a progress counter. Plain positions and relative deltas fence it.
         if self.pending_downs == 0 && self.pressed == 0
@@ -362,7 +432,7 @@ impl Hover {
                 let mut waiting = slot.lock().unwrap();
                 if let Some(previous) = &*waiting {
                     if Arc::ptr_eq(&previous.gate, &input.gate)
-                        && let Delivery::Motion(_, last, counter) = &previous.delivery
+                        && let Delivery::Motion(Event::PointerTo { .. }, last, counter) = &previous.delivery
                         && Arc::ptr_eq(counter, progress)
                         && last.checked_add(1) == Some(*id)
                     {
@@ -520,8 +590,8 @@ impl State {
         // The client's own up will be filtered. Run cleanup at this FIFO
         // position even if input is enabled again before the worker resumes.
         if let Some(tx) = &route.worker {
-            let withdraw = self.supervised_input && owner == route.lead.fingerprint;
-            route.enqueue(tx, Work::ReleaseInput(owner.to_owned(), withdraw));
+            let lead_revoked = owner == route.lead.fingerprint;
+            route.enqueue(tx, Work::ReleaseInput(owner.to_owned(), lead_revoked));
         } else {
             let _ = calls.send(Call::ReleaseInput(owner.to_owned()));
         }
@@ -623,7 +693,7 @@ impl Worker {
         let mut held = Held::default();
         let Some(interval) = backend.maintenance_interval() else {
             while let Ok(work) = rx.recv() {
-                work.run(&mut *backend, &mut held, None);
+                work.run(&mut *backend, &mut held, lead.state.supervised_input, None);
             }
             if lead.state.supervised_input || backend.release_on_disconnect() {
                 held.release_all(&mut *backend);
@@ -645,7 +715,7 @@ impl Worker {
                 continue;
             }
             match rx.recv_timeout(wait) {
-                Ok(work) => work.run(&mut *backend, &mut held, fenced),
+                Ok(work) => work.run(&mut *backend, &mut held, lead.state.supervised_input, fenced),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
@@ -667,5 +737,143 @@ impl Drop for Worker {
             }
         }
         let _ = self.thread.take().unwrap().join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::permissions::{ConnectionLog, PermissionStore};
+    use crate::second_factor::SecondFactorStore;
+    use remoteman_transport::{Expect, Identity, Trust, connect, listen};
+
+    fn loopback_gate() -> (tokio::runtime::Runtime, Arc<Gate>, Connection, remoteman_transport::Endpoint, remoteman_transport::Endpoint) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (server_ep, client_ep, server_conn, client_conn) = rt.block_on(async {
+            let id = Identity::generate().unwrap();
+            let trust = Arc::new(Trust::in_memory());
+            trust.set_pairing(true);
+            let server_ep = listen("127.0.0.1:0".parse().unwrap(), &id, trust).unwrap();
+            let addr = server_ep.local_addr().unwrap();
+            let client_id = Identity::generate().unwrap();
+            let (accepted, connected) = tokio::join!(
+                async { server_ep.accept().await.unwrap().await.unwrap() },
+                async { connect(addr, &client_id, Expect::Anyone).await.unwrap() },
+            );
+            let (client_ep, client_conn, _) = connected;
+            (server_ep, client_ep, accepted, client_conn)
+        });
+        let state = Arc::new(State {
+            input: Mutex::default(),
+            input_clock: None,
+            supervised_input: false,
+            perms: PermissionStore::in_memory(),
+            log: ConnectionLog::in_memory(),
+            notice: Mutex::default(),
+            factor: SecondFactorStore::in_memory(),
+            factor_wait: 60_000.into(),
+            name: "test".into(),
+            second: 0.into(),
+            second_path: std::path::PathBuf::new(),
+        });
+        let gate = Gate::new(&state, &server_conn, "fp".into(), None);
+        (rt, gate, client_conn, server_ep, client_ep)
+    }
+
+    fn take_work(work: Work) -> (Event, Option<u64>) {
+        let input = match work {
+            Work::Input(i) => i,
+            Work::Hover(slot) => slot.lock().unwrap().take().unwrap(),
+            _ => panic!("expected input or hover work"),
+        };
+        match input.delivery {
+            Delivery::Plain(e) => (e, None),
+            Delivery::Motion(e, id, _) => (e, Some(id)),
+            other => panic!("unexpected delivery variant: {}", match other {
+                Delivery::Click(..) => "Click",
+                Delivery::ButtonAt { .. } => "ButtonAt",
+                _ => "other",
+            }),
+        }
+    }
+
+    #[test]
+    fn pointer_by_coalesces_plain_and_motion_while_preserving_boundaries_and_bursts() {
+        assert_eq!(CAPACITY, 1024);
+        let (_rt, gate, _client_conn, _sep, _cep) = loopback_gate();
+        let mut hover = Hover::default();
+        let progress = Arc::new(AtomicU64::new(0));
+
+        // 1. 600-event Plain PointerBy burst collapses into a single queue item with exact sum.
+        let (tx, rx) = mpsc::sync_channel(CAPACITY);
+        let route = Route { lead: gate.clone(), worker: Some(tx.clone()), hover: None };
+        for _ in 0..600 {
+            let input = Input {
+                gate: gate.clone(),
+                delivery: Delivery::Plain(Event::PointerBy { dx: 1.5, dy: -0.25 }),
+                stamp: None,
+            };
+            if let Some(work) = hover.admit(input) {
+                assert!(route.enqueue(&tx, work), "burst must never fill the queue");
+            }
+        }
+        assert!(gate.conn.close_reason().is_none());
+        let first = rx.try_recv().expect("one coalesced entry");
+        assert!(rx.try_recv().is_err(), "expected exactly 1 slot used for 600 PointerBy events");
+        assert_eq!(take_work(first), (Event::PointerBy { dx: 900.0, dy: -150.0 }, None));
+
+        // 2. Zero-delta capture boundary (0.0, 0.0) breaks coalescing and is preserved intact.
+        let mut queued = Vec::new();
+        for ev in [
+            Event::PointerBy { dx: 3.0, dy: 4.0 },
+            Event::PointerBy { dx: 2.0, dy: 1.0 },
+            Event::PointerBy { dx: 0.0, dy: 0.0 },
+            Event::PointerBy { dx: -1.0, dy: 5.0 },
+            Event::PointerBy { dx: -2.0, dy: 2.0 },
+        ] {
+            if let Some(w) = hover.admit(Input { gate: gate.clone(), delivery: Delivery::Plain(ev), stamp: None }) {
+                queued.push(w);
+            }
+        }
+        let drained: Vec<_> = queued.into_iter().map(take_work).collect();
+        assert_eq!(drained, vec![
+            (Event::PointerBy { dx: 5.0, dy: 5.0 }, None),
+            (Event::PointerBy { dx: 0.0, dy: 0.0 }, None),
+            (Event::PointerBy { dx: -3.0, dy: 7.0 }, None),
+        ]);
+
+        // 3. Motion PointerBy coalesces even while a button is held (ADS/fire drag) and keeps latest ID,
+        //    breaking on Key / Button / Scroll / Display barriers.
+        let mut queued = Vec::new();
+        let mut push = |delivery: Delivery| {
+            if let Some(w) = hover.admit(Input { gate: gate.clone(), delivery, stamp: None }) {
+                queued.push(w);
+            }
+        };
+        push(Delivery::Plain(Event::Button { button: Button::Left, down: true }));
+        push(Delivery::Motion(Event::PointerBy { dx: 4.0, dy: -1.0 }, 10, progress.clone()));
+        push(Delivery::Motion(Event::PointerBy { dx: 6.0, dy: -2.0 }, 11, progress.clone()));
+        push(Delivery::Motion(Event::PointerBy { dx: 2.0, dy: 0.5 }, 12, progress.clone()));
+        push(Delivery::Plain(Event::Scroll { dx: 0.0, dy: 1.0 }));
+        push(Delivery::Motion(Event::PointerBy { dx: 1.0, dy: 1.0 }, 14, progress.clone()));
+        push(Delivery::Plain(Event::Key { usage: 4, down: true }));
+        push(Delivery::Motion(Event::PointerBy { dx: 2.0, dy: 3.0 }, 16, progress.clone()));
+        push(Delivery::Plain(Event::Display(0)));
+        push(Delivery::Motion(Event::PointerBy { dx: 5.0, dy: 0.0 }, 18, progress.clone()));
+        push(Delivery::Motion(Event::PointerBy { dx: -5.0, dy: 0.0 }, 19, progress.clone()));
+
+        let drained: Vec<_> = queued.into_iter().map(take_work).collect();
+        assert_eq!(drained, vec![
+            (Event::Button { button: Button::Left, down: true }, None),
+            (Event::PointerBy { dx: 12.0, dy: -2.5 }, Some(12)),
+            (Event::Scroll { dx: 0.0, dy: 1.0 }, None),
+            (Event::PointerBy { dx: 1.0, dy: 1.0 }, Some(14)),
+            (Event::Key { usage: 4, down: true }, None),
+            (Event::PointerBy { dx: 2.0, dy: 3.0 }, Some(16)),
+            (Event::Display(0), None),
+            // Exact cancellation (+5, 0) + (-5, 0) stays split so it never fabricates a (0, 0) capture boundary.
+            (Event::PointerBy { dx: 5.0, dy: 0.0 }, Some(18)),
+            (Event::PointerBy { dx: -5.0, dy: 0.0 }, Some(19)),
+        ]);
     }
 }

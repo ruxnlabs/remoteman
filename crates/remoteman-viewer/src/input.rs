@@ -22,10 +22,11 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use remoteman_core::wan_input::WanPointerCoalescer;
 use remoteman_core::{Button, Client, CursorShape, Event};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::WlBuffer;
@@ -148,6 +149,178 @@ enum Wear {
 /// The input thread's connection and queue, for [`wake`].
 static WAKE: Mutex<Option<(Connection, QueueHandle<Thread>)>> = Mutex::new(None);
 
+/// Shared RTT-adaptive pointer coalescer and wake condition for flushing trailing motion.
+///
+/// Lock ordering invariant: whenever both [`STATE`] and [`COALESCER`] are needed, always look up
+/// `Arc<Client>` from [`STATE`] and release [`STATE`] BEFORE locking [`COALESCER`].
+static COALESCER: LazyLock<(Mutex<DirectWireInput>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(DirectWireInput::default()), Condvar::new()));
+
+/// Sink abstraction over [`Client`] so DirectWire pointer coalescing, FPS datagram routing,
+/// and 0 µs pre-edge flushing can be unit-tested without Wayland or a live QUIC socket.
+trait PointerSink {
+    fn send_event(&mut self, event: Event);
+    fn send_fps_relative(&mut self, dx: f32, dy: f32);
+}
+
+struct ClientSink<'a>(&'a Client);
+
+impl PointerSink for ClientSink<'_> {
+    fn send_event(&mut self, event: Event) {
+        if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+            eprintln!("input: {event:?}");
+        }
+        self.0.send(event);
+    }
+
+    fn send_fps_relative(&mut self, dx: f32, dy: f32) {
+        if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
+            eprintln!("input: PointerByFps {{ dx: {dx}, dy: {dy} }}");
+        }
+        self.0.pointer_by_fps(dx, dy);
+    }
+}
+
+#[derive(Default)]
+struct DirectWireInput {
+    coalescer: WanPointerCoalescer,
+}
+
+impl DirectWireInput {
+    fn set_rtt_us(&mut self, rtt_us: u64) {
+        self.coalescer.set_rtt_us(rtt_us);
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.coalescer.next_deadline()
+    }
+
+    fn reset(&mut self) {
+        self.coalescer.reset();
+    }
+
+    fn push_relative(&mut self, dx: f32, dy: f32, now: Instant, sink: &mut impl PointerSink) -> bool {
+        if let Some((emitted_dx, emitted_dy)) = self.coalescer.push_relative(dx, dy, now) {
+            sink.send_fps_relative(emitted_dx, emitted_dy);
+        }
+        self.coalescer.has_pending()
+    }
+
+    fn push_absolute(&mut self, x: f32, y: f32, now: Instant, sink: &mut impl PointerSink) -> bool {
+        if let Some((emitted_x, emitted_y)) = self.coalescer.push_absolute(x, y, now) {
+            sink.send_event(Event::PointerTo { x: emitted_x, y: emitted_y });
+        }
+        self.coalescer.has_pending()
+    }
+
+    fn flush_all(&mut self, now: Instant, sink: &mut impl PointerSink) {
+        if let Some((dx, dy)) = self.coalescer.flush_relative(now) {
+            sink.send_fps_relative(dx, dy);
+        }
+        if let Some((x, y)) = self.coalescer.flush_absolute(now) {
+            sink.send_event(Event::PointerTo { x, y });
+        }
+    }
+
+    fn flush_before_button(
+        &mut self,
+        held: bool,
+        place: Option<(f32, f32)>,
+        button: Button,
+        down: bool,
+        now: Instant,
+        sink: &mut impl PointerSink,
+    ) {
+        if let Some((dx, dy)) = self.coalescer.flush_relative(now) {
+            sink.send_fps_relative(dx, dy);
+        }
+        if !held
+            && let Some((x, y)) = place
+            && let Some((emitted_x, emitted_y)) = self.coalescer.push_absolute(x, y, now)
+        {
+            sink.send_event(Event::PointerTo { x: emitted_x, y: emitted_y });
+        }
+        if let Some((x, y)) = self.coalescer.flush_absolute(now) {
+            sink.send_event(Event::PointerTo { x, y });
+        }
+        sink.send_event(Event::Button { button, down });
+    }
+
+    fn flush_before_event(&mut self, event: Event, now: Instant, sink: &mut impl PointerSink) {
+        self.flush_all(now, sink);
+        sink.send_event(event);
+    }
+
+    fn poll_due(&mut self, now: Instant, sink: &mut impl PointerSink) {
+        let (rel, abs) = self.coalescer.poll_due(now);
+        if let Some((dx, dy)) = rel {
+            sink.send_fps_relative(dx, dy);
+        }
+        if let Some((x, y)) = abs {
+            sink.send_event(Event::PointerTo { x, y });
+        }
+    }
+}
+
+/// Best live RTT estimate in microseconds from [`Client`], prioritizing the latest ping pong.
+pub fn live_rtt_us(client: &Client) -> u64 {
+    if let Some(us) = client.latest_round_trip_us() {
+        return us as u64;
+    }
+    let wan = client.wan_stats();
+    if wan.rtt_p50_us > 0 {
+        wan.rtt_p50_us
+    } else if wan.rtt_min_us > 0 {
+        wan.rtt_min_us
+    } else {
+        client.stats().round_trip_us as u64
+    }
+}
+
+fn current_client() -> Option<Arc<Client>> {
+    STATE.lock().unwrap().target.as_ref().and_then(|t| t.client.upgrade())
+}
+
+/// Update the pointer coalescer's RTT estimate in microseconds.
+pub fn set_rtt_us(rtt_us: u64) {
+    let (lock, cv) = &*COALESCER;
+    let mut dw = lock.lock().unwrap();
+    dw.set_rtt_us(rtt_us);
+    if dw.next_deadline().is_some() {
+        cv.notify_one();
+    }
+}
+
+/// Flush any buffered pointer motion whose coalescing interval has elapsed.
+/// Called both by the viewer's frame tick and by the coalescer's deadline thread so trailing
+/// motion is never stranded when the hand stops moving.
+pub fn poll_coalescer() {
+    let Some(client) = current_client() else {
+        COALESCER.0.lock().unwrap().reset();
+        return;
+    };
+    let mut dw = COALESCER.0.lock().unwrap();
+    if let Some(rtt) = client.latest_round_trip_us() {
+        dw.set_rtt_us(rtt as u64);
+    }
+    dw.poll_due(Instant::now(), &mut ClientSink(&client));
+}
+
+/// Immediately flush any buffered relative or absolute pointer motion (0 µs wait).
+pub fn flush_pointer() {
+    let Some(client) = current_client() else {
+        COALESCER.0.lock().unwrap().reset();
+        return;
+    };
+    let mut dw = COALESCER.0.lock().unwrap();
+    dw.flush_all(Instant::now(), &mut ClientSink(&client));
+}
+
+/// Clear all buffered pointer motion and deduplication state (on session end).
+pub fn reset_coalescer() {
+    COALESCER.0.lock().unwrap().reset();
+}
+
 /// Have the input thread look at [`STATE`] now (a session began or ended, a setting changed):
 /// it otherwise looks when input comes.
 pub fn wake() {
@@ -222,6 +395,30 @@ pub fn start(window: &gpui::Window) {
     })() else {
         return;
     };
+    let _ = std::thread::Builder::new().name("input-coalesce".into()).spawn(|| {
+        let (lock, cv) = &*COALESCER;
+        loop {
+            let next_deadline = { lock.lock().unwrap().next_deadline() };
+            match next_deadline {
+                None => {
+                    let mut dw = lock.lock().unwrap();
+                    while dw.next_deadline().is_none() {
+                        dw = cv.wait(dw).unwrap();
+                    }
+                }
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        poll_coalescer();
+                    } else {
+                        let wait = deadline.saturating_duration_since(now);
+                        let dw = lock.lock().unwrap();
+                        let _ = cv.wait_timeout(dw, wait).unwrap();
+                    }
+                }
+            }
+        }
+    });
     let started = std::thread::Builder::new().name("input".into()).spawn(move || {
         let Ok((globals, mut queue)) = registry_queue_init::<Thread>(&connection) else { return };
         let qh = queue.handle();
@@ -272,14 +469,48 @@ pub fn start(window: &gpui::Window) {
 }
 
 impl Thread {
-    fn send(&self, event: Event) {
-        let client = STATE.lock().unwrap().target.as_ref().and_then(|t| t.client.upgrade());
-        if let Some(c) = client {
-            if std::env::var_os("REMOTEMAN_DEBUG").is_some() {
-                eprintln!("input: {event:?}");
-            }
-            c.send(event);
+    /// Immediately flush any buffered pointer motion (0 µs wait) and send `event` under the
+    /// coalescer lock so trailing motion can never be reordered after a key, button, or scroll edge.
+    fn flush_and_send(&self, event: Event) {
+        let Some(c) = current_client() else { return };
+        let mut dw = COALESCER.0.lock().unwrap();
+        if let Some(rtt) = c.latest_round_trip_us() {
+            dw.set_rtt_us(rtt as u64);
         }
+        dw.flush_before_event(event, Instant::now(), &mut ClientSink(&c));
+    }
+
+    fn push_relative(&self, dx: f32, dy: f32) {
+        let Some(c) = current_client() else { return };
+        let (lock, cv) = &*COALESCER;
+        let mut dw = lock.lock().unwrap();
+        if let Some(rtt) = c.latest_round_trip_us() {
+            dw.set_rtt_us(rtt as u64);
+        }
+        if dw.push_relative(dx, dy, Instant::now(), &mut ClientSink(&c)) {
+            cv.notify_one();
+        }
+    }
+
+    fn push_absolute(&self, x: f32, y: f32) {
+        let Some(c) = current_client() else { return };
+        let (lock, cv) = &*COALESCER;
+        let mut dw = lock.lock().unwrap();
+        if let Some(rtt) = c.latest_round_trip_us() {
+            dw.set_rtt_us(rtt as u64);
+        }
+        if dw.push_absolute(x, y, Instant::now(), &mut ClientSink(&c)) {
+            cv.notify_one();
+        }
+    }
+
+    fn flush_and_send_button(&self, held: bool, place: Option<(f32, f32)>, button: Button, down: bool) {
+        let Some(c) = current_client() else { return };
+        let mut dw = COALESCER.0.lock().unwrap();
+        if let Some(rtt) = c.latest_round_trip_us() {
+            dw.set_rtt_us(rtt as u64);
+        }
+        dw.flush_before_button(held, place, button, down, Instant::now(), &mut ClientSink(&c));
     }
 
     /// A key's raw HID usage and its mapped usage on the other computer.
@@ -310,11 +541,12 @@ impl Thread {
     /// keyboard, or the session went).
     fn let_go(&mut self) {
         for usage in std::mem::take(&mut self.held) {
-            self.send(Event::Key { usage, down: false });
+            self.flush_and_send(Event::Key { usage, down: false });
         }
         for button in std::mem::take(&mut self.held_buttons) {
-            self.send(Event::Button { button, down: false });
+            self.flush_and_send(Event::Button { button, down: false });
         }
+        reset_coalescer();
         self.chord = (false, false, false, false);
     }
 
@@ -336,6 +568,7 @@ impl Thread {
         let hold = session && capture && !released && self.focused;
         if hold && self.locked.is_none() && self.over {
             if let (Some(c), Some(r), Some(p)) = (&self.constraints, &self.relative_manager, &self.pointer) {
+                flush_pointer();
                 let lock = c.lock_pointer(&self.window, p, None, zwp_pointer_constraints_v1::Lifetime::Persistent, &self.qh, ());
                 let relative = r.get_relative_pointer(p, &self.qh, ());
                 self.locked = Some((lock, relative));
@@ -343,6 +576,7 @@ impl Thread {
                 p.set_cursor(self.enter_serial, None, 0, 0);
             }
         } else if !hold && let Some((lock, relative)) = self.locked.take() {
+            flush_pointer();
             lock.destroy();
             relative.destroy();
         }
@@ -534,11 +768,11 @@ impl Dispatch<WlKeyboard, ()> for Thread {
                         return;
                     }
                     me.held.insert(usage);
-                    me.send(Event::Key { usage, down: true });
+                    me.flush_and_send(Event::Key { usage, down: true });
                     me.chord(own, true);
                 } else if me.held.remove(&usage) {
                     // Only what the computer was told is down.
-                    me.send(Event::Key { usage, down: false });
+                    me.flush_and_send(Event::Key { usage, down: false });
                     me.chord(own, false);
                 }
             }
@@ -559,6 +793,10 @@ impl Dispatch<WlPointer, ()> for Thread {
                 me.at = (surface_x, surface_y);
             }
             wl_pointer::Event::Leave { .. } => {
+                if me.locked.is_none() {
+                    flush_pointer();
+                    reset_coalescer();
+                }
                 me.over = false;
                 me.worn = None;
             }
@@ -568,7 +806,7 @@ impl Dispatch<WlPointer, ()> for Thread {
                 if me.locked.is_none()
                     && let Some((x, y)) = me.on_picture(surface_x, surface_y)
                 {
-                    me.send(Event::PointerTo { x, y });
+                    me.push_absolute(x, y);
                 }
             }
             wl_pointer::Event::Button { serial, button, state, .. } => {
@@ -588,14 +826,11 @@ impl Dispatch<WlPointer, ()> for Thread {
                     return;
                 }
                 me.spoil_chord();
-                if let (false, Some((x, y))) = (held, place) {
-                    me.send(Event::PointerTo { x, y });
-                }
                 if down {
                     me.held_buttons.insert(button);
-                    me.send(Event::Button { button, down: true });
+                    me.flush_and_send_button(held, place, button, true);
                 } else if me.held_buttons.remove(&button) {
-                    me.send(Event::Button { button, down: false });
+                    me.flush_and_send_button(held, place, button, false);
                 }
             }
             wl_pointer::Event::AxisValue120 { axis, value120 } => match axis {
@@ -622,7 +857,7 @@ impl Dispatch<WlPointer, ()> for Thread {
                 let reversed = STATE.lock().unwrap().target.as_ref().is_some_and(|t| t.input.scroll_reversed);
                 let k = if reversed { -1.0 } else { 1.0 };
                 me.spoil_chord();
-                me.send(Event::Scroll { dx: (dx * k) as f32, dy: (dy * k) as f32 });
+                me.flush_and_send(Event::Scroll { dx: (dx * k) as f32, dy: (dy * k) as f32 });
             }
             _ => {}
         }
@@ -634,7 +869,7 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Thread {
         if let zwp_relative_pointer_v1::Event::RelativeMotion { dx_unaccel, dy_unaccel, .. } = event
             && me.forwarding()
         {
-            me.send(Event::PointerBy { dx: dx_unaccel as f32, dy: dy_unaccel as f32 });
+            me.push_relative(dx_unaccel as f32, dy_unaccel as f32);
         }
     }
 }
@@ -646,6 +881,7 @@ impl Dispatch<ZwpLockedPointerV1, ()> for Thread {
                 CAPTURED.store(true, Ordering::Relaxed);
             }
             zwp_locked_pointer_v1::Event::Unlocked => {
+                flush_pointer();
                 if let Some((lock, relative)) = me.locked.take() {
                     lock.destroy();
                     relative.destroy();
@@ -693,4 +929,94 @@ fn shm_buffer(shm: &WlShm, qh: &QueueHandle<Thread>, shape: &CursorShape) -> Opt
     let buffer = pool.create_buffer(0, width, height, width * 4, wl_shm::Format::Argb8888, qh, ());
     pool.destroy();
     Some(buffer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq)]
+    enum Recorded {
+        FpsRelative(f32, f32),
+        Event(Event),
+    }
+
+    #[derive(Default)]
+    struct MockSink(Vec<Recorded>);
+
+    impl PointerSink for MockSink {
+        fn send_event(&mut self, event: Event) {
+            self.0.push(Recorded::Event(event));
+        }
+
+        fn send_fps_relative(&mut self, dx: f32, dy: f32) {
+            self.0.push(Recorded::FpsRelative(dx, dy));
+        }
+    }
+
+    #[test]
+    fn directwire_routes_fps_flushes_at_zero_us_before_edges_and_polls_trailing() {
+        let t0 = Instant::now();
+        let mut dw = DirectWireInput::default();
+        let mut sink = MockSink::default();
+
+        // WAN 32 ms RTT -> 4 ms coalescing window.
+        dw.set_rtt_us(32_000);
+        assert!(!dw.push_relative(2.0, -1.0, t0, &mut sink));
+        assert_eq!(sink.0, vec![Recorded::FpsRelative(2.0, -1.0)]);
+
+        // High-rate moves inside the 4 ms window coalesce with exact f64 sum.
+        assert!(dw.push_relative(1.5, 0.25, t0 + Duration::from_micros(500), &mut sink));
+        assert!(dw.push_relative(0.5, 0.75, t0 + Duration::from_micros(1_000), &mut sink));
+        assert_eq!(sink.0.len(), 1);
+
+        // Mouse button press flushes buffered FPS relative motion immediately (0 us wait) BEFORE Button!
+        dw.flush_before_button(true, None, Button::Left, true, t0 + Duration::from_micros(1_050), &mut sink);
+        assert_eq!(
+            sink.0,
+            vec![
+                Recorded::FpsRelative(2.0, -1.0),
+                Recorded::FpsRelative(2.0, 1.0),
+                Recorded::Event(Event::Button { button: Button::Left, down: true }),
+            ]
+        );
+
+        // Buffer another relative move, then press a key -> immediate 0 us flush BEFORE Key!
+        sink.0.clear();
+        assert!(dw.push_relative(-4.0, 3.0, t0 + Duration::from_micros(1_200), &mut sink));
+        dw.flush_before_event(Event::Key { usage: 0x1A, down: true }, t0 + Duration::from_micros(1_250), &mut sink);
+        assert_eq!(
+            sink.0,
+            vec![
+                Recorded::FpsRelative(-4.0, 3.0),
+                Recorded::Event(Event::Key { usage: 0x1A, down: true }),
+            ]
+        );
+
+        // Trailing move when hand stops flushes on poll_due(deadline).
+        sink.0.clear();
+        let t_move = t0 + Duration::from_micros(1_500);
+        assert!(dw.push_relative(0.75, -0.25, t_move, &mut sink));
+        let deadline = dw.next_deadline().expect("trailing move deadline");
+        dw.poll_due(deadline - Duration::from_micros(1), &mut sink);
+        assert!(sink.0.is_empty());
+        dw.poll_due(deadline, &mut sink);
+        assert_eq!(sink.0, vec![Recorded::FpsRelative(0.75, -0.25)]);
+        assert_eq!(dw.next_deadline(), None);
+
+        // Desktop absolute moves coalesce on WAN and flush immediately before click.
+        sink.0.clear();
+        let t_abs = deadline + Duration::from_millis(10);
+        assert!(!dw.push_absolute(0.2, 0.3, t_abs, &mut sink));
+        assert!(dw.push_absolute(0.4, 0.5, t_abs + Duration::from_micros(500), &mut sink));
+        dw.flush_before_button(false, Some((0.6, 0.7)), Button::Left, true, t_abs + Duration::from_micros(600), &mut sink);
+        assert_eq!(
+            sink.0,
+            vec![
+                Recorded::Event(Event::PointerTo { x: 0.2, y: 0.3 }),
+                Recorded::Event(Event::PointerTo { x: 0.6, y: 0.7 }),
+                Recorded::Event(Event::Button { button: Button::Left, down: true }),
+            ]
+        );
+    }
 }

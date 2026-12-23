@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Waker;
 use std::time::{Duration, Instant};
@@ -116,6 +117,7 @@ struct InboundInner {
 #[derive(Debug, Clone)]
 pub struct TlsInboundQueue {
     capacity: usize,
+    has_items: Arc<AtomicBool>,
     inner: Arc<Mutex<InboundInner>>,
 }
 
@@ -129,6 +131,7 @@ impl TlsInboundQueue {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            has_items: Arc::new(AtomicBool::new(false)),
             inner: Arc::new(Mutex::new(InboundInner::default())),
         }
     }
@@ -140,6 +143,7 @@ impl TlsInboundQueue {
                 guard.buf.pop_front();
             }
             guard.buf.push_back(pkt);
+            self.has_items.store(true, Ordering::Release);
             guard.waker.take()
         };
         if let Some(w) = waker {
@@ -148,7 +152,15 @@ impl TlsInboundQueue {
     }
 
     pub fn try_pop(&self) -> Option<Vec<u8>> {
-        self.inner.lock().unwrap().buf.pop_front()
+        if !self.has_items.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let item = guard.buf.pop_front();
+        if guard.buf.is_empty() {
+            self.has_items.store(false, Ordering::Release);
+        }
+        item
     }
 
     pub fn register_waker(&self, waker: &Waker) {

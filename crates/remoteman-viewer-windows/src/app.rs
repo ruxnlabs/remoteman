@@ -141,6 +141,8 @@ pub enum Msg {
     /// A slider was moved to this part of its length.
     Slide(Id, f32),
     ToggleFigures,
+    /// Toggle live Gaming Mode 2.0 (4:2:0, AV1-first, WAN/LAN cap & 1080p WAN downscale).
+    ToggleGaming,
     /// "Smaller while the computer can't keep up", for the computer of this session.
     ToggleAdapt,
     ToggleFullscreen,
@@ -221,6 +223,15 @@ pub enum Hit {
     Maximise,
 }
 
+/// Pre-Gaming-Mode session settings saved so turning Gaming Mode off restores the exact
+/// original display, bitrate limit, and decoder offer without reconnecting.
+#[derive(Clone, Debug)]
+pub struct GamingSnapshot {
+    pub display: Display,
+    pub bitrate: u32,
+    pub decoders: Vec<Mode>,
+}
+
 pub struct Session {
     /// `None` for a made-up session, for pictures of the window.
     pub client: Option<Arc<Client>>,
@@ -242,6 +253,10 @@ pub struct Session {
     /// The computer is lent this PC's microphone, and its camera (`media.rs`).
     pub mic_on: bool,
     pub camera_on: bool,
+    /// Gaming Mode 2.0 is currently active on this session.
+    pub gaming_on: bool,
+    /// Saved pre-Gaming-Mode configuration for clean live restore on turn-off.
+    pub gaming_snapshot: Option<GamingSnapshot>,
     /// The text that last came from the computer's clipboard: not to be sent back. And the
     /// text last sent: Windows says "the clipboard changed" several times for one copy.
     from_computer: Option<String>,
@@ -254,7 +269,7 @@ pub struct Session {
 impl Session {
     #[allow(clippy::too_many_arguments)]
     pub fn new(client: Option<Arc<Client>>, shared: Arc<Shared>, target: Target, features: Vec<String>, display: Display, quality: Quality, bitrate: u32, os: String) -> Self {
-        Self { client, shared, target, features, display, quality, bitrate, began: Instant::now(), os, sound_on: false, clipboard_on: false, second_on: false, mic_on: false, camera_on: false, from_computer: None, sent_copy: None, asked: None, wanted: (0, 0) }
+        Self { client, shared, target, features, display, quality, bitrate, began: Instant::now(), os, sound_on: false, clipboard_on: false, second_on: false, mic_on: false, camera_on: false, gaming_on: false, gaming_snapshot: None, from_computer: None, sent_copy: None, asked: None, wanted: (0, 0) }
     }
 
     pub fn offers(&self, feature: &str) -> bool {
@@ -305,6 +320,7 @@ pub struct Figures {
     pub lost: u32,
     pub replaced: u32,
     pub decoder: String,
+    pub telemetry: crate::status::Telemetry,
 }
 
 /// What a session came to, for the line printed at the end.
@@ -372,6 +388,7 @@ pub struct App {
     pub bar_slide: f32,
     pub figures: Figures,
     last_second: Instant,
+    last_vsync_phase: Option<Instant>,
     pub effects: Vec<Effect>,
     pub dirty: bool,
     serial: u64,
@@ -461,6 +478,7 @@ impl App {
             bar_slide: 0.0,
             figures: Figures::default(),
             last_second: now,
+            last_vsync_phase: None,
             effects: Vec::new(),
             dirty: true,
             serial: 0,
@@ -630,16 +648,29 @@ impl App {
         if self.args.size.is_some() || placement == Placement::Mirror || !s.offers("configure") || self.screen != Screen::Session || s.second_on {
             return;
         }
-        let display = self.display_for(Some(&address), placement);
+        let mut display = self.display_for(Some(&address), placement);
+        let rtt_us = s.client.as_ref().map(|c| client_rtt_us(c)).unwrap_or(0);
+        let unscaled = display;
+        if s.gaming_on
+            && let Some((dw, dh)) = remoteman_core::wan_input::GamingModePolicy::wan_downscale_size(display.width, display.height, rtt_us)
+        {
+            display.scale = (display.scale as f64 * (dh as f64 / display.height.max(1) as f64)) as f32;
+            display.width = dw;
+            display.height = dh;
+        }
         let now = (display.width, display.height);
         let s = self.session.as_mut().unwrap();
+        if let Some(snap) = s.gaming_snapshot.as_mut() {
+            snap.display = unscaled;
+        }
         let Some(asked) = s.asked else { return s.asked = Some(now) };
         // Still for a second: the same on two looks running.
         if now != asked && std::mem::replace(&mut s.wanted, now) == now {
             s.asked = Some(now);
+            s.display = display;
             if let Some(client) = &s.client {
                 say!("display: asked for {} x {}", now.0, now.1);
-                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+                client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
             }
         }
     }
@@ -657,7 +688,11 @@ impl App {
         if fresh.hdr == s.display.hdr {
             return;
         }
-        (s.display.hdr, s.display.headroom) = (fresh.hdr, fresh.headroom);
+        let display = build_hdr_display(s.display, fresh, s.asked, s.gaming_on);
+        s.display = display;
+        if let Some(snap) = s.gaming_snapshot.as_mut() {
+            (snap.display.hdr, snap.display.headroom) = (fresh.hdr, fresh.headroom);
+        }
         if !s.offers("hdr") {
             // It sends SDR either way.
             return;
@@ -666,12 +701,8 @@ impl App {
             say!("HDR {}: from the next session (this computer can't change its picture during one)", if fresh.hdr { "on" } else { "off" });
             return;
         };
-        let mut display = s.display;
-        if let Some((w, h)) = s.asked {
-            (display.width, display.height) = (w, h);
-        }
         say!("HDR {} asked for (headroom {:.1})", if display.hdr { "on" } else { "off" }, display.headroom);
-        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+        client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
     }
 
     /// How fast this PC's processor is taken to decode 4:4:4: as measured, or the guess.
@@ -996,7 +1027,7 @@ impl App {
         });
         // The computer makes the picture smaller while it can't keep up unless told not to.
         if features.iter().any(|f| f == "adapt") && self.store.find(&target.address).is_some_and(|c| !c.adapt) {
-            client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false) });
+            client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(false), gaming: None });
         }
         self.session = Some(Session::new(Some(Arc::new(client)), shared, target, features, display, quality, bitrate, os));
     }
@@ -1313,7 +1344,7 @@ impl App {
         if let Some(client) = &s.client {
             self.store.used(&address, &client.host_name, &client.host_os);
             if s.bitrate > 0 && s.offers("configure") {
-                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None, adapt: None });
+                client.send_message(Message::Configure { display: None, bitrate: Some(s.bitrate * 1_000_000), decoders: None, adapt: None, gaming: None });
             }
         }
         // A placement given on the command line is that connection's, not the one last used.
@@ -1369,6 +1400,82 @@ impl App {
         if self.args.second {
             self.set_second(true, true);
         }
+        if self.store.settings.gaming {
+            self.set_gaming(true);
+        }
+        self.dirty = true;
+    }
+
+    /// Toggle live Gaming Mode 2.0 on the active session via `Message::Configure`, backed by
+    /// `remoteman_core::wan_input::compute_gaming_plan`. Restores the exact pre-gaming display,
+    /// bitrate cap, and decoder preference when turned off.
+    pub fn set_gaming(&mut self, on: bool) {
+        self.store.settings.gaming = on;
+        self.store.save_settings();
+        let Some(s) = &self.session else {
+            self.scene.gaming_mode.store(false, Ordering::Relaxed);
+            self.dirty = true;
+            return;
+        };
+        if on == s.gaming_on {
+            return;
+        }
+        if on {
+            let mut orig_display = s.display;
+            if orig_display.placement == Placement::Mirror {
+                let (sw, sh) = unpack(s.shared.stream_size.load(Ordering::Relaxed));
+                if sw > 0 && sh > 0 {
+                    (orig_display.width, orig_display.height) = (sw, sh);
+                }
+            } else if let Some((w, h)) = s.asked {
+                (orig_display.width, orig_display.height) = (w, h);
+            }
+            let orig_bitrate = s.bitrate;
+            let mut orig_decoders = s.quality.order(&self.decoders);
+            if self.withholds_444(&orig_display, s.quality).is_some() {
+                orig_decoders.retain(|m| m.chroma != remoteman_core::Chroma::C444);
+            }
+            let rtt_us = s.client.as_ref().map(|c| client_rtt_us(c)).unwrap_or(0);
+            let hdr_active = orig_display.hdr || s.shared.hdr.load(Ordering::Relaxed);
+            let can_resize = self.args.size.is_none() && orig_display.placement != Placement::Mirror && !s.second_on;
+            let (msg, scaled_display) = build_gaming_configure(orig_display, orig_bitrate, &self.decoders, rtt_us, hdr_active, can_resize);
+            let snapshot = GamingSnapshot { display: orig_display, bitrate: orig_bitrate, decoders: orig_decoders };
+
+            let s = self.session.as_mut().unwrap();
+            s.gaming_on = true;
+            s.gaming_snapshot = Some(snapshot);
+            if let Some(d) = scaled_display {
+                s.display = d;
+                s.asked = Some((d.width, d.height));
+                s.wanted = (d.width, d.height);
+            }
+            self.scene.gaming_mode.store(true, Ordering::Relaxed);
+            self.scene.poke();
+            if let (Some(client), true) = (&s.client, s.offers("configure")) {
+                say!("gaming mode: on (rtt {:.1} ms, configure {:?})", rtt_us as f64 / 1000.0, msg);
+                client.send_message(msg);
+            } else {
+                say!("gaming mode: on (host does not advertise live configure)");
+            }
+        } else {
+            let s = self.session.as_mut().unwrap();
+            s.gaming_on = false;
+            let snap = s.gaming_snapshot.take();
+            self.scene.gaming_mode.store(false, Ordering::Relaxed);
+            self.scene.poke();
+            if let Some(snap) = snap {
+                let msg = build_gaming_restore(&snap, s.asked);
+                s.display = snap.display;
+                s.asked = Some((snap.display.width, snap.display.height));
+                s.wanted = (snap.display.width, snap.display.height);
+                if let (Some(client), true) = (&s.client, s.offers("configure")) {
+                    say!("gaming mode: off (restoring {:?})", msg);
+                    client.send_message(msg);
+                } else {
+                    say!("gaming mode: off");
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -1398,6 +1505,9 @@ impl App {
     /// session is about to start.
     fn end(&mut self, stay: bool) {
         let Some(s) = self.session.take() else { return };
+        self.scene.gaming_mode.store(false, Ordering::Relaxed);
+        self.scene.last_sync_qpc.store(0, Ordering::Relaxed);
+        self.last_vsync_phase = None;
         *self.scene.session.lock().unwrap() = None;
         self.scene.poke();
         let stats = s.client.as_ref().map(|c| c.stats()).unwrap_or_default();
@@ -1631,6 +1741,10 @@ impl App {
                 self.store.settings.figures = !self.store.settings.figures;
                 self.store.save_settings();
             }
+            Msg::ToggleGaming => {
+                let on = !self.session.as_ref().is_some_and(|s| s.gaming_on);
+                self.set_gaming(on);
+            }
             Msg::ToggleAdapt => {
                 let Some(s) = &self.session else { return };
                 let address = s.target.address.clone();
@@ -1638,7 +1752,7 @@ impl App {
                 self.store.update(&address, |c| c.adapt = on);
                 if let (true, Some(client)) = (s.offers("adapt"), &s.client) {
                     say!("a smaller picture while the computer can't keep up: {}", if on { "allowed" } else { "not allowed" });
-                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on), gaming: None });
                 }
             }
             Msg::ToggleFullscreen => {
@@ -1681,10 +1795,25 @@ impl App {
             return;
         }
         s.bitrate = megabits;
+        if let Some(snap) = s.gaming_snapshot.as_mut() {
+            snap.bitrate = megabits;
+        }
         if let (Some(client), true) = (&s.client, s.offers("configure")) {
-            // 0 gives the choice back to the computer.
-            client.send_message(Message::Configure { display: None, bitrate: Some(megabits * 1_000_000), decoders: None, adapt: None });
-            say!("bitrate limit: {megabits} Mb/s asked for");
+            let (w, h) = if s.display.placement == Placement::Mirror {
+                let (sw, sh) = unpack(s.shared.stream_size.load(Ordering::Relaxed));
+                if sw > 0 && sh > 0 { (sw, sh) } else { (s.display.width, s.display.height) }
+            } else {
+                s.asked.unwrap_or((s.display.width, s.display.height))
+            };
+            let rtt_us = client_rtt_us(client);
+            // 0 gives the choice back to the computer, except while Gaming Mode enforces its ceiling.
+            let wire_bps = effective_bitrate_bps(megabits, s.gaming_on, w, h, s.display.refresh, rtt_us);
+            client.send_message(Message::Configure { display: None, bitrate: Some(wire_bps), decoders: None, adapt: None, gaming: None });
+            if s.gaming_on {
+                say!("bitrate limit: {megabits} Mb/s asked for ({} Mb/s with gaming ceiling)", wire_bps / 1_000_000);
+            } else {
+                say!("bitrate limit: {megabits} Mb/s asked for");
+            }
         }
         let address = s.target.address.clone();
         self.store.update(&address, |c| c.bitrate = megabits);
@@ -2233,6 +2362,7 @@ impl App {
         self.nearby_tick();
         self.media_tick();
         let now = Instant::now();
+        self.send_vsync_phase_if_due(now);
         if self.animating() {
             let target = if self.bar_out { 1.0f32 } else { 0.0 };
             if self.bar_slide != target {
@@ -2290,10 +2420,55 @@ impl App {
         }
     }
 
+    /// Periodically (~every 250 ms) report display Vsync phase to a supporting host so capture
+    /// locks to arrive right before this monitor's refresh instead of locking 1 full refresh behind.
+    fn send_vsync_phase_if_due(&mut self, now: Instant) {
+        const VSYNC_PHASE_INTERVAL: Duration = Duration::from_millis(250);
+        const VSYNC_MARGIN_US: u32 = 2_500;
+        let Some(s) = &self.session else { return };
+        let Some(client) = s.client.as_ref() else { return };
+        if !client.host_has_vsync_phase() || self.scene.tearing.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.last_vsync_phase.is_some_and(|last| now.saturating_duration_since(last) < VSYNC_PHASE_INTERVAL) {
+            return;
+        }
+        let Some((host_now_us, _rtt_us)) = client_host_clock(client) else {
+            return;
+        };
+        let hz = self.scene.refresh_hz.load(Ordering::Relaxed).max(self.monitor.2).max(1);
+        let mut sync_qpc = self.scene.last_sync_qpc.load(Ordering::Relaxed);
+        let mut period_us = self.scene.vsync_period_us.load(Ordering::Relaxed);
+        if sync_qpc <= 0 || period_us == 0 {
+            if let Some((dwm_qpc, dwm_period)) = crate::draw::dwm_vblank_timing() {
+                if sync_qpc <= 0 {
+                    sync_qpc = dwm_qpc;
+                }
+                if period_us == 0 && dwm_period > 0 {
+                    period_us = dwm_period;
+                    self.scene.vsync_period_us.store(dwm_period, Ordering::Relaxed);
+                }
+            }
+        }
+        if period_us == 0 {
+            period_us = (1_000_000u64 / u64::from(hz)) as u32;
+        }
+        let (now_qpc, qpc_freq) = crate::draw::qpc_now_and_freq();
+        let Some(next_vsync_host_us) = crate::draw::compute_next_vsync_host_us(sync_qpc, now_qpc, qpc_freq, host_now_us, period_us) else {
+            return;
+        };
+        if client.send_vsync_phase(next_vsync_host_us, period_us, VSYNC_MARGIN_US) {
+            self.last_vsync_phase = Some(now);
+        }
+    }
+
     /// About once a second: the figures.
     fn second(&mut self, seconds: f64) {
         let Some(s) = &self.session else { return };
         let stats = s.client.as_ref().map(|c| c.stats()).unwrap_or_default();
+        let wan = s.client.as_ref().map(|c| c.wan_stats()).unwrap_or_default();
+        let audio = s.shared.sound.lock().unwrap().as_ref().map(|p| p.stats());
+        let telemetry = crate::status::Telemetry::from_stats(wan, audio);
         let ms = |us: u64| us as f64 / 1000.0;
         let (decoded, shown, replaced) = (s.shared.decoded.swap(0, Ordering::Relaxed), s.shared.presented.swap(0, Ordering::Relaxed), s.shared.replaced.swap(0, Ordering::Relaxed));
         let decode_max = s.shared.decode_us_max.swap(0, Ordering::Relaxed);
@@ -2316,16 +2491,19 @@ impl App {
             lost: stats.lost,
             replaced: s.shared.replaced_total.load(Ordering::Relaxed),
             decoder: s.shared.decoder.lock().unwrap().clone(),
+            telemetry,
         };
         if self.args.stats && s.client.is_some() {
             let or = |v: f64| if v == 0.0 { "?".to_owned() } else { format!("{v:.1}") };
             say!(
-                "stats: decoded {decoded}, presented {shown}, replaced unseen {replaced}, age {} ms when decoded and {} ms when handed to the display, decode {:.1} ms at most, {megabits:.1} Mb/s, lost {}, {}",
+                "stats: decoded {decoded}, presented {shown}, replaced unseen {replaced}, age {} ms when decoded and {} ms when handed to the display, decode {:.1} ms at most, {megabits:.1} Mb/s, lost {}, {}, wan [{}], audio [{}]",
                 or(ms(s.shared.age_decoded_us.load(Ordering::Relaxed))),
                 or(figures.age_ms),
                 decode_max as f64 / 1000.0,
                 stats.lost,
                 figures.decoder,
+                figures.telemetry.wan_summary(),
+                figures.telemetry.audio_summary(),
             );
         }
         self.figures = figures;
@@ -2421,6 +2599,113 @@ impl App {
     }
 }
 
+/// Query the host session clock `(host_now_us, rtt_us)` via `remoteman-core`'s clock sync.
+/// Returns `None` until the clock handshake completes or when pings have expired.
+fn client_host_clock(client: &Client) -> Option<(u64, u64)> {
+    let mut rtt_us = 0u64;
+    // SAFETY: `client` is a valid shared reference to a live `Client` and `rtt_us` is a valid
+    // stack local writable for the duration of the call.
+    let host_us = unsafe { remoteman_core::ffi::rm_client_input_clock(client as *const _, &mut rtt_us) };
+    (host_us > 0).then_some((host_us, rtt_us))
+}
+
+/// Latest measured path RTT in microseconds for `client`, preferring the fresh ping RTT and
+/// falling back to `Client::stats().round_trip_us`.
+pub(crate) fn client_rtt_us(client: &Client) -> u64 {
+    if let Some(rtt) = client.latest_round_trip_us() {
+        return u64::from(rtt);
+    }
+    u64::from(client.stats().round_trip_us)
+}
+
+/// Build the Gaming Mode 2.0 `Message::Configure` payload (and optional downscaled display)
+/// backed by `remoteman_core::wan_input::compute_gaming_plan`.
+///
+/// Windows' D3D11VA + shader pipeline (`decode.rs`, `draw.rs`) natively handles 8-bit `NV12`
+/// (`DXGI_FORMAT_R8_UNORM` + `DXGI_FORMAT_R8G8_UNORM`) and CPU `YUV420P`, so `prefer_8bit_sdr`
+/// is enabled for SDR streams while keeping 10-bit in the fallback offer list and preserving
+/// 10-bit when HDR is active.
+fn build_gaming_configure(
+    orig_display: Display,
+    orig_bitrate_mbps: u32,
+    available_decoders: &[Mode],
+    rtt_us: u64,
+    hdr_active: bool,
+    can_resize: bool,
+) -> (Message, Option<Display>) {
+    let plan = remoteman_core::wan_input::compute_gaming_plan(&remoteman_core::wan_input::GamingPlanInput {
+        width: orig_display.width,
+        height: orig_display.height,
+        refresh: orig_display.refresh,
+        rtt_us,
+        current_bitrate_limit: orig_bitrate_mbps.saturating_mul(1_000_000),
+        available_decoders: available_decoders.to_vec(),
+        hdr_active,
+        prefer_8bit_sdr: true,
+    });
+    let scaled_display = if can_resize {
+        plan.downscale_size.and_then(|(dw, dh)| {
+            ((dw, dh) != (orig_display.width, orig_display.height)).then(|| {
+                let scale = (orig_display.scale as f64 * (dh as f64 / orig_display.height.max(1) as f64)) as f32;
+                Display { width: dw, height: dh, scale, ..orig_display }
+            })
+        })
+    } else {
+        None
+    };
+    let decoders = (!plan.decoders.is_empty()).then_some(plan.decoders);
+    let msg = Message::Configure {
+        display: scaled_display,
+        bitrate: Some(plan.bitrate_limit),
+        decoders,
+        adapt: None,
+        gaming: Some(plan.gaming_hint),
+    };
+    (msg, scaled_display)
+}
+
+/// Compute the outgoing wire bitrate in bits/s for a user-selected `megabits` cap (`0` = unlimited).
+/// While Gaming Mode is active, clamps to `GamingModePolicy::target_bitrate_ceiling` (including
+/// when `megabits == 0`), matching the Linux viewer.
+fn effective_bitrate_bps(megabits: u32, gaming_on: bool, width: u32, height: u32, refresh: u32, rtt_us: u64) -> u32 {
+    let raw_bps = megabits.saturating_mul(1_000_000);
+    if !gaming_on {
+        return raw_bps;
+    }
+    let ceiling = remoteman_core::wan_input::GamingModePolicy::target_bitrate_ceiling(width, height, refresh, rtt_us);
+    if raw_bps > 0 { raw_bps.min(ceiling) } else { ceiling }
+}
+
+/// Build the `Display` for an HDR toggle (`follow_hdr`), updating `hdr` and `headroom` from
+/// `fresh` while preserving any downscaled Gaming Mode `(width, height)` and its proportionally
+/// downscaled `scale` instead of resetting back to the unscaled monitor scale.
+fn build_hdr_display(current: Display, fresh: Display, asked: Option<(u32, u32)>, gaming_on: bool) -> Display {
+    let mut display = Display { hdr: fresh.hdr, headroom: fresh.headroom, ..current };
+    if let Some((w, h)) = asked
+        && (display.width, display.height) != (w, h)
+    {
+        if gaming_on && display.height > 0 && h != display.height {
+            display.scale = (display.scale as f64 * (h as f64 / display.height as f64)) as f32;
+        }
+        (display.width, display.height) = (w, h);
+    }
+    display
+}
+
+/// Build the `Message::Configure` payload that cleanly restores original display, bitrate cap,
+/// and decoders with `gaming: Some(false)` when turning Gaming Mode off.
+fn build_gaming_restore(snap: &GamingSnapshot, current_asked: Option<(u32, u32)>) -> Message {
+    let display = (current_asked != Some((snap.display.width, snap.display.height))).then_some(snap.display);
+    let decoders = (!snap.decoders.is_empty()).then(|| snap.decoders.clone());
+    Message::Configure {
+        display,
+        bitrate: Some(snap.bitrate.saturating_mul(1_000_000)),
+        decoders,
+        adapt: None,
+        gaming: Some(false),
+    }
+}
+
 /// Let a connection go without making the window wait: saying goodbye can take a second.
 fn retire(client: Arc<Client>) {
     let _ = std::thread::Builder::new().name("goodbye".into()).spawn(move || drop(client));
@@ -2449,6 +2734,124 @@ fn connect_run_over(given: bool, started: bool, screen: &Screen) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gaming_mode_configure_and_restore_honor_wan_lan_caps_8bit_sdr_and_downscale() {
+        use remoteman_core::{Chroma, Codec};
+        let decoders = vec![
+            Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
+            Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+            Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+        ];
+        let uhd60 = Display { width: 3840, height: 2160, scale: 2.0, refresh: 60, placement: Placement::Extend, hdr: false, headroom: 0.0 };
+
+        // WAN (30 ms RTT), 4K SDR, user cap 100 Mbps -> downscales to 1920x1080, clamps to 25 Mbps,
+        // strips 4:4:4, AV1 4:2:0 8-bit first with 10-bit fallback, gaming: Some(true).
+        let (msg, scaled) = build_gaming_configure(uhd60, 100, &decoders, 30_000, false, true);
+        let scaled = scaled.expect("4K WAN must downscale to 1080p");
+        assert_eq!((scaled.width, scaled.height), (1920, 1080));
+        assert!((scaled.scale - 1.0).abs() < 1e-4);
+        match msg {
+            Message::Configure { display, bitrate, decoders: Some(decs), adapt, gaming } => {
+                assert_eq!(display, Some(scaled));
+                assert_eq!(bitrate, Some(25_000_000));
+                assert_eq!(adapt, None);
+                assert_eq!(gaming, Some(true));
+                assert!(decs.iter().all(|m| m.chroma == Chroma::C420));
+                assert_eq!(decs[0], Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 });
+                assert_eq!(decs[1], Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 });
+                assert_eq!(decs[2], Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 });
+                assert_eq!(decs[3], Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 });
+            }
+            other => panic!("unexpected configure message: {other:?}"),
+        }
+
+        // LAN (2 ms RTT), existing 20 Mbps user cap -> NEVER raises cap, keeps 4K, gaming: Some(true).
+        let (lan_msg, lan_scaled) = build_gaming_configure(uhd60, 20, &decoders, 2_000, true, true);
+        assert_eq!(lan_scaled, None);
+        match lan_msg {
+            Message::Configure { display, bitrate, decoders: Some(decs), gaming, .. } => {
+                assert_eq!(display, None);
+                assert_eq!(bitrate, Some(20_000_000));
+                assert_eq!(gaming, Some(true));
+                // HDR active -> 10-bit stays first (no 8-bit preference).
+                assert_eq!(decs[0], Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 });
+            }
+            other => panic!("unexpected LAN configure: {other:?}"),
+        }
+
+        // Turn-off cleanly restores original display, bitrate, and decoders with gaming: Some(false).
+        let snap = GamingSnapshot { display: uhd60, bitrate: 100, decoders: decoders.clone() };
+        let restore = build_gaming_restore(&snap, Some((1920, 1080)));
+        match restore {
+            Message::Configure { display, bitrate, decoders: Some(decs), adapt, gaming } => {
+                assert_eq!(display, Some(uhd60));
+                assert_eq!(bitrate, Some(100_000_000));
+                assert_eq!(decs, decoders);
+                assert_eq!(adapt, None);
+                assert_eq!(gaming, Some(false));
+            }
+            other => panic!("unexpected restore message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_bitrate_clamps_to_gaming_mode_ceiling_including_unlimited() {
+        // Non-gaming passes user values (including 0 = unlimited) untouched.
+        assert_eq!(effective_bitrate_bps(0, false, 1920, 1080, 60, 30_000), 0);
+        assert_eq!(effective_bitrate_bps(300, false, 1920, 1080, 60, 30_000), 300_000_000);
+
+        // Gaming Mode ON on WAN (30 ms RTT, 1080p60 -> 25 Mbps ceiling):
+        // Unlimited (0) and higher caps clamp to 25 Mbps; lower user cap (15 Mbps) is never raised.
+        assert_eq!(effective_bitrate_bps(0, true, 1920, 1080, 60, 30_000), 25_000_000);
+        assert_eq!(effective_bitrate_bps(150, true, 1920, 1080, 60, 30_000), 25_000_000);
+        assert_eq!(effective_bitrate_bps(15, true, 1920, 1080, 60, 30_000), 15_000_000);
+
+        // WAN higher tiers: 1080p120 -> 35 Mbps, 1440p60 -> 50 Mbps, 4K120 -> 65 Mbps.
+        assert_eq!(effective_bitrate_bps(0, true, 1920, 1080, 120, 30_000), 35_000_000);
+        assert_eq!(effective_bitrate_bps(0, true, 2560, 1440, 60, 30_000), 50_000_000);
+        assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 120, 30_000), 65_000_000);
+
+        // Gaming Mode ON on LAN (2 ms RTT -> 80 Mbps ceiling):
+        assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 60, 2_000), 80_000_000);
+        assert_eq!(effective_bitrate_bps(300, true, 3840, 2160, 60, 2_000), 80_000_000);
+        assert_eq!(effective_bitrate_bps(50, true, 3840, 2160, 60, 2_000), 50_000_000);
+    }
+
+    #[test]
+    fn follow_hdr_preserves_downscaled_gaming_mode_size_and_scale() {
+        let fresh_hdr = Display { width: 3840, height: 2160, scale: 2.0, refresh: 60, placement: Placement::Extend, hdr: true, headroom: 4.9 };
+        let downscaled_sdr = Display { width: 1920, height: 1080, scale: 1.0, refresh: 60, placement: Placement::Extend, hdr: false, headroom: 0.0 };
+
+        // Already-downscaled Gaming Mode display keeps 1920x1080 and scale 1.0 when HDR turns on.
+        let hdr_on = build_hdr_display(downscaled_sdr, fresh_hdr, Some((1920, 1080)), true);
+        assert_eq!((hdr_on.width, hdr_on.height), (1920, 1080));
+        assert!((hdr_on.scale - 1.0).abs() < 1e-4);
+        assert!(hdr_on.hdr);
+        assert!((hdr_on.headroom - 4.9).abs() < 1e-4);
+
+        // Even if `s.display` still held unscaled 4K @ 2.0x while `s.asked` holds downscaled 1080p,
+        // Gaming Mode preserves both downscaled dimensions and proportionally downscaled scale (1.0).
+        let unscaled_sdr = Display { width: 3840, height: 2160, scale: 2.0, refresh: 60, placement: Placement::Extend, hdr: false, headroom: 0.0 };
+        let rescaled = build_hdr_display(unscaled_sdr, fresh_hdr, Some((1920, 1080)), true);
+        assert_eq!((rescaled.width, rescaled.height), (1920, 1080));
+        assert!((rescaled.scale - 1.0).abs() < 1e-4);
+        assert!(rescaled.hdr);
+
+        // Non-gaming window resize to 1920x1080 on a 200% monitor keeps monitor scale 2.0.
+        let desktop = build_hdr_display(unscaled_sdr, fresh_hdr, Some((1920, 1080)), false);
+        assert_eq!((desktop.width, desktop.height), (1920, 1080));
+        assert!((desktop.scale - 2.0).abs() < 1e-4);
+        assert!(desktop.hdr);
+
+        // Turning HDR back off preserves downscaled 1920x1080 @ 1.0x.
+        let fresh_sdr = Display { hdr: false, headroom: 0.0, ..fresh_hdr };
+        let hdr_off = build_hdr_display(hdr_on, fresh_sdr, Some((1920, 1080)), true);
+        assert_eq!((hdr_off.width, hdr_off.height), (1920, 1080));
+        assert!((hdr_off.scale - 1.0).abs() < 1e-4);
+        assert!(!hdr_off.hdr);
+        assert_eq!(hdr_off.headroom, 0.0);
+    }
 
     #[test]
     fn a_connect_run_ends_where_others_show_the_list() {

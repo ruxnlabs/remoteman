@@ -254,6 +254,8 @@ pub struct Settings {
     pub hdr: bool,
     /// In full screen on a monitor that can vary its refresh, show each frame as it arrives.
     pub variable_refresh: bool,
+    /// Gaming Mode 2.0 low-latency profile preference (off by default).
+    pub gaming: bool,
     /// How fast this PC's processor decodes 4:4:4, in millions of pixels a second, as last
     /// measured in a session (0: never measured).
     pub cpu_444: u32,
@@ -291,7 +293,7 @@ impl Settings {
 }
 
 /// The picture's own keys (this viewer's alone so far).
-const PICTURE_KEYS: [&str; 3] = ["hdr", "variable-refresh", "cpu-444"];
+const PICTURE_KEYS: [&str; 4] = ["hdr", "variable-refresh", "cpu-444", "gaming"];
 
 const SETTINGS_KEYS: [&str; 18] = ["game-controllers", "super-key", "capture-pointer", "placement", "hover-bar", "figures", "fullscreen", "shortcuts", "quality", "match-refresh", "scroll-reversed", "ctrl-as-command", "sound", "clipboard", "folder", "touch", "allow-microphone", "allow-camera"];
 
@@ -345,6 +347,7 @@ impl Store {
             folder: get("folder").unwrap_or_default(),
             hdr: yes("hdr", true),
             variable_refresh: yes("variable-refresh", true),
+            gaming: yes("gaming", false),
             cpu_444: get("cpu-444").and_then(|v| v.parse().ok()).unwrap_or(0),
             touch: yes("touch", false),
             gamepad: yes("game-controllers", true),
@@ -542,7 +545,7 @@ impl Store {
             yes(s.allow_camera),
             yes(s.gamepad),
         );
-        out += &format!("hdr={}\nvariable-refresh={}\ncpu-444={}\n", yes(s.hdr), yes(s.variable_refresh), s.cpu_444);
+        out += &format!("hdr={}\nvariable-refresh={}\ncpu-444={}\ngaming={}\n", yes(s.hdr), yes(s.variable_refresh), s.cpu_444, yes(s.gaming));
         for (key, value) in &s.other {
             out += &format!("{key}={value}\n");
         }
@@ -787,14 +790,15 @@ mod tests {
         // and a line of the Linux viewer's is kept.
         std::fs::write(dir.join("viewer-settings"), "figures=yes\npicture-lines=1080\n").unwrap();
         let mut store = Store::load(&dir);
-        assert!(store.settings.hdr && store.settings.variable_refresh);
+        assert!(store.settings.hdr && store.settings.variable_refresh && !store.settings.gaming);
         assert_eq!(store.settings.cpu_444, 0);
         store.settings.hdr = false;
         store.settings.variable_refresh = false;
+        store.settings.gaming = true;
         store.settings.cpu_444 = 287;
         store.save_settings();
         let again = Store::load(&dir);
-        assert!(!again.settings.hdr && !again.settings.variable_refresh);
+        assert!(!again.settings.hdr && !again.settings.variable_refresh && again.settings.gaming);
         assert_eq!(again.settings.cpu_444, 287);
         assert!(again.settings.figures);
         assert_eq!(again.settings.other, vec![("picture-lines".to_owned(), "1080".to_owned())]);

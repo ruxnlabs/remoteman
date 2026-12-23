@@ -7,7 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use remoteman_core::{Chroma, Codec, Mode, Placement, Side};
+use remoteman_core::wan_input::{GamingModePolicy, GamingPlanInput, compute_gaming_plan};
+use remoteman_core::{Chroma, Codec, Display, Message, Mode, Placement, Side};
 
 use crate::PLACEMENTS;
 
@@ -650,6 +651,102 @@ pub fn fit_lines(width: u32, height: u32, scale: f32, most: u32) -> (u32, u32, f
 /// the file.
 pub const SIDES: [(Side, &str); 4] = [(Side::Right, "right"), (Side::Left, "left"), (Side::Above, "above"), (Side::Below, "below")];
 
+/// Saved session picture state captured when Gaming Mode 2.0 is turned on, so turning it off
+/// restores the original display geometry, bitrate cap, and decoder preference order cleanly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GamingSnapshot {
+    /// Original display to restore if Gaming Mode applied a WAN downscale.
+    pub restore_display: Option<Display>,
+    /// Original ordered decoder offer list from before Gaming Mode.
+    pub original_decoders: Vec<Mode>,
+    /// Active Gaming Mode bitrate ceiling in bits/s (before user-cap clamping), so live bitrate
+    /// changes while Gaming Mode is on remain bounded by the gaming ceiling.
+    pub ceiling_bps: u32,
+    /// Effective target bitrate sent on enable, in bits/s.
+    pub active_bitrate_bps: u32,
+    /// Downscaled `(width, height)` requested on WAN, if any.
+    pub downscaled: Option<(u32, u32)>,
+}
+
+/// Compute the live Gaming Mode 2.0 `Message::Configure` enable message and restore snapshot
+/// via [`remoteman_core::wan_input::compute_gaming_plan`].
+///
+/// Returns `None` when no 4:2:0 decoder is available.
+pub fn build_gaming_enable(
+    base_display: Display,
+    stream_format: Option<(u32, u32, u32)>,
+    rtt_us: u64,
+    user_bitrate_mbps: u32,
+    available_decoders: &[Mode],
+    original_decoders: Vec<Mode>,
+    hdr_active: bool,
+) -> Option<(Message, GamingSnapshot)> {
+    let (width, height, refresh) = match stream_format {
+        Some((w, h, r)) if w > 0 && h > 0 => (w, h, if r > 0 { r } else { base_display.refresh }),
+        _ => (base_display.width, base_display.height, base_display.refresh),
+    };
+    let input = GamingPlanInput {
+        width,
+        height,
+        refresh,
+        rtt_us,
+        current_bitrate_limit: user_bitrate_mbps.saturating_mul(1_000_000),
+        available_decoders: available_decoders.to_vec(),
+        hdr_active,
+        // All Linux viewer decode and present paths (VA-API, Vulkan, NVDEC CUDA->Vulkan/RGB, CPU)
+        // natively handle 8-bit NV12, so prefer 8-bit SDR with 10-bit fallback for older hosts.
+        prefer_8bit_sdr: true,
+    };
+    let plan = compute_gaming_plan(&input);
+    if plan.decoders.is_empty() {
+        return None;
+    }
+    let (eff_w, eff_h) = plan.downscale_size.unwrap_or((width, height));
+    let ceiling_bps = GamingModePolicy::target_bitrate_ceiling(eff_w, eff_h, refresh, rtt_us);
+    let (display_msg, restore_display) = match plan.downscale_size {
+        Some((dw, dh)) => {
+            let gaming_display = Display {
+                width: dw,
+                height: dh,
+                scale: 1.0,
+                refresh: base_display.refresh,
+                placement: base_display.placement,
+                hdr: base_display.hdr,
+                headroom: base_display.headroom,
+            };
+            (Some(gaming_display), Some(base_display))
+        }
+        None => (None, None),
+    };
+    let msg = Message::Configure {
+        display: display_msg,
+        bitrate: Some(plan.bitrate_limit),
+        decoders: Some(plan.decoders),
+        adapt: None,
+        gaming: Some(plan.gaming_hint),
+    };
+    let snapshot = GamingSnapshot {
+        restore_display,
+        original_decoders,
+        ceiling_bps,
+        active_bitrate_bps: plan.bitrate_limit,
+        downscaled: plan.downscale_size,
+    };
+    Some((msg, snapshot))
+}
+
+/// Build the `Message::Configure` message that disables Gaming Mode 2.0 and restores the
+/// pre-gaming display, bitrate cap (`0` = automatic), and decoder preference list.
+pub fn build_gaming_restore(snapshot: GamingSnapshot, current_bitrate_mbps: u32) -> Message {
+    Message::Configure {
+        display: snapshot.restore_display,
+        bitrate: Some(current_bitrate_mbps.saturating_mul(1_000_000)),
+        decoders: Some(snapshot.original_decoders),
+        adapt: None,
+        gaming: Some(false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -745,5 +842,101 @@ mod tests {
         assert_eq!(again.settings.quality, Quality::Hevc);
         assert_eq!(again.find("desk:7791").unwrap().quality, Quality::Av1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gaming_mode_plan_clamps_caps_prefers_av1_8bit_sdr_and_restores_cleanly() {
+        let decoders = vec![
+            Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 },
+            Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+            Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+        ];
+        let sharp_order = Quality::Sharp.order(&decoders);
+        let base_4k = Display {
+            width: 3840,
+            height: 2160,
+            scale: 2.0,
+            refresh: 60,
+            placement: Placement::Extend,
+            hdr: false,
+            headroom: 0.0,
+        };
+
+        // WAN 4K60 SDR with unlimited bitrate: downscales to 1920x1080, 25 Mbps, AV1 4:2:0 8-bit first,
+        // 10-bit fallback retained, 4:4:4 stripped, gaming: Some(true).
+        let (enable, snap) = build_gaming_enable(base_4k, Some((3840, 2160, 60)), 25_000, 0, &decoders, sharp_order.clone(), false).unwrap();
+        assert_eq!(snap.downscaled, Some((1920, 1080)));
+        assert_eq!(snap.active_bitrate_bps, 25_000_000);
+        assert_eq!(snap.ceiling_bps, 25_000_000);
+        assert_eq!(snap.restore_display, Some(base_4k));
+        match enable {
+            Message::Configure { display, bitrate, decoders: decs, adapt, gaming } => {
+                let d = display.expect("WAN 4K downscale display");
+                assert_eq!((d.width, d.height, d.scale), (1920, 1080, 1.0));
+                assert_eq!(bitrate, Some(25_000_000));
+                assert_eq!(adapt, None);
+                assert_eq!(gaming, Some(true));
+                let decs = decs.expect("decoders");
+                assert!(decs.iter().all(|m| m.chroma == Chroma::C420));
+                assert_eq!(
+                    decs,
+                    vec![
+                        Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 8 },
+                        Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+                        Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 },
+                        Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+                    ]
+                );
+            }
+            other => panic!("expected Configure, got {other:?}"),
+        }
+
+        // Disable restores original 4K display, bitrate 0 (automatic), original Sharp order, gaming: Some(false).
+        let restore = build_gaming_restore(snap, 0);
+        assert_eq!(
+            restore,
+            Message::Configure {
+                display: Some(base_4k),
+                bitrate: Some(0),
+                decoders: Some(sharp_order.clone()),
+                adapt: None,
+                gaming: Some(false),
+            }
+        );
+
+        // LAN with lower 20 Mbps user cap: never raises cap, no downscale.
+        let (lan_enable, lan_snap) = build_gaming_enable(base_4k, Some((3840, 2160, 120)), 2_000, 20, &decoders, sharp_order.clone(), false).unwrap();
+        assert_eq!(lan_snap.downscaled, None);
+        assert_eq!(lan_snap.ceiling_bps, 80_000_000);
+        assert_eq!(lan_snap.active_bitrate_bps, 20_000_000);
+        match lan_enable {
+            Message::Configure { display, bitrate, gaming, .. } => {
+                assert_eq!(display, None);
+                assert_eq!(bitrate, Some(20_000_000));
+                assert_eq!(gaming, Some(true));
+            }
+            other => panic!("expected Configure, got {other:?}"),
+        }
+
+        // HDR active: keeps 10-bit 4:2:0 first (does NOT offer 8-bit ahead of 10-bit).
+        let hdr_display = Display { hdr: true, headroom: 2.5, ..base_4k };
+        let (hdr_enable, _) = build_gaming_enable(hdr_display, Some((1920, 1080, 120)), 20_000, 100, &decoders, sharp_order, true).unwrap();
+        match hdr_enable {
+            Message::Configure { bitrate, decoders: decs, .. } => {
+                assert_eq!(bitrate, Some(35_000_000));
+                assert_eq!(
+                    decs.unwrap(),
+                    vec![
+                        Mode { codec: Codec::Av1, chroma: Chroma::C420, depth: 10 },
+                        Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
+                    ]
+                );
+            }
+            other => panic!("expected Configure, got {other:?}"),
+        }
+
+        // No 4:2:0 decoder available -> returns None cleanly.
+        let only_444 = vec![Mode { codec: Codec::Hevc, chroma: Chroma::C444, depth: 10 }];
+        assert!(build_gaming_enable(base_4k, Some((1920, 1080, 60)), 10_000, 0, &only_444, only_444.clone(), false).is_none());
     }
 }

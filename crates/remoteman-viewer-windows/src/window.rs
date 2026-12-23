@@ -8,11 +8,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use remoteman_core::{Button, Event};
+use remoteman_core::wan_input::WanPointerCoalescer;
+use remoteman_core::{Button, Client, Event};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BLACK_BRUSH, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, GetStockObject, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, ScreenToClient};
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
@@ -53,6 +55,245 @@ struct Walk {
     dir: PathBuf,
 }
 
+/// Target sink driven by [`PointerDriver`], abstracting [`Client`] so the driver's weak-reference
+/// lifecycle and coalescing behavior can be unit-tested without a live QUIC session.
+pub(crate) trait PointerTarget: Send + Sync + 'static {
+    fn rtt_us(&self) -> u64;
+    fn send_pointer_fps(&self, dx: f32, dy: f32);
+    fn send_pointer_abs(&self, x: f32, y: f32);
+}
+
+impl PointerTarget for Client {
+    fn rtt_us(&self) -> u64 {
+        crate::app::client_rtt_us(self)
+    }
+
+    fn send_pointer_fps(&self, dx: f32, dy: f32) {
+        self.pointer_by_fps(dx, dy);
+    }
+
+    fn send_pointer_abs(&self, x: f32, y: f32) {
+        self.send(Event::PointerTo { x, y });
+    }
+}
+
+/// RTT-adaptive DirectWire pointer coalescer driving both desktop absolute moves
+/// (`Event::PointerTo`) and captured 3D FPS relative mouselook (`Client::pointer_by_fps`).
+///
+/// - Holds only a [`Weak`] handle to the session client so disconnect/retire drops the client
+///   immediately off the UI thread rather than leaking until a later pointer event.
+/// - Feeds live RTT from `Client::latest_round_trip_us()` into [`WanPointerCoalescer`].
+/// - Emits due moves inline with 0 µs thread-hop latency.
+/// - Wakes a lightweight condvar thread at `WanPointerCoalescer::next_deadline()` (and also
+///   supports explicit [`Self::poll_due`] on UI timer ticks) so trailing motion flushes promptly
+///   when the hand stops.
+/// - Flushes pending relative and absolute motion synchronously with 0 µs wait via
+///   [`Self::flush_all`] ahead of any mouse button, keyboard, scroll, touch, or display edge.
+pub(crate) struct PointerDriver<C: PointerTarget = Client> {
+    inner: Arc<PointerDriverInner<C>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct PointerDriverState<C: PointerTarget> {
+    coalescer: WanPointerCoalescer,
+    client: Weak<C>,
+    stop: bool,
+}
+
+struct PointerDriverInner<C: PointerTarget> {
+    state: Mutex<PointerDriverState<C>>,
+    wake: Condvar,
+    sent: AtomicU32,
+}
+
+type DueDispatch<C> = (Arc<C>, Option<(f32, f32)>, Option<(f32, f32)>);
+
+impl<C: PointerTarget> PointerDriver<C> {
+    pub(crate) fn start() -> Self {
+        let inner = Arc::new(PointerDriverInner {
+            state: Mutex::new(PointerDriverState {
+                coalescer: WanPointerCoalescer::new(),
+                client: Weak::new(),
+                stop: false,
+            }),
+            wake: Condvar::new(),
+            sent: AtomicU32::new(0),
+        });
+        let bg = Arc::clone(&inner);
+        let thread = std::thread::Builder::new()
+            .name("pointer".into())
+            .spawn(move || {
+                let mut st = bg.state.lock().unwrap();
+                loop {
+                    if st.stop {
+                        return;
+                    }
+                    if let Some((client, rel, abs)) = Self::take_due_locked(&mut st, Instant::now()) {
+                        drop(st);
+                        Self::dispatch(&client, rel, abs, &bg.sent);
+                        drop(client);
+                        st = bg.state.lock().unwrap();
+                        continue;
+                    }
+                    match st.coalescer.next_deadline() {
+                        Some(deadline) => {
+                            let wait = deadline.saturating_duration_since(Instant::now());
+                            if wait.is_zero() {
+                                continue;
+                            }
+                            st = bg.wake.wait_timeout(st, wait).unwrap().0;
+                        }
+                        None => {
+                            st = bg.wake.wait(st).unwrap();
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { inner, thread }
+    }
+
+    fn sync_client_and_rtt(st: &mut PointerDriverState<C>, client: &Arc<C>) {
+        if st.client.strong_count() == 0 || !std::ptr::eq(st.client.as_ptr(), Arc::as_ptr(client)) {
+            st.coalescer.reset();
+            st.client = Arc::downgrade(client);
+        }
+        st.coalescer.set_rtt_us(client.rtt_us());
+    }
+
+    fn take_due_locked(st: &mut PointerDriverState<C>, now: Instant) -> Option<DueDispatch<C>> {
+        let (rel, abs) = st.coalescer.poll_due(now);
+        if rel.is_none() && abs.is_none() {
+            return None;
+        }
+        match st.client.upgrade() {
+            Some(client) => Some((client, rel, abs)),
+            None => {
+                st.client = Weak::new();
+                st.coalescer.reset();
+                None
+            }
+        }
+    }
+
+    fn dispatch(client: &C, rel: Option<(f32, f32)>, abs: Option<(f32, f32)>, sent: &AtomicU32) {
+        if let Some((dx, dy)) = rel {
+            client.send_pointer_fps(dx, dy);
+            sent.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some((x, y)) = abs {
+            client.send_pointer_abs(x, y);
+            sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Push a captured 3D FPS relative mouse delta, routing emitted deltas through
+    /// `Client::pointer_by_fps` (cumulative zero-HoL datagrams).
+    pub(crate) fn push_relative(&self, client: &Arc<C>, dx: f32, dy: f32) {
+        let emit = {
+            let mut st = self.inner.state.lock().unwrap();
+            Self::sync_client_and_rtt(&mut st, client);
+            let now = Instant::now();
+            let emit = st.coalescer.push_relative(dx, dy, now);
+            if emit.is_none() && st.coalescer.has_pending() {
+                self.inner.wake.notify_one();
+            }
+            emit
+        };
+        if let Some((edx, edy)) = emit {
+            client.send_pointer_fps(edx, edy);
+            self.inner.sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Push a desktop absolute pointer position `(x, y)` in `[0.0, 1.0]`.
+    pub(crate) fn push_absolute(&self, client: &Arc<C>, x: f32, y: f32) {
+        let emit = {
+            let mut st = self.inner.state.lock().unwrap();
+            Self::sync_client_and_rtt(&mut st, client);
+            let now = Instant::now();
+            let emit = st.coalescer.push_absolute(x, y, now);
+            if emit.is_none() && st.coalescer.has_pending() {
+                self.inner.wake.notify_one();
+            }
+            emit
+        };
+        if let Some((ex, ey)) = emit {
+            client.send_pointer_abs(ex, ey);
+            self.inner.sent.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Immediately flush any buffered relative and absolute pointer motion (0 µs wait) ahead of
+    /// mouse buttons, keyboard events, scrolls, or display transitions.
+    pub(crate) fn flush_all(&self) {
+        let due = {
+            let mut st = self.inner.state.lock().unwrap();
+            let now = Instant::now();
+            let rel = st.coalescer.flush_relative(now);
+            let abs = st.coalescer.flush_absolute(now);
+            if rel.is_none() && abs.is_none() {
+                None
+            } else if let Some(client) = st.client.upgrade() {
+                Some((client, rel, abs))
+            } else {
+                st.client = Weak::new();
+                st.coalescer.reset();
+                None
+            }
+        };
+        if let Some((client, rel, abs)) = due {
+            Self::dispatch(&client, rel, abs, &self.inner.sent);
+        }
+    }
+
+    /// Drain any buffered pointer updates whose coalescing interval has elapsed.
+    pub(crate) fn poll_due(&self) {
+        let due = {
+            let mut st = self.inner.state.lock().unwrap();
+            Self::take_due_locked(&mut st, Instant::now())
+        };
+        if let Some((client, rel, abs)) = due {
+            Self::dispatch(&client, rel, abs, &self.inner.sent);
+        }
+    }
+
+    /// Clear coalescer deduplication state after flushing (e.g. when switching displays so
+    /// identical normalized coordinates on display 1 are never deduplicated against display 0).
+    pub(crate) fn reset(&self) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.coalescer.reset();
+    }
+
+    /// Drop the weak client reference and clear all pending accumulated deltas and deduplication
+    /// state (called on session disconnect or input release so a retiring client is never touched).
+    pub(crate) fn clear(&self) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.client = Weak::new();
+        st.coalescer.reset();
+        self.inner.wake.notify_one();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn take_sent(&self) -> u32 {
+        self.inner.sent.swap(0, Ordering::Relaxed)
+    }
+}
+
+impl<C: PointerTarget> Drop for PointerDriver<C> {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.stop = true;
+            st.client = Weak::new();
+            st.coalescer.reset();
+        }
+        self.inner.wake.notify_one();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// What the window procedure works with; it lives as long as the window, on its thread.
 struct Win {
     app: RefCell<App>,
@@ -90,6 +331,8 @@ struct Win {
     captured: Cell<bool>,
     /// The clipboard's count of changes when this program last put a picture there itself.
     own_copy: Cell<u32>,
+    /// DirectWire RTT-adaptive pointer coalescer for both FPS relative and desktop absolute moves.
+    pointer_driver: PointerDriver,
 }
 
 thread_local! {
@@ -423,6 +666,7 @@ pub fn create(mut app: App) -> Result<HWND> {
         let (mw, mh, hz, _, work) = monitor_of(hwnd);
         app.scale = scale;
         app.monitor = (mw, mh, hz);
+        app.scene.refresh_hz.store(hz, Ordering::Relaxed);
         let want = if app.args.host.is_some() { (1224.0, 744.0) } else { (984.0, 644.0) };
         let (w, h) = (((want.0 * scale) as i32).min(work.right - work.left), ((want.1 * scale) as i32).min(work.bottom - work.top));
         let (x, y) = (work.left + ((work.right - work.left) - w) / 2, work.top + ((work.bottom - work.top) - h) / 2);
@@ -453,6 +697,7 @@ pub fn create(mut app: App) -> Result<HWND> {
             pointer_on: Cell::new(0),
             captured: Cell::new(false),
             own_copy: Cell::new(0),
+            pointer_driver: PointerDriver::start(),
         });
         WIN.with(|w| *w.borrow_mut() = Some(state.clone()));
         state.app.borrow().scene.hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
@@ -558,6 +803,7 @@ impl Win {
         let (mw, mh, hz, ..) = monitor_of(hwnd);
         let told = self.event(|app| {
             app.scene.client_size.store(pack(r.right as u32, r.bottom as u32), Ordering::Relaxed);
+            app.scene.refresh_hz.store(hz, Ordering::Relaxed);
             app.monitor = (mw, mh, hz);
             app.resized(r.right as f32 / scale, r.bottom as f32 / scale, scale, zoomed);
         });
@@ -720,6 +966,13 @@ impl Win {
         if self.captured.replace(hold) == hold {
             return;
         }
+        if !hold {
+            if self.ask(|app| app.input_client().is_some()).unwrap_or(false) {
+                self.pointer_driver.flush_all();
+            } else {
+                self.pointer_driver.clear();
+            }
+        }
         let hwnd = self.hwnd();
         // SAFETY: structures that live through each call; the rectangle is our own client area.
         unsafe {
@@ -754,6 +1007,12 @@ impl Win {
 
     fn send(&self, event: Event) {
         if let Some(Some(client)) = self.ask(|app| app.input_client().cloned()) {
+            // 0 µs immediate flush of buffered relative/absolute pointer motion before any button,
+            // key, scroll, or display event so clicks and keystrokes never trail coalesced aim.
+            self.pointer_driver.flush_all();
+            if matches!(event, Event::Display(_)) {
+                self.pointer_driver.reset();
+            }
             client.send(event);
         }
     }
@@ -761,8 +1020,17 @@ impl Win {
     /// The pointer at a place in the client area, as the other computer is told.
     fn pointer(&self, x: i32, y: i32) {
         self.point_at(0);
-        if let Some(Some((x, y))) = self.ask(|app| app.fraction(x as f32, y as f32)) {
-            self.send(Event::PointerTo { x, y });
+        if let Some((Some((x, y)), Some(client))) = self.ask(|app| (app.fraction(x as f32, y as f32), app.input_client().cloned())) {
+            self.pointer_driver.push_absolute(&client, x, y);
+        }
+    }
+
+    /// Captured 3D FPS relative mouse delta, routed through `WanPointerCoalescer` and
+    /// `Client::pointer_by_fps` (zero-HoL cumulative datagrams).
+    fn pointer_relative(&self, dx: f32, dy: f32) {
+        self.point_at(0);
+        if let Some(Some(client)) = self.ask(|app| app.input_client().cloned()) {
+            self.pointer_driver.push_relative(&client, dx, dy);
         }
     }
 
@@ -807,6 +1075,7 @@ impl Win {
             }
         }
         self.chord.set(false);
+        self.pointer_driver.clear();
     }
 
     /// A key seen before Windows acts on it: says whether it is the other computer's.
@@ -996,6 +1265,7 @@ impl Win {
     /// Sixty times a second: what moves by itself, what other threads have left, and the
     /// pictures of the window if those are being taken.
     fn tick(&self) {
+        self.pointer_driver.poll_due();
         self.event(|app| {
             app.poll();
             app.tick();
@@ -1094,8 +1364,12 @@ unsafe extern "system" fn second_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: L
         let (vw, vh, cw, ch) = (vw as f32, vh as f32, cw as f32, ch as f32);
         let fit = (cw / vw).min(ch / vh);
         let (dw, dh) = (vw * fit, vh * fit);
+        let fx = ((x as f32 - ((cw - dw) / 2.0).floor()) / dw).clamp(0.0, 1.0);
+        let fy = ((y as f32 - ((ch - dh) / 2.0).floor()) / dh).clamp(0.0, 1.0);
         win.point_at(1);
-        win.send(Event::PointerTo { x: ((x as f32 - ((cw - dw) / 2.0).floor()) / dw).clamp(0.0, 1.0), y: ((y as f32 - ((ch - dh) / 2.0).floor()) / dh).clamp(0.0, 1.0) });
+        if let Some(Some(client)) = win.ask(|app| app.input_client().cloned()) {
+            win.pointer_driver.push_absolute(&client, fx, fy);
+        }
     };
     let button = |button: Button, down: bool| {
         pointer(l);
@@ -1263,8 +1537,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let mouse = input.data.mouse;
                     // (Bit 0 set: a device that says where it is, not how far it moved.)
                     if mouse.usFlags.0 & 1 == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
-                        win.point_at(0);
-                        win.send(Event::PointerBy { dx: mouse.lLastX as f32, dy: mouse.lLastY as f32 });
+                        win.pointer_relative(mouse.lLastX as f32, mouse.lLastY as f32);
                     }
                 }
                 return pass();
@@ -1388,4 +1661,93 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    struct FakeClient {
+        rtt_us: u64,
+        dropped: Arc<AtomicBool>,
+        fps: Mutex<Vec<(f32, f32)>>,
+        abs: Mutex<Vec<(f32, f32)>>,
+    }
+
+    impl FakeClient {
+        fn new(rtt_us: u64) -> (Arc<Self>, Arc<AtomicBool>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let client = Arc::new(Self {
+                rtt_us,
+                dropped: Arc::clone(&dropped),
+                fps: Mutex::new(Vec::new()),
+                abs: Mutex::new(Vec::new()),
+            });
+            (client, dropped)
+        }
+    }
+
+    impl Drop for FakeClient {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl PointerTarget for FakeClient {
+        fn rtt_us(&self) -> u64 {
+            self.rtt_us
+        }
+
+        fn send_pointer_fps(&self, dx: f32, dy: f32) {
+            self.fps.lock().unwrap().push((dx, dy));
+        }
+
+        fn send_pointer_abs(&self, x: f32, y: f32) {
+            self.abs.lock().unwrap().push((x, y));
+        }
+    }
+
+    #[test]
+    fn pointer_driver_holds_only_weak_client_and_clear_resets_state() {
+        let driver = PointerDriver::<FakeClient>::start();
+        // High WAN RTT ensures a second immediate push is coalesced (pending) rather than emitted inline.
+        let (client, dropped) = FakeClient::new(40_000);
+
+        driver.push_relative(&client, 10.0, -5.0);
+        driver.push_relative(&client, 3.0, 2.0);
+        driver.push_absolute(&client, 0.25, 0.75);
+        driver.push_absolute(&client, 0.50, 0.50);
+
+        // PointerDriver must never retain a strong Arc<Client>.
+        assert_eq!(Arc::strong_count(&client), 1);
+        assert_eq!(Arc::weak_count(&client), 1);
+
+        // Clearing on disconnect drops the weak reference and discards pending coalesced deltas.
+        driver.clear();
+        assert_eq!(Arc::weak_count(&client), 0);
+        let fps_before = client.fps.lock().unwrap().len();
+        let abs_before = client.abs.lock().unwrap().len();
+        driver.flush_all();
+        driver.poll_due();
+        assert_eq!(client.fps.lock().unwrap().len(), fps_before);
+        assert_eq!(client.abs.lock().unwrap().len(), abs_before);
+
+        // Re-attaching with identical absolute coordinates must emit immediately (dedup state was reset).
+        driver.push_absolute(&client, 0.25, 0.75);
+        assert_eq!(client.abs.lock().unwrap().len(), abs_before + 1);
+        assert_eq!(Arc::strong_count(&client), 1);
+
+        // Dropping the caller's Arc<Client> drops the client immediately without waiting for clear()
+        // or a new session, even with pending buffered motion inside the coalescer.
+        driver.push_relative(&client, 4.0, 4.0);
+        driver.push_relative(&client, 1.0, 1.0);
+        drop(client);
+        assert!(dropped.load(Ordering::SeqCst), "client must drop immediately when session drops its Arc");
+
+        // Subsequent flushes/polls safely discard the dead Weak without panicking.
+        driver.flush_all();
+        driver.poll_due();
+    }
 }

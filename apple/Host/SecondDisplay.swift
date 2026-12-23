@@ -23,7 +23,7 @@ final class HostSecondDisplay: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Make the display and start its picture. Returns why not, if it couldn't. Main actor.
     @MainActor
-    func start(width: Int, height: Int, fps: Int, hiDPI: Bool, tenBit: Bool, side: String = "") async -> String? {
+    func start(width: Int, height: Int, fps: Int, hiDPI: Bool, tenBit: Bool, side: String = "", gaming: Bool = false, rttUs: UInt64 = 0) async -> String? {
         await stop()
         generation += 1
         let gen = generation
@@ -66,7 +66,7 @@ final class HostSecondDisplay: NSObject, SCStreamOutput, SCStreamDelegate {
         Self.place(id, side: side)
         let enc: HostEncoder
         let bitrate = width * height >= 3840 * 2160 ? 40_000_000 : 25_000_000
-        do { enc = try HostEncoder(width: width, height: height, fps: fps, bitrate: bitrate, tenBit: tenBit) } catch {
+        do { enc = try HostEncoder(width: width, height: height, fps: fps, bitrate: bitrate, tenBit: tenBit, gaming: gaming, rttUs: rttUs) } catch {
             return "no hardware encoder for a second picture of \(width)×\(height) (\(error.localizedDescription))"
         }
         enc.queue = frames
@@ -78,8 +78,9 @@ final class HostSecondDisplay: NSObject, SCStreamOutput, SCStreamDelegate {
         config.colorSpaceName = CGColorSpace.sRGB
         config.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
         config.showsCursor = true
+        config.shouldBeOpaque = true
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 3
+        config.queueDepth = gaming ? 2 : 3
         let s = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: config, delegate: self)
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: frames)
@@ -92,10 +93,10 @@ final class HostSecondDisplay: NSObject, SCStreamOutput, SCStreamDelegate {
             return "replaced"
         }
         let b = CGDisplayBounds(id)
-        lock.lock()
-        encoder = enc
-        last = nil
-        lock.unlock()
+        lock.withLock {
+            encoder = enc
+            last = nil
+        }
         geometry = (b, b.width > 0 ? CGFloat(width) / b.width : 1)
         size = (width, height, fps)
         stream = s
@@ -152,17 +153,26 @@ final class HostSecondDisplay: NSObject, SCStreamOutput, SCStreamDelegate {
         generation += 1
         let s = stream
         stream = nil
-        lock.lock()
-        let enc = encoder
-        encoder = nil
-        last = nil
-        lock.unlock()
+        let enc = lock.withLock { () -> HostEncoder? in
+            let enc = encoder
+            encoder = nil
+            last = nil
+            return enc
+        }
         // Before the wait: a start() that runs during it makes a display of its own, which this must not take away.
         if display != nil { hostLog("host: second display removed") }
         display = nil
         geometry = nil
         try? await s?.stopCapture()
         enc?.invalidate()
+    }
+
+    /// Update WAN/gaming VBV tuning live on the second display's encoder, if running.
+    func setWanContext(gaming: Bool, rttUs: UInt64) {
+        lock.lock()
+        let enc = encoder
+        lock.unlock()
+        enc?.setWanContext(gaming: gaming, rttUs: rttUs)
     }
 
     /// The device lost a frame of this picture: the next one is whole (the last one again if the screen is still).

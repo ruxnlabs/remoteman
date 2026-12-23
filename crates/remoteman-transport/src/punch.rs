@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::identity::{sign_pkcs8_with_scheme, verify_cert_signature};
 use crate::magic::match_socket_family;
-use crate::peer_table::{PeerTable, normalize_addr};
+use crate::peer_table::{SharedPeerTable, normalize_addr};
 use crate::relay_wire::{
     RMD_PUNCH_PING, RMD_PUNCH_PONG, RmdPacket, encode_peer_addrs, encode_rmd_ping,
     encode_rmd_pong, rmd_transcript,
@@ -60,7 +60,7 @@ pub async fn run_punch_loop(
     cert_der: Vec<u8>,
     key_der: Vec<u8>,
     relay_addr: SocketAddr,
-    peers: Arc<Mutex<PeerTable>>,
+    peers: Arc<SharedPeerTable>,
     mut rx: mpsc::Receiver<PunchEvent>,
     relay_active_udp: watch::Receiver<bool>,
 ) {
@@ -79,7 +79,7 @@ pub async fn run_punch_loop(
                         if !*relay_active_udp.borrow() || peer_fp == our_fp {
                             continue;
                         }
-                        if peers.lock().unwrap().lookup_by_fp(&peer_fp).is_some_and(|r| r.direct_addr.is_some()) {
+                        if peers.peer_direct_addr(&peer_fp).flatten().is_some() {
                             continue;
                         }
                         if book.last_query.get(&peer_fp).is_some_and(|t| now.saturating_duration_since(*t) < QUERY_COOLDOWN) {
@@ -93,19 +93,7 @@ pub async fn run_punch_loop(
                         if peer_fp == our_fp {
                             continue;
                         }
-                        let mut cands = Vec::new();
-                        {
-                            let mut guard = peers.lock().unwrap();
-                            if guard.lookup_by_fp(&peer_fp).is_none() {
-                                guard.register(peer_fp);
-                            }
-                            for addr in addrs {
-                                if !addr.ip().is_unspecified() && addr.port() != 0 {
-                                    guard.record_candidate(&peer_fp, addr);
-                                    cands.push(normalize_addr(addr));
-                                }
-                            }
-                        }
+                        let cands = peers.register_and_record_candidates(peer_fp, &addrs);
                         for cand in cands {
                             send_ping(&sock, is_v4_socket, &our_fp, &cert_der, &key_der, &peer_fp, cand, &mut book, now).await;
                         }
@@ -118,11 +106,11 @@ pub async fn run_punch_loop(
             _ = tick.tick() => {
                 let now = Instant::now();
                 book.prune(now);
-                let direct = peers.lock().unwrap().direct_peers();
+                let direct = peers.direct_peers();
                 for (fp, addr, last_seen) in direct {
                     let idle = last_seen.map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
                     if idle >= DIRECT_IDLE_TIMEOUT {
-                        peers.lock().unwrap().set_direct_addr(&fp, None, now);
+                        peers.set_direct_addr(&fp, None, now);
                         tracing::info!(peer = %hex::encode(&fp[..4]), %addr, "direct UDP timed out, falling back to relay");
                         if *relay_active_udp.borrow() {
                             book.last_query.insert(fp, now);
@@ -144,7 +132,7 @@ async fn handle_rmd(
     our_fp: &[u8; 32],
     our_cert: &[u8],
     our_key: &[u8],
-    peers: &Mutex<PeerTable>,
+    peers: &SharedPeerTable,
     from: SocketAddr,
     pkt: RmdPacket,
     book: &mut PunchBook,
@@ -170,22 +158,9 @@ async fn handle_rmd(
                 tracing::debug!(peer = %hex::encode(&src_fp[..4]), %from_norm, "dropped unauthenticated RMD ping");
                 return;
             }
-            let (known, already_direct) = {
-                let mut guard = peers.lock().unwrap();
-                let Some(rec) = guard.lookup_by_fp(&src_fp) else {
-                    return;
-                };
-                let direct = rec.direct_addr == Some(from_norm);
-                if direct {
-                    guard.touch_direct(&src_fp, now);
-                } else {
-                    guard.record_candidate(&src_fp, from_norm);
-                }
-                (true, direct)
-            };
-            if !known {
+            let Some(already_direct) = peers.handle_rmd_ping(&src_fp, from_norm, now) else {
                 return;
-            }
+            };
             let pong_transcript = rmd_transcript(RMD_PUNCH_PONG, our_fp, &src_fp, &tx_id);
             let Ok((our_scheme, our_sig)) = sign_pkcs8_with_scheme(our_key, &pong_transcript) else {
                 return;
@@ -222,12 +197,7 @@ async fn handle_rmd(
                 return;
             }
             book.pending_tx.remove(&tx_id);
-            let changed = {
-                let mut guard = peers.lock().unwrap();
-                let was = guard.lookup_by_fp(&src_fp).and_then(|r| r.direct_addr);
-                guard.set_direct_addr(&src_fp, Some(from_norm), now);
-                was != Some(from_norm)
-            };
+            let changed = peers.set_direct_addr(&src_fp, Some(from_norm), now);
             if changed {
                 tracing::info!(peer = %hex::encode(&src_fp[..4]), addr = %from_norm, "upgraded relayed peer to direct UDP");
             }

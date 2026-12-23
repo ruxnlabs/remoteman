@@ -117,6 +117,17 @@ final class RefreshMeter {
         private var sequence: UInt64 = 0
         private var redraw: (() -> Void)?
         private var redrawPending = false
+        private var hostCursorVisible = false
+        private var rttUs: UInt64 = 0
+
+        /// RTT-adaptive mouse coalescing interval in nanoseconds:
+        /// LAN (<8 ms): 500 us (2000 Hz); moderate WAN (8..20 ms): 2 ms (500 Hz);
+        /// higher WAN (>=20 ms): 4 ms (250 Hz).
+        private var coalesceNs: UInt64 {
+            if rttUs >= 20_000 { return 4_000_000 }
+            if rttUs >= 8_000 { return 2_000_000 }
+            return 500_000
+        }
 
         /// Only a primary display with negotiated cursor feedback supplies an output.
         func start(_ client: CoreClient?, output: VideoRenderer?, redraw: @escaping () -> Void) {
@@ -150,6 +161,7 @@ final class RefreshMeter {
                 output = nil
                 redraw = nil
                 redrawPending = false
+                hostCursorVisible = false
                 prediction.reset()
                 sentNs = 0
                 lastNs = 0
@@ -196,8 +208,9 @@ final class RefreshMeter {
                 // Up is positive here; down is on the computer.
                 self.sum.0 += dx
                 self.sum.1 -= dy
-                // Cap 4K/8K mice at 2000 Hz without adding artificial delay to 1000 Hz mice.
-                let deadline = self.sentNs &+ 500_000
+                // RTT-adaptive coalescing: 500 us on LAN (2000 Hz), 2 ms on moderate WAN (500 Hz),
+                // 4 ms on higher WAN (250 Hz); flushed immediately before any button or key edge.
+                let deadline = self.sentNs &+ self.coalesceNs
                 let schedule = deadline > now && self.dueNs == nil
                 if schedule { self.dueNs = deadline }
                 self.lock.unlock()
@@ -239,8 +252,10 @@ final class RefreshMeter {
         // Send each relative move exactly once. Only the overlay sees the estimate.
         private func send(dx: Float, dy: Float, source: CursorPrediction.Source, now: UInt64) {
             guard let client else { return }
-            guard let captureID, let output, prediction.anchored else {
-                client.pointerBy(dx: dx, dy: dy)
+            guard let captureID, let output, hostCursorVisible, prediction.anchored else {
+                // Hidden cursor (3D FPS mouselook) or unanchored capture: send cumulative
+                // unreliable PointerBy datagrams (zero HoL blocking, recovers arbitrary lost bursts).
+                client.pointerByFps(dx, dy)
                 return
             }
             let motion = client.trackedPointerBy(dx: dx, dy: dy)
@@ -269,7 +284,7 @@ final class RefreshMeter {
             lock.withLock {
                 if client === target {
                     flushLocked()
-                    if down, prediction.anchored {
+                    if down, hostCursorVisible, prediction.anchored {
                         let id = target.trackedButton(button)
                         if id == 0 { prediction.markClick() }
                         else { prediction.markClick(id: id) }
@@ -291,12 +306,29 @@ final class RefreshMeter {
             lock.withLock { prediction.reset() }
         }
 
+        func setHostCursorVisible(_ visible: Bool) {
+            lock.withLock {
+                hostCursorVisible = visible
+                if !visible { prediction.reset() }
+            }
+        }
+
         func setPointerCurve(_ curve: CursorPrediction.PointerCurve?) {
             lock.withLock { prediction.setPointerCurve(curve) }
         }
 
+        func setRoundTripUs(_ rttUs: UInt64) {
+            lock.withLock {
+                self.rttUs = rttUs
+                prediction.setRoundTripNs(rttUs &* 1000)
+            }
+        }
+
         func setRoundTripNs(_ rttNs: UInt64) {
-            lock.withLock { prediction.setRoundTripNs(rttNs) }
+            lock.withLock {
+                self.rttUs = rttNs / 1000
+                prediction.setRoundTripNs(rttNs)
+            }
         }
 
         private func stamp() -> VideoRenderer.CursorStamp? {
@@ -308,6 +340,7 @@ final class RefreshMeter {
         func cursor(x: Float, y: Float, motion: UInt64?, size: CGSize,
                     confirm: Bool) -> (x: Float, y: Float, stamp: VideoRenderer.CursorStamp?) {
             lock.withLock {
+                hostCursorVisible = true
                 guard output != nil, let motion else {
                     if prediction.anchored { prediction.reset() }
                     return (x, y, nil)
@@ -332,6 +365,8 @@ final class RefreshMeter {
         private var modifiersDown: Set<UInt16> = []
         private let fastInput = FastDesktopInput()
         private var rttSyncCounter = 0
+        private var lastFastInputSync: CFTimeInterval = 0
+        private var wanRttUs: UInt64 = 0
         var keyboardFocusChanged: ((Bool) -> Void)?
         #if REMOTEMAN_METAL_STATS
             weak var statistics: MetalStats?
@@ -339,6 +374,7 @@ final class RefreshMeter {
                 didSet {
                     guard oldValue != statisticsRect else { return }
                     window?.invalidateCursorRects(for: self)
+                    syncFastInput()
                     if capturing { placeCapturedCursor() }
                 }
             }
@@ -382,6 +418,11 @@ final class RefreshMeter {
                 self?.rawMouse.setPointerCurve(curve)
             }
             rawMouse.setPointerCurve(session.pointerCurve)
+            updateWanRttUs(session.wanRttUs)
+        }
+
+        deinit {
+            NotificationCenter.default.removeObserver(self)
         }
 
         // MARK: The host's cursor, as this window's cursor
@@ -449,20 +490,26 @@ final class RefreshMeter {
             link?.invalidate()
             link = nil
             let center = NotificationCenter.default
-            center.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
-            center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: nil)
-            center.removeObserver(self, name: NSWindow.didMoveNotification, object: nil)
-            center.removeObserver(self, name: NSApplication.didBecomeActiveNotification, object: nil)
-            center.removeObserver(self, name: NSApplication.didResignActiveNotification, object: nil)
+            center.removeObserver(self)
             guard let window else {
                 releaseInput()
                 return
             }
             center.addObserver(self, selector: #selector(lostKey), name: NSWindow.didResignKeyNotification, object: window)
             center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didBecomeKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didBecomeMainNotification, object: window)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didResignMainNotification, object: window)
             center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didMoveNotification, object: window)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.willStartLiveResizeNotification, object: window)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didEndLiveResizeNotification, object: window)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didEnterFullScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: NSWindow.didExitFullScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(screenChanged), name: NSWindow.didChangeScreenNotification, object: window)
             center.addObserver(self, selector: #selector(windowFocusChanged), name: NSApplication.didBecomeActiveNotification, object: nil)
             center.addObserver(self, selector: #selector(lostKey), name: NSApplication.didResignActiveNotification, object: nil)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: .GCMouseDidConnect, object: nil)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: .GCMouseDidDisconnect, object: nil)
+            center.addObserver(self, selector: #selector(windowFocusChanged), name: UserDefaults.didChangeNotification, object: nil)
             let l = displayLink(target: self, selector: #selector(tick(_:)))
             l.isPaused = isHiddenOrHasHiddenAncestor
             l.add(to: .main, forMode: .common)
@@ -478,6 +525,22 @@ final class RefreshMeter {
 
         @objc private func windowFocusChanged() {
             syncFastInput()
+        }
+
+        @objc private func screenChanged() {
+            resize()
+        }
+
+        func syncFastInputIfNeeded() {
+            syncFastInput()
+        }
+
+        func updateWanRttUs(_ rttUs: UInt64) {
+            wanRttUs = rttUs
+            if rttUs > 0 {
+                rawMouse.setRoundTripUs(rttUs)
+            }
+            fastInput.setRoundTripUs(rttUs)
         }
 
         private func ownsInput(_ window: NSWindow) -> Bool {
@@ -508,6 +571,7 @@ final class RefreshMeter {
         }
 
         private func syncFastInput() {
+            lastFastInputSync = CACurrentMediaTime()
             let client = session.input
             let active: Bool
             if let window, client != nil, ownsInput(window), window.isMainWindow,
@@ -537,6 +601,8 @@ final class RefreshMeter {
             let supportsTracked = index == 0 && session.has("cursor_absolute_v1")
             let supportsButtonAt = index == 0 && session.has("input_button_at_v1")
             let captureOnClick = InputSettings.captured
+            let currentRttUs = wanRttUs
+            let raw = rawMouse
 
             fastInput.update { snap in
                 snap.active = active && !videoCG.isEmpty && videoSize.width >= 1 && videoSize.height >= 1
@@ -547,6 +613,7 @@ final class RefreshMeter {
                 snap.supportsTrackedAbsolute = supportsTracked
                 snap.supportsButtonAt = supportsButtonAt
                 snap.displayIndex = displayIndex
+                snap.rttUs = currentRttUs
                 snap.hostOS = hostOS
                 snap.pcKeyboard = pc
                 snap.rightCommandAltGr = InputSettings.rightCommandAltGr
@@ -558,16 +625,16 @@ final class RefreshMeter {
                 snap.videoSize = videoSize
                 snap.excludedCGFrames = excluded
                 if let client {
-                    snap.sendMove = { wire, idx, tracked in
-                        client.pointerOn(idx)
+                    snap.sendMove = { [weak session] wire, idx, tracked in
+                        session?.aim(idx, on: client)
                         if tracked {
                             _ = client.trackedPointerTo(wire)
                         } else {
                             client.pointerTo(x: wire.x, y: wire.y)
                         }
                     }
-                    snap.sendButtonAt = { wire, button, down, idx, atomic in
-                        client.pointerOn(idx)
+                    snap.sendButtonAt = { [weak session] wire, button, down, idx, atomic in
+                        session?.aim(idx, on: client)
                         if atomic {
                             _ = client.buttonAt(wire, button: button, down: down)
                         } else {
@@ -576,6 +643,7 @@ final class RefreshMeter {
                         }
                     }
                     snap.sendKey = { usage, down, _ in
+                        raw.flush()
                         client.key(usage: usage, down: down)
                     }
                 } else {
@@ -594,6 +662,7 @@ final class RefreshMeter {
         override func viewDidHide() {
             super.viewDidHide()
             setDisplayLinkPaused(true)
+            syncFastInput()
         }
 
         override func viewDidUnhide() {
@@ -623,9 +692,11 @@ final class RefreshMeter {
 
         private func resize() {
             guard let r = renderer else { return }
-            let scale = window?.backingScaleFactor ?? 2
+            let scale = DeviceDisplay.panelScale(of: window?.screen)
             r.layer.contentsScale = scale
-            r.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+            let w = bounds.width > 0 ? CGFloat(max(2, Int((bounds.width * scale).rounded()) & ~1)) : 0
+            let h = bounds.height > 0 ? CGFloat(max(2, Int((bounds.height * scale).rounded()) & ~1)) : 0
+            r.drawableSize = CGSize(width: w, height: h)
             r.syncLayerSize()
             r.setNeedsRedraw()
             updateCursor()
@@ -636,6 +707,9 @@ final class RefreshMeter {
 
         @objc private func tick(_ displayLink: CADisplayLink) {
             renderer?.noteDisplayRefresh(target: displayLink.targetTimestamp, duration: displayLink.duration)
+            if index == 0 {
+                session.reportVsyncPhase(targetTimestamp: displayLink.targetTimestamp, duration: displayLink.duration)
+            }
             flushPointer()
             renderer?.tick()
             // The cursor's size follows the picture's, which is known once a frame is in.
@@ -644,8 +718,11 @@ final class RefreshMeter {
             if resized {
                 cursorVideoSize = v
                 updateCursor()
+                syncFastInput()
+            } else if CACurrentMediaTime() - lastFastInputSync >= 2.0 {
+                // Slow 2 s fallback check (e.g. TCC Accessibility granted while running).
+                syncFastInput()
             }
-            syncFastInput()
             if capturing {
                 #if REMOTEMAN_METAL_STATS
                     let local = rawMouseLocal
@@ -654,9 +731,9 @@ final class RefreshMeter {
                 #endif
                 guard let client = session.input, local || rawMouse.targets(client) else { capture(false); return }
                 rttSyncCounter &+= 1
-                if rttSyncCounter % 30 == 0 {
-                    let rttUs = UInt64(client.stats.latestRoundTripUs)
-                    if rttUs > 0 { rawMouse.setRoundTripNs(rttUs &* 1000) }
+                if rttSyncCounter % 60 == 0 {
+                    let rttUs = session.wanRttUs > 0 ? session.wanRttUs : UInt64(client.stats.latestRoundTripUs)
+                    if rttUs > 0 { updateWanRttUs(rttUs) }
                 }
                 placeCapturedCursor(confirm: resized)
             }
@@ -697,11 +774,16 @@ final class RefreshMeter {
                     session.input?.pointerBy(dx: 0, dy: 0)
                 }
                 startRawMouse()
+                if index == 0 {
+                    let raw = rawMouse
+                    session.setFlushRawBeforeKey { raw.flush() }
+                }
                 placeCapturedCursor(confirm: true)
             } else {
                 #if REMOTEMAN_METAL_STATS
                     rawMouseLocal = false
                 #endif
+                if index == 0 { session.setFlushRawBeforeKey(nil) }
                 rawMouse.stop()
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
             }
@@ -777,7 +859,7 @@ final class RefreshMeter {
                 #if REMOTEMAN_METAL_STATS
                     statistics?.cursorHidden()
                 #endif
-                rawMouse.resetPrediction()
+                rawMouse.setHostCursorVisible(false)
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
                 return
             }
@@ -815,6 +897,7 @@ final class RefreshMeter {
 
         private func flushPointer() {
             if capturing { rawMouse.flush() }
+            fastInput.flushPendingMove()
             guard let p = pendingPointer else { return }
             pendingPointer = nil
             pointerSentAt = CACurrentMediaTime()
@@ -863,7 +946,8 @@ final class RefreshMeter {
             lastFreeWire = wire
             pendingPointer = wire
             let now = CACurrentMediaTime()
-            if now - pointerSentAt >= 0.00025 { flushPointer() }
+            let pace: CFTimeInterval = wanRttUs >= 20_000 ? 0.004 : (wanRttUs >= 8_000 ? 0.002 : 0.00025)
+            if now - pointerSentAt >= pace { flushPointer() }
         }
 
         private var pressedButtons: Set<UInt8> = []
@@ -1258,7 +1342,7 @@ final class RefreshMeter {
             link?.invalidate()
             link = nil
             guard let window else { return }
-            let l = CADisplayLink(target: self, selector: #selector(tick))
+            let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
             let top = Float(window.screen.maximumFramesPerSecond)
             l.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, top), maximum: top, preferred: top)
             l.add(to: .main, forMode: .common)
@@ -1274,7 +1358,7 @@ final class RefreshMeter {
             CATransaction.setDisableActions(true)
             r.layer.frame = bounds
             r.layer.contentsScale = scale
-            r.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+            r.drawableSize = CGSize(width: (bounds.width * scale).rounded(), height: (bounds.height * scale).rounded())
             CATransaction.commit()
             r.setNeedsRedraw()
             updateCursorShape()
@@ -1282,7 +1366,9 @@ final class RefreshMeter {
 
         private var cursorVideoSize: CGSize?
 
-        @objc private func tick() {
+        @objc private func tick(_ displayLink: CADisplayLink) {
+            session.renderer?.noteDisplayRefresh(target: displayLink.targetTimestamp, duration: displayLink.duration)
+            session.reportVsyncPhase(targetTimestamp: displayLink.targetTimestamp, duration: displayLink.duration)
             flushPointer()
             session.renderer?.tick()
             // The cursor's size follows the picture's, which is known once a frame is in.

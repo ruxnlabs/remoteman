@@ -1,239 +1,428 @@
-//! The computer's sound played here: Opus packets decoded with the shared audio codec and written to Windows' default output through WASAPI, which converts to
-//! whatever the device runs at.
+//! Desktop sound played through WASAPI backed directly by [`remoteman_audio::JitterBuffer`].
 //!
-//! One thread does all of it. It keeps a little sound ahead of the device (60 ms before it
-//! starts, so packets that come unevenly don't make holes) and throws the oldest away if more
-//! than a quarter of a second has piled up, so the sound never drifts behind the picture.
-//! A packet that never came is told by its sequence number and made up with Opus's loss
-//! concealment, or from the copy of it the next packet carries if the host put one there
-//! (in-band FEC). At most 100 ms is made up in one hole: beyond that, or at a packet the host
-//! marks as a start (after a silence), the decoder starts afresh instead. A duplicate or a
-//! packet that came late is dropped.
+//! Incoming Opus packets (including RFC-2198 RED redundant payloads) arrive via
+//! [`Player::push_packet`] with monotonic microsecond timestamps and are handed off through a
+//! zero-allocation recycled buffer inbox so the network receive loop never blocks on audio
+//! decoding. A dedicated WASAPI event-driven render thread drains incoming packets into
+//! [`JitterBuffer`], pulls interleaved 48 kHz stereo `f32` PCM (with adaptive 20–80 ms playout
+//! depth, bit-exact single-packet RED recovery, out-of-order reassembly, Opus PLC, and
+//! Catmull-Rom micro-resampling), and writes straight to the default Windows audio output.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use remoteman_audio::{Channels, JITTER_FRAMES, JitterBuffer, JitterStats, SAMPLE_RATE};
 use remoteman_core::media::Packet;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK};
 use windows::Win32::Media::Audio::*;
-use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 
-/// What the hosts send: 48 kHz, two channels.
-const RATE: u32 = 48_000;
+/// Stereo 48 kHz, matching the host speaker stream.
 const CHANNELS: usize = 2;
-/// Samples (of both channels together) to have before the device is given any.
-const START: usize = RATE as usize * CHANNELS * 60 / 1000;
-/// More than this waiting is sound that is late: the oldest goes.
-const MOST: usize = RATE as usize * CHANNELS / 4;
+/// Maximum packets buffered in the handoff inbox if the audio endpoint temporarily stalls.
+const MAX_INBOX_PACKETS: usize = 64;
+/// Maximum recycled packet buffers kept to eliminate steady-state heap allocations.
+const MAX_FREE_BUFS: usize = 32;
+/// Default capacity per recycled Opus packet buffer.
+const DEFAULT_PKT_CAP: usize = 256;
+/// Fallback WASAPI buffer duration (20 ms, in 100 ns units) when event-driven mode is unavailable.
+const FALLBACK_BUFFER_100NS: i64 = 200_000;
+/// Maximum WASAPI wait per iteration so shutdown and periodic logging stay responsive.
+const EVENT_WAIT_MS: u32 = 20;
 
-/// A packet as the sound thread is given it.
-struct Item {
+/// Owned Windows kernel event handle, closed automatically when the last reference drops.
+struct EventHandle(HANDLE);
+
+// SAFETY: Win32 kernel event handles are thread-safe and intended for cross-thread signaling.
+unsafe impl Send for EventHandle {}
+unsafe impl Sync for EventHandle {}
+
+impl EventHandle {
+    fn new(manual_reset: bool) -> Result<Self> {
+        // SAFETY: creating an unnamed kernel event with default security attributes.
+        let handle = unsafe { CreateEventW(None, manual_reset, false, None) }.context("create WASAPI event")?;
+        Ok(Self(handle))
+    }
+
+    fn signal(&self) {
+        // SAFETY: `self.0` is a valid event handle owned by this struct.
+        let _ = unsafe { SetEvent(self.0) };
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for EventHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: closing the unique handle owned by this `EventHandle`.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct Incoming {
     seq: u32,
     start: bool,
+    is_red: bool,
+    arrival_us: u64,
     data: Vec<u8>,
 }
 
+/// Bounded packet handoff queue with a recycled `Vec<u8>` pool for zero steady-state allocations.
+struct Inbox {
+    queue: VecDeque<Incoming>,
+    free: Vec<Vec<u8>>,
+}
+
+impl Inbox {
+    fn new() -> Self {
+        let mut free = Vec::with_capacity(MAX_FREE_BUFS);
+        for _ in 0..8 {
+            free.push(Vec::with_capacity(DEFAULT_PKT_CAP));
+        }
+        Self { queue: VecDeque::with_capacity(MAX_INBOX_PACKETS), free }
+    }
+
+    fn push(&mut self, seq: u32, start: bool, data: &[u8], is_red: bool, arrival_us: u64) {
+        if self.queue.len() >= MAX_INBOX_PACKETS
+            && let Some(mut old) = self.queue.pop_front()
+            && self.free.len() < MAX_FREE_BUFS
+        {
+            old.data.clear();
+            self.free.push(old.data);
+        }
+        let mut buf = self.free.pop().unwrap_or_else(|| Vec::with_capacity(data.len().max(DEFAULT_PKT_CAP)));
+        buf.clear();
+        buf.extend_from_slice(data);
+        self.queue.push_back(Incoming { seq, start, is_red, arrival_us, data: buf });
+    }
+
+    fn recycle(&mut self, spare: &mut Vec<Vec<u8>>) {
+        for mut buf in spare.drain(..) {
+            if self.free.len() < MAX_FREE_BUFS {
+                buf.clear();
+                self.free.push(buf);
+            }
+        }
+    }
+}
+
+/// Lock-free atomic snapshot of [`JitterStats`] updated by the WASAPI render thread.
+#[derive(Default)]
+struct AtomicJitterStats {
+    played: AtomicU64,
+    concealed: AtomicU64,
+    late: AtomicU64,
+    skipped: AtomicU64,
+    target_depth_frames: AtomicU32,
+    queued_frames: AtomicU32,
+    jitter_us: AtomicU64,
+    red_recovered: AtomicU64,
+    dropped: AtomicU64,
+    rate_ppm: AtomicI32,
+}
+
+impl AtomicJitterStats {
+    fn store(&self, s: JitterStats) {
+        self.played.store(s.played, Ordering::Relaxed);
+        self.concealed.store(s.concealed, Ordering::Relaxed);
+        self.late.store(s.late, Ordering::Relaxed);
+        self.skipped.store(s.skipped, Ordering::Relaxed);
+        self.target_depth_frames.store(s.target_depth_frames, Ordering::Relaxed);
+        self.queued_frames.store(s.queued_frames, Ordering::Relaxed);
+        self.jitter_us.store(s.jitter_us, Ordering::Relaxed);
+        self.red_recovered.store(s.red_recovered, Ordering::Relaxed);
+        self.dropped.store(s.dropped, Ordering::Relaxed);
+        self.rate_ppm.store(s.rate_ppm, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> JitterStats {
+        JitterStats {
+            played: self.played.load(Ordering::Relaxed),
+            concealed: self.concealed.load(Ordering::Relaxed),
+            late: self.late.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            target_depth_frames: self.target_depth_frames.load(Ordering::Relaxed),
+            queued_frames: self.queued_frames.load(Ordering::Relaxed),
+            jitter_us: self.jitter_us.load(Ordering::Relaxed),
+            red_recovered: self.red_recovered.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            rate_ppm: self.rate_ppm.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct Player {
-    tx: mpsc::Sender<Item>,
+    inbox: Arc<Mutex<Inbox>>,
+    stats: Arc<AtomicJitterStats>,
+    packets: Arc<AtomicU32>,
+    quit: Arc<AtomicBool>,
+    stop_event: Arc<EventHandle>,
+    started: Instant,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Player {
-    /// Open the default output and start playing what is pushed. Fails if there is no output
-    /// device or no decoder.
+    /// Open the default Windows audio output and start event-driven [`JitterBuffer`] playback.
+    /// Fails if there is no output device or no Opus decoder.
     pub fn start() -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<Item>();
+        let jitter = JitterBuffer::new(Channels::Stereo, JITTER_FRAMES).context("create audio jitter buffer")?;
+        let initial_stats = jitter.stats();
+        let inbox = Arc::new(Mutex::new(Inbox::new()));
+        let stats = Arc::new(AtomicJitterStats::default());
+        stats.store(initial_stats);
+        let packets = Arc::new(AtomicU32::new(0));
+        let quit = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(EventHandle::new(true)?);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
-        // Packets taken and frames given to the device, for the log.
-        let (p, w) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
-        std::thread::Builder::new().name("sound".into()).spawn(move || {
-            if let Err(e) = play(rx, &ready_tx, &p, &w) {
-                // Before it was ready: the caller hears of it. After: only the log does.
+
+        let t_inbox = Arc::clone(&inbox);
+        let t_stats = Arc::clone(&stats);
+        let t_packets = Arc::clone(&packets);
+        let t_quit = Arc::clone(&quit);
+        let t_stop = Arc::clone(&stop_event);
+
+        let thread = std::thread::Builder::new().name("sound".into()).spawn(move || {
+            if let Err(e) = play(jitter, t_inbox, t_stats, t_packets, t_quit, t_stop, &ready_tx) {
                 if ready_tx.send(Err(anyhow::anyhow!("{e:#}"))).is_err() {
                     say!("sound: stopped: {e:#}");
                 }
             }
         })?;
-        let device = ready_rx.recv_timeout(Duration::from_secs(5)).context("the sound device didn't answer")??;
-        say!("sound: playing through {device}");
-        Ok(Self { tx })
-    }
 
-    pub fn push(&self, packet: &Packet) {
-        let _ = self.tx.send(Item { seq: packet.seq, start: packet.start, data: packet.data.clone() });
-    }
-}
-
-/// What the sequence numbers say about a packet that has just come, given the one before it.
-#[derive(Debug, PartialEq, Eq)]
-enum Gap {
-    /// The next one, or the first of a stream: just decode it.
-    None,
-    /// This many packets (at least one) never came: make them up, then decode this one.
-    Conceal(u32),
-    /// A new run of sound, or a hole too large to be worth filling: forget what went before
-    /// and decode this one from nothing.
-    Resync,
-    /// A duplicate or one that came after a later one: it is not played.
-    Stale,
-}
-
-/// The most that is made up for a hole: 100 ms. More than that is not a lost packet but a
-/// pause, and made-up sound would only drone.
-const MOST_CONCEALED_US: u64 = 100_000;
-
-/// Compare the number of a packet that has come with the one before it (`None` before the
-/// first). `start` is the host's mark on the first packet after a silence or a restart, where
-/// the numbers say nothing about what is missing. `frame_us` is how long a packet is.
-fn gap(last: Option<u32>, seq: u32, start: bool, frame_us: u64) -> Gap {
-    let Some(last) = last else { return Gap::None };
-    if start {
-        return Gap::Resync;
-    }
-    // Wrap-around safe: the distance, read as signed.
-    let ahead = seq.wrapping_sub(last) as i32;
-    match ahead {
-        1 => Gap::None,
-        i32::MIN..=0 => Gap::Stale,
-        _ => {
-            let missing = ahead as u32 - 1;
-            if u64::from(missing) * frame_us.max(1) <= MOST_CONCEALED_US { Gap::Conceal(missing) } else { Gap::Resync }
-        }
-    }
-}
-
-/// The longest packet Opus makes: 120 ms.
-const MAX_FRAME: usize = RATE as usize * 120 / 1000;
-
-/// The Opus decoder and the state used to conceal missing packets.
-struct Opus {
-    decoder: remoteman_audio::Decoder,
-    /// The number of the last packet that was taken, and how many samples of each channel it held.
-    last: Option<u32>,
-    frame: usize,
-    scratch: Vec<f32>,
-    concealed: u64,
-}
-
-impl Opus {
-    fn new() -> Result<Self> {
-        let decoder = remoteman_audio::Decoder::new(remoteman_audio::Channels::Stereo)?;
-        Ok(Self { decoder, last: None, frame: RATE as usize / 100, scratch: vec![0.0; MAX_FRAME * CHANNELS], concealed: 0 })
-    }
-
-    /// One packet's sound, both channels interleaved, added to `out`, with whatever packets
-    /// went missing before it made up first.
-    fn take(&mut self, packet: &Item, out: &mut VecDeque<f32>) {
-        let frame_us = (self.frame as u64 * 1_000_000 / RATE as u64).max(1);
-        let missing = match gap(self.last, packet.seq, packet.start, frame_us) {
-            Gap::Stale => return,
-            Gap::None => 0,
-            Gap::Conceal(n) => n,
-            Gap::Resync => {
-                let _ = self.decoder.reset();
-                0
+        let device = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(device)) => device,
+            Ok(Err(e)) => {
+                quit.store(true, Ordering::Relaxed);
+                stop_event.signal();
+                let _ = thread.join();
+                return Err(e);
+            }
+            Err(_) => {
+                quit.store(true, Ordering::Relaxed);
+                stop_event.signal();
+                anyhow::bail!("the sound device didn't answer");
             }
         };
-        for i in 0..missing {
-            // The last one missing may be in this packet's in-band copy (if the host put one
-            // there); the others, and that one without it, are guessed from the sound before.
-            let fec = i + 1 == missing && !packet.data.is_empty();
-            let samples = self.frame * CHANNELS;
-            let made = if fec { self.decoder.decode_to_slice(&packet.data, &mut self.scratch[..samples], true) } else { self.decoder.decode_to_slice(&[], &mut self.scratch[..samples], false) };
-            let made = match made {
-                Ok(n) => n,
-                // The copy isn't there (or this packet is not one): guess instead.
-                Err(_) if fec => self.decoder.decode_to_slice(&[], &mut self.scratch[..samples], false).unwrap_or(0),
-                Err(_) => 0,
-            };
-            out.extend(self.scratch[..made * CHANNELS].iter().copied());
-            self.concealed += 1;
+        say!("sound: playing through {device}");
+        Ok(Self { inbox, stats, packets, quit, stop_event, started: Instant::now(), thread: Some(thread) })
+    }
+
+    /// Push one network audio packet (plain Opus or RFC-2198 RED) with monotonic arrival timestamp
+    /// in microseconds. Never blocks on audio decoding.
+    pub fn push_packet(&self, seq: u32, start: bool, data: &[u8], is_red: bool, arrival_us: u64) {
+        self.packets.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut inbox) = self.inbox.lock() {
+            inbox.push(seq, start, data, is_red, arrival_us);
         }
-        self.last = Some(packet.seq);
-        if packet.data.is_empty() {
-            return;
-        }
-        if let Ok(n) = self.decoder.decode_to_slice(&packet.data, &mut self.scratch, false) {
-            if n > 0 {
-                self.frame = n;
-            }
-            out.extend(self.scratch[..n * CHANNELS].iter().copied());
+    }
+
+    /// Legacy packet push without RED flag (timestamps locally from [`Self::started`]).
+    #[allow(dead_code)]
+    pub fn push(&self, packet: &Packet) {
+        let arrival_us = self.started.elapsed().as_micros() as u64;
+        self.push_packet(packet.seq, packet.start, &packet.data, false, arrival_us);
+    }
+
+    /// Live snapshot of [`JitterBuffer`] playout telemetry and RED recovery counters.
+    pub fn stats(&self) -> JitterStats {
+        self.stats.load()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.quit.store(true, Ordering::Relaxed);
+        self.stop_event.signal();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
 
-fn play(rx: mpsc::Receiver<Item>, ready: &mpsc::Sender<Result<String>>, packets: &AtomicU32, written: &AtomicU32) -> Result<()> {
-    let mut opus = Opus::new()?;
-    // SAFETY: COM calls on this thread, which initialises COM for itself; every pointer handed
-    // over lives through its call, and the render buffer is written within the frames asked for.
+fn drain_inbox(
+    inbox: &Mutex<Inbox>,
+    jitter: &mut JitterBuffer,
+    local_queue: &mut VecDeque<Incoming>,
+    local_free: &mut Vec<Vec<u8>>,
+) {
+    if let Ok(mut guard) = inbox.lock() {
+        if guard.queue.is_empty() {
+            return;
+        }
+        std::mem::swap(&mut guard.queue, local_queue);
+    }
+    for item in local_queue.drain(..) {
+        jitter.push_packet(item.seq, item.start, &item.data, item.is_red, item.arrival_us);
+        local_free.push(item.data);
+    }
+    if !local_free.is_empty()
+        && let Ok(mut guard) = inbox.lock()
+    {
+        guard.recycle(local_free);
+    }
+}
+
+/// RAII guard balancing `CoInitializeEx` with `CoUninitialize` on the WASAPI worker thread.
+struct ComGuard(bool);
+
+impl ComGuard {
+    fn init_mta() -> Self {
+        // SAFETY: initializes COM in the multithreaded apartment for the current worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self(hr == S_OK || hr == S_FALSE)
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balances the matching successful `CoInitializeEx` (`S_OK` or `S_FALSE`) on
+            // this thread after all COM interfaces created later in the scope have been dropped.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn play(
+    mut jitter: JitterBuffer,
+    inbox: Arc<Mutex<Inbox>>,
+    stats: Arc<AtomicJitterStats>,
+    packets: Arc<AtomicU32>,
+    quit: Arc<AtomicBool>,
+    stop_event: Arc<EventHandle>,
+    ready: &mpsc::Sender<Result<String>>,
+) -> Result<()> {
+    let _com = ComGuard::init_mta();
+    // SAFETY: COM is initialized on this thread by `_com` (which drops last, after all COM
+    // interfaces below); every WASAPI buffer slice is bounded by the exact frame count returned
+    // by `GetBufferSize()` / requested from `GetBuffer()`.
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).context("no audio devices")?;
         let device = devices.GetDefaultAudioEndpoint(eRender, eConsole).context("no sound output on this PC")?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("open the sound output")?;
         let format = WAVEFORMATEX {
-            // IEEE float.
+            // IEEE float, 48 kHz stereo.
             wFormatTag: 3,
             nChannels: CHANNELS as u16,
-            nSamplesPerSec: RATE,
-            nAvgBytesPerSec: RATE * CHANNELS as u32 * 4,
+            nSamplesPerSec: SAMPLE_RATE,
+            nAvgBytesPerSec: SAMPLE_RATE * CHANNELS as u32 * 4,
             nBlockAlign: CHANNELS as u16 * 4,
             wBitsPerSample: 32,
             cbSize: 0,
         };
-        // A tenth of a second of buffer (in units of 100 ns); Windows converts to the device's
-        // own rate and layout.
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, 1_000_000, 0, &format, None).context("set the sound output up")?;
-        let size = client.GetBufferSize()?;
-        let render: IAudioRenderClient = client.GetService()?;
-        client.Start()?;
-        let _ = ready.send(Ok("the default output, 48 kHz stereo".into()));
+        let base_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
 
-        let mut queue: VecDeque<f32> = VecDeque::new();
-        let (mut playing, mut underruns, mut dropped) = (false, 0u32, 0u64);
+        // Prefer low-latency event-driven shared mode (`hnsBufferDuration = 0` selects the
+        // minimum glitch-free period buffer, typically 10–20 ms). If an unusual endpoint rejects
+        // `EVENTCALLBACK` or `SetEventHandle`, activate a fresh `IAudioClient` in timed polling
+        // mode so driver state is never reused across failed initialization attempts.
+        let audio_event = EventHandle::new(false)?;
+        let (client, event_driven) = {
+            let ev_client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("open the sound output")?;
+            let ev_ok = ev_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    base_flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    0,
+                    0,
+                    &format,
+                    None,
+                )
+                .and_then(|()| ev_client.SetEventHandle(audio_event.raw()))
+                .is_ok();
+            if ev_ok {
+                (ev_client, true)
+            } else {
+                drop(ev_client);
+                let poll_client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("open the sound output")?;
+                poll_client
+                    .Initialize(AUDCLNT_SHAREMODE_SHARED, base_flags, FALLBACK_BUFFER_100NS, 0, &format, None)
+                    .context("set the sound output up")?;
+                (poll_client, false)
+            }
+        };
+
+        let buffer_frames = client.GetBufferSize()?;
+        let render: IAudioRenderClient = client.GetService()?;
+        // Pre-allocate render scratch once for zero per-frame allocations in the audio loop.
+        let mut render_buf = vec![0.0f32; buffer_frames as usize * CHANNELS];
+        let mut local_queue = VecDeque::with_capacity(MAX_INBOX_PACKETS);
+        let mut local_free = Vec::with_capacity(MAX_FREE_BUFS);
+
+        // Prime the WASAPI buffer with silence before `Start()` as required by event-driven render.
+        if buffer_frames > 0 {
+            let ptr = render.GetBuffer(buffer_frames)?;
+            std::slice::from_raw_parts_mut(ptr as *mut f32, buffer_frames as usize * CHANNELS).fill(0.0);
+            render.ReleaseBuffer(buffer_frames, 0)?;
+        }
+
+        client.Start()?;
+        let mode = if event_driven { "event-driven" } else { "polling" };
+        let _ = ready.send(Ok(format!(
+            "the default output, 48 kHz stereo ({mode}, {} ms buffer, JitterBuffer + RED)",
+            buffer_frames * 1000 / SAMPLE_RATE.max(1)
+        )));
+
+        let handles = [stop_event.raw(), audio_event.raw()];
+        let mut written_frames = 0u64;
         let mut logged = Instant::now();
-        loop {
-            match rx.recv_timeout(Duration::from_millis(5)) {
-                Ok(data) => {
-                    packets.fetch_add(1, Ordering::Relaxed);
-                    opus.take(&data, &mut queue);
-                    while let Ok(data) = rx.try_recv() {
-                        packets.fetch_add(1, Ordering::Relaxed);
-                        opus.take(&data, &mut queue);
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        // In polling fallback, cap queued WASAPI padding to ~20 ms so latency stays minimal even if
+        // the endpoint allocated a larger buffer.
+        let poll_target_frames = (SAMPLE_RATE / 50).min(buffer_frames);
+
+        while !quit.load(Ordering::Relaxed) {
+            if event_driven {
+                let _ = WaitForMultipleObjects(&handles, false, EVENT_WAIT_MS);
+            } else {
+                let _ = WaitForMultipleObjects(&handles[..1], false, 5);
             }
-            if queue.len() > MOST {
-                let over = queue.len() - START;
-                queue.drain(..over);
-                dropped += (over / CHANNELS) as u64;
+            if quit.load(Ordering::Relaxed) {
+                break;
             }
-            if !playing && queue.len() >= START {
-                playing = true;
+
+            drain_inbox(&inbox, &mut jitter, &mut local_queue, &mut local_free);
+
+            let padding = client.GetCurrentPadding()?;
+            let avail = if event_driven {
+                buffer_frames.saturating_sub(padding)
+            } else {
+                poll_target_frames.saturating_sub(padding)
+            };
+            if avail > 0 {
+                let samples = avail as usize * CHANNELS;
+                let pcm = &mut render_buf[..samples];
+                jitter.pull(pcm);
+                let ptr = render.GetBuffer(avail)?;
+                let out = std::slice::from_raw_parts_mut(ptr as *mut f32, samples);
+                out.copy_from_slice(pcm);
+                render.ReleaseBuffer(avail, 0)?;
+                written_frames += u64::from(avail);
             }
-            if playing {
-                let padding = client.GetCurrentPadding()?;
-                let frames = (size - padding).min((queue.len() / CHANNELS) as u32);
-                if frames > 0 {
-                    let buffer = render.GetBuffer(frames)?;
-                    let out = std::slice::from_raw_parts_mut(buffer as *mut f32, frames as usize * CHANNELS);
-                    for (to, from) in out.iter_mut().zip(queue.drain(..frames as usize * CHANNELS)) {
-                        *to = from;
-                    }
-                    render.ReleaseBuffer(frames, 0)?;
-                    written.fetch_add(frames, Ordering::Relaxed);
-                } else if queue.is_empty() && padding == 0 {
-                    // Ran dry: the host stops sending while there is only silence.
-                    playing = false;
-                    underruns += 1;
-                }
-            }
+
+            let snap = jitter.stats();
+            stats.store(snap);
+
             if logged.elapsed() >= Duration::from_secs(10) {
                 logged = Instant::now();
-                say!("sound: {} packets so far, {} frames given to the device, ran dry {underruns} times, {dropped} frames thrown away as late, {} made up for lost packets", opus.concealed, packets.load(Ordering::Relaxed), written.load(Ordering::Relaxed));
+                say!(
+                    "sound: {} packets, {written_frames} frames played, target {} ms, queued {} ms, jitter {:.1} ms, RED recovered {}, concealed {}, dropped {}, rate {:+} ppm",
+                    packets.load(Ordering::Relaxed),
+                    snap.target_depth_frames * 10,
+                    snap.queued_frames * 10,
+                    snap.jitter_us as f64 / 1000.0,
+                    snap.red_recovered,
+                    snap.concealed,
+                    snap.dropped,
+                    snap.rate_ppm,
+                );
             }
         }
         let _ = client.Stop();
@@ -244,115 +433,99 @@ fn play(rx: mpsc::Receiver<Item>, ready: &mpsc::Sender<Result<String>>, packets:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remoteman_audio::{Encoder, FRAME_SAMPLES, FRAME_US, red};
 
-    const F: u64 = 10_000;
-
-    #[test]
-    fn the_next_packet_leaves_no_gap() {
-        assert_eq!(gap(None, 500, false, F), Gap::None);
-        assert_eq!(gap(None, 500, true, F), Gap::None);
-        assert_eq!(gap(Some(7), 8, false, F), Gap::None);
-    }
-
-    #[test]
-    fn missing_packets_are_counted() {
-        assert_eq!(gap(Some(7), 9, false, F), Gap::Conceal(1));
-        assert_eq!(gap(Some(7), 12, false, F), Gap::Conceal(4));
-        // Exactly 100 ms is still made up; one more is not.
-        assert_eq!(gap(Some(0), 10, false, F), Gap::Conceal(9));
-        assert_eq!(gap(Some(0), 11, false, F), Gap::Conceal(10));
-        assert_eq!(gap(Some(0), 12, false, F), Gap::Resync);
-    }
-
-    #[test]
-    fn a_huge_jump_resyncs() {
-        assert_eq!(gap(Some(7), 5_000, false, F), Gap::Resync);
-        assert_eq!(gap(Some(7), 7 + 0x7fff_ffff, false, F), Gap::Resync);
-    }
-
-    #[test]
-    fn the_numbers_wrap() {
-        assert_eq!(gap(Some(u32::MAX), 0, false, F), Gap::None);
-        assert_eq!(gap(Some(u32::MAX), 1, false, F), Gap::Conceal(1));
-        assert_eq!(gap(Some(u32::MAX - 1), 2, false, F), Gap::Conceal(3));
-    }
-
-    #[test]
-    fn a_start_resyncs_without_concealing() {
-        assert_eq!(gap(Some(7), 9, true, F), Gap::Resync);
-        assert_eq!(gap(Some(7), 8, true, F), Gap::Resync);
-        assert_eq!(gap(Some(7), 3, true, F), Gap::Resync);
-    }
-
-    #[test]
-    fn duplicates_and_late_packets_are_stale() {
-        assert_eq!(gap(Some(7), 7, false, F), Gap::Stale);
-        assert_eq!(gap(Some(7), 6, false, F), Gap::Stale);
-        assert_eq!(gap(Some(0), u32::MAX, false, F), Gap::Stale);
-    }
-
-    #[test]
-    fn longer_frames_allow_fewer() {
-        // 20 ms packets: five are 100 ms.
-        assert_eq!(gap(Some(0), 6, false, 20_000), Gap::Conceal(5));
-        assert_eq!(gap(Some(0), 7, false, 20_000), Gap::Resync);
-    }
-
-    /// A synthetic tone through the real encoder, one packet in ten lost: what comes out is as
-    /// long as what went in, the made-up frames carry on with the tone, and a duplicate adds nothing.
-    #[test]
-    fn lost_packets_are_made_up_with_the_tone() {
-        let mut enc = remoteman_audio::Encoder::new(remoteman_audio::Channels::Stereo).unwrap();
-        let packets: Vec<Vec<u8>> = (0..100)
+    fn encode_tone(frames: usize) -> Vec<Vec<u8>> {
+        let mut enc = Encoder::new(Channels::Stereo).unwrap();
+        (0..frames)
             .map(|p| {
-                let frame: Vec<f32> = (0..480)
+                let pcm: Vec<f32> = (0..FRAME_SAMPLES)
                     .flat_map(|i| {
-                        let v = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * (p * 480 + i) as f32 / 48_000.0).sin();
+                        let v = 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (p * FRAME_SAMPLES + i) as f32 / SAMPLE_RATE as f32).sin();
                         [v, v]
                     })
                     .collect();
                 let mut out = [0u8; 1275];
-                let n = enc.encode_to_slice(&frame, &mut out).unwrap();
+                let n = enc.encode_to_slice(&pcm, &mut out).unwrap();
                 out[..n].to_vec()
             })
-            .collect();
-        let mut opus = Opus::new().unwrap();
-        let mut out = VecDeque::new();
-        // The first sequence number is arbitrary, and the run crosses the wrap.
-        let base = u32::MAX - 40;
-        for (p, data) in packets.iter().enumerate() {
-            if p % 10 == 5 {
-                continue;
-            }
-            opus.take(&Item { seq: base.wrapping_add(p as u32), start: p == 0, data: data.clone() }, &mut out);
-            if p == 20 {
-                let before = out.len();
-                opus.take(&Item { seq: base.wrapping_add(20), start: false, data: data.clone() }, &mut out);
-                assert_eq!(out.len(), before, "a duplicate is played");
-            }
-        }
-        assert_eq!(out.len(), 100 * 480 * 2);
-        assert_eq!(opus.concealed, 10);
-        // The frame made up for packet 55 is not silent and no louder than the tone.
-        let v: Vec<f32> = out.iter().copied().collect();
-        let made = &v[55 * 960..56 * 960];
-        let peak = made.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-        assert!((0.1..0.8).contains(&peak), "made-up frame peaks at {peak}");
-        assert!(v.iter().all(|s| s.abs() < 1.0));
+            .collect()
     }
 
     #[test]
-    fn a_long_hole_starts_afresh() {
-        let mut enc = remoteman_audio::Encoder::new(remoteman_audio::Channels::Stereo).unwrap();
-        let frame = vec![0.1f32; 960];
-        let mut buf = [0u8; 1275];
-        let n = enc.encode_to_slice(&frame, &mut buf).unwrap();
-        let data = buf[..n].to_vec();
-        let mut opus = Opus::new().unwrap();
-        let mut out = VecDeque::new();
-        opus.take(&Item { seq: 1, start: true, data: data.clone() }, &mut out);
-        opus.take(&Item { seq: 1000, start: false, data }, &mut out);
-        assert_eq!(opus.concealed, 0);
-        assert_eq!(out.len(), 2 * 480 * 2);
+    fn inbox_and_jitter_buffer_recover_single_loss_with_red_and_zero_concealment() {
+        let packets = encode_tone(20);
+        let inbox = Mutex::new(Inbox::new());
+        let mut jb = JitterBuffer::new(Channels::Stereo, JITTER_FRAMES).unwrap();
+        let mut local_queue = VecDeque::new();
+        let mut local_free = Vec::new();
+        let mut render_buf = vec![0.0f32; FRAME_SAMPLES * CHANNELS];
+
+        let mut packer = red::RedPacker::default();
+        for (i, pkt) in packets.iter().enumerate() {
+            let seq = 100 + i as u32;
+            let (payload, is_red) = packer.pack(seq, pkt, true);
+            // Drop packet 6 on the wire; packet 7 carries RED(prev=6, curr=7).
+            if i == 6 {
+                continue;
+            }
+            inbox.lock().unwrap().push(seq, i == 0, &payload, is_red, i as u64 * FRAME_US);
+            drain_inbox(&inbox, &mut jb, &mut local_queue, &mut local_free);
+            if i >= JITTER_FRAMES {
+                jb.pull(&mut render_buf);
+            }
+        }
+        // Drain remaining buffered frames.
+        for _ in 0..JITTER_FRAMES {
+            jb.pull(&mut render_buf);
+        }
+        let s = jb.stats();
+        assert_eq!(s.red_recovered, 1, "RED must recover dropped packet 6 bit-exact");
+        assert_eq!(s.concealed, 0, "no PLC needed when RED recovers single-packet loss");
+        assert_eq!(s.played, 20);
+        assert!(inbox.lock().unwrap().free.len() <= MAX_FREE_BUFS);
+    }
+
+    #[test]
+    fn inbox_reorders_out_of_order_packets_and_drops_duplicates() {
+        let packets = encode_tone(8);
+        let inbox = Mutex::new(Inbox::new());
+        let mut jb = JitterBuffer::new(Channels::Stereo, JITTER_FRAMES).unwrap();
+        let mut local_queue = VecDeque::new();
+        let mut local_free = Vec::new();
+        let mut render_buf = vec![0.0f32; FRAME_SAMPLES * CHANNELS];
+
+        // Push 0, 2, 1 (out of order) + duplicate 1, then 3..8.
+        let order = [0usize, 2, 1, 1, 3, 4, 5, 6, 7];
+        for (step, &idx) in order.iter().enumerate() {
+            inbox.lock().unwrap().push(idx as u32, idx == 0, &packets[idx], false, step as u64 * FRAME_US);
+        }
+        drain_inbox(&inbox, &mut jb, &mut local_queue, &mut local_free);
+        for _ in 0..8 {
+            jb.pull(&mut render_buf);
+        }
+        let s = jb.stats();
+        assert_eq!(s.played, 8);
+        assert_eq!(s.concealed, 0);
+        assert_eq!(s.late, 1, "duplicate packet 1 counted as late/dropped");
+    }
+
+    #[test]
+    fn atomic_jitter_stats_roundtrip() {
+        let raw = JitterStats {
+            played: 120,
+            concealed: 2,
+            late: 3,
+            skipped: 1,
+            target_depth_frames: 4,
+            queued_frames: 3,
+            jitter_us: 3_400,
+            red_recovered: 9,
+            dropped: 4,
+            rate_ppm: -500,
+        };
+        let atomic = AtomicJitterStats::default();
+        atomic.store(raw);
+        assert_eq!(atomic.load(), raw);
     }
 }

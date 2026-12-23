@@ -9,11 +9,21 @@ struct AdaptiveSize {
 
     /// On for this session (the host's option and the device's wish).
     var on = true
+    /// Interactive gaming mode and smoothed path RTT (µs) for WAN-safe hysteresis.
+    var gaming = false
+    var rttUs: UInt64 = 0
+    static let wanRttThresholdUs: UInt64 = 8_000
+    var isWan: Bool { rttUs >= Self.wanRttThresholdUs }
     private(set) var factor = 1.0
     private var over = 0, under = 0
     private var lastChange = -1e9, lastDown = -1e9, lastUp = -1e9
     /// How long after a step down before a step up; doubles when a step up didn't hold.
     private(set) var upWait = 30.0
+
+    mutating func setWanContext(gaming: Bool, rttUs: UInt64) {
+        self.gaming = gaming
+        self.rttUs = rttUs
+    }
 
     static func size(_ w: Int, _ h: Int, _ f: Double) -> (Int, Int) {
         guard f < 1 else { return (w, h) }
@@ -84,13 +94,21 @@ struct AdaptiveSize {
         let allowed = AdaptiveSize.frameMs(fps)
         let all = AdaptiveSize.allowed(w, h)
         let pixNow = AdaptiveSize.pixels(w, h, factor)
+        let wanOrGaming = gaming || isWan
+        let changeCooldown = wanOrGaming ? 10.0 : 5.0
+        let overNeeded = wanOrGaming ? 5 : 3
         // The encoder works on two frames at once, so it keeps up while one frame takes up to a
         // frame time (measured: 8.05 ms a frame at 2560×1440 against 8.3 ms at 120 Hz, nothing dropped).
-        let slow = encodeMs > AdaptiveSize.tolerance * allowed || dropped * 10 > sent + dropped
+        // On WAN or in Gaming Mode, transient network backpressure in `rm_host_send_frame` can drop
+        // frames while VideoToolbox itself is fast; only count drops as encoder overload when
+        // encode time is actually near the frame budget so WAN jitter never thrashes resolution.
+        let encoderOver = encodeMs > AdaptiveSize.tolerance * allowed
+        let dropOver = dropped * 10 > sent + dropped && (!wanOrGaming || encodeMs > 0.85 * allowed)
+        let slow = encoderOver || dropOver
         if slow {
             over += 1
             under = 0
-            guard over >= 3, now - lastChange >= 5 else { return nil }
+            guard over >= overNeeded, now - lastChange >= changeCooldown else { return nil }
             // Encode time goes roughly with pixels.
             var f = AdaptiveSize.fit(w, h, wanted: pixNow * allowed / encodeMs)
             if f >= factor {
@@ -98,7 +116,7 @@ struct AdaptiveSize {
                 guard let next = all.first(where: { $0 < factor }) else { return nil }
                 f = next
             }
-            if now - lastUp < 15 { upWait = min(upWait * 2, 300) }
+            if now - lastUp < (wanOrGaming ? 60 : 15) { upWait = min(upWait * 2, 300) }
             factor = f
             lastChange = now
             lastDown = now
@@ -106,13 +124,18 @@ struct AdaptiveSize {
             return f
         }
         over = 0
-        guard factor < 1, let up = all.last(where: { $0 > factor }) else {
+        // Hold current resolution against upscaling while Gaming Mode is active to avoid mid-game
+        // stream restarts, decoder resets, and IDR keyframe bursts.
+        guard !gaming, factor < 1, let up = all.last(where: { $0 > factor }) else {
             under = 0
             return nil
         }
         let estimate = encodeMs * AdaptiveSize.pixels(w, h, up) / pixNow
-        under = estimate < 0.7 * allowed ? under + 1 : 0
-        guard under >= 10, now - lastChange >= 5, now - lastDown >= upWait else { return nil }
+        let upHeadroom = isWan ? 0.6 : 0.7
+        let underNeeded = isWan ? 20 : 10
+        let minUpWait = isWan ? max(upWait, 60.0) : upWait
+        under = estimate < upHeadroom * allowed ? under + 1 : 0
+        guard under >= underNeeded, now - lastChange >= changeCooldown, now - lastDown >= minUpWait else { return nil }
         factor = up
         lastChange = now
         lastUp = now

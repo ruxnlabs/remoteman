@@ -3,6 +3,9 @@
 // each display refresh.
 import CoreVideo
 import Metal
+#if canImport(MetalFX)
+import MetalFX
+#endif
 import QuartzCore
 
 private let shaderSource = """
@@ -58,10 +61,12 @@ fragment float4 rm_fragment_hdr(VOut in [[stage_in]], texture2d<float> luma [[te
     float3 nits = 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), float3(1.0 / 0.1593017578125));
     // BT.2020 to Display P3 primaries (linear light): an extended-range P3 layer is what iOS draws
     // with headroom (it doesn't take an extended BT.2020 one), and macOS takes it too.
+    // Clamp out-of-P3 BT.2020 negative linear channels to >= 0.0 so physical Display-P3 light
+    // stays non-negative and MetalFX `.hdr` scaling never sees negative inputs (NaN/ringing).
     const float3x3 toP3 = float3x3(float3(1.3435783, -0.0652975, 0.0028218),
                                    float3(-0.2821797, 1.0757879, -0.0195985),
                                    float3(-0.0613986, -0.0104905, 1.0167767));
-    float3 v = toP3 * (nits / l.sdrWhite);
+    float3 v = max(toP3 * (nits / l.sdrWhite), float3(0.0));
     float m = max(v.r, max(v.g, v.b));
     float room = max(l.headroom - 1.0, 0.001);
     if (m > 1.0) { v *= (1.0 + room * (1.0 - exp(-(m - 1.0) / room))) / m; }
@@ -88,7 +93,102 @@ fragment float4 rm_fragment_cursor_hdr(VOut in [[stage_in]], texture2d<float> te
                                        float3(0.0000000, 0.0000000, 0.9105199));
     return float4(srgbToP3 * lin * a, a);
 }
+
+// Composites a MetalFX-upscaled texture into the framebufferOnly drawable so direct-to-display
+// scanout stays intact while stats and cursor render in the same pass.
+fragment float4 rm_fragment_blit(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    return tex.sample(s, in.uv);
+}
 """
+
+#if canImport(MetalFX)
+@available(macOS 14.0, iOS 16.0, *)
+private final class MetalFXCache {
+    struct Key: Equatable {
+        let videoW: Int
+        let videoH: Int
+        let outW: Int
+        let outH: Int
+        let format: MTLPixelFormat
+        let hdr: Bool
+    }
+
+    private let lock = NSLock()
+    private var key: Key?
+    private var failedKey: Key?
+    private var scaler: MTLFXSpatialScaler?
+    private var inputs: [MTLTexture] = []
+    private var outputs: [MTLTexture] = []
+    private var slot = 0
+
+    func acquire(device: MTLDevice, key newKey: Key) -> (MTLFXSpatialScaler, MTLTexture, MTLTexture)? {
+        lock.lock()
+        defer { lock.unlock() }
+        if failedKey == newKey {
+            return nil
+        }
+        if key != newKey || scaler == nil || inputs.count < 2 || outputs.count < 2 {
+            let desc = MTLFXSpatialScalerDescriptor()
+            desc.inputWidth = newKey.videoW
+            desc.inputHeight = newKey.videoH
+            desc.outputWidth = newKey.outW
+            desc.outputHeight = newKey.outH
+            desc.colorTextureFormat = newKey.format
+            desc.outputTextureFormat = newKey.format
+            desc.colorProcessingMode = newKey.hdr && newKey.format == .rgba16Float ? .hdr : .perceptual
+            guard let nextScaler = desc.makeSpatialScaler(device: device) else {
+                clearLocked()
+                failedKey = newKey
+                return nil
+            }
+            let inDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: newKey.format, width: newKey.videoW, height: newKey.videoH, mipmapped: false)
+            inDesc.usage = nextScaler.colorTextureUsage.union(.renderTarget)
+            inDesc.storageMode = .private
+
+            let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: newKey.format, width: newKey.outW, height: newKey.outH, mipmapped: false)
+            outDesc.usage = nextScaler.outputTextureUsage.union(.shaderRead)
+            outDesc.storageMode = .private
+
+            guard let in0 = device.makeTexture(descriptor: inDesc),
+                  let in1 = device.makeTexture(descriptor: inDesc),
+                  let out0 = device.makeTexture(descriptor: outDesc),
+                  let out1 = device.makeTexture(descriptor: outDesc) else {
+                clearLocked()
+                failedKey = newKey
+                return nil
+            }
+            failedKey = nil
+            key = newKey
+            scaler = nextScaler
+            inputs = [in0, in1]
+            outputs = [out0, out1]
+            slot = 0
+        }
+        guard let scaler else { return nil }
+        let i = slot
+        slot = (slot + 1) & 1
+        return (scaler, inputs[i], outputs[i])
+    }
+
+    func clear() {
+        lock.lock()
+        clearLocked()
+        lock.unlock()
+    }
+
+    private func clearLocked() {
+        key = nil
+        failedKey = nil
+        scaler = nil
+        inputs.removeAll(keepingCapacity: false)
+        outputs.removeAll(keepingCapacity: false)
+        slot = 0
+    }
+}
+#endif
 
 /// One actually presented frame. Only the network leg crosses clocks.
 struct FrameLatency {
@@ -158,7 +258,9 @@ final class VideoRenderer {
     let layer: CAMetalLayer
     private let queue: MTLCommandQueue
     private let library: MTLLibrary
+    private let pipelineLock = NSLock()
     private var pipelines: [String: MTLRenderPipelineState] = [:]
+    private var metalFXStorage: AnyObject?
     private var reportedNoDrawable = false, reportedNoPipeline = false
     /// The stream is HDR (BT.2020, PQ): drawn into a float layer in which 1.0 is SDR white.
     private(set) var hdr = false
@@ -191,10 +293,6 @@ final class VideoRenderer {
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d) else { return nil }
         let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000, overlays: false)
-        lock.lock()
-        inFlightDrawables += 1
-        lastDrawCommitTime = CACurrentMediaTime()
-        lock.unlock()
         cb.commit()
         cb.waitUntilCompleted()
         _ = keep
@@ -230,6 +328,10 @@ final class VideoRenderer {
     }
     private var cursorOverlay = CursorOverlay()
     private var cursorPipelines: [String: MTLRenderPipelineState] = [:]
+
+    /// Invoked on each display link refresh with `(targetTimestamp, duration)` so the session
+    /// can report display vsync phase to the host for display-aligned frame pacing.
+    var onDisplayRefresh: ((CFTimeInterval, CFTimeInterval) -> Void)?
 
     #if os(macOS)
     struct CursorStamp {
@@ -317,21 +419,12 @@ final class VideoRenderer {
         return true
     }
 
+    private static let maxInFlightDrawables = 2
     private var refreshTarget: Double = 0
     private var refreshDuration: Double = 0
     private var lastDrawCommitTime: Double = 0
     private var inFlightDrawables = 0
     private var cursorDeadlineScheduled = false
-
-    /// Records display refresh timing from CADisplayLink so cursor-only redraws can latch
-    /// just before the scanout deadline instead of exhausting the 2-drawable pool at 1000+ Hz.
-    func noteDisplayRefresh(target: Double, duration: Double) {
-        guard target.isFinite, target > 0, duration.isFinite, duration >= 0.001, duration <= 0.1 else { return }
-        lock.lock()
-        refreshTarget = target
-        refreshDuration = duration
-        lock.unlock()
-    }
 
     // Called with lock held. Share the queued draw with incoming video.
     private func endCursorUpdate(changed: Bool) {
@@ -361,40 +454,38 @@ final class VideoRenderer {
                         guard let self else { return }
                         self.lock.lock()
                         self.cursorDeadlineScheduled = false
-                        let start = (self.pending != nil || self.needsRedraw) && Self.onArrival && !self.drawQueued
-                        if start { self.drawQueued = true }
-                        self.lock.unlock()
-                        if start {
-                            self.presentQueue.async { [weak self] in
-                                guard let self else { return }
-                                self.lock.lock()
-                                self.drawQueued = false
-                                self.lock.unlock()
-                                self.draw(sized: false)
-                            }
+                        if self.pending != nil || self.needsRedraw {
+                            self.scheduleDrawLocked()
                         }
+                        self.lock.unlock()
                     }
                 }
                 return
             }
         }
-        let startDraw = !drawQueued
-        if startDraw { drawQueued = true }
+        scheduleDrawLocked()
         lock.unlock()
-        if startDraw {
-            presentQueue.async { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                self.drawQueued = false
-                self.lock.unlock()
-                self.draw(sized: false)
-            }
-        }
     }
     #endif
 
+    /// Records display refresh timing from CADisplayLink (for scanout-aligned cursor latching on
+    /// macOS) and notifies `onDisplayRefresh` on both macOS and iOS/iPadOS.
+    func noteDisplayRefresh(target: Double, duration: Double) {
+        guard target.isFinite, target > 0, duration.isFinite, duration >= 0.001, duration <= 0.1 else { return }
+        lock.lock()
+        #if os(macOS)
+            refreshTarget = target
+            refreshDuration = duration
+        #endif
+        let callback = onDisplayRefresh
+        lock.unlock()
+        callback?(target, duration)
+    }
+
     private func cursorPipeline(_ format: MTLPixelFormat, hdr: Bool) -> MTLRenderPipelineState? {
         let key = "cur-\(format.rawValue)-\(hdr)"
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
         if let p = cursorPipelines[key] { return p }
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = library.makeFunction(name: "rm_vertex")
@@ -488,9 +579,8 @@ final class VideoRenderer {
         guard Self.onArrival else { return draw() }
         syncLayerSize()
         lock.lock()
-        let redraw = needsRedraw
+        if needsRedraw || pending != nil { scheduleDrawLocked() }
         lock.unlock()
-        if redraw { presentQueue.async { [weak self] in self?.draw(sized: false) } }
     }
 
     func takeShownLog() -> [(UInt64, Int64)] {
@@ -524,14 +614,25 @@ final class VideoRenderer {
             // Handed to the window server at once, not held for the next refresh (see `onArrival`).
             // Keep at most 2 drawables in flight: with 3 drawables and onArrival presentation on a
             // 120 Hz display, Metal queues 2-3 frames ahead of scanout (+22 ms latency, +50% jitter).
+            // Keep nextDrawable timeout enabled: our in-flight gate avoids blocking in steady state,
+            // while allowing timeout prevents an indefinite wedge if WindowServer holds drawables
+            // while the window is occluded, minimized, or asleep.
             layer.displaySyncEnabled = false
-            layer.maximumDrawableCount = 2
+            layer.maximumDrawableCount = Self.maxInFlightDrawables
+            layer.allowsNextDrawableTimeout = true
+        #endif
+        #if canImport(MetalFX)
+            if #available(macOS 14.0, iOS 16.0, *) {
+                metalFXStorage = MetalFXCache()
+            }
         #endif
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
     }
 
     private func pipeline(_ format: MTLPixelFormat, hdr: Bool, eightBit: Bool = false) -> MTLRenderPipelineState? {
         let key = "\(format.rawValue)-\(hdr)-\(eightBit)"
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
         if let p = pipelines[key] { return p }
         let d = MTLRenderPipelineDescriptor()
         d.vertexFunction = library.makeFunction(name: "rm_vertex")
@@ -541,6 +642,37 @@ final class VideoRenderer {
         let p = try? device.makeRenderPipelineState(descriptor: d)
         pipelines[key] = p
         return p
+    }
+
+    private func blitPipeline(_ format: MTLPixelFormat) -> MTLRenderPipelineState? {
+        let key = "blit-\(format.rawValue)"
+        pipelineLock.lock()
+        defer { pipelineLock.unlock() }
+        if let p = pipelines[key] { return p }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library.makeFunction(name: "rm_vertex")
+        d.fragmentFunction = library.makeFunction(name: "rm_fragment_blit")
+        d.colorAttachments[0].pixelFormat = format
+        let p = try? device.makeRenderPipelineState(descriptor: d)
+        pipelines[key] = p
+        return p
+    }
+
+    // Called with `lock` held. Keeps at most one draw queued and never dispatches when all
+    // swapchain drawables are already in flight, so newer frames supersede older pending ones.
+    private func scheduleDrawLocked() {
+        guard Self.onArrival, !drawQueued else { return }
+        #if os(macOS)
+            if inFlightDrawables >= Self.maxInFlightDrawables { return }
+        #endif
+        drawQueued = true
+        presentQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.drawQueued = false
+            self.lock.unlock()
+            self.draw(sized: false)
+        }
     }
 
     /// Hand over a decoded frame. Any thread. The newest frame wins.
@@ -553,24 +685,10 @@ final class VideoRenderer {
         lock.lock()
         if pending != nil { superseded += 1 }
         pending = f
-        lock.unlock()
         // One draw waiting at a time: frames that come while it waits only replace what it will
         // draw, so that a burst never queues up drawables (newest wins, as at the tick).
-        if Self.onArrival {
-            lock.lock()
-            let start = !drawQueued
-            drawQueued = true
-            lock.unlock()
-            if start {
-                presentQueue.async { [weak self] in
-                    guard let self else { return }
-                    self.lock.lock()
-                    self.drawQueued = false
-                    self.lock.unlock()
-                    self.draw(sized: false)
-                }
-            }
-        }
+        scheduleDrawLocked()
+        lock.unlock()
     }
     private var drawQueued = false
 
@@ -588,6 +706,11 @@ final class VideoRenderer {
         #endif
         needsRedraw = true
         lock.unlock()
+        #if canImport(MetalFX)
+            if #available(macOS 14.0, iOS 16.0, *), let cache = metalFXStorage as? MetalFXCache {
+                cache.clear()
+            }
+        #endif
         // The next session starts with the whole picture in view.
         zoom = 1
         zoomOrigin = .zero
@@ -652,8 +775,10 @@ final class VideoRenderer {
         return (ty, tc, y, c, eightBit)
     }
 
-    /// One pass for video and optional live controls. Probes and saved images
-    /// request the video alone, independently of zoom.
+    /// One pass for video and optional live controls (or 3-pass MetalFX spatial upscale when
+    /// upscaling a lower-resolution stream to a high-DPI panel, while keeping the drawable
+    /// `framebufferOnly = true` for direct-to-display scanout). Probes and saved images request
+    /// the video alone, independently of zoom.
     func encode(
         _ pb: CVPixelBuffer?, into target: MTLTexture, format: MTLPixelFormat, commandBuffer: MTLCommandBuffer, zoomed: Bool = true,
         room: Float? = nil, overlays: Bool = true
@@ -661,64 +786,133 @@ final class VideoRenderer {
         // An HDR picture into a float target keeps its light; into any other (a screenshot) it is
         // eased down to SDR white.
         let float = format == .rgba16Float
+        if pb != nil, pipeline(format, hdr: hdr) == nil, !reportedNoPipeline {
+            reportedNoPipeline = true
+            print("remoteman: no pipeline for format \(format.rawValue), HDR \(hdr)")
+        }
+        var keep: [Any] = []
+        let tw = Double(target.width), th = Double(target.height)
+        var upscaledTexture: MTLTexture?
+        var videoDims: (vw: Double, vh: Double, rect: CGRect)?
+        var directVideo: (ty: MTLTexture, tc: MTLTexture, p: MTLRenderPipelineState, rect: CGRect, vw: Double, vh: Double)?
+
+        if let pb, let (ty, tc, ky, kc, eightBit) = textures(pb), let p = pipeline(format, hdr: hdr, eightBit: eightBit) {
+            let videoW = CVPixelBufferGetWidth(pb), videoH = CVPixelBufferGetHeight(pb)
+            let vw = Double(videoW), vh = Double(videoH)
+            let r = videoRect(in: CGSize(width: tw, height: th), zoomed: zoomed)
+            let outW = max(1, Int(r.width.rounded())), outH = max(1, Int(r.height.rounded()))
+            keep = [ky, kc, pb]
+
+            #if canImport(MetalFX)
+            if #available(macOS 14.0, iOS 16.0, *),
+               (!zoomed || zoom <= 1),
+               (outW > videoW || outH > videoH), outW >= videoW, outH >= videoH,
+               videoW > 0, videoH > 0, outW <= target.width, outH <= target.height,
+               MTLFXSpatialScalerDescriptor.supportsDevice(device),
+               let fxCache = metalFXStorage as? MetalFXCache,
+               let (scaler, inTex, outTex) = fxCache.acquire(
+                   device: device,
+                   key: MetalFXCache.Key(videoW: videoW, videoH: videoH, outW: outW, outH: outH, format: format, hdr: hdr)
+               ),
+               blitPipeline(format) != nil
+            {
+                // Pass 1: YCbCr -> RGB/HDR into cached video-resolution intermediate texture.
+                let colorPass = MTLRenderPassDescriptor()
+                colorPass.colorAttachments[0].texture = inTex
+                colorPass.colorAttachments[0].loadAction = .dontCare
+                colorPass.colorAttachments[0].storeAction = .store
+                if let colorEnc = commandBuffer.makeRenderCommandEncoder(descriptor: colorPass) {
+                    var fullQuad = SIMD4<Float>(1, 1, 0, 0)
+                    colorEnc.setRenderPipelineState(p)
+                    colorEnc.setVertexBytes(&fullQuad, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                    colorEnc.setFragmentTexture(ty, index: 0)
+                    colorEnc.setFragmentTexture(tc, index: 1)
+                    if hdr {
+                        var light = SIMD2<Float>(max(sdrWhite, 1), float ? (room ?? max(headroom(), 1)) : 1)
+                        colorEnc.setFragmentBytes(&light, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
+                    }
+                    colorEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                    colorEnc.endEncoding()
+
+                    // Pass 2: MetalFX Spatial Scaler into cached output-resolution texture.
+                    scaler.colorTexture = inTex
+                    scaler.outputTexture = outTex
+                    scaler.inputContentWidth = videoW
+                    scaler.inputContentHeight = videoH
+                    scaler.encode(commandBuffer: commandBuffer)
+
+                    upscaledTexture = outTex
+                    videoDims = (vw, vh, r)
+                    keep.append(inTex)
+                    keep.append(outTex)
+                }
+            }
+            #endif
+
+            if upscaledTexture == nil {
+                directVideo = (ty, tc, p, r, vw, vh)
+                videoDims = (vw, vh, r)
+            }
+        }
+
+        // Final pass onto `target` (keeps `layer.framebufferOnly = true` intact): either composites
+        // the MetalFX-upscaled texture or converts YCbCr directly, then overlays stats & cursor.
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         pass.colorAttachments[0].storeAction = .store
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return [] }
-        var keep: [Any] = []
-        if pb != nil, pipeline(format, hdr: hdr) == nil, !reportedNoPipeline {
-            reportedNoPipeline = true
-            print("remoteman: no pipeline for format \(format.rawValue), HDR \(hdr)")
-        }
-        if let pb, let (ty, tc, ky, kc, eightBit) = textures(pb), let p = pipeline(format, hdr: hdr, eightBit: eightBit) {
-            let tw = Double(target.width), th = Double(target.height)
-            let vw = Double(CVPixelBufferGetWidth(pb)), vh = Double(CVPixelBufferGetHeight(pb))
-            // The same rectangle input is mapped through, here in the target's pixels.
-            _ = (vw, vh)
-            let r = videoRect(in: CGSize(width: tw, height: th), zoomed: zoomed)
+
+        if let outTex = upscaledTexture, let (_, _, r) = videoDims, let bp = blitPipeline(format) {
             var uniforms = SIMD4<Float>(
                 Float(r.width / tw), Float(r.height / th), Float((r.midX / tw) * 2 - 1), Float(1 - (r.midY / th) * 2))
-            enc.setRenderPipelineState(p)
+            enc.setRenderPipelineState(bp)
             enc.setVertexBytes(&uniforms, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-            enc.setFragmentTexture(ty, index: 0)
-            enc.setFragmentTexture(tc, index: 1)
+            enc.setFragmentTexture(outTex, index: 0)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        } else if let dv = directVideo {
+            let r = dv.rect
+            var uniforms = SIMD4<Float>(
+                Float(r.width / tw), Float(r.height / th), Float((r.midX / tw) * 2 - 1), Float(1 - (r.midY / th) * 2))
+            enc.setRenderPipelineState(dv.p)
+            enc.setVertexBytes(&uniforms, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+            enc.setFragmentTexture(dv.ty, index: 0)
+            enc.setFragmentTexture(dv.tc, index: 1)
             if hdr {
                 var light = SIMD2<Float>(max(sdrWhite, 1), float ? (room ?? max(headroom(), 1)) : 1)
                 enc.setFragmentBytes(&light, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
             }
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            keep = [ky, kc, pb]
+        }
 
-            if overlays {
-                #if REMOTEMAN_METAL_STATS
-                    statsTexture.encode(into: target, encoder: enc, commandBuffer: commandBuffer) {
-                        cursorPipeline(format, hdr: float)
-                    }
-                #endif
-                // Keep the captured host cursor above the card.
-                lock.lock()
-                let cur = cursorOverlay
-                lock.unlock()
-                if cur.visible, let curTex = cur.texture, vw > 0, vh > 0,
-                    let cp = cursorPipeline(format, hdr: float && hdr)
-                {
-                    let k = r.width / vw
-                    let cw = Double(cur.width) * k
-                    let ch = Double(cur.height) * k
-                    let cx = r.minX + Double(cur.x) * r.width - Double(cur.hotX) * k
-                    let cy = r.minY + Double(cur.y) * r.height - Double(cur.hotY) * k
-                    let midX = cx + cw * 0.5
-                    let midY = cy + ch * 0.5
-                    var curU = SIMD4<Float>(
-                        Float(cw / tw), Float(ch / th), Float((midX / tw) * 2 - 1), Float(1 - (midY / th) * 2))
-                    enc.setRenderPipelineState(cp)
-                    enc.setVertexBytes(&curU, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-                    enc.setFragmentTexture(curTex, index: 0)
-                    enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    keep.append(curTex)
+        if let (vw, vh, r) = videoDims, overlays {
+            #if REMOTEMAN_METAL_STATS
+                statsTexture.encode(into: target, encoder: enc, commandBuffer: commandBuffer) {
+                    cursorPipeline(format, hdr: float)
                 }
+            #endif
+            // Keep the captured host cursor above the card.
+            lock.lock()
+            let cur = cursorOverlay
+            lock.unlock()
+            if cur.visible, let curTex = cur.texture, vw > 0, vh > 0,
+                let cp = cursorPipeline(format, hdr: float && hdr)
+            {
+                let k = r.width / vw
+                let cw = Double(cur.width) * k
+                let ch = Double(cur.height) * k
+                let cx = r.minX + Double(cur.x) * r.width - Double(cur.hotX) * k
+                let cy = r.minY + Double(cur.y) * r.height - Double(cur.hotY) * k
+                let midX = cx + cw * 0.5
+                let midY = cy + ch * 0.5
+                var curU = SIMD4<Float>(
+                    Float(cw / tw), Float(ch / th), Float((midX / tw) * 2 - 1), Float(1 - (midY / th) * 2))
+                enc.setRenderPipelineState(cp)
+                enc.setVertexBytes(&curU, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                enc.setFragmentTexture(curTex, index: 0)
+                enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                keep.append(curTex)
             }
         }
         enc.endEncoding()
@@ -728,6 +922,15 @@ final class VideoRenderer {
     /// Draw the newest frame if there is one that hasn't been shown. Call at each display refresh.
     func draw(sized: Bool = true) {
         lock.lock()
+        #if os(macOS)
+            // Never block presentQueue waiting inside nextDrawable() when all swapchain drawables
+            // are already in flight: leave the newest frame in `pending` so subsequent decoded
+            // frames supersede it, and let completion trigger the next draw immediately.
+            if Self.onArrival, inFlightDrawables >= Self.maxInFlightDrawables {
+                lock.unlock()
+                return
+            }
+        #endif
         #if REMOTEMAN_METAL_STATS
             let ticket = pending.map { _ in presentationDiagnostics.beginFrame() }
         #endif
@@ -737,8 +940,15 @@ final class VideoRenderer {
         let frame = current
         let redraw = needsRedraw
         needsRedraw = false
+        guard fresh != nil || redraw else {
+            lock.unlock()
+            return
+        }
+        #if os(macOS)
+            inFlightDrawables += 1
+            lastDrawCommitTime = CACurrentMediaTime()
+        #endif
         lock.unlock()
-        guard fresh != nil || redraw else { return }
         // With no picture the layer is black whatever its size: a few pixels then, so that the
         // full-size buffers behind the view go back until there is a picture again.
         if sized {
@@ -750,9 +960,13 @@ final class VideoRenderer {
         #endif
         let drawable = layer.nextDrawable()
         guard let drawable, let cb = queue.makeCommandBuffer() else {
-            #if REMOTEMAN_METAL_STATS
-                if redraw { setNeedsRedraw() }
+            lock.lock()
+            #if os(macOS)
+                inFlightDrawables = max(0, inFlightDrawables - 1)
             #endif
+            if let fresh, pending == nil { pending = fresh }
+            if redraw || fresh != nil { needsRedraw = true }
+            lock.unlock()
             if !reportedNoDrawable { reportedNoDrawable = true; print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))") }
             return
         }
@@ -804,6 +1018,9 @@ final class VideoRenderer {
             if let self {
                 self.lock.lock()
                 self.inFlightDrawables = max(0, self.inFlightDrawables - 1)
+                if self.pending != nil || self.needsRedraw {
+                    self.scheduleDrawLocked()
+                }
                 self.lock.unlock()
             }
             #endif
@@ -823,12 +1040,6 @@ final class VideoRenderer {
                 self.lock.unlock()
             }
         }
-        #if os(macOS)
-        lock.lock()
-        inFlightDrawables += 1
-        lastDrawCommitTime = CACurrentMediaTime()
-        lock.unlock()
-        #endif
         cb.commit()
         if let came {
             let ms = Double(DispatchTime.now().uptimeNanoseconds - came) / 1e6

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Result;
-use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FileHeader};
+use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FLAG_RED, FLAG_START, FileHeader};
 use remoteman_core::{BlobEvent, Client, CursorShape, Display, Frame, Handler, Message, Mode, Options, Packet, StreamInfo};
 
 use crate::decode::{Decoder, Picture};
@@ -235,11 +235,22 @@ impl Handler for Feed {
         }
     }
 
-    fn sound(&mut self, packet: &Packet) {
-        // The player keeps a few packets ahead and conceals the ones that never come.
+    fn supports_sound_red(&self) -> bool {
+        true
+    }
+
+    fn sound_with_flags(&mut self, packet: &Packet, flags: u8) {
+        // The player keeps an adaptive jitter buffer, recovers single-packet loss bit-exact
+        // via RFC-2198 RED, and conceals any remaining gaps.
         if let Some(player) = self.shared.sound.lock().unwrap().as_ref() {
-            player.push(remoteman_audio::Packet { seq: packet.seq, capture_us: packet.time_us, data: packet.data.clone() });
+            let arrival_us = crate::monotonic_us().max(0) as u64;
+            let is_red = flags & FLAG_RED != 0;
+            player.push_packet(packet.seq, packet.start, &packet.data, is_red, arrival_us);
         }
+    }
+
+    fn sound(&mut self, packet: &Packet) {
+        self.sound_with_flags(packet, if packet.start { FLAG_START } else { 0 });
     }
 
     fn rumble(&mut self, pad: u8, large: u8, small: u8) {
@@ -537,7 +548,7 @@ impl Session {
         } else if !on {
             if let Some(p) = player.take() {
                 let s = p.stats();
-                println!("sound: {} packets played, {} concealed, {} late, {} skipped", s.played, s.concealed, s.late, s.skipped);
+                println!("sound: {} packets played, {} RED recovered, {} concealed, {} late, {} skipped", s.played, s.red_recovered, s.concealed, s.late, s.skipped);
             }
         }
         self.client.send_message(Message::Sound { on, channels: 0 });

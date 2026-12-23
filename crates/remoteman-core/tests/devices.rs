@@ -115,7 +115,21 @@ fn devices_are_listed_dropped_revoked_and_forgotten() {
             _ => {}
         }
     };
-    assert_eq!(told, ["video", "clipboard", "parity"]);
+    assert_eq!(
+        told,
+        [
+            "video",
+            "clipboard",
+            "parity",
+            "fec_interleaved_v1",
+            "lost_dgram_v1",
+            "vsync_phase_v1",
+            "wan_feedback_v1",
+            "gaming_hint_v1",
+            "frag_nack_v1",
+            "sound_red_v1",
+        ]
+    );
 
     // Dropped: the client is told why, the host keeps listening and still trusts it.
     assert!(host.drop_client());

@@ -67,6 +67,11 @@ final class VideoDecoder {
     private var session: VTDecompressionSession?
     private var format: CMFormatDescription?
     private var formatKey: [UInt8] = []
+    private var nalRanges: [Range<Int>] = []
+    private var payloadRanges: [Range<Int>] = []
+    private var obus: [AV1OBU] = []
+    private var parameterSets: [[UInt8]] = []
+    private var nextFormatKey: [UInt8] = []
     private(set) var usingHardware = false
 
     /// `onFrame` and `onError` are called on VideoToolbox's threads.
@@ -99,26 +104,38 @@ final class VideoDecoder {
     func decode(_ data: UnsafeRawBufferPointer, key: Bool, number: UInt32, captureUs: UInt64, ageUs: Int64 = -1,
                 receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds, hostTiming: HostFrameTiming = .init()) throws {
         let bytes = data.bindMemory(to: UInt8.self)
-        var payload: [UInt8]
+        payloadRanges.removeAll(keepingCapacity: true)
+        var totalPayloadBytes = 0
+
         switch info.codec {
         case .hevc:
-            let au = parseHEVCAccessUnit(bytes)
-            if !au.parameterSets.isEmpty {
-                var k: [UInt8] = []
-                for p in au.parameterSets {
-                    k += p
-                    k.append(0xff)
-                }
-                if k != formatKey {
-                    try makeSession(hevcFormatDescription(parameterSets: au.parameterSets))
-                    formatKey = k
+            scanAnnexBNALRanges(bytes, into: &nalRanges)
+            parameterSets.removeAll(keepingCapacity: true)
+            for r in nalRanges where !r.isEmpty {
+                let type = (bytes[r.lowerBound] >> 1) & 0x3f
+                switch type {
+                case 32, 33, 34:
+                    parameterSets.append(Array(UnsafeBufferPointer(rebasing: bytes[r])))
+                case 35:
+                    continue  // access unit delimiter
+                default:
+                    payloadRanges.append(r)
+                    totalPayloadBytes += 4 + r.count
                 }
             }
-            payload = au.lengthPrefixed
+            if !parameterSets.isEmpty {
+                nextFormatKey.removeAll(keepingCapacity: true)
+                for p in parameterSets {
+                    nextFormatKey.append(contentsOf: p)
+                    nextFormatKey.append(0xff)
+                }
+                if nextFormatKey != formatKey {
+                    try makeSession(hevcFormatDescription(parameterSets: parameterSets))
+                    formatKey = nextFormatKey
+                }
+            }
         case .av1:
-            let obus = try av1OBUs(bytes)
-            payload = []
-            payload.reserveCapacity(bytes.count)
+            try scanAV1OBUs(bytes, into: &obus)
             for o in obus {
                 switch o.type {
                 // Temporal delimiter, tile list, padding: not in a sample. Metadata (HDR mastering
@@ -126,39 +143,61 @@ final class VideoDecoder {
                 // that carries it (2026-11-20), and the light levels also come as stream_light.
                 case 2, 5, 8, 15: continue
                 case 1:
-                    let whole = Array(UnsafeBufferPointer(rebasing: bytes[o.whole]))
-                    if whole != formatKey {
+                    let slice = UnsafeBufferPointer(rebasing: bytes[o.whole])
+                    if slice.count != formatKey.count || !slice.elementsEqual(formatKey) {
+                        let whole = Array(slice)
                         let p = (o.payload.lowerBound - o.whole.lowerBound)..<(o.payload.upperBound - o.whole.lowerBound)
                         try makeSession(av1FormatDescription(sequenceHeaderOBU: whole, payload: p))
                         formatKey = whole
                     }
-                    payload.append(contentsOf: whole)
+                    payloadRanges.append(o.whole)
+                    totalPayloadBytes += o.whole.count
                 default:
-                    payload.append(contentsOf: UnsafeBufferPointer(rebasing: bytes[o.whole]))
+                    payloadRanges.append(o.whole)
+                    totalPayloadBytes += o.whole.count
                 }
             }
         }
         guard let session, let format else {
             throw BitstreamError("frame \(number) arrived before any keyframe with parameters")
         }
-        guard !payload.isEmpty else { return }
+        guard totalPayloadBytes > 0 else { return }
 
+        // Write filtered / length-prefixed frame bytes directly into the CMBlockBuffer memory
+        // block in one pass, avoiding an intermediate per-frame Swift [UInt8] allocation + copy.
         var block: CMBlockBuffer?
         var st = CMBlockBufferCreateWithMemoryBlock(
-            allocator: nil, memoryBlock: nil, blockLength: payload.count, blockAllocator: nil,
-            customBlockSource: nil, offsetToData: 0, dataLength: payload.count,
-            flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: totalPayloadBytes,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+            dataLength: totalPayloadBytes, flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &block)
         guard st == 0, let block else { throw BitstreamError("CMBlockBufferCreate: \(st)") }
-        st = payload.withUnsafeBytes {
-            CMBlockBufferReplaceDataBytes(
-                with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: payload.count)
+
+        var lengthAtOffset = 0
+        var totalLength = 0
+        var rawDst: UnsafeMutablePointer<CChar>?
+        st = CMBlockBufferGetDataPointer(
+            block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset,
+            totalLengthOut: &totalLength, dataPointerOut: &rawDst)
+        guard st == 0, let rawDst, lengthAtOffset >= totalPayloadBytes, totalLength >= totalPayloadBytes else {
+            throw BitstreamError("CMBlockBufferGetDataPointer: \(st)")
         }
-        guard st == 0 else { throw BitstreamError("CMBlockBufferReplaceDataBytes: \(st)") }
+        let dst = UnsafeMutableRawPointer(rawDst).assumingMemoryBound(to: UInt8.self)
+        let written: Int
+        switch info.codec {
+        case .hevc:
+            written = writeHEVCLengthPrefixed(from: bytes, ranges: payloadRanges, into: dst)
+        case .av1:
+            written = writeAV1OBUs(from: bytes, ranges: payloadRanges, into: dst)
+        }
+        guard written == totalPayloadBytes else {
+            throw BitstreamError("payload write mismatch: \(written) != \(totalPayloadBytes)")
+        }
 
         var timing = CMSampleTimingInfo(
             duration: .invalid, presentationTimeStamp: CMTime(value: CMTimeValue(captureUs), timescale: 1_000_000),
             decodeTimeStamp: .invalid)
-        var size = payload.count
+        var size = totalPayloadBytes
         var sample: CMSampleBuffer?
         st = CMSampleBufferCreateReady(
             allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1,
@@ -170,7 +209,9 @@ final class VideoDecoder {
         let onFrame = self.onFrame
         let onError = self.onError
         st = VTDecompressionSessionDecodeFrame(
-            session, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
+            session, sampleBuffer: sample,
+            flags: [._EnableAsynchronousDecompression, ._1xRealTimePlayback],
+            infoFlagsOut: nil
         ) { status, _, image, _, _ in
             guard status == 0, let image else {
                 onError("decode of frame \(number) failed: \(status)")
@@ -227,6 +268,10 @@ final class VideoDecoder {
         guard st == 0, let s else {
             throw BitstreamError("no hardware decoder for \(info.label): VTDecompressionSessionCreate \(st)")
         }
+        // Keep Apple silicon's media engine at full real-time clock (especially on fanless
+        // MacBook Air) instead of deferring or power-gating frames.
+        VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         var v: CFTypeRef?
         let pst = withUnsafeMutablePointer(to: &v) {
             VTSessionCopyProperty(

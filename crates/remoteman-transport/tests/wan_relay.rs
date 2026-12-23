@@ -3,14 +3,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, TokioRuntime};
 use remoteman_proto::control::Message;
 use remoteman_transport::relay_wire::{
     DATA_HEADER_LEN, MAX_RMR_PACKET, MSG_DATA, RMR_MAGIC, RmrPacket, encode_peer_addrs, parse_rmr,
 };
 use remoteman_transport::{
-    Expect, Identity, PeerPath, Trust, WanRelay, connect, connect_via_relay,
-    connect_via_relay_socket, listen_with_relay, listen_with_relay_socket, parse_fingerprint,
-    read_message, write_message,
+    Expect, Identity, MagicSocket, PeerPath, TransportTelemetry, Trust, WanRelay,
+    client_config_with_options, connect, connect_via_relay, connect_via_relay_socket,
+    connect_via_relay_with_telemetry, listen_with_options, listen_with_relay,
+    listen_with_relay_socket, parse_fingerprint, read_message, safe_max_datagram_payload,
+    server_config_with_options, transport_config_for_direct_wan, write_message,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -554,4 +557,261 @@ async fn m3_udp_blocked_falls_back_to_tls_tcp_relay() {
     let host_ep = server_task.await.unwrap();
     host_ep.close(0u32.into(), b"done");
     let _ = stop_tx.send(true);
+}
+
+#[tokio::test]
+async fn direct_wan_magic_socket_gso_burst_and_telemetry_after_hole_punch() {
+    let (relay_addr, stop) = spawn_in_process_relay(None).await;
+    let host_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let trust = Arc::new(Trust::in_memory());
+    trust.add(&client_id.fingerprint, "wan-client").unwrap();
+
+    let host_tel = Arc::new(TransportTelemetry::new());
+    let client_tel = Arc::new(TransportTelemetry::new());
+    let relay_cfg = WanRelay::udp(relay_addr, Some("test".into()));
+
+    let (host_ep, host_magic) = listen_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        &host_id,
+        trust,
+        Some(relay_cfg.clone()),
+        false,
+        Some(Arc::clone(&host_tel)),
+    )
+    .unwrap();
+    let host_magic = host_magic.unwrap();
+
+    let host_magic_for_server = Arc::clone(&host_magic);
+    let server_task = tokio::spawn(async move {
+        let conn = host_ep.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        // Wait for client signal that hole-punch upgraded and relay is shut down.
+        let msg = read_message(&mut recv).await.unwrap().unwrap();
+        assert!(matches!(msg, Message::Keyframe));
+
+        // Burst 64 video-sized datagrams to trigger GSO batching over the DirectUdp MagicSocket.
+        let dgram_size = safe_max_datagram_payload(true, false);
+        for seq in 0u16..64 {
+            let mut payload = vec![(seq & 0xff) as u8; dgram_size];
+            payload[0..2].copy_from_slice(&seq.to_le_bytes());
+            conn.send_datagram(payload.into()).unwrap();
+        }
+        write_message(
+            &mut send,
+            &Message::Status {
+                bitrate: Some(64),
+                host_us: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Wait until client finishes reading and sends final ping.
+        let done = read_message(&mut recv).await.unwrap().unwrap();
+        assert!(matches!(done, Message::Ping { id: 99, .. }));
+        let stats = conn.stats();
+        if host_magic_for_server.max_transmit_segments() > 1 {
+            assert!(
+                stats.udp_tx.datagrams > stats.udp_tx.ios,
+                "expected GSO batching (datagrams > ios) on DirectUdp MagicSocket burst: {stats:?}"
+            );
+        }
+        let _ = conn.closed().await;
+        host_ep
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let host_fp_bytes = parse_fingerprint(&host_id.fingerprint).unwrap();
+    let client_fp_bytes = parse_fingerprint(&client_id.fingerprint).unwrap();
+    let (wan_ep, wan_conn, _, client_magic) = connect_via_relay_with_telemetry(
+        relay_cfg,
+        host_fp_bytes,
+        &client_id,
+        Expect::Fingerprint(host_id.fingerprint.clone()),
+        Arc::clone(&client_tel),
+    )
+    .await
+    .unwrap();
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        assert!(!host_magic.may_fragment());
+        assert!(!client_magic.may_fragment());
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if matches!(
+            client_magic.peer_path(&host_fp_bytes),
+            PeerPath::DirectUdp(_)
+        ) && matches!(
+            host_magic.peer_path(&client_fp_bytes),
+            PeerPath::DirectUdp(_)
+        ) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Kill the relay completely so every datagram flows exclusively over DirectUdp.
+    let _ = stop.send(true);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let (mut send, mut recv) = wan_conn.open_bi().await.unwrap();
+    write_message(&mut send, &Message::Keyframe).await.unwrap();
+
+    let dgram_size = safe_max_datagram_payload(true, false);
+    let mut seen = [false; 64];
+    for _ in 0..64 {
+        let dg = tokio::time::timeout(Duration::from_secs(2), wan_conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dg.len(), dgram_size);
+        let seq = u16::from_le_bytes([dg[0], dg[1]]) as usize;
+        assert!(seq < 64 && !seen[seq]);
+        seen[seq] = true;
+    }
+    assert!(seen.iter().all(|&ok| ok));
+
+    let status = read_message(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(
+        status,
+        Message::Status {
+            bitrate: Some(64),
+            ..
+        }
+    ));
+
+    write_message(
+        &mut send,
+        &Message::Ping {
+            id: 99,
+            client_us: 1,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    assert!(host_tel.snapshot().acked_bytes > 0);
+    assert!(client_tel.snapshot().acked_bytes > 0);
+
+    wan_conn.close(0u32.into(), b"done");
+    wan_ep.wait_idle().await;
+    let host_ep = server_task.await.unwrap();
+    host_ep.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn direct_wan_magic_socket_dplpmtud_reaches_1452_mtu() {
+    let host_id = Identity::generate().unwrap();
+    let client_id = Identity::generate().unwrap();
+    let trust = Arc::new(Trust::in_memory());
+    trust.add(&client_id.fingerprint, "direct-wan-client").unwrap();
+
+    let host_tel = Arc::new(TransportTelemetry::new());
+    let client_tel = Arc::new(TransportTelemetry::new());
+
+    let mut srv_cfg = server_config_with_options(
+        &host_id,
+        trust,
+        false,
+        false,
+        Some(Arc::clone(&host_tel)),
+    )
+    .unwrap();
+    srv_cfg.transport_config(Arc::new(transport_config_for_direct_wan(Some(Arc::clone(
+        &host_tel,
+    )))));
+
+    let mut cli_cfg = client_config_with_options(
+        &client_id,
+        Expect::Fingerprint(host_id.fingerprint.clone()),
+        false,
+        false,
+        Some(Arc::clone(&client_tel)),
+    )
+    .unwrap();
+    cli_cfg.transport_config(Arc::new(transport_config_for_direct_wan(Some(Arc::clone(
+        &client_tel,
+    )))));
+
+    let host_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let host_magic = MagicSocket::new(host_sock, None, &host_id, false).unwrap();
+    let host_ep = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        Some(srv_cfg),
+        host_magic.clone(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    let host_addr = host_ep.local_addr().unwrap();
+
+    let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let client_magic = MagicSocket::new(client_sock, None, &client_id, false).unwrap();
+    let mut client_ep = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        client_magic.clone(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    client_ep.set_default_client_config(cli_cfg);
+
+    let server_task = tokio::spawn(async move {
+        let conn = host_ep.accept().await.unwrap().await.unwrap();
+        let dg = tokio::time::timeout(Duration::from_secs(2), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        conn.send_datagram(dg).unwrap();
+        let _ = conn.closed().await;
+        host_ep
+    });
+
+    let conn = client_ep
+        .connect(host_addr, "remoteman")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // Give DPLPMTUD a brief window to probe up from 1200 B to 1452 B over loopback.
+    let target_payload = safe_max_datagram_payload(false, false); // 1400 B
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if conn.stats().path.current_mtu >= 1450
+            && conn.max_datagram_size().is_some_and(|m| m >= target_payload)
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected DPLPMTUD over MagicSocket to reach ~1452 MTU: stats={:?} max_dgram={:?}",
+            conn.stats().path,
+            conn.max_datagram_size()
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Echo a full 1400 B direct-WAN video datagram over MagicSocket!
+    let big = vec![0x5Au8; target_payload];
+    conn.send_datagram(big.clone().into()).unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(2), conn.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&echoed[..], &big[..]);
+    assert!(
+        client_tel.snapshot().current_mtu >= 1450,
+        "GamingCc telemetry should observe discovered direct WAN MTU: {:?}",
+        client_tel.snapshot()
+    );
+
+    conn.close(0u32.into(), b"done");
+    client_ep.wait_idle().await;
+    let host_ep = server_task.await.unwrap();
+    host_ep.close(0u32.into(), b"done");
 }

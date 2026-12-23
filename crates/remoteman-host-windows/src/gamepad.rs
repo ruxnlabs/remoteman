@@ -11,7 +11,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use remoteman_core::Event;
@@ -27,7 +27,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::CreateEventW;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent};
 use windows::Gaming::Input::GamepadButtons;
 use windows::UI::Input::Preview::Injection::{InjectedInputGamepadInfo, InputInjector};
 use windows::core::{GUID, HSTRING, PCWSTR};
@@ -189,18 +189,44 @@ fn find_vigem_paths() -> Vec<String> {
     paths
 }
 
-fn ioctl_overlapped<T>(
+/// Persistent Win32 manual-reset event reused across overlapped `DeviceIoControl` calls on a
+/// single owner (per target or per notification thread), avoiding `CreateEventW` / `CloseHandle`
+/// kernel-handle churn on every gamepad report.
+struct IoEvent(HANDLE);
+
+// SAFETY: owned exclusively by one `VigemTarget` (accessed via `&mut self`) or one rumble thread.
+unsafe impl Send for IoEvent {}
+
+impl IoEvent {
+    fn new() -> windows::core::Result<Self> {
+        // SAFETY: creating an unnamed manual-reset Win32 event.
+        unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map(Self)
+    }
+}
+
+impl Drop for IoEvent {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: valid event handle owned solely by this `IoEvent`.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn ioctl_overlapped_with_event<T>(
     handle: HANDLE,
+    event: &IoEvent,
     code: u32,
     input: *const T,
     in_size: u32,
     output: *mut c_void,
     out_size: u32,
 ) -> windows::core::Result<u32> {
-    // SAFETY: caller ensures `input`/`output` point to live buffers of `in_size`/`out_size` bytes.
+    // SAFETY: caller ensures `input`/`output` point to live buffers of `in_size`/`out_size` bytes,
+    // and `event` is not used concurrently by another overlapped I/O operation.
     unsafe {
-        let event = CreateEventW(None, false, false, PCWSTR::null())?;
-        let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+        let _ = ResetEvent(event.0);
+        let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
         let mut returned = 0u32;
         let res = DeviceIoControl(
             handle,
@@ -219,14 +245,23 @@ fn ioctl_overlapped<T>(
             if err.code() == ERROR_IO_PENDING.to_hresult() {
                 GetOverlappedResult(handle, &ov, &mut returned, true).is_ok()
             } else {
-                let _ = CloseHandle(event);
                 return Err(err);
             }
         };
-        let last = if ok { Ok(returned) } else { Err(windows::core::Error::from_thread()) };
-        let _ = CloseHandle(event);
-        last
+        if ok { Ok(returned) } else { Err(windows::core::Error::from_thread()) }
     }
+}
+
+fn ioctl_overlapped<T>(
+    handle: HANDLE,
+    code: u32,
+    input: *const T,
+    in_size: u32,
+    output: *mut c_void,
+    out_size: u32,
+) -> windows::core::Result<u32> {
+    let event = IoEvent::new()?;
+    ioctl_overlapped_with_event(handle, &event, code, input, in_size, output, out_size)
 }
 
 /// Shared handle to an open ViGEmBus driver instance (`hBusDevice`), wrapped in `Arc` so its
@@ -289,6 +324,7 @@ impl Drop for VigemBusHandle {
 struct VigemTarget {
     bus: Arc<VigemBusHandle>,
     serial: u32,
+    submit_event: IoEvent,
     stop: Arc<AtomicBool>,
     notify_thread: Option<JoinHandle<()>>,
 }
@@ -296,6 +332,7 @@ struct VigemTarget {
 impl VigemTarget {
     fn plug(bus: Arc<VigemBusHandle>, pad: u8, rumble: Option<RumbleSink>) -> windows::core::Result<Self> {
         let serial = u32::from(pad) + 1;
+        let submit_event = IoEvent::new()?;
         let plugin = VigemPluginTarget {
             size: size_of::<VigemPluginTarget>() as u32,
             serial_no: serial,
@@ -303,10 +340,10 @@ impl VigemTarget {
             vendor_id: 0x045E,
             product_id: 0x028E,
         };
-        ioctl_overlapped(bus.0, IOCTL_VIGEM_PLUGIN_TARGET, &plugin, size_of::<VigemPluginTarget>() as u32, std::ptr::null_mut(), 0)?;
+        ioctl_overlapped_with_event(bus.0, &submit_event, IOCTL_VIGEM_PLUGIN_TARGET, &plugin, size_of::<VigemPluginTarget>() as u32, std::ptr::null_mut(), 0)?;
         let ready = VigemSerialRequest { size: size_of::<VigemSerialRequest>() as u32, serial_no: serial };
-        if let Err(e) = ioctl_overlapped(bus.0, IOCTL_VIGEM_WAIT_DEVICE_READY, &ready, size_of::<VigemSerialRequest>() as u32, std::ptr::null_mut(), 0) {
-            let _ = ioctl_overlapped(bus.0, IOCTL_VIGEM_UNPLUG_TARGET, &ready, size_of::<VigemSerialRequest>() as u32, std::ptr::null_mut(), 0);
+        if let Err(e) = ioctl_overlapped_with_event(bus.0, &submit_event, IOCTL_VIGEM_WAIT_DEVICE_READY, &ready, size_of::<VigemSerialRequest>() as u32, std::ptr::null_mut(), 0) {
+            let _ = ioctl_overlapped_with_event(bus.0, &submit_event, IOCTL_VIGEM_UNPLUG_TARGET, &ready, size_of::<VigemSerialRequest>() as u32, std::ptr::null_mut(), 0);
             return Err(e);
         }
 
@@ -320,16 +357,18 @@ impl VigemTarget {
                 .ok()
         }).flatten();
 
-        Ok(Self { bus, serial, stop, notify_thread })
+        Ok(Self { bus, serial, submit_event, stop, notify_thread })
     }
 
     fn rumble_loop(bus: Arc<VigemBusHandle>, serial: u32, pad: u8, stop: Arc<AtomicBool>, sink: RumbleSink) {
+        let Ok(notify_event) = IoEvent::new() else { return };
         let mut last = (0u8, 0u8);
         while !stop.load(Ordering::Relaxed) {
             let mut req = XusbRequestNotification { size: size_of::<XusbRequestNotification>() as u32, serial_no: serial, ..Default::default() };
             let ptr = (&mut req as *mut XusbRequestNotification).cast::<c_void>();
-            let res = ioctl_overlapped(
+            let res = ioctl_overlapped_with_event(
                 bus.0,
+                &notify_event,
                 IOCTL_XUSB_REQUEST_NOTIFICATION,
                 &req,
                 size_of::<XusbRequestNotification>() as u32,
@@ -359,9 +398,9 @@ impl VigemTarget {
         }
     }
 
-    fn submit(&self, report: XusbReport) -> windows::core::Result<()> {
+    fn submit(&mut self, report: XusbReport) -> windows::core::Result<()> {
         let req = XusbSubmitReport { size: size_of::<XusbSubmitReport>() as u32, serial_no: self.serial, report };
-        ioctl_overlapped(self.bus.0, IOCTL_XUSB_SUBMIT_REPORT, &req, size_of::<XusbSubmitReport>() as u32, std::ptr::null_mut(), 0).map(drop)
+        ioctl_overlapped_with_event(self.bus.0, &self.submit_event, IOCTL_XUSB_SUBMIT_REPORT, &req, size_of::<XusbSubmitReport>() as u32, std::ptr::null_mut(), 0).map(drop)
     }
 }
 
@@ -369,7 +408,7 @@ impl Drop for VigemTarget {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let req = VigemSerialRequest { size: size_of::<VigemSerialRequest>() as u32, serial_no: self.serial };
-        let _ = ioctl_overlapped(self.bus.0, IOCTL_VIGEM_UNPLUG_TARGET, &req, size_of::<VigemSerialRequest>() as u32, std::ptr::null_mut(), 0);
+        let _ = ioctl_overlapped_with_event(self.bus.0, &self.submit_event, IOCTL_VIGEM_UNPLUG_TARGET, &req, size_of::<VigemSerialRequest>() as u32, std::ptr::null_mut(), 0);
         // SAFETY: cancel any pending overlapped notification IOCTL before joining.
         let _ = unsafe { CancelIoEx(self.bus.0, None) };
         if let Some(t) = self.notify_thread.take() {
@@ -588,6 +627,7 @@ impl Gamepad {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use super::*;
     use windows::Win32::UI::Input::XboxController::{XINPUT_STATE, XINPUT_VIBRATION, XInputGetState, XInputSetState};
 

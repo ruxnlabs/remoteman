@@ -1,8 +1,8 @@
-// The driver's RGB texture to the encoder's 10-bit limited-range Y'CbCr, written straight into
-// its input. Two kinds of picture come out:
+// The driver's RGB texture to the encoder's 8- or 10-bit limited-range Y'CbCr, written straight
+// into its input. Two kinds of picture come out:
 //
 // - SDR: BT.709 primaries, transfer and matrix. The same numbers as the Linux host's
-//   crates/remoteman-gpu/shaders/convert.comp.
+//   crates/remoteman-gpu/shaders/convert.comp and convert_nv12.comp.
 // - HDR (`pq_out`): BT.2020 primaries, the PQ transfer (SMPTE ST 2084, absolute nits) and the
 //   BT.2020 non-constant-luminance matrix, as docs/PROTOCOL.md ("HDR") asks.
 //
@@ -10,12 +10,15 @@
 // linear light (a 16-bit float scRGB surface: BT.709 primaries, 1.0 = 80 nits), or HDR10
 // (10-bit, already PQ with BT.2020 primaries).
 //
-// Two layouts come out. 4:2:0 in a P010 texture, drawn one plane at a time: `luma` into its
-// full-size 16-bit plane, `chroma` into its half-size plane of Cb,Cr pairs, chroma being the
-// average of each 2x2 block (so it sits in the block's centre, as the stream says). Each sample
-// is 10 bits in the high end of 16, so a code q is written as (q << 6) / 65535. And for 4:4:4,
-// R'G'B' as it is into an R10G10B10A2 texture (`rgb10`), which NVENC converts itself: Direct3D
-// has no planar 4:4:4 texture NVENC takes.
+// Three layouts come out:
+// - 4:2:0 10-bit in a P010 texture (`convert_p010_cs` single-pass compute, or 2-pass `luma` +
+//   `chroma` RTV fallback): each sample is 10 bits in the high end of 16, written as
+//   (q << 6) / 65535 into R16_UNORM / R16G16_UNORM.
+// - 4:2:0 8-bit SDR in an NV12 texture (`convert_nv12_cs` single-pass compute, or 2-pass
+//   `luma_nv12` + `chroma_nv12` RTV fallback): limited-range BT.709 (Y 16..235, CbCr 16..240),
+//   written as q / 255 into R8_UNORM / R8G8_UNORM (half the VRAM bandwidth of P010).
+// - 4:4:4 10-bit R'G'B' as it is into an R10G10B10A2 texture (`rgb10`), which NVENC converts
+//   itself: Direct3D has no planar 4:4:4 texture NVENC takes.
 
 Texture2D<float4> src : register(t0);
 // The pointer, for a picture that has it drawn in: RGBA, colour premultiplied, as painted.
@@ -30,13 +33,15 @@ cbuffer Params : register(b0) {
     uint pq_out;
     // For HDR out from an SDR desktop: where its white goes, in nits.
     float sdr_white_nits;
-    // (Unused: the picture's height.)
+    // The picture's height.
     uint height;
     // 1: draw the pointer, its top left corner at `pointer_at`, `pointer_size` big.
     uint pointer_on;
     int2 pointer_at;
     uint2 pointer_size;
-    uint2 unused;
+    // The picture's width (used by the single-pass compute shader for bounds checks).
+    uint width;
+    uint unused;
 };
 
 float4 corner(uint id : SV_VertexID) : SV_Position {
@@ -114,6 +119,16 @@ float chroma_code(float c) {
     return float(q << 6) / 65535.0;
 }
 
+float luma_code_8(float y) {
+    uint q = (uint)clamp(16.0 + 219.0 * y + 0.5, 0.0, 255.0);
+    return float(q) / 255.0;
+}
+
+float chroma_code_8(float c) {
+    uint q = (uint)clamp(128.0 + 224.0 * c + 0.5, 0.0, 255.0);
+    return float(q) / 255.0;
+}
+
 float luma(float4 at : SV_Position) : SV_Target {
     return luma_code(ycc(int2(at.xy)).x);
 }
@@ -124,9 +139,70 @@ float2 chroma(float4 at : SV_Position) : SV_Target {
     return float2(chroma_code(m.x), chroma_code(m.y));
 }
 
+float luma_nv12(float4 at : SV_Position) : SV_Target {
+    return luma_code_8(ycc(int2(at.xy)).x);
+}
+
+float2 chroma_nv12(float4 at : SV_Position) : SV_Target {
+    int2 p = int2(at.xy) * 2;
+    float2 m = (ycc(p).yz + ycc(p + int2(1, 0)).yz + ycc(p + int2(0, 1)).yz + ycc(p + int2(1, 1)).yz) * 0.25;
+    return float2(chroma_code_8(m.x), chroma_code_8(m.y));
+}
+
 
 
 // 10-bit R'G'B' as it is, for an encoder that converts to 4:4:4 itself (an R10G10B10A2 target).
 float4 rgb10(float4 at : SV_Position) : SV_Target {
     return float4(rgb_out(int2(at.xy)), 1.0);
+}
+
+// Single-pass P010 conversion: each thread handles one 2x2 pixel block, reading the 4 source
+// pixels once and running ycc() (including PQ/BT.2020 math for HDR) once per pixel instead of
+// twice across separate luma and chroma raster passes.
+RWTexture2D<unorm float> out_luma : register(u0);
+RWTexture2D<unorm float2> out_chroma : register(u1);
+
+[numthreads(8, 8, 1)]
+void convert_p010_cs(uint3 tid : SV_DispatchThreadID) {
+    uint2 block = tid.xy;
+    uint2 p = block * 2;
+    if (p.x + 1 >= width || p.y + 1 >= height) return;
+
+    int2 p00 = int2(p);
+    float3 c00 = ycc(p00);
+    float3 c10 = ycc(p00 + int2(1, 0));
+    float3 c01 = ycc(p00 + int2(0, 1));
+    float3 c11 = ycc(p00 + int2(1, 1));
+
+    out_luma[p] = luma_code(c00.x);
+    out_luma[p + uint2(1, 0)] = luma_code(c10.x);
+    out_luma[p + uint2(0, 1)] = luma_code(c01.x);
+    out_luma[p + uint2(1, 1)] = luma_code(c11.x);
+
+    float2 m = (c00.yz + c10.yz + c01.yz + c11.yz) * 0.25;
+    out_chroma[block] = float2(chroma_code(m.x), chroma_code(m.y));
+}
+
+// Single-pass 8-bit NV12 SDR conversion: each thread handles one 2x2 pixel block, reading the 4
+// source pixels once, computing BT.709 limited-range Y'CbCr, and writing 4x R8_UNORM luma samples
+// and 1 averaged R8G8_UNORM CbCr pair (half the VRAM bandwidth of P010).
+[numthreads(8, 8, 1)]
+void convert_nv12_cs(uint3 tid : SV_DispatchThreadID) {
+    uint2 block = tid.xy;
+    uint2 p = block * 2;
+    if (p.x + 1 >= width || p.y + 1 >= height) return;
+
+    int2 p00 = int2(p);
+    float3 c00 = ycc(p00);
+    float3 c10 = ycc(p00 + int2(1, 0));
+    float3 c01 = ycc(p00 + int2(0, 1));
+    float3 c11 = ycc(p00 + int2(1, 1));
+
+    out_luma[p] = luma_code_8(c00.x);
+    out_luma[p + uint2(1, 0)] = luma_code_8(c10.x);
+    out_luma[p + uint2(0, 1)] = luma_code_8(c01.x);
+    out_luma[p + uint2(1, 1)] = luma_code_8(c11.x);
+
+    float2 m = (c00.yz + c10.yz + c01.yz + c11.yz) * 0.25;
+    out_chroma[block] = float2(chroma_code_8(m.x), chroma_code_8(m.y));
 }

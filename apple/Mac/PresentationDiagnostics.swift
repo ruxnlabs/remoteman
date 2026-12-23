@@ -11,6 +11,10 @@ final class PresentationDiagnostics: @unchecked Sendable {
 
     struct Snapshot: Sendable {
         let maximumMs: Double?
+        let rollingP50Ms: Double?
+        let rollingP95Ms: Double?
+        let rollingMaxMs: Double?
+        let rollingCount: Int
         let over10Ms: Int
         let count: Int
         let gridRuns: Int?
@@ -20,6 +24,11 @@ final class PresentationDiagnostics: @unchecked Sendable {
     private struct Frame {
         var gpuNs: Int64 = 0
         var shownNs: Int64 = 0
+    }
+
+    private struct RollingSample {
+        let shownNs: Int64
+        let delayNs: Int64
     }
 
     private struct Grid {
@@ -44,6 +53,8 @@ final class PresentationDiagnostics: @unchecked Sendable {
     // Keep only timestamps, never drawables or video buffers. A missing
     // callback expires when the corresponding ring slot is reused.
     private static let capacity = 64
+    private static let rollingWindowNs: Int64 = 10_000_000_000
+    private static let maxRollingSamples = 4096
     private let lock = NSLock()
     private var session: UInt64 = 0
     private var next = 0
@@ -51,6 +62,8 @@ final class PresentationDiagnostics: @unchecked Sendable {
     private var maximumNs: Int64 = 0
     private var over10Ms = 0
     private var count = 0
+    private var latestShownNs: Int64 = 0
+    private var rollingSamples: [RollingSample] = []
     private var displayID: UInt32?
     private var periodNs: Double?
     private var firstOnDisplay = 0
@@ -59,6 +72,7 @@ final class PresentationDiagnostics: @unchecked Sendable {
 
     init() {
         recent.reserveCapacity(Self.capacity)
+        rollingSamples.reserveCapacity(256)
     }
 
     func reset() {
@@ -68,7 +82,19 @@ final class PresentationDiagnostics: @unchecked Sendable {
             maximumNs = 0
             over10Ms = 0
             count = 0
+            latestShownNs = 0
+            rollingSamples.removeAll(keepingCapacity: true)
             resetGrid()
+        }
+    }
+
+    private func pruneRollingLocked() {
+        let cutoff = latestShownNs - Self.rollingWindowNs
+        if cutoff > 0 {
+            rollingSamples.removeAll { $0.shownNs < cutoff }
+        }
+        if rollingSamples.count > Self.maxRollingSamples {
+            rollingSamples.removeFirst(rollingSamples.count - Self.maxRollingSamples)
         }
     }
 
@@ -138,6 +164,9 @@ final class PresentationDiagnostics: @unchecked Sendable {
             count += 1
             maximumNs = max(maximumNs, delay)
             if delay > 10_000_000 { over10Ms += 1 }
+            if frame.shownNs > latestShownNs { latestShownNs = frame.shownNs }
+            rollingSamples.append(RollingSample(shownNs: frame.shownNs, delayNs: delay))
+            pruneRollingLocked()
         }
     }
 
@@ -147,7 +176,26 @@ final class PresentationDiagnostics: @unchecked Sendable {
             if let periodNs {
                 for time in recent { current.add(time, periodNs: periodNs) }
             }
+            pruneRollingLocked()
+            let rollingP50Ms: Double?
+            let rollingP95Ms: Double?
+            let rollingMaxMs: Double?
+            if rollingSamples.isEmpty {
+                rollingP50Ms = nil
+                rollingP95Ms = nil
+                rollingMaxMs = nil
+            } else {
+                let sorted = rollingSamples.map(\.delayNs).sorted()
+                rollingP50Ms = Double(sorted[sorted.count / 2]) / 1e6
+                let p95Idx = max(0, min(sorted.count - 1, (sorted.count * 95 - 1) / 100))
+                rollingP95Ms = Double(sorted[p95Idx]) / 1e6
+                rollingMaxMs = Double(sorted[sorted.count - 1]) / 1e6
+            }
             return Snapshot(maximumMs: count == 0 ? nil : Double(maximumNs) / 1e6,
+                            rollingP50Ms: rollingP50Ms,
+                            rollingP95Ms: rollingP95Ms,
+                            rollingMaxMs: rollingMaxMs,
+                            rollingCount: rollingSamples.count,
                             over10Ms: over10Ms, count: count,
                             gridRuns: periodNs == nil ? nil : current.runs,
                             refreshHz: periodNs.map { 1e9 / $0 })

@@ -17,7 +17,7 @@
 //!                          text WORDS | textfile PATH | mark NAME
 //!                          sound on|off | mic PACKETS | camera FRAMES | clip WORDS
 //!                          clippng PATH | file PATH | bitrate BITS | resize WxH | keyframe
-//!                          adapt on|off
+//!                          adapt on|off | gaming on|off
 //!                        X and Y are fractions of the display. `textfile` types a file's
 //!                        contents without showing them. `mark` prints how many frames have
 //!                        arrived, to find that moment in a stream saved with --out.
@@ -28,6 +28,7 @@
 //!                        with RM_TESTCLIENT_SAVE=DIR, pictures copied on the host and files
 //!                        it sends are saved there too (files are answered with file_result).
 //!     --adapt on|off     say at once whether the host may send a picture smaller than the display
+//!     --gaming [on|off]  hint interactive gaming mode to the host right after connecting (default on)
 //!     --cursor           draw the cursor ourselves: ask for its shape and position apart
 //!     --pointer-picture N  on a still screen, with the pointer drawn into the picture by the
 //!                        host (no --cursor): move the pointer N times and time each move
@@ -249,8 +250,30 @@ impl Handler for Watcher {
     }
 }
 
+fn parse_on_off(raw: &str) -> Result<bool> {
+    match raw {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        other => bail!("expected 'on' or 'off', got '{other}'"),
+    }
+}
+
+fn parse_gaming_arg(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> bool {
+    match args.peek().map(String::as_str) {
+        Some("on") => {
+            args.next();
+            true
+        }
+        Some("off") => {
+            args.next();
+            false
+        }
+        _ => true,
+    }
+}
+
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let host = args.next().context("usage: remoteman-testclient HOST:PORT [options]")?;
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let (mut state, mut pair, mut size, mut scale, mut refresh, mut secs) = (home.join(".local/state/remoteman"), false, (2752u32, 2064u32), 2.0f32, 120u32, 10u64);
@@ -263,6 +286,7 @@ fn main() -> Result<()> {
     let mut raw_mouse_bench = None::<u32>;
     let mut script = None::<PathBuf>;
     let mut adapt = None::<bool>;
+    let mut gaming = None::<bool>;
     let mut drop_one_in = None::<u32>;
     let mut delay_lost = None::<u32>;
     let mut cursor_motion_ids = 0u32;
@@ -289,6 +313,9 @@ fn main() -> Result<()> {
             "--pointer-demo" => circle = true,
             "--script" => script = Some(value()?.into()),
             "--adapt" => adapt = Some(value()? == "on"),
+            "--gaming" => gaming = Some(parse_gaming_arg(&mut args)),
+            "--gaming=on" => gaming = Some(true),
+            "--gaming=off" => gaming = Some(false),
             "--cursor" => cursor = true,
             "--pointer-picture" => pointer_picture = Some(value()?.parse()?),
             "--pointer-delay" => {
@@ -351,7 +378,10 @@ fn main() -> Result<()> {
     println!("host: {} ({}), features {:?}, fingerprint {}", client.host_name, client.host_os, client.host_features, &client.host_fingerprint[..12]);
 
     if let Some(on) = adapt {
-        client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on) });
+        client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(on), gaming: None });
+    }
+    if let Some(on) = gaming {
+        client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: Some(on) });
     }
     let end = Instant::now() + Duration::from_secs(secs);
     if let Some(path) = &script {
@@ -511,12 +541,16 @@ fn main() -> Result<()> {
                     println!("keyframe asked for at {} frames", seen.lock().unwrap().saved);
                     client.send_message(Message::Keyframe);
                 }
-                "adapt" => client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(rest.trim() == "on") }),
-                "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None, adapt: None }),
+                "adapt" => client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: Some(rest.trim() == "on"), gaming: None }),
+                "gaming" => {
+                    let on = parse_on_off(rest.trim()).with_context(|| format!("line {}: gaming on|off", i + 1))?;
+                    client.send_message(Message::Configure { display: None, bitrate: None, decoders: None, adapt: None, gaming: Some(on) });
+                }
+                "bitrate" => client.send_message(Message::Configure { display: None, bitrate: Some(rest.trim().parse().with_context(|| format!("line {}: bitrate BITS", i + 1))?), decoders: None, adapt: None, gaming: None }),
                 "resize" => {
                     let (w, h) = rest.trim().split_once('x').with_context(|| format!("line {}: resize WxH", i + 1))?;
                     let display = Display { width: w.parse()?, height: h.parse()?, scale, refresh, placement, hdr: false, headroom: 0.0 };
-                    client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None });
+                    client.send_message(Message::Configure { display: Some(display), bitrate: None, decoders: None, adapt: None, gaming: None });
                 }
                 other => bail!("line {}: unknown step {other}", i + 1),
             }
@@ -772,4 +806,35 @@ fn main() -> Result<()> {
         println!("capture to received ms: median {:.2}  p95 {:.2}  p99 {:.2}  (round trip {:.2} ms)", pct(&s.ages, 0.5), pct(&s.ages, 0.95), pct(&s.ages, 0.99), stats.round_trip_us as f64 / 1000.0);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_gaming_arg, parse_on_off};
+
+    #[test]
+    fn parse_on_off_accepts_only_on_and_off() {
+        assert!(parse_on_off("on").unwrap());
+        assert!(!parse_on_off("off").unwrap());
+        assert!(parse_on_off("").is_err());
+        assert!(parse_on_off("true").is_err());
+    }
+
+    #[test]
+    fn parse_gaming_arg_handles_bare_and_explicit_values() {
+        let mut bare = std::iter::empty::<String>().peekable();
+        assert!(parse_gaming_arg(&mut bare));
+
+        let mut followed_by_flag = ["--seconds".to_owned(), "5".to_owned()].into_iter().peekable();
+        assert!(parse_gaming_arg(&mut followed_by_flag));
+        assert_eq!(followed_by_flag.next().as_deref(), Some("--seconds"));
+
+        let mut explicit_on = ["on".to_owned(), "--seconds".to_owned()].into_iter().peekable();
+        assert!(parse_gaming_arg(&mut explicit_on));
+        assert_eq!(explicit_on.next().as_deref(), Some("--seconds"));
+
+        let mut explicit_off = ["off".to_owned(), "--seconds".to_owned()].into_iter().peekable();
+        assert!(!parse_gaming_arg(&mut explicit_off));
+        assert_eq!(explicit_off.next().as_deref(), Some("--seconds"));
+    }
 }

@@ -390,6 +390,7 @@ impl Session {
             bitrate: None,
             decoders: None,
             adapt: None,
+            gaming: None,
         });
         conn.display = display;
 

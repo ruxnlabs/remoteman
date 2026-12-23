@@ -104,9 +104,131 @@ pub fn ended(reason: &str, shown: bool) -> Problem {
     }
 }
 
+/// Combined WAN transport (`Client::wan_stats`) and audio jitter (`JitterBuffer::stats`)
+/// telemetry surfaced in the session status overlay, logs, and engine JSON.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Telemetry {
+    pub rtt_p95_us: u64,
+    pub rtt_jitter_us: u64,
+    pub max_datagram_size: u32,
+    pub repaired: u64,
+    pub nack_repaired: u64,
+    pub reorder_saved: u64,
+    pub freeze_ms_total: u64,
+    pub freeze_ms_max: u64,
+    pub audio_red_recovered: u64,
+    pub audio_concealed: u64,
+    pub audio_target_depth_frames: u32,
+    pub audio_jitter_us: u64,
+    pub audio_rate_ppm: i32,
+    pub audio_active: bool,
+}
+
+impl Telemetry {
+    pub fn from_stats(wan: remoteman_core::WanStats, audio: Option<remoteman_audio::JitterStats>) -> Self {
+        let (audio_active, a) = match audio {
+            Some(s) => (true, s),
+            None => (false, remoteman_audio::JitterStats::default()),
+        };
+        Self {
+            rtt_p95_us: wan.rtt_p95_us,
+            rtt_jitter_us: wan.rtt_jitter_us,
+            max_datagram_size: wan.max_datagram_size,
+            repaired: wan.repaired,
+            nack_repaired: wan.nack_repaired,
+            reorder_saved: wan.reorder_saved,
+            freeze_ms_total: wan.freeze_ms_total,
+            freeze_ms_max: wan.freeze_ms_max,
+            audio_red_recovered: a.red_recovered,
+            audio_concealed: a.concealed,
+            audio_target_depth_frames: a.target_depth_frames,
+            audio_jitter_us: a.jitter_us,
+            audio_rate_ppm: a.rate_ppm,
+            audio_active,
+        }
+    }
+
+    pub fn rtt_p95_ms(&self) -> f64 {
+        self.rtt_p95_us as f64 / 1000.0
+    }
+
+    pub fn jitter_ms(&self) -> f64 {
+        self.rtt_jitter_us as f64 / 1000.0
+    }
+
+    pub fn audio_target_depth_ms(&self) -> u32 {
+        self.audio_target_depth_frames * 10
+    }
+
+    pub fn wan_summary(&self) -> String {
+        format!(
+            "p95 {:.1} ms, jitter {:.1} ms, mtu {} B, fec {}, nack {}, ooo {}, freeze {} ms (max {} ms)",
+            self.rtt_p95_ms(),
+            self.jitter_ms(),
+            self.max_datagram_size,
+            self.repaired,
+            self.nack_repaired,
+            self.reorder_saved,
+            self.freeze_ms_total,
+            self.freeze_ms_max,
+        )
+    }
+
+    pub fn audio_summary(&self) -> String {
+        if !self.audio_active {
+            return "–".to_owned();
+        }
+        format!(
+            "{} ms · RED {} · PLC {}",
+            self.audio_target_depth_ms(),
+            self.audio_red_recovered,
+            self.audio_concealed,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_combines_wan_and_audio_jitter_stats() {
+        let wan = remoteman_core::WanStats {
+            repaired: 12,
+            reorder_saved: 4,
+            max_datagram_size: 1200,
+            rtt_p95_us: 24_500,
+            rtt_jitter_us: 1_800,
+            freeze_ms_total: 42,
+            freeze_ms_max: 18,
+            nack_repaired: 3,
+            ..Default::default()
+        };
+        let audio = remoteman_audio::JitterStats {
+            red_recovered: 7,
+            concealed: 1,
+            target_depth_frames: 3,
+            jitter_us: 2_400,
+            rate_ppm: -350,
+            ..Default::default()
+        };
+        let t = Telemetry::from_stats(wan, Some(audio));
+        assert!((t.rtt_p95_ms() - 24.5).abs() < 1e-6);
+        assert!((t.jitter_ms() - 1.8).abs() < 1e-6);
+        assert_eq!(t.max_datagram_size, 1200);
+        assert_eq!(t.repaired, 12);
+        assert_eq!(t.nack_repaired, 3);
+        assert_eq!(t.reorder_saved, 4);
+        assert_eq!(t.freeze_ms_total, 42);
+        assert_eq!(t.audio_target_depth_ms(), 30);
+        assert_eq!(t.audio_summary(), "30 ms · RED 7 · PLC 1");
+        assert!(t.wan_summary().contains("p95 24.5 ms"));
+        assert!(t.wan_summary().contains("nack 3"));
+
+        let off = Telemetry::from_stats(wan, None);
+        assert!(!off.audio_active);
+        assert_eq!(off.audio_summary(), "–");
+    }
 
     #[test]
     fn a_key_other_than_the_one_given_isnt_a_changed_computer() {

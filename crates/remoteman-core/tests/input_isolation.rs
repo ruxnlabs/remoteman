@@ -254,6 +254,7 @@ fn exercise(worker: bool, ticks: &mpsc::Receiver<i64>) {
             bitrate: None,
             decoders: None,
             adapt: None,
+            gaming: None,
         },
     ]
     .into_iter()

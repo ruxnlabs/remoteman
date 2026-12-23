@@ -4,27 +4,41 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, Link};
-use std::sync::{Arc, Mutex, mpsc};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use remoteman_core::host::{Accept, ClickSample, ClientInfo, HostHandler, InputBackend, InputStamp, Link};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FileHeader, safe_file_name};
+use remoteman_core::media::{BLOB_CLIPBOARD, BLOB_FILE, CLIPBOARD_LIMIT, ClipboardHeader, FileHeader, VsyncDatagram, safe_file_name};
 use remoteman_desktop::clipboard::{self, Clipboard};
 use remoteman_audio::{DefaultSink, MicSource, SpeakerSink};
 use remoteman_core::{BlobEvent, Button, Display, Event, Message, Mode, Packet, Side};
 use remoteman_desktop::VirtualDisplay;
+use remoteman_uhid::{RouteOutcome, RouteState};
 
+use crate::input_timing::{Timing, monotonic_ns};
 use crate::pipeline::{Pipeline, Settings};
+use crate::uhid_router::{UhidRouter, UhidShared};
 
 /// What this host encodes: depends on the GPU (`crate::gpu`).
 fn modes() -> Vec<Mode> {
     crate::gpu::modes()
 }
 
+/// The modes in `host_modes` that the client also decodes, in the client's preferred order
+/// without duplicates.
+fn common_modes(decoders: &[Mode], host_modes: &[Mode]) -> Vec<Mode> {
+    let mut out = Vec::with_capacity(decoders.len().min(host_modes.len()));
+    for &m in decoders {
+        if host_modes.contains(&m) && !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 /// The modes this host encodes among those the client decodes, the client's favourite first.
 fn common(decoders: &[Mode]) -> Vec<Mode> {
-    let ours = modes();
-    decoders.iter().copied().filter(|m| ours.contains(m)).collect()
+    common_modes(decoders, &modes())
 }
 
 /// The first of `modes` that `open` succeeds with, and what it made. A card's encoder can lack
@@ -112,6 +126,9 @@ struct DisplayInput {
     desktop: Arc<VirtualDisplay>,
     size: (u32, u32),
     scale: Arc<AtomicU32>,
+    refresh: u32,
+    linear_pointer_curve: Arc<AtomicBool>,
+    backend_name: &'static str,
 }
 
 struct InputState {
@@ -122,6 +139,9 @@ struct InputState {
     gamepad: Option<crate::gamepad::HostGamepad>,
     last_cursor: Arc<AtomicU64>,
     link: Option<Link>,
+    /// Held by the background flush worker while it holds a temporary `Arc<VirtualDisplay>`
+    /// clone so `close_desktop`'s `Arc::try_unwrap` never races a live flush.
+    flush_gate: Arc<Mutex<()>>,
 }
 
 impl Default for InputState {
@@ -134,23 +154,255 @@ impl Default for InputState {
             gamepad: None,
             last_cursor: Arc::new(AtomicU64::new(u64::MAX)),
             link: None,
+            flush_gate: Arc::new(Mutex::new(())),
         }
     }
 }
 
-/// Dedicated serial input backend for the Linux agent. Runs synchronously on EIS / wlroots
-/// without Tokio overhead, and falls back to the desktop runtime only for async D-Bus calls.
+/// Whether UHID must be treated as disallowed (greeter / login screen or non-user desktop
+/// session outside the user's own `seat0` bus).
+fn is_uhid_disallowed_session(login_screen: Option<bool>, is_own_desktop: bool) -> bool {
+    login_screen.is_some() || !is_own_desktop
+}
+
+/// Whether `start_picture()` should withhold an optimistic linear `PointerCurve` until
+/// either KWin confirms flat acceleration on the UHID mouse or UHID falls back permanently
+/// to EIS/wlroots.
+fn should_gate_linear_pointer_curve(
+    mode: remoteman_uhid::InputBackendMode,
+    is_greeter_or_non_own_desktop: bool,
+    daemon_has_requester: bool,
+    daemon_supports_uhid: bool,
+    existing_permanent_fallback: bool,
+    flat_accel_confirmed: bool,
+) -> bool {
+    if !mode.uses_uhid() || is_greeter_or_non_own_desktop {
+        return false;
+    }
+    if daemon_has_requester && !daemon_supports_uhid {
+        return false;
+    }
+    if existing_permanent_fallback {
+        return false;
+    }
+    !flat_accel_confirmed
+}
+
+/// Sends a linear `Message::PointerCurve` on the active session link when appropriate.
+///
+/// - `from_uhid_flat_accel == true`: KWin confirmed the flat acceleration profile on the
+///   UHID relative mouse, so logical deltas are 1:1 (`gain == display_scale`).
+/// - `from_uhid_flat_accel == false`: UHID fell back permanently; advertise a linear curve
+///   only when the fallback desktop backend (`EIS` / `wlroots`) is itself linear.
+fn maybe_send_linear_pointer_curve(state: &Mutex<InputState>, from_uhid_flat_accel: bool) {
+    let payload = {
+        let st = state.lock().unwrap();
+        let (Some(primary), Some(link)) = (st.primary.as_ref(), st.link.as_ref()) else {
+            return;
+        };
+        if !link.wants_pointer_curve() {
+            return;
+        }
+        let scale = f32::from_bits(primary.scale.load(Ordering::Relaxed)).clamp(1.0, 4.0);
+        let linear = if from_uhid_flat_accel {
+            Some(scale.max(0.25))
+        } else {
+            primary.desktop.pointer_curve_linear_scale(scale)
+        };
+        let Some(linear) = linear else {
+            return;
+        };
+        if primary.linear_pointer_curve.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        pointer_curve_message(linear, scale, primary.refresh).map(|msg| (link.clone(), msg))
+    };
+    if let Some((link, msg)) = payload {
+        link.send_message(msg);
+    }
+}
+
+#[derive(Default)]
+struct FlushPending {
+    primary: bool,
+    second: bool,
+    flushing_primary: bool,
+    flushing_second: bool,
+    stop: bool,
+}
+
+/// Coalescing flush worker for `AgentInputBackend`.
+///
+/// Consecutive buffered events are written synchronously into the EIS / Wayland userspace socket
+/// buffer via `try_inject_sync_no_flush`, then flushed together in one syscall + one compositor
+/// wakeup per burst.
+struct InputFlusher {
+    pending: Arc<(Mutex<FlushPending>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputFlusher {
+    fn start(state: Arc<Mutex<InputState>>, flush_gate: Arc<Mutex<()>>) -> Self {
+        let pending = Arc::new((Mutex::new(FlushPending::default()), Condvar::new()));
+        let p = pending.clone();
+        let thread = std::thread::Builder::new()
+            .name("input-flush".into())
+            .spawn(move || {
+                crate::pipeline::boost_thread_priority();
+                let (lock, cvar) = &*p;
+                loop {
+                    let (flush_primary, flush_second, stop) = {
+                        let mut g = lock.lock().unwrap();
+                        while !g.primary && !g.second && !g.stop {
+                            g = cvar.wait(g).unwrap();
+                        }
+                        let fp = std::mem::take(&mut g.primary);
+                        let fs = std::mem::take(&mut g.second);
+                        g.flushing_primary = fp;
+                        g.flushing_second = fs;
+                        (fp, fs, g.stop)
+                    };
+                    if flush_primary || flush_second {
+                        let _gate = flush_gate.lock().unwrap();
+                        let (primary, second) = {
+                            let st = state.lock().unwrap();
+                            (
+                                flush_primary.then(|| st.primary.as_ref().map(|d| d.desktop.clone())).flatten(),
+                                flush_second.then(|| st.second.as_ref().map(|d| d.desktop.clone())).flatten(),
+                            )
+                        };
+                        if let Some(d) = primary
+                            && let Err(e) = d.flush_sync()
+                        {
+                            tracing::warn!("input flush: {e:#}");
+                        }
+                        if let Some(d) = second
+                            && let Err(e) = d.flush_sync()
+                        {
+                            tracing::warn!("input flush (second): {e:#}");
+                        }
+                        let mut g = lock.lock().unwrap();
+                        g.flushing_primary = false;
+                        g.flushing_second = false;
+                    }
+                    if stop {
+                        break;
+                    }
+                }
+            })
+            .ok();
+        Self { pending, thread }
+    }
+
+    #[cfg(test)]
+    fn new_unstarted() -> Self {
+        Self {
+            pending: Arc::new((Mutex::new(FlushPending::default()), Condvar::new())),
+            thread: None,
+        }
+    }
+
+    fn mark_dirty(&self, primary: bool) {
+        let (lock, cvar) = &*self.pending;
+        let mut g = lock.lock().unwrap();
+        let was_dirty = g.primary || g.second;
+        if primary {
+            g.primary = true;
+        } else {
+            g.second = true;
+        }
+        if !was_dirty {
+            cvar.notify_one();
+        }
+    }
+
+    /// Atomically checks and clears the dirty flag for `primary`, returning `true` if
+    /// buffered EIS/wlroots events must be flushed before injecting on UHID (including
+    /// when the background flusher has popped dirty and is mid-flush).
+    pub fn take_dirty(&self, primary: bool) -> bool {
+        let (lock, _) = &*self.pending;
+        let mut g = lock.lock().unwrap();
+        if primary {
+            std::mem::take(&mut g.primary) || g.flushing_primary
+        } else {
+            std::mem::take(&mut g.second) || g.flushing_second
+        }
+    }
+
+    fn clear_dirty(&self, primary: bool) {
+        let (lock, _) = &*self.pending;
+        let mut g = lock.lock().unwrap();
+        if primary {
+            g.primary = false;
+        } else {
+            g.second = false;
+        }
+    }
+
+    fn stop(&mut self) {
+        {
+            let (lock, cvar) = &*self.pending;
+            let mut g = lock.lock().unwrap();
+            g.stop = true;
+            cvar.notify_one();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for InputFlusher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Dispatches a daemon `/dev/uhid` FD request on the Tokio blocking pool so the
+/// real-time `AgentWorker` thread never blocks behind video frames on the main IPC writer.
+fn dispatch_uhid_request_async(
+    runtime: &tokio::runtime::Handle,
+    shared: Arc<UhidShared>,
+    roles: u8,
+    expected_gen: u64,
+) {
+    runtime.spawn_blocking(move || {
+        if let Err(reason) = shared.request_fds_if_generation(roles, expected_gen) {
+            tracing::warn!(%reason, "UHID FD request failed; using fallback");
+            shared.deliver_denied_if_generation(reason, expected_gen);
+        }
+    });
+}
+
+/// Dedicated serial input backend for the Linux agent. Routes relative mouse, high-res
+/// scroll, keyboard, and eligible absolute pointer events through `UhidRouter` first, then
+/// falls back synchronously to EIS / wlroots (batching consecutive buffered events into one
+/// socket flush per burst) or async D-Bus calls.
 struct AgentInputBackend {
     state: Arc<Mutex<InputState>>,
+    uhid: Arc<Mutex<Option<UhidRouter>>>,
+    uhid_shared: Arc<UhidShared>,
+    locked_hint: Arc<AtomicBool>,
+    timing: Arc<Mutex<Timing>>,
+    timing_enabled: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
+    flusher: Option<InputFlusher>,
+    prioritized: bool,
 }
 
 impl AgentInputBackend {
-    fn inject_event(&self, event: Event, release: bool) -> (bool, bool, Option<Link>) {
+    fn ensure_priority(&mut self) {
+        if !self.prioritized {
+            self.prioritized = true;
+            crate::pipeline::boost_thread_priority();
+        }
+    }
+
+    fn inject_event(&mut self, event: Event, release: bool, flush_now: bool) -> (bool, bool, Option<Link>) {
         // The desktop takes a moment to notice where a new display's pointer has first been
         // put on GNOME Shell 51; KDE EIS and wlroots do not need this settle sleep.
         const SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
-        let (desktop, size, scale, wait, primary_target, link) = {
+        let (use_second, primary_desktop, second_desktop, link) = {
             let mut st = self.state.lock().unwrap();
             if matches!(event, Event::Gamepad { .. }) {
                 if let Some(gamepad) = st.gamepad.as_mut() {
@@ -159,7 +411,31 @@ impl AgentInputBackend {
                 return (true, true, None);
             }
             if let Event::Display(index) = event {
+                let prev = st.target;
                 st.target = index;
+                let prev_flush = if prev != index {
+                    let prev_primary = prev != 1 || st.second.is_none();
+                    let prev_desktop = if prev_primary {
+                        st.primary.as_ref().map(|d| d.desktop.clone())
+                    } else {
+                        st.second.as_ref().map(|d| d.desktop.clone())
+                    };
+                    Some((prev_primary, prev_desktop))
+                } else {
+                    None
+                };
+                drop(st);
+                if let Some((prev_primary, prev_desktop)) = prev_flush {
+                    if let Some(flusher) = &self.flusher {
+                        flusher.clear_dirty(prev_primary);
+                    }
+                    if let Some(d) = prev_desktop {
+                        let _ = d.flush_sync();
+                    }
+                }
+                if let Some(router) = self.uhid.lock().unwrap().as_mut() {
+                    router.on_display_switch(index);
+                }
                 return (true, true, None);
             }
             let pointing = matches!(
@@ -172,13 +448,127 @@ impl AgentInputBackend {
                     | Event::Touch { .. }
             );
             let use_second = st.target == 1 && pointing && st.second.is_some();
-            let (desktop, size, scale, needs_settle) = {
+            if !use_second && st.primary.is_none() {
+                return (false, true, None);
+            }
+            (
+                use_second,
+                st.primary.as_ref().map(|d| d.desktop.clone()),
+                st.second.as_ref().map(|d| d.desktop.clone()),
+                st.link.clone(),
+            )
+        };
+        let primary_target = !use_second;
+        let timing_on = self.timing_enabled.load(Ordering::Relaxed);
+        let send_start = if timing_on { monotonic_ns() } else { 0 };
+        let mut fallback_backend: Option<&'static str> = None;
+        let mut fallback_curve_needed = false;
+
+        {
+            let mut uhid = self.uhid.lock().unwrap();
+            if let Some(router) = uhid.as_mut() {
+                if self.locked_hint.load(Ordering::Acquire) {
+                    router.suspend_if_locked();
+                }
+                // Flush any queued EIS/wlroots fallback events before UHID writes so
+                // hybrid sequences (`click -> key`, `Ctrl+click`) stay strictly FIFO.
+                if router.may_route_event_to_uhid(&event, use_second)
+                    && let Some(flusher) = &self.flusher
+                {
+                    if primary_target {
+                        if flusher.take_dirty(true)
+                            && let Some(d) = primary_desktop.as_deref()
+                        {
+                            let _ = d.flush_sync();
+                        }
+                        if matches!(event, Event::Key { .. })
+                            && flusher.take_dirty(false)
+                            && let Some(d) = second_desktop.as_deref()
+                        {
+                            let _ = d.flush_sync();
+                        }
+                    } else if flusher.take_dirty(false)
+                        && let Some(d) = second_desktop.as_deref()
+                    {
+                        let _ = d.flush_sync();
+                    }
+                }
+                let (outcome, backend) = router.inject(
+                    &event,
+                    use_second,
+                    primary_desktop.as_deref(),
+                    &self.runtime,
+                );
+                fallback_curve_needed = router.take_fallback_curve_pending();
+                match outcome {
+                    RouteOutcome::Handled => {
+                        drop(uhid);
+                        if timing_on {
+                            let send_end = monotonic_ns();
+                            self.timing
+                                .lock()
+                                .unwrap()
+                                .record_send(backend, send_start, send_end, true);
+                        }
+                        return (true, primary_target, link);
+                    }
+                    RouteOutcome::Refused => {
+                        drop(uhid);
+                        if timing_on {
+                            let send_end = monotonic_ns();
+                            self.timing
+                                .lock()
+                                .unwrap()
+                                .record_send(backend, send_start, send_end, false);
+                        }
+                        return (false, primary_target, link);
+                    }
+                    RouteOutcome::Failed => {
+                        drop(uhid);
+                        if fallback_curve_needed {
+                            maybe_send_linear_pointer_curve(&self.state, false);
+                        }
+                        if timing_on {
+                            let send_end = monotonic_ns();
+                            self.timing
+                                .lock()
+                                .unwrap()
+                                .record_send(backend, send_start, send_end, false);
+                        }
+                        return (false, primary_target, link);
+                    }
+                    RouteOutcome::Fallback => {
+                        fallback_backend = Some(backend);
+                    }
+                }
+            }
+        }
+        if fallback_curve_needed {
+            maybe_send_linear_pointer_curve(&self.state, false);
+        }
+
+        let (desktop, size, scale, backend_name, wait, link) = {
+            let mut st = self.state.lock().unwrap();
+            let (desktop, size, scale, backend_name, needs_settle) = {
                 let display = if use_second { st.second.as_ref() } else { st.primary.as_ref() };
-                let Some(display) = display else { return (false, !use_second, None) };
+                let Some(display) = display else {
+                    drop(st);
+                    if timing_on {
+                        let send_end = monotonic_ns();
+                        self.timing.lock().unwrap().record_send(
+                            fallback_backend.unwrap_or("none"),
+                            send_start,
+                            send_end,
+                            false,
+                        );
+                    }
+                    return (false, primary_target, None);
+                };
                 (
                     display.desktop.clone(),
                     display.size,
                     f32::from_bits(display.scale.load(Ordering::Relaxed)),
+                    display.backend_name,
                     display.desktop.needs_first_click_settle(),
                 )
             };
@@ -196,15 +586,45 @@ impl AgentInputBackend {
             } else {
                 None
             };
-            (desktop, size, scale, wait, !use_second, st.link.clone())
+            (desktop, size, scale, backend_name, wait, st.link.clone())
         };
         if let Some(wait) = wait {
             std::thread::sleep(wait);
         }
-        let result = match desktop.try_inject_sync(&event, size, scale) {
-            Some(r) => r,
-            None => self.runtime.block_on(desktop.inject(&event, size, scale)),
+        let result = if !flush_now && let Some(flusher) = &self.flusher {
+            match desktop.try_inject_sync_no_flush(&event, size, scale) {
+                Some(Ok(())) => {
+                    flusher.mark_dirty(primary_target);
+                    Ok(())
+                }
+                Some(Err(e)) => Err(e),
+                None => {
+                    // Preserve strict FIFO order before falling back to async D-Bus injection.
+                    flusher.clear_dirty(primary_target);
+                    let _ = desktop.flush_sync();
+                    self.runtime.block_on(desktop.inject(&event, size, scale))
+                }
+            }
+        } else {
+            if let Some(flusher) = &self.flusher {
+                flusher.clear_dirty(primary_target);
+            }
+            match desktop.try_inject_sync(&event, size, scale) {
+                Some(r) => r,
+                None => {
+                    let _ = desktop.flush_sync();
+                    self.runtime.block_on(desktop.inject(&event, size, scale))
+                }
+            }
         };
+        if timing_on {
+            let send_end = monotonic_ns();
+            let backend = fallback_backend.unwrap_or(backend_name);
+            self.timing
+                .lock()
+                .unwrap()
+                .record_send(backend, send_start, send_end, result.is_ok());
+        }
         if let Err(e) = result {
             tracing::warn!("input: {e:#}");
             return (false, primary_target, link);
@@ -220,8 +640,9 @@ impl AgentInputBackend {
 
 impl InputBackend for AgentInputBackend {
     fn input(&mut self, event: Event) {
+        self.ensure_priority();
         let is_motion = matches!(event, Event::PointerTo { .. } | Event::PointerBy { .. });
-        let (ok, primary, link) = self.inject_event(event, false);
+        let (ok, primary, link) = self.inject_event(event, false, false);
         if !ok && is_motion && primary
             && let Some(link) = link
         {
@@ -229,13 +650,65 @@ impl InputBackend for AgentInputBackend {
         }
     }
 
+    fn maintenance_interval(&self) -> Option<std::time::Duration> {
+        Some(remoteman_uhid::guard::MAINTAIN_INTERVAL)
+    }
+
+    fn maintain_input(&mut self, _held: bool) {
+        let desktop = {
+            let st = self.state.lock().unwrap();
+            st.primary.as_ref().map(|d| d.desktop.clone())
+        };
+        let (req, fallback_curve_needed) = {
+            let mut uhid = self.uhid.lock().unwrap();
+            let Some(router) = uhid.as_mut() else {
+                return;
+            };
+            let layout = desktop.as_deref().map(VirtualDisplay::layout_info);
+            let locked = self.locked_hint.load(Ordering::Acquire);
+            if locked {
+                router.suspend_if_locked();
+            }
+            let req = router
+                .maintain(|| locked, desktop.as_deref(), layout.as_ref(), &self.runtime)
+                .map(|roles| (roles, router.shared_generation()));
+            let fallback_curve = router.take_fallback_curve_pending();
+            (req, fallback_curve)
+        };
+        if fallback_curve_needed {
+            maybe_send_linear_pointer_curve(&self.state, false);
+        }
+        if let Some((roles, generation)) = req {
+            dispatch_uhid_request_async(
+                &self.runtime,
+                self.uhid_shared.clone(),
+                roles,
+                generation,
+            );
+        }
+    }
+
+    fn release_on_disconnect(&self) -> bool {
+        true
+    }
+
+    fn revoke_input(&mut self) {
+        if let Some(router) = self.uhid.lock().unwrap().as_mut() {
+            router.teardown(RouteState::Revoked, Some("permission-revoked"));
+        } else {
+            self.uhid_shared.clear_inbox();
+        }
+    }
+
     fn release_input(&mut self, up: Event) {
-        let _ = self.inject_event(up, true);
+        self.ensure_priority();
+        let _ = self.inject_event(up, true, true);
     }
 
     fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
+        self.ensure_priority();
         let before = probe.then(|| self.current_cursor()).flatten();
-        let (ok, primary, _) = self.inject_event(Event::Button { button, down: true }, false);
+        let (ok, primary, _) = self.inject_event(Event::Button { button, down: true }, false, true);
         if !ok || !primary {
             return None;
         }
@@ -243,8 +716,9 @@ impl InputBackend for AgentInputBackend {
     }
 
     fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
+        self.ensure_priority();
         let before = (receipt == Some(true)).then(|| self.current_cursor()).flatten();
-        let (ok, primary, link) = self.inject_event(Event::ButtonAt { x, y, button, down }, false);
+        let (ok, primary, link) = self.inject_event(Event::ButtonAt { x, y, button, down }, false, receipt.is_some());
         if !ok {
             if primary
                 && let Some(link) = link
@@ -257,6 +731,44 @@ impl InputBackend for AgentInputBackend {
             return Some(ClickSample { before, after: [x, y] });
         }
         None
+    }
+
+    fn begin_input(&mut self, stamp: InputStamp) {
+        if self.timing_enabled.load(Ordering::Relaxed) {
+            self.timing.lock().unwrap().begin(stamp);
+        }
+    }
+
+    fn end_input(&mut self) {
+        if self.timing_enabled.load(Ordering::Relaxed) {
+            self.timing.lock().unwrap().end();
+        }
+    }
+
+    fn finish_input(&mut self) {
+        if let Some(mut router) = self.uhid.lock().unwrap().take() {
+            router.teardown(RouteState::Idle, None);
+        }
+        if let Some(mut flusher) = self.flusher.take() {
+            flusher.stop();
+        }
+        self.timing_enabled.store(false, Ordering::Release);
+        self.timing.lock().unwrap().finish();
+    }
+}
+
+/// Higher virtual-monitor refresh rate for KDE KWin in gaming mode so `CapturePacer` can
+/// phase-lock capture onto the viewer's Vsync grid without beat skips (60 -> 180 Hz,
+/// 90 -> 180 Hz, 120 -> 240 Hz). Falls back safely to the requested refresh rate if KWin
+/// declines the custom mode.
+fn fast_kde_refresh(asked: u32) -> u32 {
+    let asked = asked.clamp(1, 240);
+    if asked <= 60 {
+        asked * 3
+    } else if asked <= 120 {
+        asked * 2
+    } else {
+        asked
     }
 }
 
@@ -274,6 +786,10 @@ struct Live {
     second: Option<Second>,
     desktop: Arc<VirtualDisplay>,
     pipeline: Pipeline,
+    /// Actual refresh rate the virtual display runs at (`refresh` or `fast_kde_refresh`).
+    source_fps: u32,
+    /// Avoid repeating display restarts if KDE could not activate a faster refresh rate.
+    fast_attempted: bool,
     /// Putting the display where the client asked for it, which waits for the monitor to exist.
     placing: tokio::task::JoinHandle<()>,
     /// The client's name, for what is shown on the desktop (its speaker, its microphone).
@@ -309,7 +825,7 @@ struct Incoming {
 
 /// What a device may do besides see and control the desktop. Off unless the computer's owner
 /// said otherwise (`--allow`), because any paired device could otherwise write files here.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Allowed {
     pub files: Arc<std::sync::atomic::AtomicBool>,
     /// Sharing the clipboard both ways: a device could otherwise read whatever is copied here.
@@ -318,6 +834,10 @@ pub struct Allowed {
     /// in (`UNLOCK_OFF`), its user's password, or being paired alone. The session is unlocked
     /// for it and locked again when it leaves.
     pub unlock: Arc<std::sync::atomic::AtomicU8>,
+    /// Requested Linux input backend mode (`0=Auto, 1=Uhid, 2=UhidFull, 3=Eis`).
+    pub input_backend: Arc<std::sync::atomic::AtomicU8>,
+    /// Live UHID input route and counter telemetry.
+    pub input_status: Arc<remoteman_uhid::StatusTracker>,
     /// The client being served, for whoever asks how things stand (the control socket).
     pub now: Arc<std::sync::Mutex<Option<Now>>>,
     /// The way to the device being served, for sending it something from outside the
@@ -326,6 +846,42 @@ pub struct Allowed {
     /// What the device said became of the last file sent to it: how many have been answered,
     /// whether that one arrived, and where it put it or why not.
     pub sent: Arc<std::sync::Mutex<(u32, bool, String)>>,
+}
+
+impl Default for Allowed {
+    fn default() -> Self {
+        Self {
+            files: Default::default(),
+            clipboard: Default::default(),
+            unlock: Default::default(),
+            input_backend: Default::default(),
+            input_status: Arc::new(remoteman_uhid::StatusTracker::new(remoteman_uhid::InputBackendMode::Auto)),
+            now: Default::default(),
+            link: Default::default(),
+            sent: Default::default(),
+        }
+    }
+}
+
+impl Allowed {
+    pub fn input_backend_mode(&self) -> remoteman_uhid::InputBackendMode {
+        match self.input_backend.load(Ordering::Relaxed) {
+            1 => remoteman_uhid::InputBackendMode::Uhid,
+            2 => remoteman_uhid::InputBackendMode::UhidFull,
+            3 => remoteman_uhid::InputBackendMode::Eis,
+            _ => remoteman_uhid::InputBackendMode::Auto,
+        }
+    }
+
+    pub fn set_input_backend_mode(&self, mode: remoteman_uhid::InputBackendMode) {
+        let code = match mode {
+            remoteman_uhid::InputBackendMode::Auto => 0,
+            remoteman_uhid::InputBackendMode::Uhid => 1,
+            remoteman_uhid::InputBackendMode::UhidFull => 2,
+            remoteman_uhid::InputBackendMode::Eis => 3,
+        };
+        self.input_backend.store(code, Ordering::Relaxed);
+    }
 }
 
 /// The client being served, as the host's owner is shown it.
@@ -377,6 +933,23 @@ pub struct Agent {
     live: Option<Live>,
     /// Shared state for the dedicated serial input worker thread.
     input: Arc<Mutex<InputState>>,
+    /// Session-scoped UHID router kept in its own mutex so desktop fallback calls never
+    /// hold `input` or block UHID status updates, and preserved across `configure()`.
+    uhid: Arc<Mutex<Option<UhidRouter>>>,
+    /// Shared inbox and daemon FD requester between `Agent` and `UhidRouter`.
+    uhid_shared: Arc<UhidShared>,
+    /// Latest logind session-unavailable state (`LockedHint || !Active || State != "active"`)
+    /// updated by the persistent system-bus watcher task so `AgentInputBackend` never blocks on D-Bus.
+    locked_hint: Arc<AtomicBool>,
+    /// Background Tokio task watching logind `PropertiesChanged` while a session is active.
+    lock_monitor: Option<(Arc<AtomicBool>, tokio::task::JoinHandle<()>)>,
+    /// True once `HostHandler::accepted()` has run for the current client session
+    /// (cleared in `left()`), so `configure()` never re-enters deferred UHID wait.
+    already_accepted: bool,
+    /// Opt-in host input latency capture (`RM_INPUT_TIMING`).
+    timing: Arc<Mutex<Timing>>,
+    /// Fast atomic flag guarding `timing` so disabled runs have zero hot-path overhead.
+    timing_enabled: Arc<AtomicBool>,
     /// The session was locked when this client came and was unlocked for it: this
     /// computer's own screens stay off while it is here, and the session is locked again
     /// when it goes.
@@ -387,6 +960,10 @@ pub struct Agent {
     ending: Option<tokio::task::JoinHandle<()>>,
     /// For tests: how many clients have been told this computer is logging in.
     told_logging_in: u32,
+    /// Client interactive gaming hint, preserved across display/codec restarts.
+    gaming: bool,
+    /// Last smoothed path RTT in microseconds, preserved across display/codec restarts.
+    rtt_us: u64,
 }
 
 /// How long a login screen's session is kept after its client has gone.
@@ -406,6 +983,13 @@ const WRONG_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
 fn own_desktop() -> bool {
     let (Some(bus), Some(runtime)) = (std::env::var_os("DBUS_SESSION_BUS_ADDRESS"), std::env::var_os("XDG_RUNTIME_DIR")) else { return false };
     bus.to_string_lossy().split(',').next().is_some_and(|first| first == format!("unix:path={}/bus", runtime.to_string_lossy()))
+}
+
+fn session_locked(runtime: &tokio::runtime::Handle) -> bool {
+    !own_desktop()
+        || runtime
+            .block_on(remoteman_desktop::logind::session_unavailable())
+            .unwrap_or(true)
 }
 
 /// For tests of what a locked computer does, with nothing locked or unlocked: with
@@ -440,6 +1024,18 @@ pub fn lock_if_left_unlocked() {
 impl Drop for Agent {
     /// The host is stopping with a device still here.
     fn drop(&mut self) {
+        self.stop_lock_monitor();
+        if let Some((l, mut gamepad)) = self.stop_picture(false) {
+            if let Some(gamepad) = gamepad.as_mut() {
+                gamepad.release();
+            }
+            drop(l.pipeline);
+            close_desktop(&self.runtime, l.desktop);
+        }
+        if !std::thread::panicking() {
+            self.timing_enabled.store(false, Ordering::Release);
+            self.timing.lock().unwrap().finish();
+        }
         self.relock();
     }
 }
@@ -462,7 +1058,127 @@ impl Agent {
             tracing::info!("this is a login screen's session: no files, no clipboard, and it ends when its client goes");
         }
 
-        Ok(Self { runtime, bitrate, refs, allowed, login_screen, clipboard_wanted: false, sound: None, microphone: None, mic_count: (0, 0, None), camera: None, early: Vec::new(), last_copy: Arc::default(), take_output, copies: Arc::default(), live: None, input: Arc::default(), unlocked_for_client: false, wrong: (0, None), ending: None, told_logging_in: 0 })
+        let timing = Timing::from_env();
+        let timing_enabled = Arc::new(AtomicBool::new(timing.enabled()));
+        Ok(Self {
+            runtime,
+            bitrate,
+            refs,
+            allowed,
+            login_screen,
+            clipboard_wanted: false,
+            sound: None,
+            microphone: None,
+            mic_count: (0, 0, None),
+            camera: None,
+            early: Vec::new(),
+            last_copy: Arc::default(),
+            take_output,
+            copies: Arc::default(),
+            live: None,
+            input: Arc::default(),
+            uhid: Arc::new(Mutex::new(None)),
+            uhid_shared: Arc::new(UhidShared::new()),
+            locked_hint: Arc::new(AtomicBool::new(false)),
+            lock_monitor: None,
+            already_accepted: false,
+            timing: Arc::new(Mutex::new(timing)),
+            timing_enabled,
+            unlocked_for_client: false,
+            wrong: (0, None),
+            ending: None,
+            told_logging_in: 0,
+            gaming: false,
+            rtt_us: 0,
+        })
+    }
+
+    fn teardown_uhid(&self, state: RouteState, reason: Option<&str>) {
+        if let Some(mut router) = self.uhid.lock().unwrap().take() {
+            router.teardown(state, reason);
+        }
+        self.uhid_shared.clear_inbox();
+    }
+
+    fn start_lock_monitor(&mut self, initially_locked: bool) {
+        self.stop_lock_monitor();
+        self.locked_hint.store(initially_locked, Ordering::Release);
+        if is_uhid_disallowed_session(self.login_screen, own_desktop())
+            || !self.allowed.input_backend_mode().uses_uhid()
+        {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
+        let hint = self.locked_hint.clone();
+        let handle = self.runtime.spawn(async move {
+            const INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
+            const MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+            let mut backoff = INITIAL_BACKOFF;
+            while !stop_flag.load(Ordering::Acquire) {
+                let started = std::time::Instant::now();
+                let h = hint.clone();
+                let res = remoteman_desktop::logind::watch_session_unavailable(move |unavailable| {
+                    h.store(unavailable, Ordering::Release);
+                })
+                .await;
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                // Fail-closed whenever the watcher errors or disconnects.
+                hint.store(true, Ordering::Release);
+                match res {
+                    Ok(()) => tracing::warn!(
+                        "logind session watcher ended unexpectedly; suspending UHID fail-closed and retrying"
+                    ),
+                    Err(err) => tracing::warn!(
+                        "logind session watcher failed (suspending UHID fail-closed): {err:#}"
+                    ),
+                }
+                if started.elapsed() >= MAX_BACKOFF {
+                    backoff = INITIAL_BACKOFF;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        });
+        self.lock_monitor = Some((stop, handle));
+    }
+
+    fn stop_lock_monitor(&mut self) {
+        if let Some((stop, handle)) = self.lock_monitor.take() {
+            stop.store(true, Ordering::Release);
+            handle.abort();
+        }
+        self.locked_hint.store(false, Ordering::Release);
+    }
+
+    fn send_uhid_request_sync(&self, roles: u8) {
+        if let Err(reason) = self.uhid_shared.request_fds(roles) {
+            tracing::warn!(%reason, "UHID FD request failed; using fallback");
+            let fallback_curve = {
+                let mut uhid = self.uhid.lock().unwrap();
+                if let Some(router) = uhid.as_mut() {
+                    router.on_request_failed(&reason);
+                    router.take_fallback_curve_pending()
+                } else {
+                    false
+                }
+            };
+            if fallback_curve {
+                maybe_send_linear_pointer_curve(&self.input, false);
+            }
+        }
+    }
+
+    fn set_gaming(&mut self, on: bool) {
+        self.gaming = on;
+        if let Some(l) = &self.live {
+            l.pipeline.set_gaming(on);
+            if let Some(second) = &l.second {
+                second.pipeline.set_gaming(on);
+            }
+        }
     }
 
     /// What the picture is encoded at when the client's ceiling is `ceiling`.
@@ -477,6 +1193,8 @@ impl Agent {
         let started = self.start_picture(name, screen, decoders, cursor, ceiling, link, tell, false);
         // Unlocked for a device that then got no picture: not left unlocked for nobody.
         if started.is_err() && self.live.is_none() {
+            self.stop_lock_monitor();
+            self.teardown_uhid(RouteState::Idle, None);
             self.relock();
         }
         started
@@ -532,16 +1250,72 @@ impl Agent {
             tracing::info!(width = m.width, height = m.height, refresh, "mirroring this computer's main monitor");
         }
         // (KDE: before the stream connects, or it is held to the monitor's first 60 Hz.)
-        if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+        // In gaming mode on KDE virtual displays (non-mirrored), try a fast integer multiple
+        // refresh (e.g. 180 Hz for 60 Hz) so CapturePacer can slew onto the viewer's Vsync phase,
+        // falling back cleanly to `refresh` if KScreen/KWin rejects the faster mode.
+        let is_kde = matches!(desktop, VirtualDisplay::Kde(_));
+        let want_fast = if self.gaming && !mirror && is_kde {
+            fast_kde_refresh(refresh)
+        } else {
+            refresh
+        };
+        let mut source_fps = refresh;
+        let fast_attempted = want_fast > refresh;
+        if want_fast > refresh {
+            match self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, want_fast)) {
+                Ok(()) => {
+                    source_fps = want_fast;
+                    tracing::info!(refresh, source_fps, "KDE virtual display running at fast gaming refresh");
+                }
+                Err(e) => {
+                    tracing::warn!(refresh, want_fast, "KDE fast gaming refresh unavailable ({e:#}); falling back to {refresh} Hz");
+                    if let Err(e2) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+                        if strict {
+                            self.runtime.block_on(desktop.close());
+                            return Err(format!("the display couldn't be given its size, refresh rate and scale: {e2:#}"));
+                        }
+                        tracing::warn!("couldn't give the display its refresh rate and scale: {e2:#}");
+                    }
+                }
+            }
+        } else if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
             if strict {
                 self.runtime.block_on(desktop.close());
                 return Err(format!("the display couldn't be given its size, refresh rate and scale: {e:#}"));
             }
             tracing::warn!("couldn't give the display its refresh rate and scale: {e:#}");
         }
-        let (picture, bitrate, refs) = (desktop.picture(), self.rate(ceiling), self.refs);
+        let (picture, bitrate, refs, gaming, rtt_us) = (desktop.picture(), self.rate(ceiling), self.refs, self.gaming, self.rtt_us);
         let clamped_scale = screen.scale.clamp(1.0, 4.0);
-        let linear_scale = desktop.pointer_curve_linear_scale(clamped_scale);
+        let layout = desktop.layout_info();
+        let input_mode = self.allowed.input_backend_mode();
+        let is_greeter = is_uhid_disallowed_session(self.login_screen, own_desktop());
+        let daemon_has_requester = self.uhid_shared.has_requester();
+        let daemon_supports_uhid =
+            self.uhid_shared.daemon_supports_uhid() || link.input_config().uhid_ipc;
+        let (existing_permanent_fallback, existing_flat_confirmed) = {
+            let uhid = self.uhid.lock().unwrap();
+            match uhid.as_ref() {
+                Some(router) => (router.is_permanent_fallback(), router.flat_accel_confirmed()),
+                None => (false, false),
+            }
+        };
+        let gate_linear_curve = should_gate_linear_pointer_curve(
+            input_mode,
+            is_greeter,
+            daemon_has_requester,
+            daemon_supports_uhid,
+            existing_permanent_fallback,
+            existing_flat_confirmed,
+        );
+        let linear_scale = if gate_linear_curve {
+            None
+        } else if existing_flat_confirmed {
+            Some(clamped_scale.max(0.25))
+        } else {
+            desktop.pointer_curve_linear_scale(clamped_scale)
+        };
+        let linear_pointer_curve = Arc::new(AtomicBool::new(linear_scale.is_some()));
         let last_cursor = Arc::new(AtomicU64::new(u64::MAX));
         let opened = first_opened(&modes, |mode| {
             if tell {
@@ -552,13 +1326,16 @@ impl Agent {
                 width: screen.width,
                 height: screen.height,
                 fps: refresh,
+                capture_fps: source_fps,
                 scale: clamped_scale,
                 mode,
                 bitrate,
                 cursor,
                 refs,
                 last_cursor: Some(last_cursor.clone()),
-                linear_pointer_curve: linear_scale.is_some(),
+                linear_pointer_curve: linear_pointer_curve.clone(),
+                gaming,
+                rtt_us,
             };
             Pipeline::start(settings, link.clone())
         });
@@ -590,7 +1367,14 @@ impl Agent {
         })));
         {
             let mut input = self.input.lock().unwrap();
-            input.primary = Some(DisplayInput { desktop: desktop.clone(), size: (screen.width, screen.height), scale: pipeline.scale.clone() });
+            input.primary = Some(DisplayInput {
+                desktop: desktop.clone(),
+                size: (screen.width, screen.height),
+                scale: pipeline.scale.clone(),
+                refresh,
+                linear_pointer_curve,
+                backend_name: layout.backend_name,
+            });
             input.second = None;
             input.target = 0;
             input.pointed = None;
@@ -598,7 +1382,58 @@ impl Agent {
             input.last_cursor = last_cursor;
             input.link = Some(link.clone());
         }
-        self.live = Some(Live { mixer: Default::default(), second: None, desktop, pipeline, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
+        let mut start_lock_monitor_initial: Option<bool> = None;
+        let mut roles_to_request: Option<u8> = None;
+        let fallback_curve_needed = {
+            let mut uhid = self.uhid.lock().unwrap();
+            match uhid.as_mut() {
+                Some(router) => {
+                    router.on_display_reconfigured(Some(desktop.as_ref()), Some(&layout), self.runtime.handle());
+                    router.take_fallback_curve_pending()
+                }
+                None => {
+                    static UHID_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+                    let seq = UHID_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let session_tag = format!("p{}-s{seq}", std::process::id());
+                    let mut router = UhidRouter::new(
+                        input_mode,
+                        self.allowed.input_status.clone(),
+                        self.uhid_shared.clone(),
+                        is_greeter,
+                        layout.backend_name,
+                        session_tag,
+                    );
+                    let input_for_curve = self.input.clone();
+                    router.set_on_flat_accel_confirmed(move || {
+                        maybe_send_linear_pointer_curve(&input_for_curve, true);
+                    });
+                    let initially_locked = if is_greeter {
+                        true
+                    } else {
+                        session_locked(self.runtime.handle())
+                    };
+                    let defer_daemon_request = !self.already_accepted;
+                    roles_to_request = router.start(initially_locked, defer_daemon_request, Some(layout.clone()));
+                    let fallback_curve = router.take_fallback_curve_pending();
+                    if router.is_active() {
+                        router.on_display_reconfigured(Some(desktop.as_ref()), Some(&layout), self.runtime.handle());
+                    }
+                    *uhid = Some(router);
+                    start_lock_monitor_initial = Some(initially_locked);
+                    fallback_curve
+                }
+            }
+        };
+        if fallback_curve_needed {
+            maybe_send_linear_pointer_curve(&self.input, false);
+        }
+        if let Some(initially_locked) = start_lock_monitor_initial {
+            self.start_lock_monitor(initially_locked);
+        }
+        if let Some(roles) = roles_to_request {
+            self.send_uhid_request_sync(roles);
+        }
+        self.live = Some(Live { mixer: Default::default(), second: None, desktop, pipeline, source_fps, fast_attempted, placing, name, link, screen, decoders, cursor, mode, ceiling, files: BTreeMap::new(), clipboard: None, copied: BTreeMap::new() });
         // The clipboard belongs to the display's session, so a new display shares it anew.
         self.share_clipboard(self.clipboard_wanted);
         *self.allowed.link.lock().unwrap() = self.live.as_ref().map(|l| l.link.clone());
@@ -698,11 +1533,13 @@ impl Agent {
     fn second_display(&mut self, on: bool, display: Option<Display>, side: Side) {
         let Some(l) = self.live.as_mut() else { return };
         if let Some(old) = l.second.take() {
-            {
+            let flush_gate = {
                 let mut input = self.input.lock().unwrap();
                 input.second = None;
                 input.target = 0;
-            }
+                input.flush_gate.clone()
+            };
+            drop(flush_gate.lock().unwrap());
             old.placing.abort();
             drop(old.pipeline);
             close_desktop(&self.runtime, old.desktop);
@@ -734,18 +1571,22 @@ impl Agent {
         if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
             tracing::warn!("couldn't give the second display its refresh rate and scale: {e:#}");
         }
+        let second_backend = desktop.layout_info().backend_name;
         let settings = Settings {
             picture: desktop.picture(),
             width: screen.width,
             height: screen.height,
             fps: refresh,
+            capture_fps: refresh,
             scale: screen.scale.clamp(1.0, 4.0),
             mode: l.mode,
             bitrate: self.bitrate.min(40_000_000),
             cursor: false,
             refs: self.refs,
             last_cursor: None,
-            linear_pointer_curve: false,
+            linear_pointer_curve: Arc::new(AtomicBool::new(false)),
+            gaming: self.gaming,
+            rtt_us: self.rtt_us,
         };
         let pipeline = match Pipeline::start(settings, second) {
             Ok(p) => p,
@@ -761,15 +1602,28 @@ impl Agent {
             }
         });
         let desktop = Arc::new(desktop);
-        self.input.lock().unwrap().second = Some(DisplayInput { desktop: desktop.clone(), size: (screen.width, screen.height), scale: pipeline.scale.clone() });
+        self.input.lock().unwrap().second = Some(DisplayInput {
+            desktop: desktop.clone(),
+            size: (screen.width, screen.height),
+            scale: pipeline.scale.clone(),
+            refresh,
+            linear_pointer_curve: Arc::new(AtomicBool::new(false)),
+            backend_name: second_backend,
+        });
         tracing::info!(width = screen.width, height = screen.height, refresh, ?side, "the device has a second display");
         l.second = Some(Second { desktop, pipeline, placing });
     }
 
     /// Stop the picture and take the display away. Files half received are thrown away.
-    fn stop(&mut self) -> Option<(Live, Option<crate::gamepad::HostGamepad>)> {
+    /// When `keep_uhid` is `true` (display reconfiguration in `configure()`), the live
+    /// `UhidRouter` and its `/dev/uhid` descriptors are preserved across the restart.
+    fn stop_picture(&mut self, keep_uhid: bool) -> Option<(Live, Option<crate::gamepad::HostGamepad>)> {
+        if !keep_uhid {
+            self.stop_lock_monitor();
+            self.teardown_uhid(RouteState::Idle, None);
+        }
         let mut l = self.live.take()?;
-        let gamepad = {
+        let (gamepad, flush_gate) = {
             let mut input = self.input.lock().unwrap();
             input.primary = None;
             input.second = None;
@@ -777,8 +1631,9 @@ impl Agent {
             input.pointed = None;
             input.link = None;
             input.last_cursor.store(u64::MAX, Ordering::Release);
-            input.gamepad.take()
+            (input.gamepad.take(), input.flush_gate.clone())
         };
+        drop(flush_gate.lock().unwrap());
         *self.allowed.link.lock().unwrap() = None;
         // The second display goes with the first.
         if let Some(second) = l.second.take() {
@@ -1056,28 +1911,49 @@ impl Agent {
         }
     }
 
-    /// The client changed what it wants: a new ceiling for the bitrate takes effect in the
-    /// running picture; another display or other decoders start the picture afresh.
-    fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>) {
+    /// The client changed what it wants: a new ceiling for the bitrate or gaming hint takes effect
+    /// in the running picture without tearing down the display; another display or other decoders
+    /// start the picture afresh.
+    fn configure(&mut self, display: Option<Display>, bitrate: Option<u32>, decoders: Option<Vec<Mode>>, gaming: Option<bool>) {
+        if let Some(on) = gaming {
+            self.set_gaming(on);
+        }
         let Some(l) = self.live.as_mut() else { return };
         if let Some(b) = bitrate {
             l.ceiling = b;
             let rate = if b == 0 { self.bitrate } else { b.clamp(*BITRATE.start(), *BITRATE.end()) };
-            l.pipeline.set_bitrate(rate);
+            l.pipeline.set_ceiling(rate);
         }
         let screen = display.unwrap_or(l.screen);
         let decoders = decoders.unwrap_or_else(|| l.decoders.clone());
+        let change_refresh = matches!(*l.desktop, VirtualDisplay::Kde(_))
+            && screen.placement != remoteman_core::Placement::Mirror
+            && l.second.is_none()
+            && if self.gaming {
+                !l.fast_attempted && fast_kde_refresh(screen.refresh.clamp(1, 240)) > l.source_fps
+            } else {
+                l.fast_attempted && l.source_fps > l.screen.refresh.clamp(1, 240)
+            };
+        // A failed attempt can be retried on the next explicit activation.
+        if !self.gaming && l.source_fps <= l.screen.refresh.clamp(1, 240) {
+            l.fast_attempted = false;
+        }
         // The same modes in common give the same picture, and so does a client whose favourite
         // is the one it has. (Not merely the first in common: the encoder may have refused it.)
         let wanted = common(&decoders);
-        if screen == l.screen && (wanted.first() == Some(&l.mode) || wanted == common(&l.decoders)) {
+        if screen == l.screen && (wanted.first() == Some(&l.mode) || wanted == common(&l.decoders)) && !change_refresh {
             l.decoders = decoders;
             return;
         }
-        tracing::info!(?screen, ?decoders, "the client asked for another picture");
+        tracing::info!(?screen, ?decoders, change_refresh, "the client asked for another picture");
+        // Release held UHID inputs before display teardown (>2s) so keys/buttons cannot stay
+        // stuck or trigger a false HoldGuard lease expiry while the input worker is fenced.
+        if let Some(router) = self.uhid.lock().unwrap().as_mut() {
+            router.release_all();
+        }
         // The old picture goes first, display and all; then the new one starts, and the client
-        // is told of it before its first frame.
-        let Some((old, mut gamepad)) = self.stop() else { return };
+        // is told of it before its first frame. UHID devices persist across reconfiguration.
+        let Some((old, mut gamepad)) = self.stop_picture(true) else { return };
         if let Some(gamepad) = gamepad.as_mut() {
             gamepad.release();
         }
@@ -1226,7 +2102,13 @@ impl HostHandler for Agent {
             screen.placement = remoteman_core::Placement::Mirror;
         }
         tracing::info!(name = %client.name, ?screen, decoders = ?client.decoders, cursor_apart = client.cursor, "client");
-        self.start(client.name.clone(), screen, client.decoders.clone(), client.cursor, 0, link, false)
+        let accept = self.start(client.name.clone(), screen, client.decoders.clone(), client.cursor, 0, link, false)?;
+        {
+            let mut timing = self.timing.lock().unwrap();
+            timing.connected();
+            self.timing_enabled.store(timing.enabled(), Ordering::Release);
+        }
+        Ok(accept)
     }
 
     fn mic(&mut self, packet: &Packet) {
@@ -1241,7 +2123,11 @@ impl HostHandler for Agent {
                 }
             }
             *last = Some(packet.seq);
-            microphone.push(remoteman_audio::Packet { seq: packet.seq, capture_us: packet.time_us, data: packet.data.clone() });
+            if let Some(l) = &self.live {
+                microphone.push_packet(packet.seq, packet.start, &packet.data, false, l.link.now_us());
+            } else {
+                microphone.push(remoteman_audio::Packet { seq: packet.seq, capture_us: packet.time_us, data: packet.data.clone() });
+            }
         }
     }
 
@@ -1264,7 +2150,7 @@ impl HostHandler for Agent {
 
     fn message(&mut self, message: &Message) {
         match message {
-            Message::Configure { display, bitrate, decoders, .. } => self.configure(*display, *bitrate, decoders.clone()),
+            Message::Configure { display, bitrate, decoders, gaming, .. } => self.configure(*display, *bitrate, decoders.clone(), *gaming),
             Message::Clipboard { on } => {
                 self.clipboard_wanted = *on;
                 self.share_clipboard(*on);
@@ -1312,6 +2198,40 @@ impl HostHandler for Agent {
         }
     }
 
+    fn default_bitrate(&mut self) -> u32 {
+        self.bitrate
+    }
+
+    fn bitrate(&mut self, bits_per_second: u32) {
+        if let Some(l) = &self.live {
+            l.pipeline.set_bitrate(bits_per_second.clamp(*BITRATE.start(), *BITRATE.end()));
+        }
+    }
+
+    fn gaming(&mut self, on: bool) {
+        if self.gaming != on {
+            self.configure(None, None, None, Some(on));
+        } else {
+            self.set_gaming(on);
+        }
+    }
+
+    fn rtt_us(&mut self, rtt_us: u64) {
+        self.rtt_us = rtt_us;
+        if let Some(l) = &self.live {
+            l.pipeline.set_rtt_us(rtt_us);
+            if let Some(second) = &l.second {
+                second.pipeline.set_rtt_us(rtt_us);
+            }
+        }
+    }
+
+    fn vsync_phase(&mut self, phase: VsyncDatagram) {
+        if let Some(l) = &self.live {
+            l.pipeline.set_vsync_phase(phase);
+        }
+    }
+
     fn keyframe(&mut self) {
         if let Some(l) = &self.live {
             l.pipeline.request_keyframe();
@@ -1324,41 +2244,189 @@ impl HostHandler for Agent {
         }
     }
 
+    fn input_clock(&self) -> Option<fn() -> i64> {
+        self.timing.lock().unwrap().clock()
+    }
+
+    fn begin_input(&mut self, stamp: InputStamp) {
+        if self.timing_enabled.load(Ordering::Relaxed) {
+            self.timing.lock().unwrap().begin(stamp);
+        }
+    }
+
+    fn end_input(&mut self) {
+        if self.timing_enabled.load(Ordering::Relaxed) {
+            self.timing.lock().unwrap().end();
+        }
+    }
+
+    #[cfg(unix)]
+    fn accepted(&mut self) {
+        self.already_accepted = true;
+        let (roles, fallback_curve) = {
+            let mut uhid = self.uhid.lock().unwrap();
+            match uhid.as_mut() {
+                Some(router) => (router.on_accepted(), router.take_fallback_curve_pending()),
+                None => (None, false),
+            }
+        };
+        if fallback_curve {
+            maybe_send_linear_pointer_curve(&self.input, false);
+        }
+        if let Some(roles) = roles {
+            self.send_uhid_request_sync(roles);
+        }
+    }
+
+    #[cfg(unix)]
+    fn revoke_uhid(&mut self) {
+        if let Some(router) = self.uhid.lock().unwrap().as_mut() {
+            router.teardown(RouteState::Revoked, Some("permission-revoked"));
+        } else {
+            self.uhid_shared.clear_inbox();
+        }
+    }
+
+    #[cfg(unix)]
+    fn attach_uhid_requester(&mut self, requester: remoteman_core::relay::UhidRequester) {
+        self.uhid_shared.set_requester(requester);
+    }
+
+    #[cfg(unix)]
+    fn uhid_granted(&mut self, roles: u8, fds: Vec<std::os::fd::OwnedFd>) {
+        let (session_tag, expected_gen) = {
+            let uhid = self.uhid.lock().unwrap();
+            let Some(router) = uhid.as_ref() else {
+                drop(fds);
+                return;
+            };
+            if router.state() != RouteState::Pending {
+                drop(fds);
+                return;
+            }
+            (router.session_tag().to_owned(), self.uhid_shared.generation())
+        };
+        let shared = self.uhid_shared.clone();
+        self.runtime.spawn_blocking(move || {
+            if shared.generation() != expected_gen {
+                drop(fds);
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                match remoteman_uhid::UhidDeviceSet::from_fds(roles, fds, &session_tag) {
+                    Ok(set) => {
+                        let _ = shared.deliver_set_if_generation(set, expected_gen);
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, "failed to create UHID devices from granted FDs; using fallback");
+                        shared.deliver_denied_if_generation("uhid-init-failed".into(), expected_gen);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (roles, fds, session_tag);
+                shared.deliver_denied_if_generation("unsupported-platform".into(), expected_gen);
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    fn uhid_denied(&mut self, reason: String) {
+        self.uhid_shared.deliver_denied(reason);
+    }
+
     fn input_backend(&mut self) -> Option<Box<dyn InputBackend>> {
+        let flush_gate = self.input.lock().unwrap().flush_gate.clone();
+        let flusher = InputFlusher::start(self.input.clone(), flush_gate);
         Some(Box::new(AgentInputBackend {
             state: self.input.clone(),
+            uhid: self.uhid.clone(),
+            uhid_shared: self.uhid_shared.clone(),
+            locked_hint: self.locked_hint.clone(),
+            timing: self.timing.clone(),
+            timing_enabled: self.timing_enabled.clone(),
             runtime: self.runtime.handle().clone(),
+            flusher: Some(flusher),
+            prioritized: false,
         }))
     }
 
     fn input(&mut self, event: Event) {
         self.clipboard_switched_off();
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend {
+            state: self.input.clone(),
+            uhid: self.uhid.clone(),
+            uhid_shared: self.uhid_shared.clone(),
+            locked_hint: self.locked_hint.clone(),
+            timing: self.timing.clone(),
+            timing_enabled: self.timing_enabled.clone(),
+            runtime: self.runtime.handle().clone(),
+            flusher: None,
+            prioritized: true,
+        };
         backend.input(event);
     }
 
     fn release_input(&mut self, up: Event) {
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend {
+            state: self.input.clone(),
+            uhid: self.uhid.clone(),
+            uhid_shared: self.uhid_shared.clone(),
+            locked_hint: self.locked_hint.clone(),
+            timing: self.timing.clone(),
+            timing_enabled: self.timing_enabled.clone(),
+            runtime: self.runtime.handle().clone(),
+            flusher: None,
+            prioritized: true,
+        };
         backend.release_input(up);
     }
 
     fn click(&mut self, button: Button, probe: bool) -> Option<ClickSample> {
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend {
+            state: self.input.clone(),
+            uhid: self.uhid.clone(),
+            uhid_shared: self.uhid_shared.clone(),
+            locked_hint: self.locked_hint.clone(),
+            timing: self.timing.clone(),
+            timing_enabled: self.timing_enabled.clone(),
+            runtime: self.runtime.handle().clone(),
+            flusher: None,
+            prioritized: true,
+        };
         backend.click(button, probe)
     }
 
     fn button_at(&mut self, x: f32, y: f32, button: Button, down: bool, receipt: Option<bool>) -> Option<ClickSample> {
-        let mut backend = AgentInputBackend { state: self.input.clone(), runtime: self.runtime.handle().clone() };
+        let mut backend = AgentInputBackend {
+            state: self.input.clone(),
+            uhid: self.uhid.clone(),
+            uhid_shared: self.uhid_shared.clone(),
+            locked_hint: self.locked_hint.clone(),
+            timing: self.timing.clone(),
+            timing_enabled: self.timing_enabled.clone(),
+            runtime: self.runtime.handle().clone(),
+            flusher: None,
+            prioritized: true,
+        };
         backend.button_at(x, y, button, down, receipt)
     }
 
     fn left(&mut self) {
+        self.already_accepted = false;
+        self.stop_lock_monitor();
         *self.allowed.now.lock().unwrap() = None;
         self.clipboard_wanted = false;
+        self.gaming = false;
+        self.rtt_us = 0;
         self.drop_camera();
         self.drop_microphone();
         self.sound = None;
-        if let Some((l, mut gamepad)) = self.stop() {
+        self.timing_enabled.store(false, Ordering::Release);
+        self.timing.lock().unwrap().finish();
+        if let Some((l, mut gamepad)) = self.stop_picture(false) {
             if let Some(gamepad) = gamepad.as_mut() {
                 gamepad.release();
             }
@@ -1475,5 +2543,338 @@ mod tests {
             Some(Message::PointerCurve { speed: 14, accel: 0, dpi: 192, refresh: 144, .. })
         ));
         assert!(pointer_curve_message(1.333, 1.333, 60).is_none());
+    }
+
+    #[test]
+    fn agent_exposes_default_bitrate_and_tracks_wan_hints_across_configure() {
+        let mut agent = Agent::new(150_000_000, None, Allowed::default(), false).unwrap();
+        assert_eq!(agent.default_bitrate(), 150_000_000);
+        agent.gaming(true);
+        assert!(agent.gaming);
+        agent.rtt_us(34_000);
+        assert_eq!(agent.rtt_us, 34_000);
+        // Configure with gaming=Some(false) updates state cleanly without live display.
+        agent.message(&Message::Configure { display: None, bitrate: Some(40_000_000), decoders: None, adapt: None, gaming: Some(false) });
+        assert!(!agent.gaming);
+        agent.left();
+        assert!(!agent.gaming);
+        assert_eq!(agent.rtt_us, 0);
+
+        // InputFlusher coalesces burst marks and joins cleanly on drop/stop.
+        let state = Arc::new(Mutex::new(InputState::default()));
+        let gate = state.lock().unwrap().flush_gate.clone();
+        let mut flusher = InputFlusher::start(state, gate);
+        for _ in 0..32 {
+            flusher.mark_dirty(true);
+        }
+        flusher.clear_dirty(false);
+        flusher.stop();
+    }
+
+    #[test]
+    fn negotiates_8bit_sdr_vs_10bit_by_client_preference_order() {
+        let m = |codec, chroma, depth| Mode { codec, chroma, depth };
+        let av1_10 = m(Codec::Av1, Chroma::C420, 10);
+        let hevc_444_10 = m(Codec::Hevc, Chroma::C444, 10);
+        let hevc_10 = m(Codec::Hevc, Chroma::C420, 10);
+        let av1_8 = m(Codec::Av1, Chroma::C420, 8);
+        let hevc_8 = m(Codec::Hevc, Chroma::C420, 8);
+        let hevc_444_8 = m(Codec::Hevc, Chroma::C444, 8);
+
+        let nvenc_host = [av1_10, hevc_444_10, hevc_10, av1_8, hevc_8];
+        let vaapi_hevc_only = [hevc_10, hevc_8];
+
+        // SDR Gaming Mode client (via GamingModePolicy::prioritize_decoders) puts 8-bit first.
+        let client_hw = [av1_10, hevc_444_10, hevc_10];
+        let sdr_gaming_offer = remoteman_core::wan_input::GamingModePolicy::prioritize_decoders(&client_hw, false, true);
+        assert_eq!(sdr_gaming_offer, vec![av1_8, av1_10, hevc_8, hevc_10]);
+
+        // On Ada/Blackwell NVENC (supports AV1): picks 8-bit AV1 NV12 first.
+        let negotiated = common_modes(&sdr_gaming_offer, &nvenc_host);
+        assert_eq!(negotiated, vec![av1_8, av1_10, hevc_8, hevc_10]);
+        assert_eq!(first_opened(&negotiated, |_| Ok(())).map(|(mode, _)| mode), Ok(av1_8));
+
+        // On pre-Ada NVENC (refuses AV1): falls cleanly through to 8-bit HEVC NV12.
+        let pre_ada = first_opened(&negotiated, |mode| {
+            if mode.codec == Codec::Av1 { anyhow::bail!("no AV1 on pre-Ada") } else { Ok(()) }
+        });
+        assert_eq!(pre_ada.map(|(mode, _)| mode), Ok(hevc_8));
+
+        // On HEVC-only VA-API host: skips unsupported AV1 and picks 8-bit HEVC NV12 directly.
+        let vaapi_neg = common_modes(&sdr_gaming_offer, &vaapi_hevc_only);
+        assert_eq!(vaapi_neg, vec![hevc_8, hevc_10]);
+        assert_eq!(first_opened(&vaapi_neg, |_| Ok(())).map(|(mode, _)| mode), Ok(hevc_8));
+
+        // Desktop / HDR / legacy 10-bit client keeps 10-bit P010 / 4:4:4 ahead of 8-bit.
+        let hdr_offer = remoteman_core::wan_input::GamingModePolicy::prioritize_decoders(&client_hw, true, true);
+        assert_eq!(common_modes(&hdr_offer, &nvenc_host), vec![av1_10, hevc_10]);
+        assert_eq!(common_modes(&[av1_10, hevc_444_10, hevc_10, av1_8, hevc_8], &nvenc_host).first(), Some(&av1_10));
+        assert_eq!(common_modes(&[av1_10, hevc_10, hevc_8], &vaapi_hevc_only).first(), Some(&hevc_10));
+
+        // 8-bit 4:4:4 is never offered by the host, and duplicate client entries are deduplicated.
+        assert_eq!(common_modes(&[hevc_444_8, hevc_444_10, hevc_444_10], &nvenc_host), vec![hevc_444_10]);
+    }
+
+    #[test]
+    fn fast_kde_refresh_picks_safe_integer_multiples_capped_at_240hz() {
+        assert_eq!(fast_kde_refresh(60), 180);
+        assert_eq!(fast_kde_refresh(50), 150);
+        assert_eq!(fast_kde_refresh(90), 180);
+        assert_eq!(fast_kde_refresh(120), 240);
+        assert_eq!(fast_kde_refresh(144), 144);
+        assert_eq!(fast_kde_refresh(240), 240);
+    }
+
+    #[test]
+    fn agent_accepted_sends_deferred_uhid_request_and_revoke_uhid_tears_down() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use remoteman_core::relay::{ToDaemon, UhidRequester};
+        use remoteman_uhid::{InputBackendMode, ROLES_HYBRID};
+
+        let mut agent = Agent::new(150_000_000, None, Allowed::default(), false).unwrap();
+        let (agent_sock, mut daemon_sock) = UnixStream::pair().unwrap();
+        daemon_sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let req = UhidRequester::new(Arc::new(Mutex::new(agent_sock)));
+        req.set_supported(true);
+        agent.attach_uhid_requester(req);
+
+        let mut router = UhidRouter::new(
+            InputBackendMode::Uhid,
+            agent.allowed.input_status.clone(),
+            agent.uhid_shared.clone(),
+            false,
+            "eis",
+            "agent-c1-h3".into(),
+        );
+        assert_eq!(router.start(false, !agent.already_accepted, None), None);
+        *agent.uhid.lock().unwrap() = Some(router);
+
+        // Before accepted(): nothing written on the daemon socket.
+        assert!(!agent.already_accepted);
+        assert!(matches!(
+            ToDaemon::read(&mut daemon_sock),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+        ));
+
+        // Strictly after AcceptedFast: HostHandler::accepted() sends RequestUhid outside uhid lock.
+        agent.accepted();
+        assert!(agent.already_accepted);
+        assert!(matches!(
+            ToDaemon::read(&mut daemon_sock).unwrap(),
+            Some(ToDaemon::RequestUhid { roles }) if roles == ROLES_HYBRID
+        ));
+
+        // Mid-session input revocation immediately tears down UHID to Revoked.
+        agent.revoke_uhid();
+        assert_eq!(
+            agent.uhid.lock().unwrap().as_ref().map(UhidRouter::state),
+            Some(RouteState::Revoked)
+        );
+        assert_eq!(
+            agent.allowed.input_status.snapshot().reason.as_deref(),
+            Some("permission-revoked")
+        );
+
+        // left() clears already_accepted so the next session defers again.
+        agent.left();
+        assert!(!agent.already_accepted);
+    }
+
+    #[test]
+    fn agent_input_backend_display_switch_and_locked_hint_maintain_are_nonblocking() {
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        use remoteman_core::relay::{ToDaemon, UhidRequester};
+        use remoteman_uhid::descriptor::device_spec;
+        use remoteman_uhid::io::MockUhidChannel;
+        use remoteman_uhid::{DeviceRole, InputBackendMode, ROLES_HYBRID, UhidDeviceSet};
+
+        let mut agent = Agent::new(150_000_000, None, Allowed::default(), false).unwrap();
+        let (agent_sock, mut daemon_sock) = UnixStream::pair().unwrap();
+        daemon_sock.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+        let req = UhidRequester::new(Arc::new(Mutex::new(agent_sock)));
+        req.set_supported(true);
+        agent.attach_uhid_requester(req);
+
+        let mouse = MockUhidChannel::new(&device_spec(DeviceRole::Mouse, "sess-h1-h2"));
+        let kb = MockUhidChannel::new(&device_spec(DeviceRole::Keyboard, "sess-h1-h2"));
+        let set = UhidDeviceSet::from_channels(Some(Box::new(mouse)), Some(Box::new(kb)), None);
+        let router = UhidRouter::with_mock_set(
+            InputBackendMode::Uhid,
+            agent.allowed.input_status.clone(),
+            agent.uhid_shared.clone(),
+            false,
+            "eis",
+            "sess-h1-h2".into(),
+            set,
+        );
+        *agent.uhid.lock().unwrap() = Some(router);
+
+        let mut backend = AgentInputBackend {
+            state: agent.input.clone(),
+            uhid: agent.uhid.clone(),
+            uhid_shared: agent.uhid_shared.clone(),
+            locked_hint: agent.locked_hint.clone(),
+            timing: agent.timing.clone(),
+            timing_enabled: agent.timing_enabled.clone(),
+            runtime: agent.runtime.handle().clone(),
+            flusher: None,
+            prioritized: true,
+        };
+
+        // Event::Display forwards to UhidRouter::on_display_switch without inflating fallback_routed.
+        let (ok, primary, link) = backend.inject_event(Event::Display(1), false, false);
+        assert!(ok && primary && link.is_none());
+        assert_eq!(agent.allowed.input_status.snapshot().fallback_routed, 0);
+
+        // locked_hint == true suspends UHID via maintain_input without any D-Bus call.
+        agent.locked_hint.store(true, Ordering::Release);
+        backend.maintain_input(true);
+        assert_eq!(
+            agent.uhid.lock().unwrap().as_ref().map(UhidRouter::state),
+            Some(RouteState::Suspended)
+        );
+
+        // Unlocking after LOCK_RECHECK_INTERVAL dispatches RequestUhid asynchronously off-thread.
+        agent.locked_hint.store(false, Ordering::Release);
+        std::thread::sleep(crate::uhid_router::LOCK_RECHECK_INTERVAL + Duration::from_millis(20));
+        backend.maintain_input(true);
+        assert_eq!(
+            agent.uhid.lock().unwrap().as_ref().map(UhidRouter::state),
+            Some(RouteState::Pending)
+        );
+        assert!(matches!(
+            ToDaemon::read(&mut daemon_sock).unwrap(),
+            Some(ToDaemon::RequestUhid { roles }) if roles == ROLES_HYBRID
+        ));
+    }
+
+    #[test]
+    fn input_flusher_take_dirty_clears_atomically_and_handles_in_progress_flush() {
+        let flusher = InputFlusher::new_unstarted();
+
+        // Initially clean on both displays.
+        assert!(!flusher.take_dirty(true));
+        assert!(!flusher.take_dirty(false));
+
+        // Marking primary dirty returns true once and clears immediately without touching second.
+        flusher.mark_dirty(true);
+        assert!(!flusher.take_dirty(false));
+        assert!(flusher.take_dirty(true));
+        assert!(!flusher.take_dirty(true));
+
+        // Marking both dirty clears each display independently.
+        flusher.mark_dirty(true);
+        flusher.mark_dirty(false);
+        assert!(flusher.take_dirty(false));
+        assert!(!flusher.take_dirty(false));
+        assert!(flusher.take_dirty(true));
+        assert!(!flusher.take_dirty(true));
+
+        // While the background flusher is mid-flush (flushing_primary == true), take_dirty
+        // still returns true so UHID injection serializes with flush_sync().
+        {
+            let mut g = flusher.pending.0.lock().unwrap();
+            g.flushing_primary = true;
+        }
+        assert!(flusher.take_dirty(true));
+        assert!(!flusher.take_dirty(false));
+        {
+            let mut g = flusher.pending.0.lock().unwrap();
+            g.flushing_primary = false;
+        }
+        assert!(!flusher.take_dirty(true));
+    }
+
+    #[test]
+    fn non_own_desktop_and_greeter_disable_uhid_and_pointer_curve_gating_matrix() {
+        use remoteman_uhid::InputBackendMode;
+
+        // RH3/RM8: both greeter and !own_desktop() disallow UHID identically.
+        assert!(!is_uhid_disallowed_session(None, true));
+        assert!(is_uhid_disallowed_session(None, false));
+        assert!(is_uhid_disallowed_session(Some(false), true));
+        assert!(is_uhid_disallowed_session(Some(true), true));
+        assert!(is_uhid_disallowed_session(Some(true), false));
+
+        // RH3: session_locked fails closed when not on own_desktop (or when D-Bus unavailable).
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        if !own_desktop() {
+            assert!(session_locked(rt.handle()));
+        }
+
+        // RH4: linear PointerCurve gating matrix.
+        // 1. EIS mode never gates (uses existing desktop.pointer_curve_linear_scale).
+        assert!(!should_gate_linear_pointer_curve(
+            InputBackendMode::Eis, false, true, true, false, false
+        ));
+        // 2. Greeter / !own_desktop never gates.
+        assert!(!should_gate_linear_pointer_curve(
+            InputBackendMode::Auto, true, true, true, false, false
+        ));
+        // 3. Legacy daemon without ClientV2 bit 7 never gates.
+        assert!(!should_gate_linear_pointer_curve(
+            InputBackendMode::Auto, false, true, false, false, false
+        ));
+        // 4. Permanent fallback never gates.
+        assert!(!should_gate_linear_pointer_curve(
+            InputBackendMode::Uhid, false, true, true, true, false
+        ));
+        // 5. Already-confirmed KWin flat accel never gates (e.g. across configure()).
+        assert!(!should_gate_linear_pointer_curve(
+            InputBackendMode::Uhid, false, true, true, false, true
+        ));
+        // 6. Expected UHID (Auto/Uhid/UhidFull) on own desktop without flat accel confirmed GATES!
+        assert!(should_gate_linear_pointer_curve(
+            InputBackendMode::Auto, false, true, true, false, false
+        ));
+        assert!(should_gate_linear_pointer_curve(
+            InputBackendMode::Uhid, false, false, false, false, false
+        ));
+        assert!(should_gate_linear_pointer_curve(
+            InputBackendMode::UhidFull, false, true, true, false, false
+        ));
+    }
+
+    #[test]
+    fn agent_input_backend_suspends_immediately_when_locked_hint_flips_on_inject() {
+        use remoteman_uhid::descriptor::device_spec;
+        use remoteman_uhid::io::MockUhidChannel;
+        use remoteman_uhid::{DeviceRole, InputBackendMode, UhidDeviceSet};
+
+        let mut agent = Agent::new(150_000_000, None, Allowed::default(), false).unwrap();
+        let mouse = MockUhidChannel::new(&device_spec(DeviceRole::Mouse, "sess-lock-imm"));
+        let kb = MockUhidChannel::new(&device_spec(DeviceRole::Keyboard, "sess-lock-imm"));
+        let set = UhidDeviceSet::from_channels(Some(Box::new(mouse)), Some(Box::new(kb)), None);
+        let router = UhidRouter::with_mock_set(
+            InputBackendMode::Uhid,
+            agent.allowed.input_status.clone(),
+            agent.uhid_shared.clone(),
+            false,
+            "eis",
+            "sess-lock-imm".into(),
+            set,
+        );
+        *agent.uhid.lock().unwrap() = Some(router);
+
+        // With locked_hint == true (from logind PropertiesChanged), suspend_if_locked()
+        // immediately suspends UHID (fail-closed), and uhid_granted() drops FDs cleanly
+        // when the router is not Pending.
+        agent.locked_hint.store(true, Ordering::Release);
+        {
+            let mut uhid = agent.uhid.lock().unwrap();
+            uhid.as_mut().unwrap().suspend_if_locked();
+        }
+        assert_eq!(
+            agent.uhid.lock().unwrap().as_ref().map(UhidRouter::state),
+            Some(RouteState::Suspended)
+        );
+        let null_fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        agent.uhid_granted(remoteman_uhid::ROLES_HYBRID, vec![null_fd]);
+        assert_eq!(
+            agent.uhid.lock().unwrap().as_ref().map(UhidRouter::state),
+            Some(RouteState::Suspended)
+        );
     }
 }

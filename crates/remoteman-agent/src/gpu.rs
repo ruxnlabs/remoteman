@@ -13,6 +13,7 @@
 //! `REMOTEMAN_ENCODER=nvenc`, `vaapi` or `vaapi:/dev/dri/renderDN` overrides all of it;
 //! `REMOTEMAN_DESKTOP_GPU=/dev/dri/renderDN` names the compositor's card, for tests.
 
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail};
 use remoteman_core::{self as control, Mode};
 use remoteman_encode::vaapi::{self, Caps};
-use remoteman_encode::{Codec, Config, Encoder, How, Made};
+use remoteman_encode::{Codec, Config, Encoder, How, Made, WanEncodeTuning};
 use remoteman_gpu::cards::{self, Card};
 use remoteman_gpu::{Chroma, Converter};
 
@@ -156,7 +157,7 @@ fn try_nvenc_across(main: &Card) -> Result<()> {
     for s in &mut conv.slots {
         if s.fd >= 0 {
             // SAFETY: the converter's own export, taken by nobody.
-            drop(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(std::mem::replace(&mut s.fd, -1)) });
+            drop(unsafe { OwnedFd::from_raw_fd(std::mem::replace(&mut s.fd, -1)) });
         }
     }
     out
@@ -209,17 +210,48 @@ fn primary() -> Option<PathBuf> {
     nodes.iter().find(|n| preferred(n)).or_else(|| nodes.iter().find(|n| boot_vga(n))).or(nodes.first()).cloned()
 }
 
-/// The modes this host's encoder can send, best first.
-pub fn modes() -> Vec<Mode> {
+/// The modes `backend` can send, best first (10-bit followed by 8-bit 4:2:0 SDR).
+///
+/// Clients that prefer 8-bit SDR (such as Gaming Mode) place 8-bit modes ahead of 10-bit in
+/// their offer list, and `session::common` honors the client's preference order. 8-bit is
+/// advertised for 4:2:0 SDR only (never 4:4:4).
+pub(crate) fn modes_for_backend(backend: &Backend) -> Vec<Mode> {
     let m = |codec, chroma, depth| Mode { codec, chroma, depth };
     use control::{Chroma::*, Codec::*};
-    match backend() {
-        Backend::Nvenc { .. } => vec![m(Av1, C420, 10), m(Hevc, C444, 10), m(Hevc, C420, 10)],
+    match backend {
+        // NVENC checks exact codec support when the session opens (pre-Ada GPUs refuse AV1
+        // and `session::first_opened` falls through to the next client-preferred mode).
+        Backend::Nvenc { .. } => vec![
+            m(Av1, C420, 10),
+            m(Hevc, C444, 10),
+            m(Hevc, C420, 10),
+            m(Av1, C420, 8),
+            m(Hevc, C420, 8),
+        ],
         Backend::Vaapi { caps, .. } => [m(Av1, C420, 10), m(Hevc, C420, 10), m(Av1, C420, 8), m(Hevc, C420, 8)]
             .into_iter()
             .filter(|m| caps.encodes(if m.codec == Av1 { Codec::Av1 } else { Codec::Hevc }, m.depth))
             .collect(),
     }
+}
+
+/// The modes this host's encoder can send, best first.
+pub fn modes() -> Vec<Mode> {
+    modes_for_backend(backend())
+}
+
+/// Validate that a negotiated `mode` is supported by the NVENC + Vulkan-converter path.
+/// 8-bit `NV12` is permitted for 4:2:0 SDR only (never 4:4:4); AV1 4:4:4 is unsupported.
+pub(crate) fn validate_nvenc_mode(mode: Mode) -> Result<()> {
+    anyhow::ensure!(
+        mode.depth == 10 || (mode.depth == 8 && mode.chroma == control::Chroma::C420),
+        "NVENC supports 10-bit (4:2:0/4:4:4) and 8-bit SDR 4:2:0 only, got {mode:?}"
+    );
+    anyhow::ensure!(
+        !(mode.codec == control::Codec::Av1 && mode.chroma == control::Chroma::C444),
+        "NVENC does not support AV1 4:4:4, got {mode:?}"
+    );
+    Ok(())
 }
 
 /// The capture thread's half: the compositor's buffer into the encoder's picture.
@@ -253,17 +285,20 @@ impl Conv {
 
 /// What the encoder thread opens its encoder from.
 pub enum Opener {
-    Nv { inputs: Vec<(i32, u64)>, pitch: u32 },
+    Nv { inputs: Vec<(OwnedFd, u64)>, pitch: u32, depth: u8 },
     Va(vaapi::Encoder),
 }
 
 impl Opener {
-    pub fn open(self, cfg: &Config) -> Result<Enc> {
+    pub fn open_tuned(self, cfg: &Config, tuning: &WanEncodeTuning) -> Result<Enc> {
         match self {
-            Opener::Nv { inputs, pitch } => {
-                let mut enc = Encoder::new(cfg)?;
+            Opener::Nv { inputs, pitch, depth } => {
+                // Keep NVENC's registered surface format (`NV12` vs `P010`/4:4:4) locked to the
+                // converter slot depth; `OwnedFd` closes any unused fds on early error.
+                let tuning = (*tuning).with_depth(depth);
+                let mut enc = Encoder::new_tuned(cfg, &tuning)?;
                 for (fd, size) in inputs {
-                    enc.add_input(fd, size, pitch)?;
+                    enc.add_input(fd.into_raw_fd(), size, pitch)?;
                 }
                 Ok(Enc::Nv(enc))
             }
@@ -309,6 +344,21 @@ impl Enc {
         }
     }
 
+    /// Whether [`Self::set_tuning`] applies live changes without reopening the encoder.
+    pub fn supports_live_tuning(&self) -> bool {
+        matches!(self, Enc::Nv(_))
+    }
+
+    /// Update live-adjustable WAN tuning (VBV divisor, Spatial AQ, first-keyframe scale).
+    /// VA-API configures its low-latency VBV and depth at open time (`vaapi::open_tuned`) and
+    /// preserves both across live `set_bitrate` reopens, so `set_tuning` is a no-op there.
+    pub fn set_tuning(&mut self, tuning: &WanEncodeTuning) -> Result<()> {
+        match self {
+            Enc::Nv(e) => e.set_tuning(tuning),
+            Enc::Va(_) => Ok(()),
+        }
+    }
+
     pub fn invalidate(&mut self, timestamp: u64) -> Result<()> {
         match self {
             Enc::Nv(e) => e.invalidate(timestamp),
@@ -316,9 +366,9 @@ impl Enc {
         }
     }
 
-    pub fn encode_how(&mut self, slot: usize, timestamp: u64, how: How) -> Result<Made<'_>> {
+    pub fn encode_scaled(&mut self, slot: usize, timestamp: u64, how: How, vbv_scale: f32) -> Result<Made<'_>> {
         match self {
-            Enc::Nv(e) => e.encode_how(slot, timestamp, how),
+            Enc::Nv(e) => e.encode_scaled(slot, timestamp, how, vbv_scale),
             Enc::Va(e) => {
                 let (data, key) = e.encode(slot, timestamp, how.idr)?;
                 Ok(Made { data, key, marked: None, referred: 0, qp: 0 })
@@ -367,28 +417,50 @@ impl Times {
 
 /// Set up the picture path for this host's GPU: the converter, the DMA-BUF layouts to offer
 /// the compositor, and what the encoder thread opens its encoder from.
-pub fn open(width: u32, height: u32, mode: Mode, fps: u32, bitrate: u32, slots: usize) -> Result<(Conv, Vec<u64>, Opener)> {
+pub fn open(
+    width: u32,
+    height: u32,
+    mode: Mode,
+    fps: u32,
+    bitrate: u32,
+    slots: usize,
+    tuning: &WanEncodeTuning,
+) -> Result<(Conv, Vec<u64>, Opener)> {
     let codec = match mode.codec {
         control::Codec::Hevc => Codec::Hevc,
         control::Codec::Av1 => Codec::Av1,
     };
     let (conv, mut modifiers, opener) = match backend() {
         Backend::Nvenc { .. } => {
-            anyhow::ensure!(mode.depth == 10, "only 10-bit is wired up");
+            validate_nvenc_mode(mode)?;
             let chroma = match mode.chroma {
                 control::Chroma::C420 => Chroma::C420,
                 control::Chroma::C444 => Chroma::C444,
             };
-            let mut conv = Converter::new(width, height, chroma, slots).context("Vulkan converter")?;
+            let mut conv = Converter::new_with_depth(width, height, chroma, mode.depth, slots).context("Vulkan converter")?;
             let modifiers = conv.modifiers()?;
             let pitch = conv.pitch;
-            let inputs: Vec<(i32, u64)> = conv.slots.iter_mut().map(|s| (std::mem::replace(&mut s.fd, -1), s.size)).collect();
-            (Conv::Nv(conv), modifiers, Opener::Nv { inputs, pitch })
+            let inputs: Vec<(OwnedFd, u64)> = conv
+                .slots
+                .iter_mut()
+                .map(|s| {
+                    let raw = std::mem::replace(&mut s.fd, -1);
+                    anyhow::ensure!(raw >= 0, "converter slot missing exported fd");
+                    // SAFETY: `Converter` exported a fresh OPAQUE_FD per slot and we took
+                    // sole ownership by replacing `s.fd` with `-1`.
+                    Ok((unsafe { OwnedFd::from_raw_fd(raw) }, s.size))
+                })
+                .collect::<Result<_>>()?;
+            (Conv::Nv(conv), modifiers, Opener::Nv { inputs, pitch, depth: mode.depth })
         }
         Backend::Vaapi { node, caps, .. } => {
             anyhow::ensure!(mode.chroma == control::Chroma::C420 && caps.encodes(codec, mode.depth), "{} doesn't encode {mode:?}", node.display());
             let modifiers = remoteman_gpu::modifiers_on(node)?;
-            let (conv, enc) = vaapi::open(node, &vaapi::Config { codec, depth: mode.depth, width, height, fps, bitrate, slots })?;
+            let (conv, enc) = vaapi::open_tuned(
+                node,
+                &vaapi::Config { codec, depth: mode.depth, width, height, fps, bitrate, slots },
+                tuning,
+            )?;
             (Conv::Va(conv), modifiers, Opener::Va(enc))
         }
     };
@@ -403,6 +475,74 @@ pub fn open(width: u32, height: u32, mode: Mode, fps: u32, bitrate: u32, slots: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nvenc_modes_advertise_8bit_sdr_420_only_and_never_444() {
+        use control::{Chroma::*, Codec::*};
+        let m = |codec, chroma, depth| Mode { codec, chroma, depth };
+        let modes = modes_for_backend(&Backend::Nvenc { across: false });
+        assert_eq!(
+            modes,
+            vec![
+                m(Av1, C420, 10),
+                m(Hevc, C444, 10),
+                m(Hevc, C420, 10),
+                m(Av1, C420, 8),
+                m(Hevc, C420, 8),
+            ]
+        );
+        assert!(!modes.contains(&m(Hevc, C444, 8)));
+        assert!(!modes.contains(&m(Av1, C444, 8)));
+
+        for &mode in &modes {
+            assert!(validate_nvenc_mode(mode).is_ok(), "expected valid NVENC mode {mode:?}");
+        }
+        assert!(validate_nvenc_mode(m(Hevc, C444, 8)).is_err());
+        assert!(validate_nvenc_mode(m(Av1, C444, 8)).is_err());
+        assert!(validate_nvenc_mode(m(Av1, C444, 10)).is_err());
+        assert!(validate_nvenc_mode(m(Hevc, C420, 12)).is_err());
+    }
+
+    #[test]
+    fn vaapi_modes_advertise_8bit_only_for_supported_codecs() {
+        use control::{Chroma::*, Codec::*};
+        let m = |codec, chroma, depth| Mode { codec, chroma, depth };
+
+        // HEVC-only GPU: never advertises AV1 8-bit or 10-bit, never 4:4:4.
+        let hevc_only = Backend::Vaapi {
+            node: PathBuf::from("/dev/dri/renderD128"),
+            caps: Caps { hevc8: true, hevc10: true, av1_8: false, av1_10: false, convert: true, vendor: "test".into() },
+            across: false,
+        };
+        assert_eq!(modes_for_backend(&hevc_only), vec![m(Hevc, C420, 10), m(Hevc, C420, 8)]);
+
+        // AV1 + HEVC GPU: advertises both 10-bit and 8-bit 4:2:0 modes.
+        let full = Backend::Vaapi {
+            node: PathBuf::from("/dev/dri/renderD128"),
+            caps: Caps { hevc8: true, hevc10: true, av1_8: true, av1_10: true, convert: true, vendor: "test".into() },
+            across: false,
+        };
+        assert_eq!(
+            modes_for_backend(&full),
+            vec![m(Av1, C420, 10), m(Hevc, C420, 10), m(Av1, C420, 8), m(Hevc, C420, 8)]
+        );
+
+        // 8-bit-only GPU: advertises only 8-bit modes.
+        let eight_only = Backend::Vaapi {
+            node: PathBuf::from("/dev/dri/renderD128"),
+            caps: Caps { hevc8: true, hevc10: false, av1_8: true, av1_10: false, convert: true, vendor: "test".into() },
+            across: false,
+        };
+        assert_eq!(modes_for_backend(&eight_only), vec![m(Av1, C420, 8), m(Hevc, C420, 8)]);
+
+        // Without video processor conversion, no modes are advertised.
+        let no_vpp = Backend::Vaapi {
+            node: PathBuf::from("/dev/dri/renderD128"),
+            caps: Caps { hevc8: true, hevc10: true, av1_8: true, av1_10: true, convert: false, vendor: "test".into() },
+            across: false,
+        };
+        assert!(modes_for_backend(&no_vpp).is_empty());
+    }
 
     /// On a computer with two cards: the cards as told apart, and whether each can read a
     /// linear picture made on the other (NVENC's converter on NVIDIA, VA-API elsewhere).

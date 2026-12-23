@@ -100,65 +100,8 @@ pub(crate) struct Engine {
     fingers: RefCell<crate::touch::Fingers>,
     /// How busy this thread is with input and the state (`Busy`).
     pub(crate) busy: RefCell<Busy>,
-    /// The pointer's places, paced (`Pacer`).
-    pacer: Arc<Pacer>,
-}
-
-/// The pointer's place goes to the computer at most once a millisecond. A mouse that reports
-/// 8000 times a second makes Windows hand the full-screen window thousands of moves a second,
-/// and each went to the computer, which makes a mouse event of each: a Mac host's log showed
-/// up to 3100 a second during window drags from full screen, against 600 to 950 from the
-/// app's window (WinUI coalesces), and window drags lagged in full screen only. The newest
-/// place waits here, and a thread of its own sends it at once if nothing went in the last
-/// millisecond, else when that has passed (so it is never more than about a millisecond late,
-/// and only places in between are left out). Anything else sent to the computer sends a waiting
-/// place first, so a press, a scroll or a change of display is never ahead of the pointer.
-pub(crate) struct Pacer {
-    next: std::sync::Mutex<Option<(Arc<remoteman_core::Client>, f32, f32)>>,
-    ready: std::sync::Condvar,
-    /// How many places went to the computer (for `Busy`'s line).
-    sent: std::sync::atomic::AtomicU32,
-}
-
-const PACE: Duration = Duration::from_millis(1);
-
-impl Pacer {
-    fn start() -> Arc<Self> {
-        let pacer = Arc::new(Self { next: std::sync::Mutex::new(None), ready: std::sync::Condvar::new(), sent: Default::default() });
-        let p = pacer.clone();
-        let _ = std::thread::Builder::new().name("pointer".into()).spawn(move || {
-            loop {
-                {
-                    let mut next = p.next.lock().unwrap();
-                    while next.is_none() {
-                        next = p.ready.wait(next).unwrap();
-                    }
-                    // Sent while held, so a place sent by the window's thread can't cross it.
-                    if let Some((client, x, y)) = next.take() {
-                        client.send(Event::PointerTo { x, y });
-                        p.sent.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                std::thread::sleep(PACE);
-            }
-        });
-        pacer
-    }
-
-    /// The pointer is here now: sent within about a millisecond.
-    fn put(&self, client: Arc<remoteman_core::Client>, x: f32, y: f32) {
-        *self.next.lock().unwrap() = Some((client, x, y));
-        self.ready.notify_one();
-    }
-
-    /// Send a waiting place now, before something that must come after it.
-    fn flush(&self) {
-        let mut next = self.next.lock().unwrap();
-        if let Some((client, x, y)) = next.take() {
-            client.send(Event::PointerTo { x, y });
-            self.sent.fetch_add(1, Ordering::Relaxed);
-        }
-    }
+    /// DirectWire RTT-adaptive pointer coalescer for both FPS relative and desktop absolute moves.
+    pacer: crate::window::PointerDriver,
 }
 
 /// For finding what holds this thread up during a session (with `--stats` or `--watch-vblank`),
@@ -352,6 +295,7 @@ pub fn stop() -> i32 {
         app.closing();
         app.scene.clone()
     };
+    e.pacer.clear();
     scene.quit.store(true, Ordering::Relaxed);
     e.stop_drawing(&scene);
     let app = e.app.borrow();
@@ -502,7 +446,7 @@ fn start_engine(words: Vec<String>, notify: Notify) -> Result<()> {
         watched: Cell::new(None),
         fingers: RefCell::new(crate::touch::Fingers::default()),
         busy: RefCell::new(Busy::default()),
-        pacer: Pacer::start(),
+        pacer: crate::window::PointerDriver::start(),
     });
     ENGINE.with(|x| *x.borrow_mut() = Some(e.clone()));
     // The Windows key, Alt+Tab and the like, while a session has the keyboard.
@@ -822,13 +766,17 @@ impl Engine {
     }
 
     pub(crate) fn send(&self, event: Event) {
-        // Whatever it is, it comes after the pointer's newest place.
-        self.pacer.flush();
         let Ok(app) = self.app.try_borrow() else { return };
         if app.view_only() {
             // The computer shows this device the picture only: nothing is sent to control it.
         } else if let Some(client) = app.client().cloned() {
             drop(app);
+            // 0 µs immediate flush of buffered relative/absolute pointer motion before any button,
+            // key, scroll, touch, or display event.
+            self.pacer.flush_all();
+            if matches!(event, Event::Display(_)) {
+                self.pacer.reset();
+            }
             client.send(event);
         } else if app.args.play.is_some() && app.session.is_some() {
             // For tests: a played session has no computer to send to; what would have gone is
@@ -859,10 +807,22 @@ impl Engine {
             (app.fraction(x as f32, y as f32), app.input_client().cloned())
         };
         match (at, client) {
-            (Some((x, y)), Some(client)) => self.pacer.put(client, x, y),
+            (Some((x, y)), Some(client)) => self.pacer.push_absolute(&client, x, y),
             // (A played session has no computer: `send` logs it.)
             (Some((x, y)), None) => self.send(Event::PointerTo { x, y }),
             (None, _) => {}
+        }
+    }
+
+    /// Captured 3D FPS relative mouse delta, routed through `WanPointerCoalescer` and
+    /// `Client::pointer_by_fps` (zero-HoL cumulative datagrams).
+    pub(crate) fn pointer_relative(&self, dx: f32, dy: f32) {
+        self.busy.borrow_mut().pointers += 1;
+        self.point_at(0);
+        let client = self.app.borrow().input_client().cloned();
+        match client {
+            Some(client) => self.pacer.push_relative(&client, dx, dy),
+            None => self.send(Event::PointerBy { dx, dy }),
         }
     }
 
@@ -906,6 +866,7 @@ impl Engine {
             self.send(Event::Touch { phase: remoteman_core::TouchPhase::Up, slot, x, y });
         }
         self.chord.set(false);
+        self.pacer.clear();
     }
 
     /// A finger on the panel: sent as a touch if that is wanted and the picture is the
@@ -972,6 +933,13 @@ impl Engine {
         use windows::Win32::UI::Input::{RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RIDEV_INPUTSINK, RIDEV_REMOVE, RegisterRawInputDevices};
         if self.captured.replace(hold) == hold {
             return;
+        }
+        if !hold {
+            if self.app.try_borrow().is_ok_and(|a| a.input_client().is_some()) {
+                self.pacer.flush_all();
+            } else {
+                self.pacer.clear();
+            }
         }
         // SAFETY: structures that live through each call.
         unsafe {
@@ -1151,6 +1119,7 @@ impl Engine {
     }
 
     fn tick(&self) {
+        self.pacer.poll_due();
         {
             let mut app = self.app.borrow_mut();
             app.poll();
@@ -1206,7 +1175,7 @@ impl Engine {
             return;
         }
         let wanted = self.app.try_borrow().is_ok_and(|a| a.session.is_some() && (a.args.stats || a.scene.measure.load(Ordering::Relaxed)));
-        let sent = self.pacer.sent.swap(0, Ordering::Relaxed);
+        let sent = self.pacer.take_sent();
         if wanted && busy.pointers > 0 {
             say!(
                 "input: {} pointer moves in {:.1} s ({}), {sent} places sent to the computer; the state looked at {} times, {:.1} ms in all, {:.2} at most; the app told {} times",
@@ -1447,6 +1416,7 @@ impl Engine {
                 Msg::Slide(0, n("step") as f32 / steps)
             }
             "figures" => Msg::ToggleFigures,
+            "gaming" => Msg::ToggleGaming,
             "adapt" => Msg::ToggleAdapt,
             "fullscreen" => Msg::ToggleFullscreen,
             "now-fullscreen" => {
@@ -1683,11 +1653,28 @@ fn state_of(app: &App) -> Value {
             "size": size, "size_can": size_can,
             "adapt": app.store.find(&s.target.address).is_none_or(|c| c.adapt), "adapt_can": s.offers("adapt"),
             "bitrate_step": crate::app::BITRATES.iter().position(|b| *b == s.bitrate).unwrap_or(crate::app::BITRATES.len() - 1),
-            "sound": s.sound_on, "clipboard": s.clipboard_on, "second": s.second_on,
+            "sound": s.sound_on, "clipboard": s.clipboard_on, "second": s.second_on, "gaming": s.gaming_on,
             "format": app.format().map(|(w, h, hz)| json!([w, h, hz])),
             "shown": s.shared.presented_total.load(Ordering::Relaxed) > 0,
             "hdr": s.shared.hdr.load(Ordering::Relaxed),
-            "figures": {"shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder, "hdr": s.shared.hdr.load(Ordering::Relaxed), "refresh": app.monitor.2},
+            "figures": {
+                "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms,
+                "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms,
+                "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder,
+                "hdr": s.shared.hdr.load(Ordering::Relaxed), "refresh": app.monitor.2,
+                "rtt_p95_ms": f.telemetry.rtt_p95_ms(), "jitter_ms": f.telemetry.jitter_ms(),
+                "max_datagram_size": f.telemetry.max_datagram_size,
+                "repaired": f.telemetry.repaired, "nack_repaired": f.telemetry.nack_repaired,
+                "reorder_saved": f.telemetry.reorder_saved,
+                "freeze_ms": f.telemetry.freeze_ms_total, "freeze_ms_max": f.telemetry.freeze_ms_max,
+                "audio_red_recovered": f.telemetry.audio_red_recovered,
+                "audio_concealed": f.telemetry.audio_concealed,
+                "audio_target_depth_ms": f.telemetry.audio_target_depth_ms(),
+                "audio_jitter_ms": f.telemetry.audio_jitter_us as f64 / 1000.0,
+                "audio_rate_ppm": f.telemetry.audio_rate_ppm,
+                "wan_summary": f.telemetry.wan_summary(),
+                "audio_summary": f.telemetry.audio_summary(),
+            },
         })
     });
     // With this PC's microphone and camera as lent to the computer (`media.rs`): `mic`,
@@ -1812,8 +1799,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 // SAFETY: a mouse's input, as its header says.
                 let mouse = unsafe { input.data.mouse };
                 if mouse.usFlags.0 & 1 == 0 && (mouse.lLastX != 0 || mouse.lLastY != 0) {
-                    e.point_at(0);
-                    e.send(Event::PointerBy { dx: mouse.lLastX as f32, dy: mouse.lLastY as f32 });
+                    e.pointer_relative(mouse.lLastX as f32, mouse.lLastY as f32);
                 }
             }
             return pass();
@@ -1856,8 +1842,14 @@ unsafe extern "system" fn second_procedure(hwnd: HWND, msg: u32, w: WPARAM, l: L
         let (vw, vh, cw, ch) = (vw as f32, vh as f32, cw as f32, ch as f32);
         let fit = (cw / vw).min(ch / vh);
         let (dw, dh) = (vw * fit, vh * fit);
+        let fx = ((x as f32 - ((cw - dw) / 2.0).floor()) / dw).clamp(0.0, 1.0);
+        let fy = ((y as f32 - ((ch - dh) / 2.0).floor()) / dh).clamp(0.0, 1.0);
         e.point_at(1);
-        e.send(Event::PointerTo { x: ((x as f32 - ((cw - dw) / 2.0).floor()) / dw).clamp(0.0, 1.0), y: ((y as f32 - ((ch - dh) / 2.0).floor()) / dh).clamp(0.0, 1.0) });
+        let client = e.app.borrow().input_client().cloned();
+        match client {
+            Some(client) => e.pacer.push_absolute(&client, fx, fy),
+            None => e.send(Event::PointerTo { x: fx, y: fy }),
+        }
     };
     let button = |button: Button, down: bool| {
         pointer(l);

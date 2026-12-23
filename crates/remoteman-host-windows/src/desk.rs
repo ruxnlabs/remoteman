@@ -256,7 +256,7 @@ impl Drop for RevertGuard {
 /// when already running as a normal user). Returns `None` if running as SYSTEM with nobody signed
 /// in or if impersonation fails.
 pub fn as_console_user<T>(work: impl FnOnce() -> T) -> Option<T> {
-    if !is_system() {
+    if !is_system_cached() {
         return Some(work());
     }
     let token = console_user()?;

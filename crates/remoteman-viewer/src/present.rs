@@ -35,6 +35,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, Raw
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
+use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_output::{self, WlOutput};
 use wayland_client::protocol::wl_region::WlRegion;
@@ -139,6 +140,54 @@ impl Timing {
     }
 }
 
+/// Safety margin in microseconds for host capture phase-locking (`vsync_phase_v1`).
+pub const VSYNC_PHASE_MARGIN_US: u32 = 2_500;
+/// Minimum interval between consecutive Vsync-phase datagrams (~4 Hz).
+pub const VSYNC_REPORT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Map the viewer's most recent monotonic scanout or frame-callback timestamp
+/// (`last_presented_us`) and display refresh period onto the host session clock (`host_now_us`),
+/// returning `(next_vsync_host_us, period_us)` for `Client::send_vsync_phase`.
+///
+/// Returns `None` if no recent presentation measurement is available, `host_now_us == 0`, or the
+/// refresh period falls outside `[1_000, 100_000]` µs (10 Hz..1000 Hz).
+pub fn compute_vsync_phase(
+    last_presented_us: i64,
+    now_mono_us: i64,
+    refresh_ns: u32,
+    fallback_refresh_hz: u32,
+    host_now_us: u64,
+) -> Option<(u64, u32)> {
+    if last_presented_us <= 0 || now_mono_us <= 0 || host_now_us == 0 {
+        return None;
+    }
+    let period_us: u64 = if refresh_ns > 0 {
+        (refresh_ns as u64 + 500) / 1_000
+    } else if fallback_refresh_hz > 0 {
+        (1_000_000u64 + (fallback_refresh_hz as u64 / 2)) / fallback_refresh_hz as u64
+    } else {
+        return None;
+    };
+    if !(1_000..=100_000).contains(&period_us) {
+        return None;
+    }
+    let diff = last_presented_us - now_mono_us;
+    let delta_us: u64 = if diff > 0 {
+        if diff > 500_000 {
+            return None;
+        }
+        diff as u64
+    } else {
+        let age = (-diff) as u64;
+        // Require a reasonably fresh scanout measurement (<= 2 s old) so phase does not drift.
+        if age > 2_000_000 {
+            return None;
+        }
+        period_us - (age % period_us)
+    };
+    Some((host_now_us.wrapping_add(delta_us), period_us as u32))
+}
+
 /// What the presentation feedback has said, for the figures.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Shown {
@@ -149,6 +198,8 @@ pub struct Shown {
     pub latency_us: u64,
     /// The display's refresh, in µHz-free terms: nanoseconds between refreshes (0: not known).
     pub refresh_ns: u32,
+    /// Most recent scanout or Wayland frame-callback timestamp on `CLOCK_MONOTONIC`, in µs (0: none yet).
+    pub last_presented_us: i64,
     /// The last picture went straight to the display, without the compositor drawing it.
     pub zero_copy: bool,
     /// It was shown with variable refresh (the compositor reports it as not tied to vsync).
@@ -198,6 +249,9 @@ struct State {
     screen: Option<ScreenLight>,
     /// The clock presentation times are on (CLOCK_MONOTONIC on every compositor seen).
     clock: u32,
+    /// Fallback `wl_surface::frame` callback in flight when `wp_presentation` is unavailable.
+    frame_cb: Option<wl_callback::WlCallback>,
+    frame_cb_pending: bool,
 }
 
 /// An output as wl_output says: its current mode (refresh in mHz, size in pixels) and where it
@@ -644,6 +698,12 @@ impl Presenter {
         self.forget_imported();
         self.refused.clear();
         self.shown_any = false;
+        if let Some(cb) = self.state.frame_cb.take() {
+            // `wl_callback` has no protocol destroy request; release the client-side proxy directly.
+            let _ = self.connection.backend().destroy_object(&cb.id());
+        }
+        self.state.frame_cb_pending = false;
+        self.state.shown.last_presented_us = 0;
         self.surface.attach(None, 0, 0);
         self.surface.commit();
         self.backdrop.attach(None, 0, 0);
@@ -763,6 +823,9 @@ impl Presenter {
         self.surface.damage_buffer(0, 0, width as i32, height as i32);
         if let Some(p) = &self.presentation {
             p.feedback(&self.surface, &qh, arrived);
+        } else if !self.state.frame_cb_pending {
+            self.state.frame_cb_pending = true;
+            self.state.frame_cb = Some(self.surface.frame(&qh, ()));
         }
         self.surface.commit();
         let _ = self.connection.flush();
@@ -896,6 +959,9 @@ impl Presenter {
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        if let Some(cb) = self.state.frame_cb.take() {
+            let _ = self.connection.backend().destroy_object(&cb.id());
+        }
         for (_, i) in self.imported.drain() {
             i.buffer.destroy();
         }
@@ -1073,13 +1139,32 @@ impl Dispatch<WpPresentationFeedback, i64> for State {
                     s.zero_copy = flags.contains(Kind::ZeroCopy);
                     s.vsync = flags.contains(Kind::Vsync);
                 }
-                let at = ((tv_sec_hi as i64) << 32 | tv_sec_lo as i64) * 1_000_000 + tv_nsec as i64 / 1000;
-                if state.clock == libc::CLOCK_MONOTONIC as u32 && *arrived > 0 {
-                    s.latency_us = (at - *arrived).max(0) as u64;
+                let at = (((tv_sec_hi as u64) << 32) | (tv_sec_lo as u64)) as i64 * 1_000_000 + tv_nsec as i64 / 1000;
+                if state.clock == libc::CLOCK_MONOTONIC as u32 {
+                    if at > 0 {
+                        s.last_presented_us = at;
+                    }
+                    if *arrived > 0 {
+                        s.latency_us = (at - *arrived).max(0) as u64;
+                    }
+                } else {
+                    s.last_presented_us = crate::monotonic_us();
                 }
             }
             wp_presentation_feedback::Event::Discarded => state.shown.discarded += 1,
             _ => {}
+        }
+    }
+}
+
+impl Dispatch<WlCallback, ()> for State {
+    fn event(state: &mut Self, cb: &WlCallback, event: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_callback::Event::Done { .. } = event
+            && state.frame_cb.as_ref() == Some(cb)
+        {
+            state.frame_cb = None;
+            state.frame_cb_pending = false;
+            state.shown.last_presented_us = crate::monotonic_us();
         }
     }
 }
@@ -1174,3 +1259,43 @@ delegate_noop!(State: ignore WpTearingControlV1);
 delegate_noop!(State: ignore WpContentTypeManagerV1);
 delegate_noop!(State: ignore WpContentTypeV1);
 delegate_noop!(State: ignore WpColorRepresentationSurfaceV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vsync_phase_projects_next_scanout_onto_host_clock() {
+        // 60 Hz scanout 5 ms ago -> next vsync is 11.667 ms ahead on host clock.
+        assert_eq!(
+            compute_vsync_phase(1_000_000, 1_005_000, 16_666_667, 60, 50_000_000),
+            Some((50_011_667, 16_667))
+        );
+        // Multiple periods elapsed (35 ms ago at 60 Hz): phase wraps cleanly to next future edge.
+        assert_eq!(
+            compute_vsync_phase(1_000_000, 1_035_000, 16_666_667, 60, 50_000_000),
+            Some((50_015_001, 16_667))
+        );
+        // Exact scanout instant -> next vsync is one full period ahead.
+        assert_eq!(
+            compute_vsync_phase(1_000_000, 1_000_000, 8_333_333, 120, 90_000_000),
+            Some((90_008_333, 8_333))
+        );
+        // Predicted future timestamp -> uses exact forward delta.
+        assert_eq!(
+            compute_vsync_phase(1_004_000, 1_000_000, 8_333_333, 120, 90_000_000),
+            Some((90_004_000, 8_333))
+        );
+        // Missing refresh_ns (VRR / fallback frame callback) falls back to monitor refresh Hz.
+        assert_eq!(
+            compute_vsync_phase(1_000_000, 1_002_000, 0, 144, 10_000_000),
+            Some((10_004_944, 6_944))
+        );
+        // Rejects missing timestamps, unsynced host clock, stale (>2s) scanouts, and invalid refresh.
+        assert_eq!(compute_vsync_phase(0, 1_000_000, 16_666_667, 60, 10_000_000), None);
+        assert_eq!(compute_vsync_phase(1_000_000, 1_005_000, 16_666_667, 60, 0), None);
+        assert_eq!(compute_vsync_phase(1_000_000, 3_500_000, 16_666_667, 60, 10_000_000), None);
+        assert_eq!(compute_vsync_phase(1_600_000, 1_000_000, 16_666_667, 60, 10_000_000), None);
+        assert_eq!(compute_vsync_phase(1_000_000, 1_005_000, 0, 0, 10_000_000), None);
+    }
+}

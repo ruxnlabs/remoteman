@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use remoteman_audio::{Channels, Decoder, Encoder, FRAME_SAMPLES};
@@ -38,6 +38,11 @@ const MAX_PACKET: usize = 1275;
 const FORMAT_HEAD_START: u32 = 5;
 /// This many silent frames in a row (half a second) and sending pauses.
 const SILENCE_FRAMES: u32 = 50;
+/// How often the capture thread checks whether Windows' default output endpoint changed.
+const DEFAULT_OUTPUT_CHECK: Duration = Duration::from_secs(1);
+/// Loopback poll interval (with `timeBeginPeriod(1)` active, 2 ms keeps audio latency low
+/// without busy-spinning).
+const LOOPBACK_POLL: Duration = Duration::from_millis(2);
 
 const STREAM_LOOPBACK: u32 = 0x0002_0000;
 /// Windows converts between our format and the device's own.
@@ -120,7 +125,9 @@ impl Speaker {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(String, Channels, usize)>>();
         let s = stop.clone();
         let thread = std::thread::Builder::new().name("sound".into()).spawn(move || {
+            let _mmcss = crate::priority::boost_current_thread(Some("Pro Audio"));
             com();
+            let cached_enum = enumerator().ok();
             let opened = open_loopback(wanted);
             let (client, capture, id, layout) = match opened {
                 Ok(o) => {
@@ -132,7 +139,7 @@ impl Speaker {
                     return;
                 }
             };
-            match record(client, capture, id, layout, wanted, &link, &s) {
+            match record(client, capture, id, layout, wanted, cached_enum.as_ref(), &link, &s) {
                 Ok((packets, bytes, pauses)) => tracing::info!(packets, kilobytes = bytes / 1000, pauses, "the desktop's sound no longer goes to the device"),
                 Err(e) => tracing::warn!("the desktop's sound stopped: {e:#}"),
             }
@@ -170,15 +177,24 @@ fn record_from() -> Option<String> {
     RECORD_FROM.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The default output's id, to notice when the user picks another.
-fn default_output() -> Option<String> {
+/// The default output's id, to notice when the user picks another. Reuses the caller's
+/// `IMMDeviceEnumerator` when available to avoid creating COM enumerators on the audio thread.
+fn default_output(cached: Option<&IMMDeviceEnumerator>) -> Option<String> {
     if let Some(id) = record_from() {
         return Some(id);
     }
     // Under the SYSTEM service, impersonate the signed-in console user when querying the default
     // render endpoint so we record the same output (e.g. headset) that speakers.rs mutes.
     let read = || unsafe {
-        let device = enumerator().ok()?.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let owned;
+        let enum_ref = match cached {
+            Some(e) => e,
+            None => {
+                owned = enumerator().ok()?;
+                &owned
+            }
+        };
+        let device = enum_ref.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let id = device.GetId().ok()?;
         let text = id.to_string().ok();
         CoTaskMemFree(Some(id.0 as *const _));
@@ -247,11 +263,12 @@ fn open_loopback(wanted: usize) -> Result<Loopback> {
 /// device is told the new format first). Says how many packets went, their bytes, and how many
 /// pauses.
 #[allow(clippy::too_many_arguments)]
-fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: String, mut layout: Channels, wanted: usize, link: &Link, stop: &AtomicBool) -> Result<(u64, u64, u32)> {
-    let mut turns = 0u32;
+fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: String, mut layout: Channels, wanted: usize, cached_enum: Option<&IMMDeviceEnumerator>, link: &Link, stop: &AtomicBool) -> Result<(u64, u64, u32)> {
     let mut encoder = Encoder::new(layout)?;
     let mut channels = layout.count();
     let mut pending: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * channels * 8);
+    let mut pending_pos: usize = 0;
+    let mut last_default_check = Instant::now();
     let (mut seq, mut packets, mut bytes, mut pauses) = (0u32, 0u64, 0u64, 0u32);
     // When the next frame's first sample was captured, while the sound runs on unbroken.
     let mut next = None::<u64>;
@@ -263,10 +280,13 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
     let mut tries = 0u32;
     let mut out = [0u8; MAX_PACKET];
     while !stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(5));
-        // Four times a second: is the default output still the one being recorded?
-        turns += 1;
-        if lost || (turns % 50 == 0 && default_output().is_some_and(|now| now != id)) {
+        std::thread::sleep(LOOPBACK_POLL);
+        // Once a second: is the default output still the one being recorded?
+        let check_default = !lost && last_default_check.elapsed() >= DEFAULT_OUTPUT_CHECK;
+        if check_default {
+            last_default_check = Instant::now();
+        }
+        if lost || (check_default && default_output(cached_enum).is_some_and(|now| now != id)) {
             // SAFETY: a live client.
             let _ = unsafe { client.Stop() };
             match open_loopback(wanted) {
@@ -286,6 +306,7 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
                         held = FORMAT_HEAD_START;
                     }
                     pending.clear();
+                    pending_pos = 0;
                     next = None;
                     silent = 0;
                 }
@@ -307,7 +328,7 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
                     capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                     let count = frames as usize * channels;
                     if flags & BUFFER_SILENT != 0 || data.is_null() {
-                        pending.extend(std::iter::repeat_n(0.0, count));
+                        pending.resize(pending.len() + count, 0.0);
                     } else {
                         pending.extend_from_slice(std::slice::from_raw_parts(data as *const f32, count));
                     }
@@ -325,9 +346,11 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
             }
             Err(e) => return Err(e.into()),
         }
-        while pending.len() >= FRAME_SAMPLES * channels {
-            let waiting = (pending.len() / (FRAME_SAMPLES * channels)) as u64;
-            let frame: Vec<f32> = pending.drain(..FRAME_SAMPLES * channels).collect();
+        let frame_len = FRAME_SAMPLES * channels;
+        while pending.len().saturating_sub(pending_pos) >= frame_len {
+            let waiting = ((pending.len() - pending_pos) / frame_len) as u64;
+            let frame = &pending[pending_pos..pending_pos + frame_len];
+            pending_pos += frame_len;
             if held > 0 {
                 held -= 1;
                 continue;
@@ -346,11 +369,20 @@ fn record(mut client: IAudioClient, mut capture: IAudioCaptureClient, mut id: St
                 _ => (now, true),
             };
             next = Some(at + FRAME_US);
-            let n = encoder.encode_to_slice(&frame, &mut out)?;
+            let n = encoder.encode_to_slice(frame, &mut out)?;
             link.send_sound(start, seq, at, &out[..n]);
             seq = seq.wrapping_add(1);
             packets += 1;
             bytes += n as u64;
+        }
+        if pending_pos == pending.len() {
+            pending.clear();
+            pending_pos = 0;
+        } else if pending_pos >= frame_len * 4 {
+            let rem = pending.len() - pending_pos;
+            pending.copy_within(pending_pos.., 0);
+            pending.truncate(rem);
+            pending_pos = 0;
         }
     }
     // SAFETY: a live client.
@@ -399,9 +431,10 @@ pub struct Microphone {
 
 impl Microphone {
     pub fn start() -> Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(50);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(12);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<String>>();
         let thread = std::thread::Builder::new().name("microphone".into()).spawn(move || {
+            let _mmcss = crate::priority::boost_current_thread(Some("Pro Audio"));
             com();
             let (client, render, room, sink) = match open_sink() {
                 Ok((client, render, room, name, sink)) => {
@@ -500,7 +533,7 @@ fn open_sink() -> Result<(IAudioClient, IAudioRenderClient, u32, String, Sink)> 
             let wanted = &pcm16 as *const WAVEFORMATEX;
             let (mut period, mut least) = (0i64, 0i64);
             let _ = client.GetDevicePeriod(Some(&mut period), Some(&mut least));
-            let buffer = (period.max(100_000) * 4).max(400_000);
+            let buffer = (period.max(100_000) * 3).max(300_000);
             match client.Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE, 0, buffer, buffer, wanted, None) {
                 Ok(()) => {
                     let room = client.GetBufferSize()?;
@@ -519,7 +552,7 @@ fn open_sink() -> Result<(IAudioClient, IAudioRenderClient, u32, String, Sink)> 
         }
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None).context("opening the virtual microphone")?;
         let format = float_format(1);
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, STREAM_CONVERT, 1_000_000, 0, &format, None).context("playing into the virtual microphone")?;
+        client.Initialize(AUDCLNT_SHAREMODE_SHARED, STREAM_CONVERT, 500_000, 0, &format, None).context("playing into the virtual microphone")?;
         let room = client.GetBufferSize()?;
         let render: IAudioRenderClient = client.GetService().context("the playing side of the virtual microphone")?;
         client.Start()?;
@@ -561,38 +594,46 @@ impl Resampler {
 }
 
 /// Play packets as they come until the sender is dropped. Says how many frames were played,
-/// left out because the device was more than 60 ms behind, and not decodable.
+/// trimmed because the render backlog exceeded 40 ms, and not decodable.
 fn play(client: &IAudioClient, render: &IAudioRenderClient, room: u32, sink: Sink, packets: mpsc::Receiver<Vec<u8>>) -> Result<(u64, u64, u64)> {
     let mut decoder = Decoder::new(Channels::Mono)?;
     let (mut played, mut dropped, mut bad) = (0u64, 0u64, 0u64);
     let mut frame = [0f32; FRAME_SAMPLES];
     let mut resampler = Resampler::new(sink.rate);
     let mut mono: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
-    // What has been decoded and not yet found room for.
-    let mut waiting: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
     let ch = sink.channels.max(1) as usize;
-    // About 60 ms at the sink's rate.
-    let most = sink.rate / 1000 * 60;
+    // Cap software backlog at ~40 ms at the sink's rate so voice delay never balloons on WAN bursts.
+    let most = (sink.rate / 1000 * 40) as usize;
+    let mut waiting: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(most + FRAME_SAMPLES * 2);
+    let mut decode_one = |packet: Vec<u8>, waiting: &mut std::collections::VecDeque<f32>| {
+        if decoder.decode_to_slice(&packet, &mut frame, false).map_or(true, |n| n != FRAME_SAMPLES) {
+            bad += 1;
+            return;
+        }
+        mono.clear();
+        resampler.run(&frame, &mut mono);
+        // Trim oldest samples when backlog exceeds 40 ms so fresh speech plays with low delay.
+        let total = waiting.len() + mono.len();
+        if total > most {
+            let excess = total - most;
+            let trim = excess.min(waiting.len());
+            waiting.drain(..trim);
+            dropped += 1;
+        }
+        waiting.extend(mono.iter().copied());
+        played += 1;
+    };
     loop {
-        let packet = match packets.recv_timeout(Duration::from_millis(5)) {
-            Ok(p) => Some(p),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        if let Some(packet) = packet {
-            if decoder.decode_to_slice(&packet, &mut frame, false).map_or(true, |n| n != FRAME_SAMPLES) {
-                bad += 1;
-            } else {
-                mono.clear();
-                resampler.run(&frame, &mut mono);
-                // Behind by more than 60 ms: this one is left out, so the delay can't grow.
-                if waiting.len() as u32 > most {
-                    dropped += 1;
-                } else {
-                    waiting.extend(mono.iter().copied());
-                    played += 1;
+        match packets.recv_timeout(LOOPBACK_POLL) {
+            Ok(p) => {
+                decode_one(p, &mut waiting);
+                // Drain any additional packets that arrived in the same burst before feeding WASAPI.
+                while let Ok(p) = packets.try_recv() {
+                    decode_one(p, &mut waiting);
                 }
             }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         // SAFETY: the buffer is the render client's between GetBuffer and ReleaseBuffer, and
         // holds room for the frames asked for, `ch` f32 samples each.

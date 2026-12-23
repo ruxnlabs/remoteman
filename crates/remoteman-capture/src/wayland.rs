@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use pipewire as pw;
@@ -261,6 +262,103 @@ impl Cur {
     }
 }
 
+/// Beat-based capture pacer for `ext-image-copy-capture-v1`.
+///
+/// Caps capture requests to `fps` while arming slightly before each ideal beat (`lead`) so a
+/// compositor running at the exact target rate (e.g. 60 Hz -> 60 Hz) never misses its own
+/// refresh due to sub-millisecond jitter, yet a 240 Hz output streaming to a 60 Hz viewer skips
+/// intermediate refreshes before the compositor even copies them.
+#[derive(Debug)]
+struct BeatPacer {
+    period: Duration,
+    lead: Duration,
+    next_due: Option<Instant>,
+}
+
+impl BeatPacer {
+    fn new(fps: u32) -> Option<Self> {
+        if fps == 0 {
+            return None;
+        }
+        let period = Duration::from_nanos(1_000_000_000 / fps.clamp(1, 1000) as u64);
+        let lead = (period / 4).min(Duration::from_millis(2));
+        Some(Self { period, lead, next_due: None })
+    }
+
+    /// Record that a frame completed at `now` and return the earliest instant at which the next
+    /// `capture()` request should be submitted (`None` = submit immediately).
+    fn next_capture_at(&mut self, now: Instant) -> Option<Instant> {
+        let next = match self.next_due {
+            None => now + self.period,
+            Some(prev) if now >= prev + self.period => now + self.period,
+            Some(prev) if now + self.lead < prev => prev,
+            Some(prev) => prev + self.period,
+        };
+        self.next_due = Some(next);
+        let trigger = next.checked_sub(self.lead).unwrap_or(next);
+        (trigger > now).then_some(trigger)
+    }
+
+    fn reset(&mut self) {
+        self.next_due = None;
+    }
+}
+
+/// Non-blocking `CLOCK_MONOTONIC` timerfd integrated into the PipeWire event loop so paced
+/// captures wake at the exact beat with zero polling and zero extra threads.
+struct TimerFd(OwnedFd);
+
+impl TimerFd {
+    fn new() -> Result<Self> {
+        // SAFETY: plain Linux syscall creating a non-blocking CLOEXEC monotonic timerfd.
+        let fd = unsafe { libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC) };
+        if fd < 0 {
+            bail!("timerfd_create: {}", std::io::Error::last_os_error());
+        }
+        // SAFETY: newly created fd owned exclusively here.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+
+    fn arm(&self, delay: Duration) {
+        let mut secs = delay.as_secs() as libc::time_t;
+        let mut nsec = delay.subsec_nanos() as libc::c_long;
+        if secs == 0 && nsec == 0 {
+            nsec = 1;
+        }
+        if secs < 0 {
+            secs = 0;
+            nsec = 1;
+        }
+        let its = libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec { tv_sec: secs, tv_nsec: nsec },
+        };
+        // SAFETY: valid timerfd and initialized `itimerspec`.
+        unsafe { libc::timerfd_settime(self.0.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
+    }
+
+    fn disarm(&self) {
+        let its = libc::itimerspec {
+            it_interval: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+            it_value: libc::timespec { tv_sec: 0, tv_nsec: 0 },
+        };
+        // SAFETY: valid timerfd and zeroed `itimerspec` to disarm.
+        unsafe { libc::timerfd_settime(self.0.as_raw_fd(), 0, &its, std::ptr::null_mut()) };
+    }
+
+    fn drain(&self) {
+        let mut exp = 0u64;
+        // SAFETY: reading 8-byte expiration counter into initialized stack slot.
+        unsafe {
+            libc::read(self.0.as_raw_fd(), (&raw mut exp).cast(), size_of::<u64>());
+        }
+    }
+}
+
 /// What the compositor says a buffer must be, gathered until its `done`.
 #[derive(Default, Clone)]
 struct Constraints {
@@ -286,14 +384,37 @@ struct St {
     generation: u32,
     next: usize,
     in_flight: bool,
+    /// Optional target-FPS beat pacer and deferred capture schedule.
+    pacer: Option<BeatPacer>,
+    timer: Option<Rc<TimerFd>>,
+    capture_due: Option<Instant>,
     /// Why capture ended, when it did.
     ended: Option<String>,
     cursor: Option<Cur>,
 }
 
 impl St {
+    fn cancel_deferred(&mut self) {
+        self.capture_due = None;
+        if let Some(t) = &self.timer {
+            t.disarm();
+        }
+    }
+
+    fn arm_capture_at(&mut self, at: Instant) {
+        let now = Instant::now();
+        if let Some(t) = &self.timer {
+            self.capture_due = Some(at);
+            t.arm(at.saturating_duration_since(now));
+        }
+    }
+
     /// New buffers for what the compositor said, then the next capture.
     fn reallocate(&mut self, c: Constraints, qh: &QueueHandle<St>) {
+        self.cancel_deferred();
+        if let Some(p) = &mut self.pacer {
+            p.reset();
+        }
         self.buffers.clear();
         self.generation = self.generation.wrapping_add(1);
         match self.allocate(&c, qh) {
@@ -378,6 +499,13 @@ impl St {
 /// import. With `cursor` the compositor leaves the cursor out of the picture and it comes as
 /// [`Event::Cursor`]; otherwise it is drawn in.
 pub fn run(output: &str, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMut(Event)>, quit: pw::channel::Receiver<()>) -> Result<()> {
+    run_paced(output, 0, cursor, modifiers, on_event, quit)
+}
+
+/// Like [`run`], capping capture requests to `fps` (0 = uncapped) via a `CLOCK_MONOTONIC` beat
+/// pacer so a high-refresh output (e.g. 240 Hz) streaming to a 60 Hz viewer never triggers 240
+/// compositor copies and GPU conversions per second.
+pub fn run_paced(output: &str, fps: u32, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMut(Event)>, quit: pw::channel::Receiver<()>) -> Result<()> {
     let conn = Connection::connect_to_env().context("connect to the Wayland compositor")?;
     let (globals, queue) = registry_queue_init::<St>(&conn).context("the compositor's globals")?;
     let qh = queue.handle();
@@ -421,6 +549,8 @@ pub fn run(output: &str, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMu
         None
     };
 
+    let pacer = BeatPacer::new(fps);
+    let timer = if pacer.is_some() { Some(Rc::new(TimerFd::new()?)) } else { None };
     let st = St {
         on_event,
         want: modifiers.to_vec(),
@@ -434,6 +564,9 @@ pub fn run(output: &str, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMu
         generation: 0,
         next: 0,
         in_flight: false,
+        pacer,
+        timer: timer.clone(),
+        capture_due: None,
         ended: None,
         cursor: cursor_apart,
     };
@@ -471,6 +604,33 @@ pub fn run(output: &str, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMu
             ml2.quit();
         }
     });
+    let _timer_io = timer.as_ref().map(|t| {
+        let t = t.clone();
+        let (s3, ml3, c3) = (state.clone(), mainloop.clone(), conn.clone());
+        mainloop.loop_().add_io(Fd(t.as_raw_fd()), pw::spa::support::system::IoFlags::IN, move |_| {
+            t.drain();
+            let mut guard = s3.borrow_mut();
+            let (queue, st) = &mut *guard;
+            if st.ended.is_none() && !st.in_flight
+                && let Some(due) = st.capture_due
+            {
+                let now = Instant::now();
+                if now >= due {
+                    st.capture_due = None;
+                    let qh = queue.handle();
+                    st.capture(&qh);
+                    if let Err(e) = c3.flush() {
+                        st.ended = Some(format!("the compositor: {e}"));
+                    }
+                } else {
+                    t.arm(due.saturating_duration_since(now));
+                }
+            }
+            if st.ended.is_some() {
+                ml3.quit();
+            }
+        })
+    });
     // Anything already read (the session's first constraints) without waiting for the fd.
     {
         let mut guard = state.borrow_mut();
@@ -487,6 +647,7 @@ pub fn run(output: &str, cursor: bool, modifiers: &[u64], on_event: Box<dyn FnMu
     }
     let mut guard = state.borrow_mut();
     let st = &mut guard.1;
+    st.cancel_deferred();
     st.buffers.clear();
     if let Some(c) = st.cursor.take() {
         c.capture.destroy();
@@ -585,20 +746,37 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, (Kind, u32, usize)> for St {
                 frame.destroy();
                 st.in_flight = false;
                 if generation != st.generation {
+                    st.cancel_deferred();
                     st.capture(qh);
                     return;
                 }
-                // The next picture into the other buffer while this one is handed over.
+                // Schedule the next picture into the other buffer: immediately when uncapped or
+                // already on beat, or deferred via `timerfd` when pacing a higher-refresh output.
+                let due = st.pacer.as_mut().and_then(|p| p.next_capture_at(Instant::now()));
                 st.next = (index + 1) % st.buffers.len().max(1);
-                st.capture(qh);
+                match due {
+                    None => st.capture(qh),
+                    Some(at) => st.arm_capture_at(at),
+                }
                 if let Some(b) = st.buffers.get(index) {
                     let frame = RawFrame { fd: b.fd.as_raw_fd(), modifier: b.modifier, offset: b.offset, stride: b.stride, width: st.size.0, height: st.size.1 };
                     (st.on_event)(Event::Frame(&frame));
+                }
+                // If conversion ran past the scheduled beat, submit immediately instead of waiting
+                // for a timerfd roundtrip.
+                if let Some(at) = st.capture_due
+                    && Instant::now() >= at
+                    && !st.in_flight
+                    && st.ended.is_none()
+                {
+                    st.cancel_deferred();
+                    st.capture(qh);
                 }
             }
             E::Failed { reason } => {
                 frame.destroy();
                 st.in_flight = false;
+                st.cancel_deferred();
                 match reason {
                     // New constraints follow with a `done`, which reallocates and captures.
                     WEnum::Value(FailureReason::BufferConstraints) => {}
@@ -689,5 +867,44 @@ mod tests {
         assert!(apply_cursor_rgba(&mut stored, &mut told, (2, 1), black.clone()));
         assert!(stored.is_none());
         assert!(!apply_cursor_rgba(&mut stored, &mut told, (2, 1), black));
+    }
+
+    #[test]
+    fn beat_pacer_caps_240hz_to_60hz_and_keeps_60hz_full_rate() {
+        assert!(BeatPacer::new(0).is_none());
+
+        // Simulate a 240 Hz output (4.166 ms commits) targeting a 60 Hz viewer.
+        let mut pacer = BeatPacer::new(60).unwrap();
+        let t0 = Instant::now();
+        let refresh = Duration::from_nanos(1_000_000_000 / 240);
+        let mut captures = 0u32;
+        let mut armed_at: Option<Instant> = Some(t0);
+        for i in 0..240u32 {
+            let commit = t0 + refresh * i;
+            if armed_at.is_some_and(|t| commit >= t) {
+                captures += 1;
+                armed_at = Some(pacer.next_capture_at(commit).unwrap_or(commit));
+            }
+        }
+        assert!((59..=61).contains(&captures), "expected ~60 captures on 240 Hz output, got {captures}");
+
+        // Simulate a 60 Hz output with ±1 ms jitter targeting a 60 Hz viewer: zero missed frames.
+        let mut p60 = BeatPacer::new(60).unwrap();
+        let mut armed_at = Some(t0);
+        let mut got = 0u32;
+        let period60 = Duration::from_nanos(1_000_000_000 / 60);
+        for i in 0..60u32 {
+            let jitter_us = if i % 2 == 0 { 800 } else { 0 };
+            let commit = t0 + period60 * i + Duration::from_micros(jitter_us);
+            assert!(armed_at.is_some_and(|t| commit >= t), "missed 60 Hz commit {i}");
+            got += 1;
+            armed_at = Some(p60.next_capture_at(commit).unwrap_or(commit));
+        }
+        assert_eq!(got, 60);
+
+        // Idle gap > 1 period re-anchors cleanly instead of bursting.
+        let after_idle = t0 + Duration::from_secs(5);
+        let next = p60.next_capture_at(after_idle).expect("must pace after idle wake");
+        assert!(next > after_idle && next <= after_idle + period60);
     }
 }

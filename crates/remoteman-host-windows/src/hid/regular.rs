@@ -92,6 +92,7 @@ pub(super) struct Router<P> {
     native_keys: BTreeSet<u16>,
     // The next press follows the last move. A chord keeps its original
     // owner even if the viewer changes capture mode before releasing.
+    display: u8,
     pointer: Pointer,
     owner: Option<Pointer>,
     relative: Option<Relative>,
@@ -117,6 +118,7 @@ impl<P: Port> Router<P> {
             nkro_bitmap: [0; 19],
             consumer: 0,
             native_keys: BTreeSet::new(),
+            display: 0,
             pointer: Pointer::Native,
             owner: None,
             relative: protocol.relative().then(Relative::default),
@@ -520,7 +522,11 @@ impl<P: Port> Router<P> {
             Event::Key { usage, down } => self.key(usage, down, now),
             Event::PointerBy { dx, dy } => self.move_by(dx, dy, now),
             Event::Scroll { dx, dy } => self.scroll(dx, dy, now),
-            Event::Display(_) => {
+            Event::Display(index) => {
+                if index == 0 && self.display == 0 {
+                    return Route::Native;
+                }
+                self.display = index;
                 self.select(Pointer::Native);
                 Route::Native
             }

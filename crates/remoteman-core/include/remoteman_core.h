@@ -85,6 +85,11 @@ typedef struct rm_callbacks {
 // age_us, even without host timestamps. Missing values are zero. Any output may be NULL.
 int32_t rm_current_frame_timing(uint64_t *encode_start_us, uint64_t *encode_end_us, uint64_t *send_us, uint64_t *sync_rtt_us);
 
+// Call on the same thread during on_sound. Bit 0 is FLAG_START (first packet after a pause),
+// bit 1 is FLAG_RED (payload carries RFC-2198 RED redundant + current Opus packets). Returns 0
+// outside on_sound.
+uint8_t rm_current_sound_flags(void);
+
 // Forget a host this device paired with (`host` as given to rm_client_connect): its key is
 // thrown away, so connecting again needs pairing again. 1 forgotten, 0 it wasn't known, -1 it
 // couldn't be removed. The host still trusts this device until it is revoked there.
@@ -97,7 +102,7 @@ int32_t rm_host_pin(const char *state_dir, const char *host, char *out, size_t l
 // Connect to `host` ("name:port") and say hello. Blocks until the host answers, so call it off
 // the main thread. `state_dir` holds this device's identity and the hosts it knows; `name` is
 // shown on the host. `decoders` lists what the device decodes in hardware, most preferred
-// first, from "av1", "hevc444", "hevc" (comma-separated). With `pair` non-zero, a host not seen
+// first, from "av1", "av1_8", "hevc444", "hevc", "hevc_8" (comma-separated). With `pair` non-zero, a host not seen
 // before is accepted and remembered. `options` is a list of key=value pairs separated by ';'
 // (NULL or "" for none). hdr=HEADROOM (for example hdr=8.0): this screen can show HDR, that many
 // times brighter than its SDR white; a second display asked for later is the same. An HDR stream
@@ -161,6 +166,33 @@ rm_sound_decoder *rm_sound_decoder_new(uint8_t channels);
 int32_t rm_sound_decoder_decode(rm_sound_decoder *decoder, const uint8_t *data, size_t len, float *out, size_t frames);
 void rm_sound_decoder_reset(rm_sound_decoder *decoder);
 void rm_sound_decoder_free(rm_sound_decoder *decoder);
+
+/* Pull-based adaptive audio jitter buffer + Opus decoder + RFC-2198 RED loss recovery +
+ * Catmull-Rom cubic micro-resampler (Apple builds only). Supports 1, 2, 6, or 8 channels. */
+typedef struct rm_audio_jitter rm_audio_jitter;
+
+typedef struct rm_audio_jitter_stats {
+    uint32_t target_depth_frames;
+    uint32_t queued_frames;
+    uint64_t jitter_us;
+    uint64_t concealed;
+    uint64_t red_recovered;
+    uint64_t dropped;
+    int32_t rate_ppm;
+    uint64_t played;
+} rm_audio_jitter_stats;
+
+/* Create a jitter buffer for `channels` (1, 2, 6, or 8) and minimum depth `min_depth_frames`
+ * (10 ms frames; 0 selects the default 2 frames). Returns NULL on unsupported counts. */
+rm_audio_jitter *rm_audio_jitter_new(uint8_t channels, uint32_t min_depth_frames);
+/* Push one received sound packet. `flags`: bit 0 = FLAG_START, bit 1 = FLAG_RED. */
+void rm_audio_jitter_push(rm_audio_jitter *jb, uint32_t seq, uint8_t flags, const uint8_t *data, size_t len, uint64_t arrival_us);
+/* Pull `frames` frames per channel of interleaved f32 audio into `out` (`frames * channels`
+ * floats). Zero-fills on error; returns frames written. */
+size_t rm_audio_jitter_pull(rm_audio_jitter *jb, float *out, size_t frames);
+void rm_audio_jitter_get_stats(const rm_audio_jitter *jb, rm_audio_jitter_stats *out);
+void rm_audio_jitter_reset(rm_audio_jitter *jb);
+void rm_audio_jitter_free(rm_audio_jitter *jb);
 // One whole frame of this device's camera, after {"t":"camera","on":true,...}: H.264 or HEVC,
 // Annex-B, parameter sets in front of every keyframe, no B-frames. Never blocks. Send a
 // keyframe when on_message brings {"t":"camera_keyframe"}.
@@ -188,6 +220,35 @@ void rm_client_stats(const rm_client *client, uint32_t *lost, uint32_t *keyframe
 // Most recent ping round trip, zero before the first reply or after three seconds without one.
 uint32_t rm_client_latest_round_trip_us(const rm_client *client);
 
+// Extended WAN transport, reassembly, RTT percentile, and freeze telemetry.
+typedef struct rm_wan_stats {
+    uint64_t repaired;
+    uint64_t reorder_saved;
+    uint64_t reorder_evicted;
+    uint64_t ooo_packets;
+    uint64_t last_fragment_spread_us;
+    uint32_t max_datagram_size;
+    uint64_t rtt_min_us;
+    uint64_t rtt_p50_us;
+    uint64_t rtt_p95_us;
+    uint64_t rtt_jitter_us;
+    uint64_t freeze_ms_total;
+    uint64_t freeze_ms_max;
+    uint64_t estimated_bps;
+    uint64_t queuing_delay_us;
+    uint64_t ecn_ce_events;
+    uint64_t nack_sent;
+    uint64_t nack_repaired;
+} rm_wan_stats;
+
+// Snapshot extended WAN telemetry into `out`. Returns 1 on success, 0 if an argument is NULL.
+int32_t rm_client_wan_stats(const rm_client *client, rm_wan_stats *out);
+
+// Report the viewer's next display Vsync target (on the host's session clock, microseconds),
+// refresh period, and decode/present margin for capture phase-locking (vsync_phase_v1).
+// Returns 1 if sent, 0 if unsupported or unavailable. Never blocks.
+int32_t rm_client_send_vsync(const rm_client *client, uint64_t next_vsync_host_us, uint32_t period_us, uint32_t margin_us);
+
 // Input. None of these block. Positions are fractions (0 to 1) of the display from its top left.
 void rm_client_pointer_to(const rm_client *client, float x, float y);
 // Same move, returning a one-based ordered input ID, or zero when untracked.
@@ -195,6 +256,9 @@ uint64_t rm_client_pointer_to_tracked(const rm_client *client, float x, float y)
 void rm_client_pointer_by(const rm_client *client, float dx, float dy);          // display pixels
 // Same move, returning a one-based ordered input ID, or zero when untracked.
 uint64_t rm_client_pointer_by_tracked(const rm_client *client, float dx, float dy);
+// Captured FPS mouselook: sends cumulative unreliable PointerBy datagrams even when ordered
+// input preview is active (falls back to reliable input on legacy hosts). Never blocks.
+void rm_client_pointer_by_fps(const rm_client *client, float dx, float dy);
 // Sends one button down even if it returns zero (no dedicated click feedback).
 uint64_t rm_client_button_tracked(const rm_client *client, uint8_t button);
 // Sends one positioned button transition. Returns the down receipt ID (or zero),
@@ -263,7 +327,7 @@ typedef struct rm_client_info {
     uint32_t width, height;   // its display, in pixels
     float scale;              // the scale it wants the desktop drawn at
     uint32_t refresh;         // Hz
-    const char *decoders;     // what it decodes, most preferred first: from "av1", "hevc444", "hevc"
+    const char *decoders;     // what it decodes, most preferred first: from "av1", "av1_8", "hevc444", "hevc", "hevc_8"
     uint8_t cursor_apart;     // non-zero: leave the cursor out of the picture and report it apart
     uint8_t placement;        // 0 an extra display, 1 the main display, 2 the only display
                               // (this computer's own screens off while it is connected)
@@ -276,7 +340,7 @@ typedef struct rm_client_info {
 // The host's answer, filled in by on_client.
 typedef struct rm_accept {
     uint8_t codec;            // 0 HEVC (Annex-B, parameter sets on every keyframe), 1 AV1 (OBUs)
-    uint8_t depth;            // 10
+    uint8_t depth;            // 8 or 10
     uint16_t chroma;          // 420 or 444
     uint32_t width, height, refresh;
     uint8_t hdr;              // 0 BT.709 limited range, 1 BT.2020 PQ
@@ -360,6 +424,18 @@ void rm_host_set_features(const rm_host *host, const char *features);
 // without a keyframe. The core sends the client `status` itself. Takes effect from the next
 // client. A host that never calls this behaves as before.
 void rm_host_set_bitrate_callback(const rm_host *host, uint32_t default_bps, void (*on_bitrate)(void *ctx, uint32_t bits_per_second), void *ctx);
+
+// Optional WAN gaming callbacks invoked on the core's handler thread: interactive gaming mode
+// changes (on_gaming), live path RTT updates in microseconds (on_rtt_us), and viewer display
+// Vsync-phase feedback (on_vsync). Each function pointer may independently be NULL; passing
+// all NULLs clears the callbacks. Takes effect immediately.
+void rm_host_set_wan_callbacks(
+    const rm_host *host,
+    void (*on_gaming)(void *ctx, uint8_t on),
+    void (*on_rtt_us)(void *ctx, uint64_t rtt_us),
+    void (*on_vsync)(void *ctx, uint64_t next_vsync_host_us, uint32_t period_us, uint32_t margin_us),
+    void *ctx
+);
 
 // What one device may do: 1 allowed, 0 not. `input` 0 is view-only: the device is shown the
 // picture and its input is dropped by the core. Everything is allowed until set otherwise.

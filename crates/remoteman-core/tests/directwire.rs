@@ -19,6 +19,7 @@ const WAIT: Duration = Duration::from_secs(3);
 const MODE: Mode = Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 8 };
 const CONFIG: InputConfig = InputConfig {
     input_mode: InputMode::Clicks, absolute_motion: true, button_at: true, pointer_curve: true, click_feedback: true,
+    fast_media: false, uhid_ipc: false,
 };
 const MOVE: Event = Event::PointerTo { x: 0.25, y: 0.5 };
 const UP: Event = Event::Key { usage: 4, down: false };
@@ -280,7 +281,7 @@ fn fences_hold_later_input_until_the_new_layout_and_epoch_are_live() {
     let mut agent = Agent::new(true);
     let mut fast = agent.connect();
     for (i, message) in [
-        Message::Configure { display: None, bitrate: Some(42), decoders: None, adapt: None },
+        Message::Configure { display: None, bitrate: Some(42), decoders: None, adapt: None, gaming: None },
         Message::Display { index: 1, on: false, display: None, side: Default::default(), message: String::new() },
     ].into_iter().enumerate() {
         let seq = 100 + i as u64;
