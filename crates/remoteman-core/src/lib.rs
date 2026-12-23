@@ -9,6 +9,7 @@ pub mod blob;
 pub mod clock;
 mod cursor_feedback;
 pub mod ffi;
+pub mod ffi_relay;
 pub mod host;
 pub mod host_wan;
 mod input_preview;

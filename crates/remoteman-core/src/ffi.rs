@@ -5,7 +5,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 
-use crate::{BlobEvent, BlobSender, Button, Chroma, Client, Codec, CursorShape, Display, Event, Frame, FrameTiming, Handler, Message, Mode, Options, Packet, Placement, PenPhase, Side, StreamInfo, TouchPhase};
+use crate::{BlobEvent, BlobSender, Button, Chroma, Client, Codec, CursorShape, Display, Event, Frame, FrameTiming, Handler, Message, Mode, Options, Packet, PenPhase, Side, StreamInfo, TouchPhase};
 
 /// The app's callbacks. They are called from the core's threads, one at a time, with `ctx`.
 #[repr(C)]
@@ -301,11 +301,11 @@ pub unsafe extern "C" fn rm_host_pin(state_dir: *const c_char, host: *const c_ch
     1
 }
 
-unsafe fn text(p: *const c_char) -> String {
+pub(crate) unsafe fn text(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
 }
 
-fn report(err: *mut c_char, len: usize, message: &str) {
+pub(crate) fn report(err: *mut c_char, len: usize, message: &str) {
     if err.is_null() || len == 0 {
         return;
     }
@@ -402,42 +402,13 @@ pub unsafe extern "C" fn rm_client_connect_with_attempt(
     attempt: *const ConnectAttempt,
 ) -> *mut Client {
     let (host, state, name, decoders, options) = unsafe { (text(host), text(state_dir), text(name), text(decoders), text(options)) };
-    let mut placement = Placement::Extend;
-    let mut unlock = None;
-    let mut unlock_pin = None;
-    let mut attach_only = false;
-    // `hdr=HEADROOM`: this screen can show HDR, that many times brighter than its SDR white.
-    let mut headroom = 0.0f32;
-    for pair in options.split(';').map(str::trim).filter(|p| !p.is_empty()) {
-        if let Some(("hdr", times)) = pair.split_once('=') {
-            headroom = times.parse().unwrap_or(0.0);
-            continue;
+    let parsed = match crate::ffi_relay::parse_client_options(&options) {
+        Ok(p) => p,
+        Err(message) => {
+            report(err, err_len, &message);
+            return std::ptr::null_mut();
         }
-        match pair.split_once('=') {
-            Some(("placement", "extend")) => placement = Placement::Extend,
-            Some(("placement", "main")) => placement = Placement::Main,
-            Some(("placement", "only")) => placement = Placement::Only,
-            Some(("placement", "mirror")) => placement = Placement::Mirror,
-            Some(("way-in", "attach")) => attach_only = true,
-            Some(("way-in", "any")) => attach_only = false,
-            Some(("unlock-pin", pin)) => unlock_pin = Some(pin.to_ascii_lowercase()),
-            // The host user's password, as hex of its UTF-8 bytes (it may hold any character).
-            Some(("unlock-hex", hex)) => {
-                let bytes: Option<Vec<u8>> = (0..hex.len() / 2).map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
-                match bytes.filter(|_| hex.len() % 2 == 0).and_then(|b| String::from_utf8(b).ok()) {
-                    Some(password) => unlock = Some(password),
-                    None => {
-                        report(err, err_len, "unlock-hex is not hex of UTF-8 text");
-                        return std::ptr::null_mut();
-                    }
-                }
-            }
-            _ => {
-                report(err, err_len, &format!("unknown option {pair}"));
-                return std::ptr::null_mut();
-            }
-        }
-    }
+    };
     let modes = match parse_decoders(&decoders) {
         Ok(modes) => modes,
         Err(message) => {
@@ -445,17 +416,24 @@ pub unsafe extern "C" fn rm_client_connect_with_attempt(
             return std::ptr::null_mut();
         }
     };
+    let wan_relay = match parsed.relay.resolve() {
+        Ok(r) => r,
+        Err(e) => {
+            report(err, err_len, &format!("{e:#}"));
+            return std::ptr::null_mut();
+        }
+    };
+    let headroom = parsed.headroom;
     HEADROOM.store(if headroom > 1.0 { headroom.to_bits() } else { 0 }, std::sync::atomic::Ordering::Relaxed);
-    if let Some(pin) = &unlock_pin
+    if let Some(pin) = &parsed.unlock_pin
         && stored_pin(&state, &host).as_ref() != Some(pin)
     {
         report(err, err_len, "The paired host changed before unlock.");
         return std::ptr::null_mut();
     }
-    // Keep this exact certificate requirement through TLS, even if the pin file changes again.
-    let given = crate::Given { expect: unlock_pin, ..Default::default() };
+    let given = crate::Given { expect: parsed.unlock_pin, ..Default::default() };
     let input_mode = if cfg!(target_os = "macos") && callbacks.on_cursor_shape.is_some() { crate::InputMode::Clicks } else { crate::InputMode::Legacy };
-    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, input_mode, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock, attach_only, wan_relay: None, expect_fingerprint: None };
+    let options = Options { host, state: PathBuf::from(state), name, pair: pair != 0, display: Display { width, height, scale, refresh, placement: parsed.placement, hdr: headroom > 1.0, headroom: if headroom > 1.0 { headroom } else { 0.0 } }, decoders: modes, input_mode, test_drop_one_in: None, test_delay_lost_ms: None, cursor: callbacks.on_cursor_shape.is_some(), unlock: parsed.unlock, attach_only: parsed.attach_only, wan_relay, expect_fingerprint: parsed.expect_fingerprint };
     let result = if let Some(attempt) = unsafe { attempt.as_ref() } {
         let mut rx = attempt.0.subscribe();
         Client::connect_until(options, given, callbacks, async {
@@ -1002,7 +980,7 @@ pub unsafe extern "C" fn rm_client_second_factor(client: *const Client, code: *c
 // ---------------------------------------------------------------------------------------------
 // The host role.
 
-use crate::host::{Accept, ClientInfo, Host, HostHandler, HostOptions, Link};
+use crate::host::{Accept, ClientInfo, Host, HostHandler, Link};
 
 /// A client that said hello. The strings are valid only during the call.
 #[repr(C)]
@@ -1365,22 +1343,7 @@ pub unsafe extern "C" fn rm_host_start(
     err: *mut c_char,
     err_len: usize,
 ) -> *mut Host {
-    let (listen, state, name, os, features) = unsafe { (text(listen), text(state_dir), text(name), text(os), text(features)) };
-    let listen = match listen.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            report(err, err_len, &format!("{listen} isn't an address and port"));
-            return std::ptr::null_mut();
-        }
-    };
-    let features = features.split(',').map(str::trim).filter(|f| !f.is_empty()).map(str::to_owned).collect();
-    match Host::start(HostOptions { listen, state: PathBuf::from(state), name, os, features, pair: pair != 0, input_mode: Default::default(), test_drop_one_in: None, wan_relay: None }, callbacks) {
-        Ok(h) => Box::into_raw(Box::new(h)),
-        Err(e) => {
-            report(err, err_len, &format!("{e:#}"));
-            std::ptr::null_mut()
-        }
-    }
+    unsafe { crate::ffi_relay::rm_host_start_with_options(listen, state_dir, name, os, features, pair, std::ptr::null(), callbacks, err, err_len) }
 }
 
 /// "address:port\tfingerprint" of this host, copied into `out`.

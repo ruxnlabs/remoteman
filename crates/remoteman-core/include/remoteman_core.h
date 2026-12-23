@@ -110,7 +110,9 @@ int32_t rm_host_pin(const char *state_dir, const char *host, char *out, size_t l
 // {"t":"stream_light","index":0,"sdr_white":203,"peak":1000} (nits), then on_stream with hdr 1.
 // So far also: placement=extend|main|only, where this display sits among the
 // host's own: an extra display (the default), the main display, or the only display (the
-// host's own screens off while connected). Returns NULL on failure, with the reason in `err`.
+// Also: relay=HOST[:PORT] (or tls://HOST[:PORT]), relay-tls=HOST[:PORT], relay-tls-fp=64-hex,
+// relay-token-hex=HEX_UTF8, expect-fp=64-hex (persisted when pair is non-zero).
+// Returns NULL on failure, with the reason in `err`.
 rm_client *rm_client_connect(const char *host, const char *state_dir, const char *name, int32_t pair,
                              uint32_t width, uint32_t height, float scale, uint32_t refresh,
                              const char *decoders, const char *options, rm_callbacks callbacks,
@@ -214,6 +216,9 @@ void rm_blob_cancel(rm_blob *blob);
 // connection is up, and when it ended some other way (the network, this side leaving). May be
 // called from on_closed, and until rm_client_close.
 int32_t rm_client_close_code(const rm_client *client);
+
+// Active transport path: 0 unknown, 1 direct, 2 relayed UDP, 3 relayed TLS.
+uint8_t rm_client_connection_path(const rm_client *client);
 
 // Frames lost, keyframes asked for, and the shortest round trip in microseconds.
 void rm_client_stats(const rm_client *client, uint32_t *lost, uint32_t *keyframe_requests, uint32_t *round_trip_us);
@@ -406,6 +411,18 @@ typedef struct rm_host_callbacks {
 rm_host *rm_host_start(const char *listen, const char *state_dir, const char *name, const char *os,
                        const char *features, int32_t pair, rm_host_callbacks callbacks,
                        char *err, size_t err_len);
+
+// Same as rm_host_start with `;`-delimited optional `options`:
+// relay=HOST[:PORT] (or tls://HOST[:PORT]), relay-tls=HOST[:PORT],
+// relay-tls-fp=64-hex, relay-token-hex=HEX_UTF8. NULL or "" disables relay.
+rm_host *rm_host_start_with_options(const char *listen, const char *state_dir, const char *name,
+                                    const char *os, const char *features, int32_t pair,
+                                    const char *options, rm_host_callbacks callbacks,
+                                    char *err, size_t err_len);
+
+// Writes {"state":"off|connecting|connected|connected_tls|error","observed":...,"error":...,
+// "client_path":"unknown|direct|relayed_udp|relayed_tls"} into `out`. Returns full JSON length.
+size_t rm_host_relay_status_json(const rm_host *host, char *out, size_t len);
 
 // "address:port\tfingerprint" of this host.
 void rm_host_info(const rm_host *host, char *out, size_t len);
