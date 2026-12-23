@@ -3,15 +3,10 @@
 //! encoder is behind it is decided here.
 //!
 //! On an NVIDIA card that is NVENC (`remoteman-encode`), which keeps long-term frames and can
-//! be told to stop referring to a lost one, so a loss is answered without a keyframe. On any
-//! other maker's card it is the hardware encoder that maker's driver registers with Media
-//! Foundation (`mf.rs`), which can do neither: it answers `invalidate` with an error and
-//! reports no long-term frames, and a loss then costs a keyframe. `--encoder nvenc|mf` asks
-//! for one of them whatever the card.
-//!
-//! SEAM (not built): AMD's AMF and Intel's own interface, or Direct3D 12 Video Encode for
-//! both, where the application keeps the reference frames itself and loss recovery without a
-//! keyframe comes back. Each becomes one more `FrameEncoder` tried in [`open`].
+//! be told to stop referring to a lost one, so a loss is answered without a keyframe. On an AMD
+//! card it is AMD's AMF (`remoteman-encode::amf`, HEVC and AV1, 8/10-bit SDR & HDR10), falling
+//! back to Direct3D 12 Video Encode (`d3d12enc.rs`, `d3d12av1.rs`) and then Media Foundation
+//! (`mf.rs`). `--encoder nvenc|amf|mf|d3d12` asks for one of them whatever the card.
 
 use std::path::PathBuf;
 
@@ -133,13 +128,13 @@ fn tuning_for_split(split_said: u32, mode: Mode, width: u32, height: u32, fps: u
     tuning
 }
 
-/// Whether the encoder this GPU gets can say BT.2020 PQ in its stream: NVENC and Direct3D 12
-/// encoders (AMD/Intel/NVIDIA) can; Media Foundation's encoders are not told (not built), so
-/// their pictures stay SDR.
+/// Whether the encoder this GPU gets can say BT.2020 PQ in its stream: NVENC, AMD AMF and
+/// Direct3D 12 encoders (AMD/Intel/NVIDIA) can; Media Foundation's encoders are not told (not
+/// built), so their pictures stay SDR.
 pub fn can_hdr(gpu: &Gpu) -> bool {
     const INTEL: u32 = 0x8086;
     match WHICH.load(std::sync::atomic::Ordering::Relaxed) {
-        NVENC | D3D12 => true,
+        NVENC | AMF | D3D12 => true,
         ANY_MAKERS => false,
         _ => gpu.vendor == NVIDIA || gpu.vendor == AMD || gpu.vendor == INTEL,
     }
@@ -191,19 +186,19 @@ fn split_for(said: u32, mode: Mode, width: u32, height: u32) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Nvenc,
+    Amf,
     D3D12,
     Mf,
 }
 
 /// The `(mode, backend)` attempts to try in order for a client's offered `modes`.
 ///
-/// On AMD cards (`AUTO` or `--encoder d3d12`), Direct3D 12 Video Encode is tried across every
-/// offered mode before Media Foundation is tried for any of them: AMD's Media Foundation AV1
-/// encoder (`AMDav1Encoder`) is slower than Direct3D 12 HEVC, cannot invalidate reference frames
-/// (so every packet loss costs a keyframe), and overshoots the target bitrate on busy scenes.
-/// When `--d3d12-av1` is off (the default) or refuses a mode's size, a client offering `[AV1, HEVC]`
-/// therefore gets Direct3D 12 HEVC rather than falling into Media Foundation AV1; an AV1-only
-/// client (or a card where Direct3D 12 fails to open) still falls back to Media Foundation.
+/// On AMD cards (`AUTO`), AMD AMF is tried across every offered 4:2:0 mode first (HEVC and AV1,
+/// 8-bit/10-bit SDR & HDR10), then Direct3D 12 Video Encode (AV1 only when `--d3d12-av1` is on),
+/// and finally Media Foundation for SDR 4:2:0. `--encoder d3d12` skips AMF and keeps Direct3D 12
+/// ahead of Media Foundation across every offered mode: AMD's Media Foundation AV1 encoder
+/// (`AMDav1Encoder`) is slower than Direct3D 12 HEVC, cannot invalidate reference frames, and
+/// overshoots the target bitrate on busy scenes.
 pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[Mode]) -> Vec<(Mode, Backend)> {
     // HDR10 always requires 10-bit encoding; never negotiate an 8-bit mode for HDR.
     let valid = |m: &&Mode| MODES.contains(m) && (!hdr || m.depth == 10);
@@ -212,6 +207,13 @@ pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[
         NVENC => {
             for &mode in modes.iter().filter(valid) {
                 out.push((mode, Backend::Nvenc));
+            }
+        }
+        AMF => {
+            for &mode in modes.iter().filter(valid) {
+                if mode.chroma != Chroma::C444 {
+                    out.push((mode, Backend::Amf));
+                }
             }
         }
         ANY_MAKERS => {
@@ -252,7 +254,7 @@ pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[
             }
         }
         _ if vendor == AMD => {
-            plan_amd_d3d12(d3d12_av1, hdr, modes, &mut out);
+            plan_amd_auto(d3d12_av1, hdr, modes, &mut out);
         }
         _ => {
             if !hdr {
@@ -265,6 +267,18 @@ pub(crate) fn plan(which: u8, vendor: u32, d3d12_av1: bool, hdr: bool, modes: &[
         }
     }
     out
+}
+
+fn plan_amd_auto(d3d12_av1: bool, hdr: bool, modes: &[Mode], out: &mut Vec<(Mode, Backend)>) {
+    let valid = |m: &&Mode| MODES.contains(m) && (!hdr || m.depth == 10);
+    // Pass 1: AMD AMF across every offered 4:2:0 mode (both HEVC and AV1, SDR & HDR10).
+    for &mode in modes.iter().filter(valid) {
+        if mode.chroma != Chroma::C444 {
+            out.push((mode, Backend::Amf));
+        }
+    }
+    // Pass 2 & 3: Direct3D 12 fallback, then Media Foundation (SDR 4:2:0 only).
+    plan_amd_d3d12(d3d12_av1, hdr, modes, out);
 }
 
 fn plan_amd_d3d12(d3d12_av1: bool, hdr: bool, modes: &[Mode], out: &mut Vec<(Mode, Backend)>) {
@@ -300,6 +314,11 @@ pub(crate) fn open_backend_tuned(gpu: &Gpu, input: &ID3D11Texture2D, settings: &
     anyhow::ensure!(!settings.hdr || settings.mode.depth == 10, "HDR requires 10-bit encoding, not {:?}", settings.mode);
     match backend {
         Backend::Nvenc => nvidia::open(gpu, input, settings, nvenc).with_context(|| format!("NVENC on {}", gpu.adapter)),
+        Backend::Amf => {
+            let e = amf_tried(gpu, input, settings, nvenc).with_context(|| format!("AMF on {}", gpu.adapter))?;
+            tracing::info!(note = e.note(), "encoder");
+            Ok(e)
+        }
         Backend::D3D12 => {
             let e = d3d12_tried(gpu, input, settings).with_context(|| format!("Direct3D 12 Video Encode on {}", gpu.adapter))?;
             tracing::info!(note = e.note(), "encoder");
@@ -365,6 +384,17 @@ fn d3d12_tried(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings) -> Resul
     open()
 }
 
+/// AMD AMF, given the stream only once it has made a non-empty trial keyframe: if `amfrt64.dll`
+/// is missing or refuses a mode (such as AV1 on older AMD iGPUs), the caller falls back cleanly
+/// to the next candidate encoder.
+fn amf_tried(gpu: &Gpu, input: &ID3D11Texture2D, settings: &Settings, nvenc: NvencSettings) -> Result<Box<dyn FrameEncoder>> {
+    let mut trial = amf::open(gpu, input, settings, nvenc)?;
+    let made = trial.encode_how(0, 0, How { idr: true, first: true, ..How::default() }).context("its trial picture")?;
+    anyhow::ensure!(!made.data.is_empty(), "AMF produced an empty trial keyframe");
+    drop(trial);
+    amf::open(gpu, input, settings, nvenc)
+}
+
 /// NVIDIA's PCI id.
 const NVIDIA: u32 = 0x10de;
 /// AMD's.
@@ -374,14 +404,108 @@ pub const NVENC: u8 = 1;
 pub const ANY_MAKERS: u8 = 2;
 /// Direct3D 12 Video Encode (`d3d12enc.rs`, and `d3d12av1.rs` for AV1 where `--d3d12-av1` turns
 /// it on): any maker's GPU, with loss recovery and live rate changes. Asked for with `--encoder
-/// d3d12`; the default on AMD cards.
+/// d3d12`.
 pub const D3D12: u8 = 3;
+/// AMD Advanced Media Framework (`remoteman-encode::amf`): HEVC and AV1, 8/10-bit SDR & HDR10.
+/// Asked for with `--encoder amf`; tried first on AMD cards under `auto`.
+pub const AMF: u8 = 4;
 /// Which encoder `--encoder` asked for; the card's own by default.
 pub static WHICH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(AUTO);
 
-/// Where NVIDIA's encoder library was found, for `--probe`.
+/// Where NVIDIA's encoder library was found.
+#[allow(dead_code)]
 pub fn library() -> Result<String> {
     nvidia::load()
+}
+
+/// Where the vendor encoder library for `gpu` was found, for `--probe`.
+pub fn library_for(gpu: &Gpu) -> Result<String> {
+    if gpu.vendor == AMD {
+        amf::load()
+    } else {
+        nvidia::load()
+    }
+}
+
+/// AMD AMF: AMD's encoder runtime (`amfrt64.dll`), through `remoteman-encode::amf`.
+mod amf {
+    use super::*;
+
+    const LIBRARY: &str = "amfrt64.dll";
+
+    /// Ensure `amfrt64.dll` is loaded into this process (reusing the standard search path, or
+    /// falling back to the newest DriverStore/HostDriverStore package containing it).
+    pub fn load() -> Result<String> {
+        static LOADED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        let mut loaded = LOADED.lock().unwrap();
+        if let Some(from) = loaded.as_ref() {
+            return Ok(from.clone());
+        }
+        let from = load_library()?;
+        *loaded = Some(from.clone());
+        Ok(from)
+    }
+
+    fn load_library() -> Result<String> {
+        // SAFETY: loading a library by name, and then by full path from DriverStore.
+        unsafe {
+            if LoadLibraryW(w!("amfrt64.dll")).is_ok() {
+                return Ok(format!("{LIBRARY} (the usual search path)"));
+            }
+            let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32");
+            let mut looked = Vec::new();
+            for store in ["DriverStore\\FileRepository", "HostDriverStore\\FileRepository"] {
+                let store = system.join(store);
+                looked.push(store.display().to_string());
+                let Ok(packages) = std::fs::read_dir(&store) else { continue };
+                let mut found: Vec<PathBuf> = packages
+                    .flatten()
+                    .map(|p| p.path().join(LIBRARY))
+                    .filter(|p| p.is_file())
+                    .collect();
+                found.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+                if let Some(path) = found.pop() {
+                    LoadLibraryExW(&HSTRING::from(path.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH)
+                        .map(|_: HMODULE| ())
+                        .with_context(|| format!("loading {}", path.display()))?;
+                    return Ok(path.display().to_string());
+                }
+            }
+            anyhow::bail!("{LIBRARY} is neither on the search path nor in a driver package under {}", looked.join(" or "))
+        }
+    }
+
+    pub fn open(gpu: &Gpu, input: &ID3D11Texture2D, s: &Settings, nvenc: NvencSettings) -> Result<Box<dyn FrameEncoder>> {
+        let from = load()?;
+        let config = remoteman_encode::amf::AmfConfig {
+            codec: if s.mode.codec == Codec::Av1 {
+                remoteman_encode::Codec::Av1
+            } else {
+                remoteman_encode::Codec::Hevc
+            },
+            width: s.width,
+            height: s.height,
+            fps: s.fps,
+            bitrate: s.bitrate,
+            depth: s.mode.depth,
+            hdr: s.hdr,
+            light: s.light,
+            long_term: nvenc.dpb.1,
+            gaming: !nvenc.tuning.allow_refine,
+        };
+        // SAFETY: live device with multithread protection enabled and live texture of that device.
+        let mut encoder = unsafe { remoteman_encode::amf::AmfEncoder::new_d3d11(gpu.device.as_raw(), &config) }?;
+        let index = unsafe { encoder.add_texture(input.as_raw()) }.context("registering the picture's texture")?;
+        anyhow::ensure!(index == 0, "the picture's texture became input {index}");
+        tracing::debug!(
+            library = %from,
+            depth = encoder.depth(),
+            short_term = encoder.short_term(),
+            long_term = encoder.long_term(),
+            "AMF"
+        );
+        Ok(Box::new(encoder))
+    }
 }
 
 /// NVENC: NVIDIA's encoder, through `remoteman-encode`.
@@ -516,35 +640,77 @@ mod tests {
     }
 
     #[test]
-    fn amd_prefers_d3d12_hevc_over_mf_av1() {
-        for which in [AUTO, D3D12] {
-            assert_eq!(
-                plan(which, AMD, false, false, &[AV1, HEVC444, HEVC]),
-                vec![(HEVC, Backend::D3D12), (AV1, Backend::Mf), (HEVC, Backend::Mf)],
-            );
-        }
+    fn amd_auto_tries_amf_then_d3d12_then_mf() {
+        assert_eq!(
+            plan(AUTO, AMD, false, false, &[AV1, HEVC444, HEVC]),
+            vec![
+                (AV1, Backend::Amf),
+                (HEVC, Backend::Amf),
+                (HEVC, Backend::D3D12),
+                (AV1, Backend::Mf),
+                (HEVC, Backend::Mf),
+            ],
+        );
+    }
+
+    #[test]
+    fn amd_d3d12_prefers_d3d12_hevc_over_mf_av1() {
+        assert_eq!(
+            plan(D3D12, AMD, false, false, &[AV1, HEVC444, HEVC]),
+            vec![(HEVC, Backend::D3D12), (AV1, Backend::Mf), (HEVC, Backend::Mf)],
+        );
     }
 
     #[test]
     fn amd_with_d3d12_av1_tries_both_d3d12_codecs_before_mf() {
-        for which in [AUTO, D3D12] {
-            assert_eq!(
-                plan(which, AMD, true, false, &[AV1, HEVC444, HEVC]),
-                vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12), (AV1, Backend::Mf), (HEVC, Backend::Mf)],
-            );
-        }
+        assert_eq!(
+            plan(D3D12, AMD, true, false, &[AV1, HEVC444, HEVC]),
+            vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12), (AV1, Backend::Mf), (HEVC, Backend::Mf)],
+        );
+        assert_eq!(
+            plan(AUTO, AMD, true, false, &[AV1, HEVC444, HEVC]),
+            vec![
+                (AV1, Backend::Amf),
+                (HEVC, Backend::Amf),
+                (AV1, Backend::D3D12),
+                (HEVC, Backend::D3D12),
+                (AV1, Backend::Mf),
+                (HEVC, Backend::Mf),
+            ],
+        );
     }
 
     #[test]
     fn amd_av1_only_client_still_falls_back_to_mf() {
         assert_eq!(plan(D3D12, AMD, false, false, &[AV1]), vec![(AV1, Backend::Mf)]);
-        assert_eq!(plan(AUTO, AMD, false, false, &[AV1]), vec![(AV1, Backend::Mf)]);
+        assert_eq!(plan(AUTO, AMD, false, false, &[AV1]), vec![(AV1, Backend::Amf), (AV1, Backend::Mf)]);
     }
 
     #[test]
-    fn amd_hdr_uses_d3d12_only() {
+    fn explicit_amf_skips_444_and_keeps_hdr_ten_bit() {
+        assert_eq!(
+            plan(AMF, AMD, false, false, &[AV1, HEVC444, HEVC, AV1_8, HEVC_8]),
+            vec![
+                (AV1, Backend::Amf),
+                (HEVC, Backend::Amf),
+                (AV1_8, Backend::Amf),
+                (HEVC_8, Backend::Amf),
+            ],
+        );
+        assert_eq!(
+            plan(AMF, AMD, false, true, &[AV1, HEVC444, HEVC, AV1_8, HEVC_8]),
+            vec![(AV1, Backend::Amf), (HEVC, Backend::Amf)],
+        );
+    }
+
+    #[test]
+    fn amd_hdr_uses_amf_and_d3d12_only() {
         assert_eq!(plan(D3D12, AMD, false, true, &[AV1, HEVC444, HEVC]), vec![(HEVC, Backend::D3D12)]);
         assert_eq!(plan(D3D12, AMD, true, true, &[AV1, HEVC]), vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12)]);
+        assert_eq!(
+            plan(AUTO, AMD, false, true, &[AV1, HEVC444, HEVC]),
+            vec![(AV1, Backend::Amf), (HEVC, Backend::Amf), (HEVC, Backend::D3D12)],
+        );
     }
 
     #[test]
@@ -717,10 +883,14 @@ mod tests {
                 (HEVC, Backend::Mf),
             ],
         );
-        // AMD AUTO without --d3d12-av1: tries D3D12 8-bit HEVC then 10-bit HEVC before MF.
+        // AMD AUTO without --d3d12-av1: tries AMF first across all offered modes, then D3D12 HEVC, then MF.
         assert_eq!(
             plan(AUTO, AMD, false, false, &gaming_sdr),
             vec![
+                (HEVC_8, Backend::Amf),
+                (AV1_8, Backend::Amf),
+                (AV1, Backend::Amf),
+                (HEVC, Backend::Amf),
                 (HEVC_8, Backend::D3D12),
                 (HEVC, Backend::D3D12),
                 (HEVC_8, Backend::Mf),
@@ -729,10 +899,14 @@ mod tests {
                 (HEVC, Backend::Mf),
             ],
         );
-        // AMD AUTO with --d3d12-av1: tries D3D12 8-bit HEVC and 8-bit AV1 first.
+        // AMD AUTO with --d3d12-av1: tries AMF first, then D3D12 HEVC/AV1, then MF.
         assert_eq!(
             plan(AUTO, AMD, true, false, &gaming_sdr),
             vec![
+                (HEVC_8, Backend::Amf),
+                (AV1_8, Backend::Amf),
+                (AV1, Backend::Amf),
+                (HEVC, Backend::Amf),
                 (HEVC_8, Backend::D3D12),
                 (AV1_8, Backend::D3D12),
                 (AV1, Backend::D3D12),
@@ -770,11 +944,11 @@ mod tests {
         );
         assert_eq!(
             plan(AUTO, AMD, false, true, &gaming_sdr),
-            vec![(HEVC, Backend::D3D12)],
+            vec![(AV1, Backend::Amf), (HEVC, Backend::Amf), (HEVC, Backend::D3D12)],
         );
         assert_eq!(
             plan(AUTO, AMD, true, true, &gaming_sdr),
-            vec![(AV1, Backend::D3D12), (HEVC, Backend::D3D12)],
+            vec![(AV1, Backend::Amf), (HEVC, Backend::Amf), (AV1, Backend::D3D12), (HEVC, Backend::D3D12)],
         );
         assert_eq!(
             plan(D3D12, INTEL, true, true, &gaming_sdr),

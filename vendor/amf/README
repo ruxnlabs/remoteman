@@ -1,0 +1,5 @@
+Minimal C headers from AMD Advanced Media Framework (AMF) SDK, MIT-licensed.
+Source: https://github.com/GPUOpen-LibrariesAndSDKs/AMF
+Tag: v1.5.3 (57ee0cf)
+Included: core/*.h and components/{Component,ComponentCaps,ColorSpace,PreAnalysis,VideoEncoderHEVC,VideoEncoderAV1}.h.
+See LICENSE.txt for the full MIT license text.
