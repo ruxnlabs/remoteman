@@ -347,11 +347,22 @@ fn render_waiting(v: &mut Viewer, s: &Value, cx: &mut Context<Viewer>) -> AnyEle
     div()
         .id("session-waiting")
         .size_full()
+        .relative()
         .bg(p.main_bg)
         .flex()
         .items_center()
         .justify_center()
         .p(px(32.0))
+        .child(
+            moves_window(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(remoteman_ui::app_window::TRAFFIC_LIGHTS_WIDTH))
+                    .right_0()
+                    .h(px(44.0)),
+            ),
+        )
         .child(col)
         .into_any_element()
 }
@@ -477,16 +488,15 @@ fn build_pill(
                 .child(caption.to_owned()),
         );
     }
-    let handle = moves_window(
-        div()
-            .h_full()
-            .px(px(6.0))
-            .flex()
-            .items_center()
-            .gap(px(7.0)),
-    )
-    .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(p.green))
-    .child(title);
+    let handle = div()
+        .h_full()
+        .px(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(p.green))
+        .child(title);
+    let handle = if fullscreen { handle } else { moves_window(handle) };
 
     // ---- Keys menu ----
     let host_os = s.s("host_os");

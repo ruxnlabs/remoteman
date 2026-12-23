@@ -262,6 +262,7 @@ pub fn open_viewer_window(
                 appears_transparent: own_titlebar,
                 traffic_light_position: (cfg!(target_os = "macos") && own_titlebar).then(|| gpui::point(px(16.0), px(15.0))),
             }),
+            app_owns_titlebar_drag: cfg!(target_os = "macos") && own_titlebar,
             window_background: LAUNCHER_BACKDROP.window_background(),
             display_id,
             show: cfg!(not(windows)),
