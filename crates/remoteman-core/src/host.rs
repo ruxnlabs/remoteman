@@ -26,9 +26,10 @@ use remoteman_proto::input::{Button, Event};
 use remoteman_proto::media::{self, FeedbackDatagram, LostDatagram, NackDatagram, Packet, VsyncDatagram};
 use remoteman_proto::video::{CursorAt, FrameTiming, Reassembler, fragment, fragment_with_interleaved_parity};
 use remoteman_transport::{
-    Connection, Identity, RecvStream, TransportTelemetry, Trust, WanRelay, is_tailnet_or_vpn_ip,
-    listen_with_options, peer_fingerprint, read_message, safe_max_datagram_payload,
-    server_config_with_options, transport_config_for_direct_wan, write_message,
+    Connection, Identity, MagicSocket, RecvStream, TransportTelemetry, Trust, WanRelay,
+    is_tailnet_or_vpn_ip, listen_with_options, peer_fingerprint, read_message,
+    safe_max_datagram_payload, server_config_with_options, transport_config_for_direct_wan,
+    write_message,
 };
 
 use crate::blob::{self, BlobEvent, BlobSender, Chunk};
@@ -969,9 +970,8 @@ struct Confirm {
     /// trusted as soon as it connects while pairing is open.
     wanted: std::sync::atomic::AtomicBool,
     waiting: Mutex<Option<(PendingDevice, Instant, tokio::sync::oneshot::Sender<bool>)>>,
-    /// When [`Host::pending`] was last asked: the sign that somebody (the owner's app) is there to
-    /// answer. With `approver_wait` (ms, 0: off) a device that waits that long with nobody having
-    /// asked is turned away at once instead of after the full minute.
+    /// When [`Host::pending`] was last asked. With `approver_wait` (ms, 0: off) a device waiting
+    /// that long with nobody having asked is turned away at once.
     last_look: Mutex<Option<Instant>>,
     approver_wait: std::sync::atomic::AtomicU64,
 }
@@ -982,6 +982,7 @@ pub struct Host {
     confirm: Arc<Confirm>,
     runtime: Option<tokio::runtime::Runtime>,
     endpoint: remoteman_transport::Endpoint,
+    magic: Option<Arc<MagicSocket>>,
     trust: Arc<Trust>,
     link: Arc<Mutex<Option<Link>>>,
     hook: Arc<Mutex<Option<BitrateHook>>>,
@@ -1014,17 +1015,12 @@ impl Host {
         let trust = Arc::new(Trust::load(&options.state.join("host/trusted")));
         trust.set_pairing(options.pair);
         let default_telemetry = Arc::new(TransportTelemetry::new());
-        let endpoint = {
+        let (endpoint, magic) = {
             let _in_runtime = runtime.enter();
-            let (ep, _magic) = listen_with_options(
-                options.listen,
-                &identity,
-                trust.clone(),
-                options.wan_relay.clone(),
-                is_tailnet_or_vpn_ip(options.listen.ip()),
-                Some(default_telemetry),
-            )?;
-            ep
+            listen_with_options(
+                options.listen, &identity, trust.clone(), options.wan_relay.clone(),
+                is_tailnet_or_vpn_ip(options.listen.ip()), Some(default_telemetry),
+            )?
         };
         let address = endpoint.local_addr()?;
 
@@ -1169,7 +1165,7 @@ impl Host {
         let lead = LeadSlot::default();
         let fingerprint = identity.fingerprint.clone();
         runtime.spawn(accept_loop(endpoint.clone(), identity, trust.clone(), options, calls.clone(), link.clone(), who.clone(), features.clone(), confirm.clone(), state.clone(), lead.clone()));
-        Ok(Self { lead, confirm, runtime: Some(runtime), endpoint, trust, link, hook, wan_hooks, who, features, state, calls: Mutex::new(calls), handler_done: Mutex::new(handler_done), fingerprint, address })
+        Ok(Self { lead, confirm, runtime: Some(runtime), endpoint, magic, trust, link, hook, wan_hooks, who, features, state, calls: Mutex::new(calls), handler_done: Mutex::new(handler_done), fingerprint, address })
     }
 
     /// Let the next unknown device in (it is remembered and pairing turns itself off), or stop
@@ -1396,8 +1392,7 @@ impl Host {
         self.trust.list().into_iter().map(|(fingerprint, name)| Device { connected: connected.as_deref() == Some(&fingerprint) || joined.contains(&fingerprint), joined: joined.contains(&fingerprint), fingerprint, name }).collect()
     }
 
-    /// Stop trusting a device. It is dropped if it is the one connected, and refused from now
-    /// on until it is paired again. Says whether it was trusted.
+    /// Stop trusting a device, dropping it if connected. Returns whether it was trusted.
     pub fn revoke(&self, fingerprint: &str) -> Result<bool> {
         let was = self.trust.remove(fingerprint)?;
         let _ = self.state.perms.forget(fingerprint);
@@ -1443,6 +1438,9 @@ impl Host {
     pub fn link(&self) -> Option<Link> {
         self.link.lock().unwrap().clone()
     }
+
+    pub fn relay_status(&self) -> crate::RelayStatus { crate::RelayStatus::from_magic(self.magic.as_deref()) }
+    pub fn client_connection_path(&self) -> crate::ConnectionPath { crate::ConnectionPath::for_peer(self.magic.as_deref(), self.who.lock().unwrap().as_ref().map(|g| g.fingerprint.as_str())) }
 
     /// Stop listening and drop the client.
     pub fn stop(mut self) {

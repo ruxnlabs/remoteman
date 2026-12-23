@@ -478,6 +478,7 @@ impl Engine {
             cursor: self.store.settings.input.draw_pointer && !self.store.settings.input.capture,
             unlock: self.unlock.take(),
             attach_only: self.store.find(&target.address).is_some_and(|c| c.attach_only),
+            wan_relay: crate::relay_cmds::resolve_for(&self.store, &target.address, self.args.relay.as_ref()), expect_fingerprint: self.store.find(&target.address).and_then(|c| c.expect_fingerprint.clone()),
             folder: self.store.receive_folder(),
             pairing: self.pairing.clone(),
         };
@@ -1352,7 +1353,7 @@ impl Engine {
                     "last": if c.used > 0 { when(c.used) } else { String::new() },
                     "paired": if c.paired > 0 { when(c.paired) } else { String::new() },
                     "reach": reach_word(self.reach_of(&c.address)),
-                    "key": self.store.key(&c.address).map(|k| key_words(&k, 4)).unwrap_or_default(),
+                    "key": self.store.key(&c.address).map(|k| key_words(&k, 4)).unwrap_or_default(), "full_key": self.store.key(&c.address).unwrap_or_default(), "relay": crate::relay_cmds::computer_json(c),
                     "placement": placement_key(c.placement), "sound": c.media.sound, "clipboard": c.media.clipboard,
                     "connected": self.live.as_ref().is_some_and(|l| l.target.address == c.address),
                     "seen": self.seen(&c.address).is_some(), "wakeable": self.wakeable(&c.address), "wake": !c.cards.is_empty(), "cards": c.cards,
@@ -1381,7 +1382,7 @@ impl Engine {
             "controls": self.options("controls", None), "default_quality": self.options("default-quality", None),
             "scroll": self.options("scroll", None), "windows_key": self.options("windows-key", None), "pointer": self.options("pointer", None),
             "touch": st.input.touch, "gamepad": st.input.gamepad, "allow_microphone": st.media.microphone, "allow_camera": st.media.camera,
-            "updates": self.updates(),
+            "updates": self.updates(), "relay": crate::relay_cmds::settings_json(&st.relay),
         });
         let address = match &self.screen {
             Screen::Computer(a) => Some(a.clone()),
@@ -1413,7 +1414,7 @@ impl Engine {
                 "mic_can": l.offers("mic"), "camera_can": l.offers("camera"),
                 "format": *l.session.shared.format.lock().unwrap(),
                 "shown": self.shown_total != l.shown_before,
-                "figures": {"latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder, "rtt_p95_ms": f.wan.rtt_p95_ms(), "rtt_jitter_ms": f.wan.rtt_jitter_ms(), "mtu": f.wan.max_datagram_size, "fec_repaired": f.wan.repaired, "nack_repaired": f.wan.nack_repaired, "reorder_saved": f.wan.reorder_saved, "freeze_ms_total": f.wan.freeze_ms_total, "wan_line": f.wan.format_line()},
+                "figures": {"path": l.session.client.connection_path().as_str(), "latency_ms": self.on_screen.latency_us as f64 / 1000.0, "zero_copy": self.on_screen.zero_copy, "refresh": self.monitor.refresh, "timing": self.store.settings.timing.key(), "hdr": crate::present::LIGHT.lock().unwrap().is_some(), "shown": f.shown, "decoded": f.decoded, "decode_ms": f.decode_ms, "age_ms": f.age_ms, "host_ms": f.host_ms, "network_ms": f.network_ms, "round_trip_ms": f.round_trip_ms, "megabits": f.megabits, "lost": f.lost, "replaced": f.replaced, "decoder": f.decoder, "rtt_p95_ms": f.wan.rtt_p95_ms(), "rtt_jitter_ms": f.wan.rtt_jitter_ms(), "mtu": f.wan.max_datagram_size, "fec_repaired": f.wan.repaired, "nack_repaired": f.wan.nack_repaired, "reorder_saved": f.wan.reorder_saved, "freeze_ms_total": f.wan.freeze_ms_total, "wan_line": f.wan.format_line()},
             })
         });
         let decodes = |codec: Codec| self.args.decoders.iter().any(|m| m.codec == codec && m.chroma == Chroma::C420);
@@ -1481,14 +1482,12 @@ impl Engine {
             "computer" => self.screen = Screen::Computer(s("address")),
             "about" => self.dialog = Some(Dialog::About),
             "pair" => self.dialog = Some(Dialog::Pair { waiting: None, problem: None, address: address().unwrap_or_default() }),
+            "set-relay" => crate::relay_cmds::handle_set_relay(&mut self.store, v), "set-computer-relay" => crate::relay_cmds::handle_set_computer_relay(&mut self.store, v),
             "pair-go" => {
-                let typed = s("address");
-                let typed = typed.trim();
-                if typed.is_empty() {
-                    self.dialog = Some(Dialog::Pair { waiting: None, problem: Some("Enter the computer's address first.".into()), address: String::new() });
-                    return true;
-                }
-                let address = with_port(typed);
+                let (address, fp) = match crate::relay_cmds::parse_pair_go(&mut self.store, &s("address"), v.get("fingerprint").and_then(Value::as_str)) {
+                    Ok(res) => res, Err(msg) => { self.dialog = Some(Dialog::Pair { waiting: None, problem: Some(msg), address: s("address") }); return true; }
+                };
+                if let Some(f) = fp { self.store.ensure_computer(&address, ""); self.store.update(&address, |c| c.expect_fingerprint = Some(f)); }
                 let target = self.target_of(&address);
                 self.dialog = Some(Dialog::Pair { waiting: Some(host_part(&address).to_owned()), problem: None, address: address.clone() });
                 self.start_attempt(target, Purpose::Pair);

@@ -86,6 +86,19 @@ enum HostWindow {
             "addresses": c.addresses.map { c.port == "7791" || c.port.isEmpty ? $0 : "\($0):\(c.port)" },
             "fingerprint": c.fingerprint,
             "port": c.port,
+            "relay": {
+                var r: [String: Any] = [
+                    "configured": c.relayConfig.isConfigured,
+                    "addr": c.relayConfig.addr,
+                    "tls_addr": c.relayConfig.tlsAddr ?? "",
+                    "tls_cert_fp": c.relayConfig.tlsCertFp ?? "",
+                    "state": c.relayStatus.state,
+                    "client_path": c.relayStatus.clientPath,
+                ]
+                if let obs = c.relayStatus.observed { r["observed"] = obs }
+                if let err = c.relayStatus.error { r["error"] = err }
+                return r
+            }(),
             "devices": c.devices.map { d -> [String: Any] in
                 let p = c.permissions[d.fingerprint] ?? MacHost.Permissions()
                 return [
@@ -194,6 +207,18 @@ enum HostWindow {
         case "screenRecording": c.openScreenRecordingSettings()
         case "accessibility": c.openAccessibilitySettings()
         case "reopen": c.reopen()
+        case "copyFingerprint":
+            let fp = c.fingerprint
+            if !fp.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(fp, forType: .string)
+            }
+        case "editRelay":
+            HostRelay.editDialog(current: c.relayConfig) { c.setRelay($0) }
+        case "setRelay":
+            c.setRelay(RelayConfig.fromJson(m))
+        case "clearRelay":
+            c.clearRelay()
         default: hostLog("host: the window asked for \(what), which this host doesn't know")
         }
         rm_host_window_changed()

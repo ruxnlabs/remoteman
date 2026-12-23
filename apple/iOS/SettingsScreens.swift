@@ -157,12 +157,44 @@ struct ComputerSettingsScreen: View {
                             .available(Features.soundChoice)
                         }
                         InsetGroup(header: "Address", footer: c.fingerprint.map { "Key fingerprint \(short($0))" }) {
-                            Row(title: "Address", last: true) {
+                            Row(title: "Address", last: c.fingerprint == nil) {
                                 TextField("Address", text: Binding(
                                     get: { c.address },
                                     set: { new in
                                         var u = c
                                         u.address = new.trimmingCharacters(in: .whitespaces)
+                                        store.update(u)
+                                    })
+                                )
+                                .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .keyboardType(.URL)
+                            }
+                            if let fp = c.fingerprint, !fp.isEmpty {
+                                Button {
+                                    UIPasteboard.general.string = fp
+                                    Haptics.success()
+                                } label: {
+                                    Row(title: "Copy full key", last: true) {
+                                        RowValue(text: "Copy")
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        InsetGroup(header: "WAN Relay", footer: "Leave blank to use the global WAN relay setting. Direct LAN is always tried first.") {
+                            Row(title: "Relay override", last: true) {
+                                TextField("Global relay", text: Binding(
+                                    get: { c.relay?.addr ?? "" },
+                                    set: { new in
+                                        var u = c
+                                        let trimmed = new.trimmingCharacters(in: .whitespaces)
+                                        if trimmed.isEmpty {
+                                            u.relay = nil
+                                        } else {
+                                            var r = u.relay ?? RelayConfig()
+                                            r.addr = trimmed
+                                            u.relay = r.normalized()
+                                        }
                                         store.update(u)
                                     })
                                 )
@@ -228,6 +260,10 @@ struct SettingsScreen: View {
     @AppStorage(ViewerPrefs.rememberMediaKey) private var rememberMedia = false
     @AppStorage(ViewerPrefs.requireAuthKey) private var requireAuth = false
     @AppStorage(ViewerPrefs.askCameraKey) private var askCamera = false
+    @AppStorage("wanRelay.addr") private var relayAddr = ""
+    @AppStorage("wanRelay.tlsAddr") private var relayTlsAddr = ""
+    @AppStorage("wanRelay.tlsCertFp") private var relayTlsFp = ""
+    @AppStorage("wanRelay.token") private var relayToken = ""
     @State private var editingStrip = false
     @AppStorage(InputSettings.viewZoomKey) private var viewZoom = true
     private var device: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
@@ -301,6 +337,29 @@ struct SettingsScreen: View {
                         )
                         .available(Features.soundChoice)
                         Row(title: "Show figures in new sessions", last: true) { Toggle("", isOn: $figures).labelsHidden() }
+                    }
+                    InsetGroup(
+                        header: "WAN Relay",
+                        footer: "Self-hosted remoteman-relay for reaching your computers outside your home network. Direct LAN is always tried first."
+                    ) {
+                        Row(title: "Relay address") {
+                            TextField("host:3478 or tls://...", text: $relayAddr)
+                                .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .keyboardType(.URL)
+                        }
+                        Row(title: "TLS fallback") {
+                            TextField("host:443 (optional)", text: $relayTlsAddr)
+                                .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .keyboardType(.URL)
+                        }
+                        Row(title: "TLS fingerprint") {
+                            TextField("64-hex pin (optional)", text: $relayTlsFp)
+                                .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        }
+                        Row(title: "Token", last: true) {
+                            SecureField("Optional", text: $relayToken)
+                                .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        }
                     }
                     InsetGroup(
                         header: "Security",

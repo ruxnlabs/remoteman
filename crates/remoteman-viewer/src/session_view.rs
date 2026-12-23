@@ -207,8 +207,9 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         // the network, where the computer says), on the network, in the decoder, and from its
         // arrival here to the screen.
         let way = if f.n("host_ms") > 0.0 { format!("computer {:.1} ms · network {:.1} ms · ", f.n("host_ms"), f.n("network_ms")) } else { format!("{:.1} ms old · ", f.n("age_ms")) };
+        let path_part = match f.s("path") { "relayed_udp" => "Relayed (UDP) · ", "relayed_tls" => "Relayed (TLS) · ", _ => "" };
         let text = format!(
-            "{}{} · {:.0} fps of {:.0} Hz · {} · {}decode {:.1} ms · on screen {:.1} ms after arriving{} · {:.1} Mb/s · rtt {:.1} ms · {} lost",
+            "{path_part}{}{} · {:.0} fps of {:.0} Hz · {} · {}decode {:.1} ms · on screen {:.1} ms after arriving{} · {:.1} Mb/s · rtt {:.1} ms · {} lost",
             f.s("decoder"),
             if f.b("hdr") { " HDR" } else { "" },
             f.n("shown"),

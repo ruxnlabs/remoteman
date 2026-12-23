@@ -86,6 +86,8 @@ mod camera;
 #[cfg(windows)]
 mod awake;
 #[cfg(windows)]
+mod relay_cfg;
+#[cfg(windows)]
 mod speakers;
 #[cfg(all(windows, test))]
 mod mutetest;
@@ -215,6 +217,7 @@ mod windows_main {
         let (mut allow_files, mut allow_clipboard) = (false, false);
         let mut ask = false;
         let mut stop_event = None::<String>;
+        let (mut r_addr, mut r_tls, mut r_tls_fp, mut r_token) = (None::<String>, None::<String>, None::<String>, None::<String>);
         // Above 60 Hz NVENC's rate buffer holds 60 Hz's frame here (the shared default is one
         // frame at any rate, which the Linux host keeps); `--rate-buffer-fps` changes it.
         remoteman_encode::RATE_BUFFER_FPS.store(60, Ordering::Relaxed);
@@ -428,6 +431,10 @@ mod windows_main {
                 "--test-mirror-only" => MIRROR_ONLY.store(true, Ordering::Relaxed),
                 // For tests: lose one video packet in this many.
                 "--test-drop-one-in" => drop_one_in = Some(value()?.parse().context("--test-drop-one-in N")?),
+                "--relay" => r_addr = Some(value()?),
+                "--relay-tls" => r_tls = Some(value()?),
+                "--relay-tls-fp" => r_tls_fp = Some(value()?),
+                "--relay-token" => r_token = Some(value()?),
                 other => anyhow::bail!("unknown option {other}"),
             }
         }
@@ -462,7 +469,8 @@ mod windows_main {
         if let Some(event) = stop_event {
             watch_stop_event(&event)?;
         }
-        let result = run(listen, state, pair, name, bitrate, drop_one_in, seconds, probing, fit, (allow_files, allow_clipboard), ask);
+        let cli_relay = (r_addr.is_some() || r_tls.is_some() || r_tls_fp.is_some() || r_token.is_some()).then(|| remoteman_core::RelayConfig { addr: r_addr.unwrap_or_default(), tls_addr: r_tls, tls_cert_fp: r_tls_fp, token: r_token });
+        let result = run(listen, state, pair, name, bitrate, drop_one_in, seconds, probing, fit, (allow_files, allow_clipboard), ask, cli_relay);
         if let Err(e) = &result {
             tracing::error!("{e:#}");
         }
@@ -540,7 +548,7 @@ mod windows_main {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run(listen: SocketAddr, state: PathBuf, pair: bool, name: Option<String>, bitrate: u32, drop_one_in: Option<u32>, seconds: Option<u64>, probing: Option<bool>, fit: Fit, allow: (bool, bool), ask: bool) -> Result<()> {
+    fn run(listen: SocketAddr, state: PathBuf, pair: bool, name: Option<String>, bitrate: u32, drop_one_in: Option<u32>, seconds: Option<u64>, probing: Option<bool>, fit: Fit, allow: (bool, bool), ask: bool, cli_relay: Option<remoteman_core::RelayConfig>) -> Result<()> {
         // Sizes and places in real pixels, whatever scale the desktop is drawn at: the cursor's
         // place, the monitor's corner and the pointer's target must all be in the picture's own.
         // SAFETY: plain call, before any window exists.
@@ -596,7 +604,8 @@ mod windows_main {
         }
         let features = crate::control::features(&allowed);
         tracing::info!(version = env!("CARGO_PKG_VERSION"), ?features, "what this host does");
-        let options = HostOptions { listen, state: state.clone(), name, os: "windows".into(), features, pair, input_mode: remoteman_core::InputMode::Clicks, test_drop_one_in: drop_one_in, wan_relay: None };
+        let wan_relay = crate::relay_cfg::init(saved.relay, cli_relay);
+        let options = HostOptions { listen, state: state.clone(), name, os: "windows".into(), features, pair, input_mode: remoteman_core::InputMode::Clicks, test_drop_one_in: drop_one_in, wan_relay };
         let host = std::sync::Arc::new(Host::start(options, session::Host::new(screen, bitrate * 1_000_000, fit, allowed.clone()))?);
         // What the core says of devices (paired, connected, refused) is kept for the app's notifications.
         let noted = allowed.clone();

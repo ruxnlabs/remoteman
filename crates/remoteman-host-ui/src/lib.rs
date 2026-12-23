@@ -7,6 +7,7 @@
 //! back what its owner did as a `Do`. What one host can't do is left out (`None`), not drawn off.
 
 mod look;
+mod relay_card;
 mod view;
 mod words;
 
@@ -136,6 +137,22 @@ impl Update {
     }
 }
 
+/// Self-hosted WAN relay configuration and live registration state for the host UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayDisplay {
+    pub addr: String,
+    pub tls_addr: String,
+    pub tls_cert_fp: String,
+    pub has_token: bool,
+    /// `"off"`, `"connecting"`, `"connected"`, `"connected_tls"`, or `"error"`.
+    pub state: String,
+    pub observed: Option<String>,
+    pub error: Option<String>,
+    /// Active lead client's path label when connected (`"Direct"`, `"Relayed (UDP)"`, etc.).
+    pub client_path: Option<String>,
+    pub restart_needed: bool,
+}
+
 /// What the window shows of the host. A setting this host doesn't have is `None`, and its row
 /// isn't drawn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +188,8 @@ pub struct Host {
     /// How devices reach this computer, and its key's fingerprint, while the host can say them.
     pub address: Option<String>,
     pub fingerprint: Option<String>,
+    /// Optional WAN relay status & configuration.
+    pub relay: Option<RelayDisplay>,
     /// About: what the host is, and how it runs now.
     pub about: String,
     pub host_line: String,
@@ -200,6 +219,7 @@ impl Host {
             connections: None,
             address: None,
             fingerprint: None,
+            relay: None,
             about: String::new(),
             host_line: String::new(),
             update: None,
@@ -250,6 +270,11 @@ pub enum Do {
     LockOnLeave(bool),
     Speakers(bool),
     Notify(bool),
+    /// Copy the full 64-hex host key fingerprint for WAN pairing.
+    CopyFingerprint,
+    /// Open or clear the self-hosted WAN relay configuration.
+    EditRelay,
+    ClearRelay,
     /// One of a paired device's permissions (by its fingerprint) switched.
     Permit(String, Permit, bool),
 }

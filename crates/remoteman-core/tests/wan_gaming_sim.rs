@@ -228,7 +228,7 @@ fn wan_tailnet_live_quic_interleaved_fec_and_wan_stats() {
             cursor: true,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         SimClient { tx: cli_tx },
     )
@@ -1076,7 +1076,7 @@ fn wan_directwire_fps_display_dedup_pointer_coalesce_and_gamepad_race() {
             cursor: true,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         InputClient {
             stream_tx,
@@ -1804,7 +1804,7 @@ fn wan_recovery_tuning_cc_and_clock_policy_for_32ms_gaming() {
             cursor: false,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         RecoveryClient { stream_tx, frame_tx },
     )

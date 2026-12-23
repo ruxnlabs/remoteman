@@ -124,6 +124,17 @@ impl HostApp {
         );
         h.address = Some(crate::system::reach(&s.address));
         h.fingerprint = Some(s.fingerprint.clone());
+        h.relay = Some(shared::RelayDisplay {
+            addr: s.relay.addr.clone(),
+            tls_addr: s.relay.tls_addr.clone(),
+            tls_cert_fp: s.relay.tls_cert_fp.clone(),
+            has_token: s.relay.has_token,
+            state: s.relay.state.clone(),
+            observed: s.relay.observed.clone(),
+            error: s.relay.error.clone(),
+            client_path: s.relay.path_label().map(str::to_owned),
+            restart_needed: s.relay.restart_needed,
+        });
         h.host_line = format!("Running, listening on {}", s.address);
         h.update = s.update.clone();
     }
@@ -161,6 +172,9 @@ impl HostApp {
 
         let mic = if s.is_some_and(|s| s.microphone) { "Played into Steam Streaming Microphone" } else { "Needs Steam's Streaming Microphone, which isn't installed" };
         extras.about = vec![("Microphone of a device".into(), Some(mic.into()))];
+        if self.relay_dialog.open {
+            extras.dialog = Some(self.relay_dialog.draw(p, cx));
+        }
         extras
     }
 

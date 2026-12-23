@@ -110,6 +110,7 @@ pub struct HostApp {
     /// only after the host has had a right code from it, typed into `code`).
     pub(crate) second_factor: Option<SecondFactorSetup>,
     pub(crate) code: Entity<TextInput>,
+    pub(crate) relay_dialog: crate::relay_dialog::RelayDialog,
     /// The device whose Revoke… dialog is showing.
     pub(crate) revoking: Option<Device>,
     /// The update whose "a device is connected" question is showing, and the device's name.
@@ -248,6 +249,7 @@ impl HostApp {
             asking: None,
             second_factor: None,
             code,
+            relay_dialog: crate::relay_dialog::RelayDialog::new(cx),
             revoking: None,
             installing: None,
             asked: None,
@@ -312,6 +314,21 @@ impl HostApp {
             Do::LockOnLeave(on) => AppMessage::LockOnLeave(on),
             Do::Speakers(on) => AppMessage::Speakers(on),
             Do::Notify(on) => AppMessage::Notify(on),
+            Do::CopyFingerprint => {
+                if let Ok(s) = &self.status {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(s.fingerprint.clone()));
+                    self.news = Some("Host key fingerprint copied.".into());
+                    cx.notify();
+                }
+                return;
+            }
+            Do::EditRelay => {
+                let info = self.status.as_ref().map(|s| s.relay.clone()).unwrap_or_default();
+                self.relay_dialog.open_with(&info, cx);
+                cx.notify();
+                return;
+            }
+            Do::ClearRelay => AppMessage::Tell("clear relay".into()),
             Do::Permit(fingerprint, permit, on) => {
                 let on = if on { "on" } else { "off" };
                 AppMessage::Tell(match permit {
@@ -329,6 +346,13 @@ impl HostApp {
             Ok(s) if !s.name.is_empty() => s.name.clone(),
             _ => system::computer_name(),
         }
+    }
+
+    pub(crate) fn save_relay(&mut self, cx: &mut Context<Self>) {
+        let cmd = self.relay_dialog.save_command(cx);
+        self.relay_dialog.open = false;
+        self.tell(cmd);
+        cx.notify();
     }
 
     fn tell(&self, words: impl Into<String>) {

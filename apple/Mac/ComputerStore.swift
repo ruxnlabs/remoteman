@@ -33,6 +33,10 @@ struct SavedComputer: Codable, Identifiable, Equatable {
     var wayIn = ""
     /// The name of the display of this Mac a session opens on; "" wherever the window is.
     var screen = ""
+    /// Optional 64-hex expected host key fingerprint for first-time WAN pairing.
+    var expect: String?
+    /// Optional per-computer WAN relay override (without token).
+    var relay: RelayConfig?
 
     init(name: String, address: String) {
         self.name = name
@@ -58,6 +62,8 @@ struct SavedComputer: Codable, Identifiable, Equatable {
         auth = try c.decodeIfPresent(String.self, forKey: .auth) ?? ""
         wayIn = try c.decodeIfPresent(String.self, forKey: .wayIn) ?? ""
         screen = try c.decodeIfPresent(String.self, forKey: .screen) ?? ""
+        expect = try c.decodeIfPresent(String.self, forKey: .expect)
+        relay = try c.decodeIfPresent(RelayConfig.self, forKey: .relay)
     }
 
     var place: ViewerSession.Placement {

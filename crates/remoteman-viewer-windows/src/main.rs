@@ -78,6 +78,8 @@ mod pages;
 #[cfg(windows)]
 mod probe;
 #[cfg(windows)]
+mod relay_cmds;
+#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod shot;

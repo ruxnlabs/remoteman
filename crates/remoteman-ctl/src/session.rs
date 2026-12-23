@@ -1,7 +1,6 @@
 //! Persistent QUIC session wrapper around `remoteman_core::Client`.
 
 use std::collections::VecDeque;
-use std::net::ToSocketAddrs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -10,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use remoteman_core::media::{BLOB_CLIPBOARD, ClipboardHeader};
 use remoteman_core::{
-    Client, Codec, Display, Frame, Given, Handler, Message, Options, StreamInfo, WanRelay,
+    Client, Codec, Display, Frame, Given, Handler, Message, Options, RelayConfig, StreamInfo,
 };
 use serde_json::{Value, json};
 
@@ -194,7 +193,16 @@ impl Session {
         let relay_tls_fp = args
             .relay_tls_fp
             .or_else(|| self.default_relay_tls_fp.clone());
-        let wan_relay = resolve_relay_spec(relay_spec, relay_token, relay_tls, relay_tls_fp)?;
+        let wan_relay = match relay_spec.or(relay_tls.clone()) {
+            Some(addr) => RelayConfig {
+                addr,
+                tls_addr: relay_tls,
+                tls_cert_fp: relay_tls_fp,
+                token: relay_token,
+            }
+            .resolve()?,
+            None => None,
+        };
         let sync = Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
         let options = Options {
             host: args.addr,
@@ -210,6 +218,7 @@ impl Session {
             unlock: None,
             attach_only: false,
             wan_relay,
+            expect_fingerprint: None,
         };
         let given = Given {
             identity: None,
@@ -472,6 +481,7 @@ impl Session {
             "height": h,
             "fps": (fps * 10.0).round() / 10.0,
             "last_frame_number": s.latest.latest().map(|f| f.frame_number),
+            "path": conn.client.connection_path().as_str(),
         })
     }
 
@@ -481,72 +491,6 @@ impl Session {
         }
         json!({ "connected": false })
     }
-}
-
-fn resolve_addr(raw: &str, label: &str) -> Result<std::net::SocketAddr> {
-    let addrs: Vec<_> = raw
-        .to_socket_addrs()
-        .with_context(|| format!("resolve {label} '{raw}'"))?
-        .collect();
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .copied()
-        .or_else(|| addrs.into_iter().next())
-        .with_context(|| format!("{label} '{raw}' resolved to no addresses"))
-}
-
-fn resolve_relay_spec(
-    relay_spec: Option<String>,
-    token: Option<String>,
-    relay_tls: Option<String>,
-    relay_tls_fp: Option<String>,
-) -> Result<Option<WanRelay>> {
-    if let Some(raw) = relay_spec.as_deref()
-        && let Some(host_port) = raw.strip_prefix("tls://")
-    {
-        let tls_addr = resolve_addr(host_port, "relay")?;
-        return Ok(Some(WanRelay {
-            addr: tls_addr,
-            token,
-            tls_addr: Some(tls_addr),
-            tls_server_name: host_port.split(':').next().map(str::to_owned),
-            tls_cert_fp: relay_tls_fp,
-            tls_only: true,
-        }));
-    }
-    let Some(udp_raw) = relay_spec else {
-        if let Some(tls_raw) = relay_tls {
-            let tls_addr = resolve_addr(&tls_raw, "relay_tls")?;
-            return Ok(Some(WanRelay {
-                addr: tls_addr,
-                token,
-                tls_addr: Some(tls_addr),
-                tls_server_name: tls_raw.split(':').next().map(str::to_owned),
-                tls_cert_fp: relay_tls_fp,
-                tls_only: true,
-            }));
-        }
-        return Ok(None);
-    };
-    let addr = resolve_addr(&udp_raw, "relay")?;
-    let (tls_addr, tls_server_name) = match relay_tls {
-        Some(tls_raw) => {
-            let clean = tls_raw.strip_prefix("tls://").unwrap_or(&tls_raw);
-            let a = resolve_addr(clean, "relay_tls")?;
-            let name = clean.split(':').next().map(str::to_owned);
-            (Some(a), name)
-        }
-        None => (None, None),
-    };
-    Ok(Some(WanRelay {
-        addr,
-        token,
-        tls_addr,
-        tls_server_name,
-        tls_cert_fp: relay_tls_fp,
-        tls_only: false,
-    }))
 }
 
 fn resize_stream_ready(

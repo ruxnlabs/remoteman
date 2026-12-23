@@ -19,17 +19,18 @@ pub struct Icon {
 /// status row.
 pub fn words(state: &State, name: &str) -> (String, Vec<String>) {
     match state {
-        State::Sharing { client: Some(c), .. } => {
+        State::Sharing { client: Some(c), relay, .. } => {
             let place = match c.placement.as_str() {
                 "main" => "Main display",
                 "only" => "Only display",
                 "mirror" => "Mirrored display",
                 _ => "Extra display",
             };
+            let path = relay.path_label().map(|l| format!(" · {l}")).unwrap_or_default();
             (
                 "A device is connected".into(),
                 vec![
-                    format!("{} · connected {}", c.name, host::ago(c.since)),
+                    format!("{} · connected {}{path}", c.name, host::ago(c.since)),
                     format!("{} × {} at {} Hz · {place}", c.width, c.height, c.refresh),
                     format!("{}{}", c.picture, if c.sound { " · sound on" } else { "" }),
                 ],
@@ -117,7 +118,7 @@ mod tests {
     #[test]
     fn the_icon_has_a_shape_for_each_state() {
         let mut icon = Icon { state: State::Paused, name: "desk".into(), ask: Box::new(|_| {}) };
-        let sharing = |client| State::Sharing { fingerprint: String::new(), port: 7791, pairing: false, clipboard: false, files: false, unlock: String::new(), client, devices: Vec::new(), sent: host::Sent::default(), pending: None, graphics: host::Graphics::default() };
+        let sharing = |client| State::Sharing { fingerprint: String::new(), port: 7791, pairing: false, clipboard: false, files: false, unlock: String::new(), client, devices: Vec::new(), sent: host::Sent::default(), pending: None, graphics: host::Graphics::default(), relay: host::RelayInfo::default() };
         let device = host::Client { name: "pad".into(), since: 0, width: 1, height: 1, refresh: 60, placement: String::new(), picture: String::new(), sound: false };
         let mut names = Vec::new();
         for state in [State::Paused, State::Failed("why".into()), sharing(None), sharing(Some(device))] {

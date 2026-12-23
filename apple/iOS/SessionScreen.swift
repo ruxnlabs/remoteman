@@ -304,7 +304,8 @@ struct SessionScreen: View {
         case .turningOff: gamingSuffix = " · Restoring…"
         default: gamingSuffix = ""
         }
-        return "Attached" + hz + (session.streamHDR ? " · HDR" : "") + gamingSuffix
+        let pathSuffix = session.stats.connectionPath.isRelayed ? " · \(session.stats.connectionPath.shortLabel)" : ""
+        return "Attached" + hz + pathSuffix + (session.streamHDR ? " · HDR" : "") + gamingSuffix
     }
 
     private var gamingLabel: String {

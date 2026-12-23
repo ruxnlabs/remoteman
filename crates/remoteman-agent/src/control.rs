@@ -49,12 +49,15 @@ pub struct Saved {
     pub graphics: &'static str,
     /// Requested Linux input backend mode (`auto`, `uhid`, `uhid-full`, `eis`).
     pub input_backend: InputBackendMode,
+    /// Optional self-hosted WAN relay configuration (standalone mode).
+    pub relay: remoteman_core::RelayConfig,
 }
 
 impl Saved {
     pub fn load(state: &Path) -> Self {
         let text = std::fs::read_to_string(state.join("host-settings")).unwrap_or_default();
         let on = |key: &str| text.lines().any(|l| l.trim() == format!("{key}=on"));
+        let val = |key: &str| text.lines().find_map(|l| l.trim().strip_prefix(&format!("{key}="))).map(str::to_owned).filter(|s| !s.is_empty());
         let unlock = match text.lines().find_map(|l| l.trim().strip_prefix("unlock=")) {
             Some("password") => crate::session::UNLOCK_WITH_PASSWORD,
             Some("key") => crate::session::UNLOCK_WITH_KEY,
@@ -66,23 +69,41 @@ impl Saved {
             .find_map(|l| l.trim().strip_prefix("input_backend="))
             .and_then(InputBackendMode::parse)
             .unwrap_or(InputBackendMode::Auto);
-        Self { files: on("files"), clipboard: on("clipboard"), unlock, graphics, input_backend }
+        let relay = remoteman_core::RelayConfig {
+            addr: val("relay_addr").unwrap_or_default(),
+            tls_addr: val("relay_tls"),
+            tls_cert_fp: val("relay_tls_fp"),
+            token: val("relay_token"),
+        }
+        .normalized();
+        Self { files: on("files"), clipboard: on("clipboard"), unlock, graphics, input_backend, relay }
     }
 
     pub fn save(&self, state: &Path) -> std::io::Result<()> {
         let word = |on: bool| if on { "on" } else { "off" };
+        let r = self.relay.clone().normalized();
         std::fs::create_dir_all(state)?;
-        std::fs::write(
-            state.join("host-settings"),
-            format!(
-                "files={}\nclipboard={}\nunlock={}\ngraphics={}\ninput_backend={}\n",
-                word(self.files),
-                word(self.clipboard),
-                unlock_word(self.unlock),
-                self.graphics,
-                self.input_backend,
-            ),
-        )
+        let mut out = format!(
+            "files={}\nclipboard={}\nunlock={}\ngraphics={}\ninput_backend={}\n",
+            word(self.files),
+            word(self.clipboard),
+            unlock_word(self.unlock),
+            self.graphics,
+            self.input_backend,
+        );
+        if !r.addr.is_empty() {
+            out.push_str(&format!("relay_addr={}\n", r.addr));
+        }
+        if let Some(v) = r.tls_addr {
+            out.push_str(&format!("relay_tls={v}\n"));
+        }
+        if let Some(v) = r.tls_cert_fp {
+            out.push_str(&format!("relay_tls_fp={v}\n"));
+        }
+        if let Some(v) = r.token {
+            out.push_str(&format!("relay_token={v}\n"));
+        }
+        std::fs::write(state.join("host-settings"), out)
     }
 }
 
@@ -289,6 +310,33 @@ fn populate_agent_status(status: &mut serde_json::Value, allowed: &Allowed, stat
 }
 
 fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
+    if let Some(rest) = line.trim().strip_prefix("set relay ") {
+        return match back {
+            Back::Daemon(socket) => ask_daemon(socket, line.trim()).unwrap_or_else(|| "the daemon isn't answering\n".into()),
+            Back::Own(_) => match serde_json::from_str::<remoteman_core::RelayConfig>(rest.trim()) {
+                Ok(cfg) => {
+                    let saved = Saved { relay: cfg.normalized(), ..Saved::load(state) };
+                    match saved.save(state) {
+                        Ok(()) => "ok\n".into(),
+                        Err(e) => format!("couldn't save relay settings: {e}\n"),
+                    }
+                }
+                Err(e) => format!("invalid relay JSON: {e}\n"),
+            },
+        };
+    }
+    if line.trim() == "clear relay" {
+        return match back {
+            Back::Daemon(socket) => ask_daemon(socket, "clear relay").unwrap_or_else(|| "the daemon isn't answering\n".into()),
+            Back::Own(_) => {
+                let saved = Saved { relay: remoteman_core::RelayConfig::default(), ..Saved::load(state) };
+                match saved.save(state) {
+                    Ok(()) => "ok\n".into(),
+                    Err(e) => format!("couldn't clear relay settings: {e}\n"),
+                }
+            }
+        };
+    }
     // A path may have spaces in it: everything after the word.
     if let Some(path) = line.trim().strip_prefix("send ") {
         if !allowed.files.load(Ordering::Relaxed) {
@@ -304,15 +352,30 @@ fn answer(back: &Back, allowed: &Allowed, state: &Path, line: &str) -> String {
         (Some("status") | None, _, _) => {
             // What is the listening side's: this program's own, or asked of the daemon.
             let mut status = match back {
-                Back::Own(host) => serde_json::json!({
-                    "address": host.address.to_string(),
-                    "fingerprint": host.fingerprint,
-                    "pairing": host.pairing(),
-                    "pending": host.pending(),
-                    "devices": host.devices(),
-                    "daemon": false,
-                    "paused": false,
-                }),
+                Back::Own(host) => {
+                    let rs = host.relay_status();
+                    let saved = Saved::load(state).relay;
+                    serde_json::json!({
+                        "address": host.address.to_string(),
+                        "fingerprint": host.fingerprint,
+                        "pairing": host.pairing(),
+                        "pending": host.pending(),
+                        "devices": host.devices(),
+                        "daemon": false,
+                        "paused": false,
+                        "relay": {
+                            "addr": saved.addr,
+                            "tls_addr": saved.tls_addr.unwrap_or_default(),
+                            "tls_cert_fp": saved.tls_cert_fp.unwrap_or_default(),
+                            "has_token": saved.token.is_some(),
+                            "state": rs.state,
+                            "observed": rs.observed,
+                            "error": rs.error,
+                            "client_path": host.client_connection_path().as_str(),
+                            "restart_needed": false,
+                        },
+                    })
+                },
                 Back::Daemon(socket) => match ask_daemon(socket, "owner").and_then(|said| serde_json::from_str::<serde_json::Value>(said.trim()).ok()).filter(|v| v.is_object()) {
                     Some(mut of_daemon) => {
                         of_daemon["daemon"] = true.into();

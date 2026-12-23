@@ -163,6 +163,9 @@ impl HostWindow {
             Do::Speakers(on) => json!({"do": "speakers", "on": on}),
             Do::Notify(on) => json!({"do": "notify", "on": on}),
             Do::Permit(fingerprint, permit, on) => json!({"do": "permit", "fingerprint": fingerprint, "what": permit.word(), "on": on}),
+            Do::CopyFingerprint => json!({"do": "copyFingerprint"}),
+            Do::EditRelay => json!({"do": "editRelay"}),
+            Do::ClearRelay => json!({"do": "clearRelay"}),
             // Not what this host has: no file sending, and its updates come as a new app.
             Do::SendFile | Do::Install | Do::Installed(_) | Do::CheckUpdates | Do::AutoUpdate(_) => return,
         };

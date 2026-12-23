@@ -334,15 +334,20 @@ fun StatsHudCard(snapshot: StatsSnapshot, stream: String, compact: Boolean, modi
                 HudMetric(thirdLabel, thirdVal, thirdColor, Modifier.weight(1f))
             }
         }
-        if (stream.isNotEmpty() || snapshot.gamingActive) {
+        if (stream.isNotEmpty() || snapshot.gamingActive || snapshot.connectionPath.isRelayed) {
             Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1AFFFFFF)))
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val footerText = if (snapshot.connectionPath.isRelayed) {
+                    if (stream.isNotEmpty()) "${snapshot.connectionPath.label} · $stream" else snapshot.connectionPath.label
+                } else {
+                    stream
+                }
                 Text(
-                    stream,
+                    footerText,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     color = Color(0xFFC8CCD8),

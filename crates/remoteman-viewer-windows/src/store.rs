@@ -153,6 +153,10 @@ pub struct Computer {
     /// hello's `way_in: attach`; the Linux viewer's key, `way-in`). A computer with one way in
     /// takes no notice.
     pub attach_only: bool,
+    /// Optional per-computer WAN relay override.
+    pub relay: remoteman_core::RelayConfig,
+    /// Optional 64-hex expected host key fingerprint for first-time WAN pairing.
+    pub expect_fingerprint: Option<String>,
     /// Lines this viewer doesn't use (the Linux viewer's), kept as they were.
     pub other: Vec<(String, String)>,
 }
@@ -180,7 +184,7 @@ impl Computer {
     fn new(name: &str, address: &str, os: &str, now: i64, settings: &Settings) -> Self {
         // A new computer's display follows the window: as large as the picture's place, and
         // asked for again when the window changes size (full screen included).
-        Self { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: None, bitrate: 0, max_height: WINDOW, adapt: true, sound: settings.sound, clipboard: settings.clipboard, second_side: Side::Right, cards: String::new(), wake: true, attach_only: false, other: Vec::new() }
+        Self { name: name.to_owned(), address: address.to_owned(), os: os.to_owned(), paired: now, used: now, placement: Placement::Extend, quality: None, bitrate: 0, max_height: WINDOW, adapt: true, sound: settings.sound, clipboard: settings.clipboard, second_side: Side::Right, cards: String::new(), wake: true, attach_only: false, relay: Default::default(), expect_fingerprint: None, other: Vec::new() }
     }
 
     /// The network cards it can be woken through.
@@ -268,6 +272,8 @@ pub struct Settings {
     /// session by the person here.
     pub allow_microphone: bool,
     pub allow_camera: bool,
+    /// Global self-hosted WAN relay configuration.
+    pub relay: remoteman_core::RelayConfig,
     /// Lines this viewer doesn't use, kept as they were.
     pub other: Vec<(String, String)>,
 }
@@ -293,7 +299,7 @@ impl Settings {
 }
 
 /// The picture's own keys (this viewer's alone so far).
-const PICTURE_KEYS: [&str; 4] = ["hdr", "variable-refresh", "cpu-444", "gaming"];
+const PICTURE_KEYS: [&str; 8] = ["hdr", "variable-refresh", "cpu-444", "gaming", "relay_addr", "relay_tls", "relay_tls_fp", "relay_token"];
 
 const SETTINGS_KEYS: [&str; 18] = ["game-controllers", "super-key", "capture-pointer", "placement", "hover-bar", "figures", "fullscreen", "shortcuts", "quality", "match-refresh", "scroll-reversed", "ctrl-as-command", "sound", "clipboard", "folder", "touch", "allow-microphone", "allow-camera"];
 
@@ -353,6 +359,12 @@ impl Store {
             gamepad: yes("game-controllers", true),
             allow_microphone: yes("allow-microphone", false),
             allow_camera: yes("allow-camera", false),
+            relay: remoteman_core::RelayConfig {
+                addr: get("relay_addr").unwrap_or_default(),
+                tls_addr: get("relay_tls").filter(|s| !s.is_empty()),
+                tls_cert_fp: get("relay_tls_fp").filter(|s| !s.is_empty()),
+                token: get("relay_token").filter(|s| !s.is_empty()),
+            }.normalized(),
             other: text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| !SETTINGS_KEYS.contains(k) && !PICTURE_KEYS.contains(k)).map(|(k, v)| (k.to_owned(), v.to_owned())).collect(),
         };
         let mut store = Self { dir: dir.to_owned(), computers: Vec::new(), settings, pretend: false };
@@ -380,6 +392,10 @@ impl Store {
                     "cards" => c.cards = value.to_owned(),
                     "wake" => c.wake = value != "no",
                     "way-in" => c.attach_only = value == "attach",
+                    "relay_addr" => c.relay.addr = value.to_owned(),
+                    "relay_tls" => c.relay.tls_addr = (!value.is_empty()).then(|| value.to_owned()),
+                    "relay_tls_fp" => c.relay.tls_cert_fp = (!value.is_empty()).then(|| value.to_owned()),
+                    "expect_fingerprint" => c.expect_fingerprint = (!value.is_empty()).then(|| value.to_owned()),
                     other => c.other.push((other.to_owned(), value.to_owned())),
                 }
             }
@@ -420,6 +436,14 @@ impl Store {
     }
 
     /// A session with this computer has just started: put it in the list, or note the use.
+    pub fn ensure_computer(&mut self, address: &str, name: &str) {
+        if self.find(address).is_none() {
+            let label = if name.is_empty() { host_part(address) } else { name };
+            self.computers.push(Computer::new(label, address, "", 0, &self.settings));
+            self.save_computers();
+        }
+    }
+
     pub fn used(&mut self, address: &str, host_name: &str, os: &str) {
         let now = now();
         match self.computers.iter_mut().find(|c| c.address == address) {
@@ -513,6 +537,11 @@ impl Store {
             for (key, value) in &c.other {
                 out += &format!("{key}={}\n", clean(value));
             }
+            let r = c.relay.clone().normalized();
+            if !r.addr.is_empty() { out += &format!("relay_addr={}\n", clean(&r.addr)); }
+            if let Some(v) = r.tls_addr { out += &format!("relay_tls={}\n", clean(&v)); }
+            if let Some(v) = r.tls_cert_fp { out += &format!("relay_tls_fp={}\n", clean(&v)); }
+            if let Some(v) = &c.expect_fingerprint { out += &format!("expect_fingerprint={}\n", clean(v)); }
         }
         let _ = std::fs::create_dir_all(&self.dir);
         let _ = std::fs::write(self.dir.join("viewer-computers"), out);
@@ -546,6 +575,11 @@ impl Store {
             yes(s.gamepad),
         );
         out += &format!("hdr={}\nvariable-refresh={}\ncpu-444={}\ngaming={}\n", yes(s.hdr), yes(s.variable_refresh), s.cpu_444, yes(s.gaming));
+        let r = s.relay.clone().normalized();
+        if !r.addr.is_empty() { out += &format!("relay_addr={}\n", r.addr.replace(['\n', '\r'], " ")); }
+        if let Some(v) = r.tls_addr { out += &format!("relay_tls={}\n", v.replace(['\n', '\r'], " ")); }
+        if let Some(v) = r.tls_cert_fp { out += &format!("relay_tls_fp={}\n", v.replace(['\n', '\r'], " ")); }
+        if let Some(v) = r.token { out += &format!("relay_token={}\n", v.replace(['\n', '\r'], " ")); }
         for (key, value) in &s.other {
             out += &format!("{key}={value}\n");
         }

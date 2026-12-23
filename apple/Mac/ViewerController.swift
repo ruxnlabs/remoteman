@@ -509,16 +509,7 @@ final class ViewerController {
             Wake.send(macs: c.macs, lastAddress: c.address)
         }
 
-        let placement = mirrorOnce ? .mirror : c.place
-        session.connect(
-            host: c.address,
-            pair: c.pairOnConnect,
-            name: DeviceDisplay.name,
-            display: display,
-            placement: placement,
-            unlock: unlock,
-            attachOnly: c.wayIn == "attach"
-        )
+        session.connect(host: c.address, pair: c.pairOnConnect, name: DeviceDisplay.name, display: display, placement: mirrorOnce ? .mirror : c.place, unlock: unlock, attachOnly: c.wayIn == "attach", relay: ViewerRelay.effective(for: c), expectFingerprint: c.expect)
         effects.append(["do": "title", "text": "\(c.name) · remoteman"])
         watchForPicture()
         notifyChanged()
@@ -1106,7 +1097,7 @@ final class ViewerController {
                 "pairing": c.pairOnConnect,
                 "paired": c.paired.map { Wording.day($0) } ?? "not yet",
                 "last": c.lastUsed.map { Wording.moment($0) } ?? "",
-                "key": formattedFingerprint(c.fingerprint),
+                "key": formattedFingerprint(c.fingerprint), "full_key": c.fingerprint, "relay": (c.relay ?? RelayConfig()).jsonDict(includeToken: false),
                 "placement": c.placement,
                 "wake": c.wake,
                 "wakeable": !c.macs.isEmpty,
@@ -1326,7 +1317,7 @@ final class ViewerController {
             "remember_media": ViewerPrefs.rememberMedia,
             "clipboard": ViewerPrefs.clipboardDefault,
             "folder": "Downloads",
-            "require_auth": ViewerPrefs.requireAuth,
+            "require_auth": ViewerPrefs.requireAuth, "relay": ViewerRelay.global().jsonDict(includeToken: true),
             "updates": buildUpdatesState(),
         ]
     }
@@ -1460,7 +1451,8 @@ final class ViewerController {
                 timing = "\(f(snap.ageMs)) ms old · "
             }
             let mbps = snap.megabitsPerSecond.isNaN ? "–" : String(format: "%.1f", snap.megabitsPerSecond)
-            return "\(codec)\(hdr) · \(f(snap.shownFps, 0)) fps of \(rate) Hz · \(timing)decode \(f(snap.decodeMedianMs)) ms · \(mbps) Mb/s · rtt \(f(snap.roundTripMs)) ms · \(snap.lost) lost"
+            let pathPrefix = snap.connectionPath.isRelayed ? "\(snap.connectionPath.label) · " : ""
+            return "\(pathPrefix)\(codec)\(hdr) · \(f(snap.shownFps, 0)) fps of \(rate) Hz · \(timing)decode \(f(snap.decodeMedianMs)) ms · \(mbps) Mb/s · rtt \(f(snap.roundTripMs)) ms · \(snap.lost) lost"
         }()
 
         // Bitrate menu choices
@@ -1639,12 +1631,10 @@ final class ViewerController {
         case "pair":
             let prefill = (cmd["address"] as? String) ?? ""
             dialog = .pair(address: prefill, waiting: "", problem: "")
+        case "set-relay": ViewerRelay.saveGlobal(RelayConfig.fromJson(cmd))
+        case "set-computer-relay": if let a = cmd["address"] as? String, let c = computer(byAddress: a) { let r = RelayConfig.fromJson(cmd); store.update(c.id) { $0.relay = r.isConfigured ? r : nil } }
         case "pair-go", "pair-save":
-            handlePairSubmit(
-                address: (cmd["address"] as? String) ?? "",
-                name: (cmd["name"] as? String) ?? "",
-                connectImmediately: action == "pair-go"
-            )
+            handlePairSubmit(address: (cmd["address"] as? String) ?? "", name: (cmd["name"] as? String) ?? "", fingerprint: cmd["fingerprint"] as? String, connectImmediately: action == "pair-go")
 
         // ---- Connection & Wake ----
         case "connect":
@@ -1894,35 +1884,29 @@ final class ViewerController {
         }
     }
 
-    private func handlePairSubmit(address rawAddress: String, name rawName: String, connectImmediately: Bool) {
-        let normalized = normalizeAddress(rawAddress)
-        guard !normalized.isEmpty else {
-            dialog = .pair(address: rawAddress, waiting: "", problem: "Enter a hostname or IP address.")
-            return
+    private func handlePairSubmit(address rawAddress: String, name rawName: String, fingerprint rawFp: String?, connectImmediately: Bool) {
+        let parsed: (address: String, name: String?, fingerprint: String?, relay: RelayConfig?)
+        switch ViewerRelay.parsePair(rawAddress: rawAddress, rawFingerprint: rawFp) {
+        case .success(let p): parsed = p
+        case .failure(let msg): dialog = .pair(address: rawAddress, waiting: "", problem: msg); return
         }
+        let normalized = parsed.address.hasPrefix("relay:") ? parsed.address : normalizeAddress(parsed.address)
         let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         let nearby = Nearby.shared.found.first { $0.address == normalized || $0.address == rawAddress }
         if let existing = computer(byAddress: normalized) {
             store.update(existing.id) { c in
                 c.pairOnConnect = true
-                if !trimmedName.isEmpty { c.name = trimmedName }
-                if let nearby {
-                    if !nearby.os.isEmpty { c.os = nearby.os }
-                    if !nearby.macs.isEmpty { c.macs = nearby.macs }
-                }
+                if !trimmedName.isEmpty { c.name = trimmedName } else if let n = parsed.name { c.name = n }
+                if let f = parsed.fingerprint { c.expect = f }
+                if let r = parsed.relay { c.relay = r }
+                if let nearby { if !nearby.os.isEmpty { c.os = nearby.os }; if !nearby.macs.isEmpty { c.macs = nearby.macs } }
             }
             dialog = nil
-            if connectImmediately, let updated = store[existing.id] {
-                connect(computer: updated)
-            }
+            if connectImmediately, let updated = store[existing.id] { connect(computer: updated) }
             return
         }
-
-        var c = SavedComputer(
-            name: !trimmedName.isEmpty ? trimmedName : (nearby?.name ?? defaultNameForAddress(normalized)),
-            address: normalized
-        )
-        c.pairOnConnect = true
+        var c = SavedComputer(name: !trimmedName.isEmpty ? trimmedName : (parsed.name ?? nearby?.name ?? defaultNameForAddress(normalized)), address: normalized)
+        c.pairOnConnect = true; c.expect = parsed.fingerprint; c.relay = parsed.relay
         if let nearby {
             c.os = nearby.os
             c.macs = nearby.macs

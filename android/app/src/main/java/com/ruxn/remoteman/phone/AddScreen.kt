@@ -56,8 +56,9 @@ fun AddScreen(model: AppModel) {
     val p = LocalRmPalette.current
     var address by rememberSaveable { mutableStateOfDefault() }
     var name by rememberSaveable { androidx.compose.runtime.mutableStateOf("") }
+    var hostKey by rememberSaveable { androidx.compose.runtime.mutableStateOf("") }
     val ok = address.isNotBlank()
-    val add = { if (ok) model.add(name, address) }
+    val add = { if (ok) model.add(name, address, hostKey.ifBlank { null }) }
 
     Column(
         Modifier
@@ -157,7 +158,16 @@ fun AddScreen(model: AppModel) {
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Go),
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words, imeAction = ImeAction.Next),
+                )
+                OutlinedTextField(
+                    value = hostKey,
+                    onValueChange = { hostKey = it },
+                    label = { Text("Host key (optional, for WAN)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, capitalization = KeyboardCapitalization.None, imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = { add() }),
                 )
                 Button(

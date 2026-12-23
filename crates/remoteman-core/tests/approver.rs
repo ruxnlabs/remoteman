@@ -48,7 +48,7 @@ fn a_device_is_refused_soon_when_nobody_is_there_to_accept_it() {
         cursor: false,
         unlock: None,
         attach_only: false,
-        wan_relay: None,
+        wan_relay: None, expect_fingerprint: None,
     };
     let began = Instant::now();
     let refused = Client::connect(options, Screen).err().expect("nobody answered, yet the device got in");

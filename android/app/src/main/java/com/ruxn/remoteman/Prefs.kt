@@ -100,6 +100,17 @@ class Prefs(context: Context) {
         private set
     var accent by mutableStateOf(AccentChoice.fromKey(p.getString("accent", null)))
         private set
+    var relayAddr by mutableStateOf(p.getString("relay_addr", "").orEmpty())
+        private set
+    var relayTls by mutableStateOf(p.getString("relay_tls", "").orEmpty())
+        private set
+    var relayTlsFp by mutableStateOf(p.getString("relay_tls_fp", "").orEmpty())
+        private set
+    var relayToken by mutableStateOf(p.getString("relay_token", "").orEmpty())
+        private set
+
+    val relayConfig: RelayConfig
+        get() = RelayConfig(relayAddr, relayTls, relayTlsFp, relayToken).normalized()
 
     fun placement(v: Placement) { placement = v; p.edit().putString("placement", v.key).apply() }
     fun resolution(v: Resolution) { resolution = v; p.edit().putString("resolution", v.key).apply() }
@@ -113,6 +124,16 @@ class Prefs(context: Context) {
     fun rumble(v: Boolean) { rumble = v; p.edit().putBoolean("rumble", v).apply() }
     fun theme(v: ThemeChoice) { theme = v; p.edit().putString("theme", v.key).apply() }
     fun accent(v: AccentChoice) { accent = v; p.edit().putString("accent", v.key).apply() }
+    fun relay(cfg: RelayConfig) {
+        val c = cfg.normalized()
+        relayAddr = c.addr; relayTls = c.tlsAddr.orEmpty(); relayTlsFp = c.tlsCertFp.orEmpty(); relayToken = c.token.orEmpty()
+        p.edit()
+            .putString("relay_addr", relayAddr)
+            .putString("relay_tls", relayTls)
+            .putString("relay_tls_fp", relayTlsFp)
+            .putString("relay_token", relayToken)
+            .apply()
+    }
 }
 
 /** "0.1.28", from the package. */

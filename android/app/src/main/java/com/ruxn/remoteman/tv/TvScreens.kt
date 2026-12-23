@@ -334,7 +334,8 @@ fun TvAdd(model: AppModel) {
     val p = LocalRmPalette.current
     var address by rememberSaveable { mutableStateOf(defaultAddress()) }
     var name by rememberSaveable { mutableStateOf("") }
-    val add = { if (address.isNotBlank()) model.add(name, address) }
+    var hostKey by rememberSaveable { mutableStateOf("") }
+    val add = { if (address.isNotBlank()) model.add(name, address, hostKey.ifBlank { null }) }
     val focus = rememberInitialFocus()
     Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(48.dp)) {
         Column(Modifier.weight(1f)) {
@@ -363,7 +364,12 @@ fun TvAdd(model: AppModel) {
             )
             TvTextField(
                 value = name, onValueChange = { name = it }, label = "Name (optional)",
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), onDone = {},
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next), onDone = {},
+                modifier = Modifier.fillMaxWidth(),
+            )
+            TvTextField(
+                value = hostKey, onValueChange = { hostKey = it }, label = "Host key (optional, for WAN)",
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done), onDone = { add() },
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(onClick = add, enabled = address.isNotBlank(), modifier = if (address.isNotBlank()) Modifier.focusRequester(focus) else Modifier) {
@@ -459,6 +465,31 @@ fun TvSettings(model: AppModel) {
         "refresh" -> return ChoiceList("Refresh rate", prefs.refresh, refreshChoices, ::refreshTitle, onChoose = { prefs.refresh(it) }) { choosing = null }
         "codec" -> return ChoiceList("Video codec", prefs.codec, CodecChoice.entries, { it.title }, { it.detail }, { model.codec(it) }) { choosing = null }
         "accent" -> return ChoiceList("Accent color", prefs.accent, AccentChoice.entries, { it.title }, onChoose = { prefs.accent(it) }) { choosing = null }
+        "wan-relay" -> {
+            BackHandler { choosing = null }
+            var rAddr by remember { mutableStateOf(prefs.relayAddr) }
+            var rTls by remember { mutableStateOf(prefs.relayTls) }
+            var rFp by remember { mutableStateOf(prefs.relayTlsFp) }
+            var rTok by remember { mutableStateOf(prefs.relayToken) }
+            val rf = rememberInitialFocus("wan-relay")
+            Column(Modifier.fillMaxSize()) {
+                Title("WAN Relay", "Direct LAN is always tried first; relay is used when unreachable")
+                Column(
+                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(p.card).border(1.dp, p.border, RoundedCornerShape(22.dp)).padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    TvTextField(value = rAddr, onValueChange = { rAddr = it }, label = "Relay address (host:3478 or tls://host:443)", keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next), onDone = {}, modifier = Modifier.fillMaxWidth().focusRequester(rf))
+                    TvTextField(value = rTls, onValueChange = { rTls = it }, label = "TLS/TCP 443 fallback (optional)", keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next), onDone = {}, modifier = Modifier.fillMaxWidth())
+                    TvTextField(value = rFp, onValueChange = { rFp = it }, label = "TLS cert SHA-256 pin (optional)", keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Next), onDone = {}, modifier = Modifier.fillMaxWidth())
+                    TvTextField(value = rTok, onValueChange = { rTok = it }, label = "Relay token (optional)", keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done), onDone = {}, modifier = Modifier.fillMaxWidth())
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = { model.relay(com.ruxn.remoteman.RelayConfig(rAddr, rTls, rFp, rTok)); choosing = null }) { Text("Save") }
+                        Button(onClick = { model.relay(com.ruxn.remoteman.RelayConfig()); choosing = null }) { Text("Clear") }
+                    }
+                }
+            }
+            return
+        }
     }
     val focus = rememberInitialFocus()
     val caps = remember { Decoders.capabilities() }
@@ -542,6 +573,13 @@ fun TvSettings(model: AppModel) {
                         headlineContent = { Text("Show statistics HUD") },
                         supportingContent = { Text("FPS, latency, bitrate, and sound buffer over the picture") },
                         trailingContent = { Switch(checked = prefs.showStats, onCheckedChange = null) },
+                    )
+                }
+                item {
+                    ListItem(
+                        selected = false, onClick = { choosing = "wan-relay" }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
+                        headlineContent = { Text("WAN Relay") },
+                        supportingContent = { Text(prefs.relayAddr.ifBlank { "Off (direct LAN only)" }) },
                     )
                 }
                 item {

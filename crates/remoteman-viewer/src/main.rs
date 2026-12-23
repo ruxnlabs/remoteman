@@ -32,6 +32,7 @@ mod hyprland;
 mod input;
 mod keyring;
 mod nearby;
+mod relay_cmds;
 mod present;
 mod session_view;
 mod status;
@@ -70,6 +71,8 @@ pub struct Args {
     camera: bool,
     /// Read this PipeWire camera node only, instead of the default camera (for tests).
     camera_from: Option<String>,
+    /// Optional CLI override for self-hosted WAN relay.
+    relay: Option<remoteman_core::RelayConfig>,
 }
 
 /// The placements, as they are written on the command line and in the state folder.
@@ -79,7 +82,8 @@ fn parse_args() -> anyhow::Result<Args> {
     use anyhow::Context;
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/state")).join("remoteman");
-    let mut a = Args { host: None, pair: false, size: None, scale: None, refresh: None, decoders: Vec::new(), state, quit_after: None, placement: None, hover_bar: None, theme: remoteman_ui::ThemeFlavor::System, sound: false, sound_to: None, mic: false, mic_from: None, camera: false, camera_from: None };
+    let mut a = Args { host: None, pair: false, size: None, scale: None, refresh: None, decoders: Vec::new(), state, quit_after: None, placement: None, hover_bar: None, theme: remoteman_ui::ThemeFlavor::System, sound: false, sound_to: None, mic: false, mic_from: None, camera: false, camera_from: None, relay: None };
+    let (mut r_addr, mut r_tls, mut r_tls_fp, mut r_token) = (None::<String>, None::<String>, None::<String>, None::<String>);
     let mut decoders = "av1,hevc444,hevc".to_owned();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -114,6 +118,10 @@ fn parse_args() -> anyhow::Result<Args> {
             "--mic-from" => a.mic_from = Some(value()?),
             "--camera" => a.camera = true,
             "--camera-from" => a.camera_from = Some(value()?),
+            "--relay" => r_addr = Some(value()?),
+            "--relay-tls" => r_tls = Some(value()?),
+            "--relay-tls-fp" => r_tls_fp = Some(value()?),
+            "--relay-token" => r_token = Some(value()?),
             other if other.starts_with("--") => anyhow::bail!("unknown option {other}"),
             host => a.host = Some(host.to_owned()),
         }
@@ -125,6 +133,9 @@ fn parse_args() -> anyhow::Result<Args> {
             "hevc" => Mode { codec: Codec::Hevc, chroma: Chroma::C420, depth: 10 },
             other => anyhow::bail!("unknown decoder {other}"),
         });
+    }
+    if r_addr.is_some() || r_tls.is_some() || r_tls_fp.is_some() || r_token.is_some() {
+        a.relay = Some(remoteman_core::RelayConfig { addr: r_addr.unwrap_or_default(), tls_addr: r_tls, tls_cert_fp: r_tls_fp, token: r_token }.normalized());
     }
     Ok(a)
 }
@@ -140,6 +151,7 @@ pub fn monotonic_us() -> i64 {
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
+    Ok(a) => a,
         Err(e) => {
             eprintln!("remoteman: {e:#}");
             std::process::exit(2);

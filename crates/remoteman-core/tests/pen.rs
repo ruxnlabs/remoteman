@@ -59,7 +59,7 @@ fn connect(name: &str, features: &[&str]) -> (std::path::PathBuf, Host, Client, 
             cursor: false,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         Screen,
     )

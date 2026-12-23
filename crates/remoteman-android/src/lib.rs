@@ -163,6 +163,8 @@ mod handles {
 }
 
 #[cfg(any(target_os = "android", test))]
+mod relay;
+#[cfg(any(target_os = "android", test))]
 mod wan;
 
 #[cfg(target_os = "android")]
@@ -486,69 +488,59 @@ mod jni_bridge {
     /// handle, or 0 after `listener.onClosed(reason)`.
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_ruxn_remoteman_Core_connect<'l>(
-        mut env: JNIEnv<'l>,
-        _class: JClass<'l>,
-        host: JString<'l>,
-        state: JString<'l>,
-        name: JString<'l>,
-        pair: jboolean,
-        width: jint,
-        height: jint,
-        scale: jfloat,
-        refresh: jint,
-        decoders: JString<'l>,
-        placement: jint,
-        surface: JObject<'l>,
-        listener: JObject<'l>,
+        mut env: JNIEnv<'l>, _class: JClass<'l>, host: JString<'l>, state: JString<'l>, name: JString<'l>,
+        pair: jboolean, width: jint, height: jint, scale: jfloat, refresh: jint,
+        decoders: JString<'l>, placement: jint, surface: JObject<'l>, listener: JObject<'l>,
+    ) -> jlong {
+        connect_inner(&mut env, host, state, name, pair, width, height, scale, refresh, decoders, placement, surface, listener, None, None, None, None, None)
+    }
+
+    #[unsafe(no_mangle)]
+    #[allow(clippy::too_many_arguments)]
+    pub extern "system" fn Java_com_ruxn_remoteman_Core_connectWithRelay<'l>(
+        mut env: JNIEnv<'l>, _class: JClass<'l>, host: JString<'l>, state: JString<'l>, name: JString<'l>,
+        pair: jboolean, width: jint, height: jint, scale: jfloat, refresh: jint,
+        decoders: JString<'l>, placement: jint, surface: JObject<'l>, listener: JObject<'l>,
+        relay_addr: JString<'l>, relay_tls: JString<'l>, relay_tls_fp: JString<'l>,
+        relay_token: JString<'l>, expect_fp: JString<'l>,
+    ) -> jlong {
+        let (ra, rt, rfp, rtok, efp) = (
+            crate::relay::opt_text(&mut env, &relay_addr), crate::relay::opt_text(&mut env, &relay_tls),
+            crate::relay::opt_text(&mut env, &relay_tls_fp), crate::relay::opt_text(&mut env, &relay_token),
+            crate::relay::opt_text(&mut env, &expect_fp),
+        );
+        connect_inner(&mut env, host, state, name, pair, width, height, scale, refresh, decoders, placement, surface, listener, ra, rt, rfp, rtok, efp)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_inner<'l>(
+        env: &mut JNIEnv<'l>, host: JString<'l>, state: JString<'l>, name: JString<'l>,
+        pair: jboolean, width: jint, height: jint, scale: jfloat, refresh: jint,
+        decoders: JString<'l>, placement: jint, surface: JObject<'l>, listener: JObject<'l>,
+        relay_addr: Option<String>, relay_tls: Option<String>, relay_tls_fp: Option<String>,
+        relay_token: Option<String>, expect_fp: Option<String>,
     ) -> jlong {
         guard(0, move || {
-            let (host, state, name, decoders) = (
-                text(&mut env, &host),
-                text(&mut env, &state),
-                text(&mut env, &name),
-                text(&mut env, &decoders),
-            );
+            let (host, state, name, decoders) = (text(env, &host), text(env, &state), text(env, &name), text(env, &decoders));
             let Ok(vm) = env.get_java_vm() else { return 0 };
             let Ok(obj) = env.new_global_ref(&listener) else { return 0 };
             let listener = Arc::new(Listener { vm, obj });
             // SAFETY: `env` and `surface` are valid JNI handles for the duration of this call.
-            let Some(window) = (unsafe {
-                ndk::native_window::NativeWindow::from_surface(env.get_raw(), surface.as_raw())
-            }) else {
+            let Some(window) = (unsafe { ndk::native_window::NativeWindow::from_surface(env.get_raw(), surface.as_raw()) }) else {
                 listener.string("onClosed", "the picture's surface isn't there");
                 return 0;
             };
             let modes = parse_modes(&decoders);
-            let display = Display {
-                width: width as u32,
-                height: height as u32,
-                scale,
-                refresh: refresh as u32,
-                placement: parse_placement(placement),
-                hdr: false,
-                headroom: 0.0,
-            };
-            let host = with_port(&host);
-            let decoder = Decoder::new(window);
+            let display = Display { width: width as u32, height: height as u32, scale, refresh: refresh as u32, placement: parse_placement(placement), hdr: false, headroom: 0.0 };
+            let host = if host.starts_with("relay:") { host } else { with_port(&host) };
+            let (decoder, want_keyframe, bitrate_bps, host_us, stream_hdr) = (Decoder::new(window), Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)), Arc::new(AtomicBool::new(false)));
             let stats = decoder.stats();
-            let want_keyframe = Arc::new(AtomicBool::new(false));
-            let bitrate_bps = Arc::new(AtomicU32::new(0));
-            let host_us = Arc::new(AtomicU32::new(0));
-            let stream_hdr = Arc::new(AtomicBool::new(false));
             let options = Options {
-                host,
-                state: PathBuf::from(state),
-                name,
-                pair: pair != 0,
-                display,
-                decoders: modes.clone(),
-                input_mode: Default::default(),
-                test_drop_one_in: None,
-                test_delay_lost_ms: None,
-                cursor: false,
-                unlock: None,
-                attach_only: false,
-                wan_relay: None,
+                host, state: PathBuf::from(state), name, pair: pair != 0, display, decoders: modes.clone(),
+                input_mode: Default::default(), test_drop_one_in: None, test_delay_lost_ms: None,
+                cursor: false, unlock: None, attach_only: false,
+                wan_relay: crate::relay::resolve_relay(relay_addr, relay_tls, relay_tls_fp, relay_token),
+                expect_fingerprint: crate::relay::clean_expect_fp(expect_fp),
             };
             let sound = Arc::new(SoundSlot::default());
             let session = Session {
@@ -648,6 +640,11 @@ mod jni_bridge {
     /// `Core.wanStats(handle)`: null when not connected, else
     /// `[repaired, nack_repaired, reorder_saved, max_datagram_size, rtt_p95_us, rtt_jitter_us,
     /// freeze_ms_total, estimated_bps]`.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ruxn_remoteman_Core_connectionPath(_env: JNIEnv, _class: JClass, h: jlong) -> jint {
+        guard(0, || get_handle(h).map_or(0, |h| h.client.connection_path() as u8 as jint))
+    }
+
     #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_ruxn_remoteman_Core_wanStats<'l>(
         env: JNIEnv<'l>,
@@ -1227,29 +1224,9 @@ mod jni_bridge {
             let Some(handle) = get_handle(h) else { return };
             handle.keyframe_if_wanted();
             let event = if connected != 0 {
-                Event::Gamepad {
-                    pad: pad.clamp(0, 3) as u8,
-                    flags: 1,
-                    buttons: buttons as u16,
-                    left_trigger,
-                    right_trigger,
-                    left_x,
-                    left_y,
-                    right_x,
-                    right_y,
-                }
+                Event::Gamepad { pad: pad.clamp(0, 3) as u8, flags: 1, buttons: buttons as u16, left_trigger, right_trigger, left_x, left_y, right_x, right_y }
             } else {
-                Event::Gamepad {
-                    pad: pad.clamp(0, 3) as u8,
-                    flags: 0,
-                    buttons: 0,
-                    left_trigger: 0.0,
-                    right_trigger: 0.0,
-                    left_x: 0.0,
-                    left_y: 0.0,
-                    right_x: 0.0,
-                    right_y: 0.0,
-                }
+                Event::Gamepad { pad: pad.clamp(0, 3) as u8, flags: 0, buttons: 0, left_trigger: 0.0, right_trigger: 0.0, left_x: 0.0, left_y: 0.0, right_x: 0.0, right_y: 0.0 }
             };
             handle.client.send(event);
         })

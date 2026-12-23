@@ -87,7 +87,7 @@ fn connect(rig: &Rig) -> (Client, mpsc::Receiver<Message>) {
             cursor: false,
             unlock: None,
             attach_only: false,
-            wan_relay: None,
+            wan_relay: None, expect_fingerprint: None,
         },
         Screen(tx),
     )

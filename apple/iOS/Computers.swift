@@ -26,6 +26,8 @@ struct Computer: Codable, Identifiable, Equatable {
     var wayIn: String?
     /// From a scanned pairing code: the key this computer must show on its first connection.
     var expect: String?
+    /// Optional per-computer WAN relay override (without token).
+    var relay: RelayConfig?
 
     var osLine: String {
         switch os {

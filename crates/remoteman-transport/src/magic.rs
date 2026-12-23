@@ -29,17 +29,9 @@ use crate::relay_wire::{
     classify_datagram, encode_data_into, parse_rmd, parse_rmr,
 };
 
-/// Matches Quinn's internal `MAX_TRANSMIT_SEGMENTS` cap so GSO batches stay bounded for
-/// low-latency pacing while still amortizing syscall overhead by up to 10x.
 const MAX_TRANSMIT_SEGMENTS: usize = 10;
-
-/// Stack-allocated fallback batch used only when a caller passes receive slices smaller than
-/// `MAX_RMR_PACKET` on a relay-enabled socket (never hit by Quinn endpoints).
 const SMALL_BUF_BATCH: usize = 4;
 const SMALL_BUF_CAPACITY: usize = 2048;
-
-/// Cap on the rare overflow queue used if a single Linux GRO train from the relay server mixes
-/// datagrams from multiple distinct peer fingerprints.
 const MAX_OVERFLOW_PACKETS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +223,10 @@ impl MagicSocket {
 
     pub fn is_using_tls(&self) -> bool {
         self.active_tls.load(Ordering::Relaxed)
+    }
+
+    pub fn relay_state(&self) -> Option<RelayState> {
+        self.relay.as_ref().map(|r| r.state_rx.borrow().clone())
     }
 
     pub async fn wait_authenticated(&self, timeout: Duration) -> Result<SocketAddr> {
