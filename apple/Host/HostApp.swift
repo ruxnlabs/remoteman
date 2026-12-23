@@ -22,6 +22,8 @@ final class HostController: ObservableObject {
     @Published private(set) var bitsPerSecond = 0
     @Published private(set) var fingerprint = ""
     @Published private(set) var port = "7791"
+    @Published private(set) var relayConfig: RelayConfig = HostRelay.load()
+    @Published private(set) var relayStatus: HostRelayStatus = HostRelayStatus()
     @Published private(set) var addresses: [String] = []
     @Published private(set) var pairing = false
     /// What paired devices may do with this Mac beyond seeing and using it. Both off until the
@@ -334,6 +336,11 @@ final class HostController: ObservableObject {
             options.defaultPlacement = UserDefaults.standard.integer(forKey: "defaultPlacement")
             if options.bitrate == 0 { options.bitrate = UserDefaults.standard.integer(forKey: "ownMegabits") * 1_000_000 }
         }
+        if options.relay == nil && !unattended {
+            let saved = HostRelay.load()
+            if saved.isConfigured { options.relay = saved }
+        }
+        relayConfig = options.relay?.normalized() ?? HostRelay.load()
         host = MacHost(options: options)
         silenceSpeakers = options.silenceSpeakers
         allowClipboard = options.allowClipboard
@@ -480,12 +487,28 @@ final class HostController: ObservableObject {
         host.stop()
     }
 
+    func setRelay(_ cfg: RelayConfig) {
+        let normalized = cfg.normalized()
+        relayConfig = normalized
+        if !unattended { HostRelay.save(normalized) }
+        host.setRelay(normalized.isConfigured ? normalized : nil)
+        if host.isRunning {
+            host.stop()
+            try? host.start()
+            readInfo()
+        }
+        relayStatus = host.relayStatus
+    }
+
+    func clearRelay() { setRelay(RelayConfig()) }
+
     private func readInfo() {
         if let info = host.info {
             fingerprint = info.fingerprint
             if let p = info.address.split(separator: ":").last, Int(p) != nil { port = String(p) }
         }
         addresses = Self.localAddresses()
+        relayStatus = host.relayStatus
     }
 
     private func tick() {
@@ -514,6 +537,8 @@ final class HostController: ObservableObject {
         if mic != microphoneInstalled { microphoneInstalled = mic }
         host.refreshFeatures()  // the camera and the microphone are offered while they are installed
         let waiting = host.pending
+        let rs = host.relayStatus
+        if rs != relayStatus { relayStatus = rs }
         if waiting != pendingDevice {
             if let w = waiting, pendingDevice?.fingerprint != w.fingerprint {
                 hostLog("host: \(w.name) asks to pair, code \(w.code)")
@@ -666,7 +691,7 @@ final class HostController: ObservableObject {
         let withPort = { (h: String) in self.port == "7791" || self.port.isEmpty ? h : "\(h):\(self.port)" }
         // Addresses first (they work without name lookup), then the Mac's own name.
         let list = addresses.map(withPort) + [withPort(ProcessInfo.processInfo.hostName)]
-        return PairLink(name: options.name, addresses: list, fingerprint: fingerprint).url
+        return PairLink(name: options.name, addresses: list, fingerprint: fingerprint, relay: relayConfig.isConfigured ? relayConfig : nil).url
     }
 
     var addressToEnter: String {

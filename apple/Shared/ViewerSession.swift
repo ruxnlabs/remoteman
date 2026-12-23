@@ -1352,18 +1352,14 @@ final class ViewerSession: ObservableObject {
     func connect(
         host: String, pair: Bool, name: String, display: Display, decoders: String? = nil,
         placement: Placement = .extend, unlock: String? = nil, unlockPin: String? = nil, attachOnly: Bool = false,
-        pictureProfile: PictureProfile? = nil
+        pictureProfile: PictureProfile? = nil, relay: RelayConfig? = nil, expectFingerprint: String? = nil
     ) {
         guard !isActive || retrying else { return }
         if !retrying { loginRetries = 0 }
         retrying = false
-        // A pinned unlock belongs to this user action. A host that is still logging in
-        // is polled again without retaining or replaying the submitted password.
         let retryUnlock = unlockPin == nil ? unlock : nil
         again = { [weak self] in
-            self?.connect(
-                host: host, pair: pair, name: name, display: display, decoders: decoders, placement: placement, unlock: retryUnlock,
-                unlockPin: unlockPin, attachOnly: attachOnly, pictureProfile: pictureProfile)
+            self?.connect(host: host, pair: pair, name: name, display: display, decoders: decoders, placement: placement, unlock: retryUnlock, unlockPin: unlockPin, attachOnly: attachOnly, pictureProfile: pictureProfile, relay: relay, expectFingerprint: expectFingerprint)
         }
         lockedAsk = nil
         let target = Self.key(for: host)
@@ -1394,15 +1390,12 @@ final class ViewerSession: ObservableObject {
             height: display.height, scale: display.scale, refresh: display.refresh, decoders: decoders,
             options: [
                 placement == .extend ? nil : "placement=\(placement.rawValue)",
-                // Only a session that is already running, never the computer's login screen
-                // (a computer that lists "way_in"; others take no notice).
                 attachOnly ? "way-in=attach" : nil,
-                // This screen can show HDR, so many times brighter than its SDR white.
                 headroom.map { String(format: "hdr=%.2f", $0) },
-                // The locked computer's password, as hex (the options are split on ";" and "=").
                 unlock.map { "unlock-hex=" + $0.utf8.map { String(format: "%02x", $0) }.joined() },
                 unlockPin.map { "unlock-pin=" + $0 },
-            ].compactMap { $0 }.joined(separator: ";"))
+            ].compactMap { $0 }.joined(separator: ";"),
+            relay: relay, expectFingerprint: expectFingerprint)
         let attempt = CoreClient.Attempt()
         connectionAttempt = attempt
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -2022,6 +2015,7 @@ final class ViewerSession: ObservableObject {
 
     struct Snapshot {
         var label = ""
+        var connectionPath: ConnectionPath = .unknown
         var shownFps = 0.0
         var receivedFps = 0.0
         var decodeMedianMs = Double.nan
@@ -2146,7 +2140,7 @@ final class ViewerSession: ObservableObject {
             #if os(macOS)
                 for view in inputViews.allObjects { view.updateWanRttUs(rttUs) }
             #endif
-            s.lost = cs.lost
+            s.lost = cs.lost; s.connectionPath = c.connectionPath
             s.keyframeRequests = cs.keyframeRequests
             if cs.roundTripUs > 0 { s.roundTripMs = Double(cs.roundTripUs) / 1000 }
             if cs.latestRoundTripUs > 0 { s.latestRoundTripMs = Double(cs.latestRoundTripUs) / 1000 }

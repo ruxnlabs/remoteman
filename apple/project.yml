@@ -25,6 +25,7 @@ targetTemplates:
       - Shared/HIDKeys.swift
       - Shared/Sharing.swift
       - Shared/PairLink.swift
+      - Shared/RelayConfig.swift
       - Support/Assets.xcassets
     dependencies:
       # The Rust core with the host's window in it (crates/remoteman-host-mac), made by

@@ -10,6 +10,7 @@ struct PairSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var address = ""
     @State private var name = ""
+    @State private var hostKey = ""
     @State private var scanning = false
     @State private var scanNote: String?
     private var device: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
@@ -64,8 +65,12 @@ struct PairSheet: View {
                         .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL).submitLabel(.go).onSubmit(add)
                 }
-                Row(title: "Name", last: true) {
+                Row(title: "Name") {
                     TextField("Optional", text: $name).multilineTextAlignment(.trailing).submitLabel(.go).onSubmit(add)
+                }
+                Row(title: "Host key", last: true) {
+                    TextField("Optional (for WAN)", text: $hostKey)
+                        .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
                 }
             }
 
@@ -87,8 +92,9 @@ struct PairSheet: View {
     private func scanned(_ link: PairLink) {
         scanning = false
         Haptics.success()
-        var c = store.add(name: link.name, address: link.addresses[0])
+        var c = store.add(name: link.name, address: link.primaryAddress)
         c.expect = link.fingerprint
+        c.relay = link.relayConfig
         store.update(c)
         dismiss()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { model.connect(c) }
@@ -96,7 +102,12 @@ struct PairSheet: View {
 
     private func add() {
         guard !trimmed.isEmpty else { return }
-        let c = store.add(name: name.trimmingCharacters(in: .whitespaces), address: trimmed)
+        if let link = PairLink(trimmed) {
+            return scanned(link)
+        }
+        var c = store.add(name: name.trimmingCharacters(in: .whitespaces), address: trimmed)
+        let fp = hostKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !fp.isEmpty { c.expect = fp; store.update(c) }
         dismiss()
         // Let the sheet go before the connecting screen takes over.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { model.connect(c) }

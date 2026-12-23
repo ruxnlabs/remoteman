@@ -91,14 +91,11 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
         var lockOnLeave = false
         /// 10 bits a colour (the picture as the Mac draws it); off, 8 bits, which every device decodes.
         var tenBit = true
-        /// Bits of an SDR 4:2:0 stream: 8 unless asked for 10. HDR and 4:4:4 stay 10-bit with
-        /// `tenBit`. Measured 2026-12-12 on the M4 (test window, 120 Hz): 8-bit encodes a 3840×2160
-        /// frame in 13.1 ms against 17.2, and 2560×1440 in 5.3 against 7.9. The picture was
-        /// 8 bits a colour before capture, so the stream loses nothing the screen had.
+        /// Bits of an SDR 4:2:0 stream (8 unless asked for 10; HDR and 4:4:4 stay 10-bit).
         var sdrDepth = 8
-        /// HDR: an HDR virtual display, captured as HDR10 (BT.2020 primaries, the PQ curve) and
-        /// said to be so in the stream. For now a switch for the whole host (`--hdr yes`), until a
-        /// device can ask for it in its hello.
+        /// Optional self-hosted WAN relay configuration.
+        var relay: RelayConfig? = nil
+        // HDR virtual display (BT.2020 PQ), switched on with `--hdr yes`.
         var hdr = false
         /// For tests: capture this Mac's own main screen, as the login window's host does.
         var ownScreen = false
@@ -164,6 +161,8 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
     private var host: OpaquePointer?
 
     var isRunning: Bool { host != nil }
+    var relayStatus: HostRelayStatus { HostRelay.status(host: host) }
+    func setRelay(_ cfg: RelayConfig?) { options.relay = cfg?.isConfigured == true ? cfg : nil }
 
     /// "address:port" this host listens on, and its key's fingerprint.
     var info: (address: String, fingerprint: String)? {
@@ -458,9 +457,9 @@ final class MacHost: NSObject, SCStreamOutput, SCStreamDelegate {
             })
         var err = [CChar](repeating: 0, count: 512)
         guard
-            let h = rm_host_start(
-                options.listen, options.stateDir, options.name, "macos", featureList, options.pair ? 1 : 0,
-                callbacks, &err, err.count)
+            let h = HostRelay.startHost(
+                listen: options.listen, stateDir: options.stateDir, name: options.name, features: featureList,
+                pair: options.pair, relay: options.relay, callbacks: callbacks, err: &err)
         else { throw NSError(domain: "remoteman", code: 1, userInfo: [NSLocalizedDescriptionKey: String(cString: err)]) }
         host = h
         announced = featureList

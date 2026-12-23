@@ -15,8 +15,10 @@ final class CoreClient: SharingLink {
         var scale: Float
         var refresh: Int
         var decoders: String  // "av1,hevc444,hevc"
-        /// "key=value;..." passed to the core: so far placement=extend|main|only.
+        /// "key=value;..." passed to the core: placement, way-in, hdr, expect-fp, relay*.
         var options: String = ""
+        var relay: RelayConfig? = nil
+        var expectFingerprint: String? = nil
     }
 
     struct Stats {
@@ -194,11 +196,19 @@ final class CoreClient: SharingLink {
                 let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
                 me.onFrame2?(UnsafeRawBufferPointer(start: data, count: len), key, number, captureUs, ageUs)
             })
+        var parts = c.options.split(separator: ";").map(String.init)
+        if let fp = c.expectFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines), !fp.isEmpty {
+            parts.append("expect-fp=\(fp.lowercased())")
+        }
+        if let relayOpts = c.relay?.ffiOptionsString(), !relayOpts.isEmpty {
+            parts.append(relayOpts)
+        }
+        let mergedOptions = parts.joined(separator: ";")
         var err = [CChar](repeating: 0, count: 512)
         let h = withExtendedLifetime(attempt) {
             rm_client_connect_with_attempt(
                 c.host, c.stateDir, c.name, c.pair ? 1 : 0, UInt32(c.width), UInt32(c.height), c.scale,
-                UInt32(c.refresh), c.decoders, c.options, callbacks, &err, err.count, attempt.handle)
+                UInt32(c.refresh), c.decoders, mergedOptions, callbacks, &err, err.count, attempt.handle)
         }
         guard let h else {
             Unmanaged<CoreClient>.fromOpaque(ctx).release()
@@ -266,6 +276,12 @@ final class CoreClient: SharingLink {
 
     static func currentSoundFlags() -> UInt8 {
         rm_current_sound_flags()
+    }
+
+    var connectionPath: ConnectionPath {
+        var path: ConnectionPath = .unknown
+        with { path = ConnectionPath(rawValue: rm_client_connection_path($0)) ?? .unknown }
+        return path
     }
 
     var stats: Stats {

@@ -100,7 +100,8 @@ final class AppModel: ObservableObject {
             Wake.send(macs: macs, lastAddress: c.address)
         }
         session.connect(
-            host: c.address, pair: !c.paired, name: DeviceDisplay.name, display: asked(for: c), placement: c.placementChoice, unlock: unlock, attachOnly: c.wayIn == "attach")
+            host: c.address, pair: !c.paired, name: DeviceDisplay.name, display: asked(for: c), placement: c.placementChoice, unlock: unlock, attachOnly: c.wayIn == "attach",
+            relay: RelayConfig.effective(override: c.relay, global: RelayConfig.load()), expectFingerprint: c.expect)
     }
 
     /// "More space" for the computer in view: the same pixels drawn smaller.

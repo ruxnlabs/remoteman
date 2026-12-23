@@ -29,6 +29,7 @@ var installMicrophone = false
 var showSettings: String?
 var installLogin: Bool?
 var args = Array(CommandLine.arguments.dropFirst())
+var cliRelay = RelayConfig()
 while !args.isEmpty {
     let a = args.removeFirst()
     func value() -> String { args.isEmpty ? "" : args.removeFirst() }
@@ -74,6 +75,10 @@ while !args.isEmpty {
     if a.hasPrefix("--") { unattended = true }
     switch a {
     case "--listen": options.listen = value()
+    case "--relay": cliRelay.addr = value()
+    case "--relay-tls": cliRelay.tlsAddr = value()
+    case "--relay-tls-fp": cliRelay.tlsCertFp = value()
+    case "--relay-token": cliRelay.token = value()
     case "--name": options.name = value()
     case "--state": options.stateDir = value()
     case "--pair": options.pair = yes()
@@ -147,6 +152,7 @@ while !args.isEmpty {
         if a.hasPrefix("--") { hostLog("host: unknown option \(a)") }
     }
 }
+if cliRelay.isConfigured { options.relay = cliRelay.normalized() }
 try? FileManager.default.createDirectory(atPath: options.stateDir, withIntermediateDirectories: true)
 
 if options.loginWindow {

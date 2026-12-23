@@ -83,7 +83,7 @@ struct ConnectionValues {
                    unit: "ms", field: \.latency),
         ]
         screen = s.size
-        format = [s.codec, s.chroma, hdr ? "HDR" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
+        format = [s.connectionPath.isRelayed ? s.connectionPath.label : "", s.codec, s.chroma, hdr ? "HDR" : ""].filter { !$0.isEmpty }.joined(separator: " · ")
         guard details else { return }
         if let d = diagnostics {
             let hasWan = wan.map {
