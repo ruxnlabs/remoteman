@@ -15,7 +15,7 @@ xcrun --sdk macosx swiftc -framework MetalFX Shared/{Bitstream,VideoDecoder,Rend
 xcrun --sdk macosx swiftc -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework SystemConfiguration -framework Security -framework MetalFX \
     Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback,FastDesktopInput}.swift \
-    Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,ViewerSession,ViewerView,HIDKeys}.swift \
+    Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,RelayConfig,ViewerSession,ViewerView,HIDKeys}.swift \
     Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,PictureProfile,PictureSizeMigration,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
     Host/{HostCamera,HostMicrophone}.swift Tests/media-loopback/*.swift -o "$tmp/loopback"
 CFFIXED_USER_HOME="$tmp" "$tmp/loopback" "$tmp"

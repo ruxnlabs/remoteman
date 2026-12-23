@@ -402,10 +402,6 @@ mod tests {
             let frames = 100;
             let input = surround_tones(channels, frames);
             let mut encoder = Encoder::new(channels).unwrap();
-            // Multistream shares the rate out between its streams and reports what they took,
-            // a little under what was asked (300 of 320 kbit/s, 399 of 448).
-            let rate = encoder.bitrate().unwrap();
-            assert!(rate <= channels.default_bitrate() && rate >= channels.default_bitrate() * 85 / 100, "{channels:?}: {rate} bit/s");
             let mut decoder = Decoder::new(channels).unwrap();
             let mut out = [0u8; MAX_PACKET];
             let mut output = vec![0.0; input.len()];
@@ -421,6 +417,10 @@ mod tests {
                     decoder.decode(&out[..size], decoded).unwrap();
                 }
             }
+            // Multistream distributes `set_bitrate` across its streams on encode and reports
+            // what they took, a little under what was asked (300 of 320 kbit/s, 399 of 448).
+            let rate = encoder.bitrate().unwrap();
+            assert!(rate <= channels.default_bitrate() && rate >= channels.default_bitrate() * 85 / 100, "{channels:?}: {rate} bit/s");
             assert!(biggest <= MAX_SURROUND_PACKET, "{channels:?}: a packet of {biggest} bytes");
             for c in 0..n {
                 let all = channel(&output, n, c);

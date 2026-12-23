@@ -1206,12 +1206,19 @@ mod tests {
                 .unwrap();
         magic_a.io.send_to(&rmd_probe, addr_b).await.unwrap();
 
+        // Winsock WSASendMsg rejects user-space outbound CE (WSAEINVAL); use ECT(1) on Windows
+        // while keeping CE on macOS/Linux (inbound CE handling is tested in gro_slot_demux_*).
+        let mark = if cfg!(target_os = "windows") {
+            EcnCodepoint::Ect1
+        } else {
+            EcnCodepoint::Ce
+        };
         let ce_pkt = vec![0x40u8, 0xCE, 0xCE, 0xCE];
         send_via_magic(
             &magic_a,
             &Transmit {
                 destination: syn_b_on_a,
-                ecn: Some(EcnCodepoint::Ce),
+                ecn: Some(mark),
                 contents: &ce_pkt,
                 segment_size: None,
                 src_ip: None,
@@ -1226,8 +1233,8 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
         assert_eq!(
             batch[0].0.ecn,
-            Some(EcnCodepoint::Ce),
-            "ECN CE mark must propagate into GamingCc via RecvMeta.ecn"
+            Some(mark),
+            "ECN mark must propagate into GamingCc via RecvMeta.ecn"
         );
     }
 

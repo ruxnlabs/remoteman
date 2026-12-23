@@ -1888,7 +1888,7 @@ final class ViewerController {
         let parsed: (address: String, name: String?, fingerprint: String?, relay: RelayConfig?)
         switch ViewerRelay.parsePair(rawAddress: rawAddress, rawFingerprint: rawFp) {
         case .success(let p): parsed = p
-        case .failure(let msg): dialog = .pair(address: rawAddress, waiting: "", problem: msg); return
+        case .failure(let err): dialog = .pair(address: rawAddress, waiting: "", problem: err.message); return
         }
         let normalized = parsed.address.hasPrefix("relay:") ? parsed.address : normalizeAddress(parsed.address)
         let trimmedName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)

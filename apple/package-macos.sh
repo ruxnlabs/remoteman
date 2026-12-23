@@ -41,7 +41,7 @@ build() {
     if [ "$SIGN" = devid ]; then
         xcodebuild archive -project Remoteman.xcodeproj -scheme "$scheme" -configuration Release \
             -destination 'generic/platform=macOS' -archivePath "$WORK/$1.xcarchive" \
-            -derivedDataPath "$WORK/dd" -allowProvisioningUpdates \
+            -derivedDataPath "$WORK/dd-$1" -allowProvisioningUpdates \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO ENABLE_HARDENED_RUNTIME=YES >"$log" 2>&1 \
             || { grep -E 'error:' "$log" | sort -u; exit 1; }
         cat >"$WORK/export.plist" <<EOF
@@ -75,12 +75,12 @@ EOF
         fi
     else
         xcodebuild build -project Remoteman.xcodeproj -scheme "$scheme" -configuration Release \
-            -destination 'generic/platform=macOS' -derivedDataPath "$WORK/dd" \
+            -destination 'generic/platform=macOS' -derivedDataPath "$WORK/dd-$1" \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= >"$log" 2>&1 \
             || { grep -E 'error:' "$log" | sort -u; exit 1; }
         mkdir -p "$WORK/$1"
-        ditto "$WORK/dd/Build/Products/Release/$app" "$WORK/$1/$app"
+        ditto "$WORK/dd-$1/Build/Products/Release/$app" "$WORK/$1/$app"
     fi
     codesign --verify --strict --deep "$WORK/$1/$app"
 }

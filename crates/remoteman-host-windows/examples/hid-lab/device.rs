@@ -1,5 +1,15 @@
 // The lab only uses the version probe and the timed report path.
 #[allow(dead_code)]
+mod regular {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Protocol {
+        V2,
+        V3,
+        V4,
+    }
+}
+
+#[allow(dead_code)]
 #[path = "../../src/hid/device.rs"]
 mod transport;
 

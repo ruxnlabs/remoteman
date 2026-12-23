@@ -23,7 +23,7 @@ fi
 xcrun --sdk macosx swiftc -swift-version 5 -whole-module-optimization -Onone -target arm64-apple-macosx14.0 \
     -D REMOTEMAN_METAL_STATS ${extra[@]+"${extra[@]}"} -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework SystemConfiguration -framework Security -framework MetalFX \
-    Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,ViewerSession,ViewerView,HIDKeys}.swift \
+    Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,RelayConfig,ViewerSession,ViewerView,HIDKeys}.swift \
     Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,PictureProfile,PictureSizeMigration,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
     Mac/{ConnectionHistory,ConnectionValues,FastCard,MetalStats,PresentationDiagnostics,StatsAccessibility,StatsTexture}.swift \
     Tests/metal-stats/main.swift -o "$tmp/card"
