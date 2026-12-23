@@ -37,8 +37,14 @@ private struct OverlayQuery {
 final class VideoHostView: NSView {
     let viewerView: ViewerView
     override var acceptsFirstResponder: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
     var onFilesDropped: (([URL]) -> Bool)?
     var onSizeChanged: ((CGSize) -> Void)?
+
+    @objc(_opaqueRectForWindowMoveWhenInTitlebar)
+    func _opaqueRectForWindowMoveWhenInTitlebar() -> NSRect {
+        bounds
+    }
 
     init(session: ViewerSession) {
         self.viewerView = ViewerView(session: session, index: 0)

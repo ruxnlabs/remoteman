@@ -481,6 +481,9 @@ final class RefreshMeter {
         override var isFlipped: Bool { true }
         override var acceptsFirstResponder: Bool { true }
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        @objc(_opaqueRectForWindowMoveWhenInTitlebar)
+        func _opaqueRectForWindowMoveWhenInTitlebar() -> NSRect { bounds }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
