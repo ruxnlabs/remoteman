@@ -19,12 +19,13 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gpui::{
-    App, AsyncApp, Image, ImageFormat, KeyBinding, Menu, MenuItem, Window, WindowHandle, actions,
+    App, AsyncApp, DisplayId, Image, ImageFormat, KeyBinding, Menu, MenuItem, Window, WindowBounds, WindowHandle, actions,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use remoteman_ui::window_placement::SavedWindowBounds;
 use remoteman_ui::{ThemeFlavor, text_input};
 use remoteman_viewer_app::{J, Notify, Options, Platform, Viewer, cmd, open_viewer_window};
 use serde_json::{Value, json};
@@ -184,14 +185,45 @@ impl Thumbnails {
     }
 }
 
+fn mac_state_dir() -> PathBuf {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--state"
+            && let Some(value) = args.next()
+        {
+            let path = PathBuf::from(&value);
+            return if path.is_absolute() {
+                path
+            } else {
+                std::env::current_dir().unwrap_or_default().join(path)
+            };
+        }
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Library/Application Support/remoteman")
+}
+
 struct MacPlatform {
     callbacks: Callbacks,
     thumbnails: Thumbnails,
+    state_dir: PathBuf,
+    persist_bounds: bool,
+    last_saved_bounds: Option<SavedWindowBounds>,
+    pending_bounds: Option<(SavedWindowBounds, Instant)>,
 }
 
 impl MacPlatform {
-    fn new(callbacks: Callbacks) -> Self {
-        Self { callbacks, thumbnails: Thumbnails::default() }
+    fn new(callbacks: Callbacks, persist_bounds: bool) -> Self {
+        let state_dir = mac_state_dir();
+        let last_saved_bounds = if persist_bounds { SavedWindowBounds::load(&state_dir) } else { None };
+        Self {
+            callbacks,
+            thumbnails: Thumbnails::default(),
+            state_dir,
+            persist_bounds,
+            last_saved_bounds,
+            pending_bounds: None,
+        }
     }
 
     fn send_action(&self, v: &Value) -> bool {
@@ -305,6 +337,13 @@ impl Platform for MacPlatform {
 
     fn say(&self, _line: &str) {}
 
+    fn bounds(&self, cx: &App) -> Option<(Option<DisplayId>, WindowBounds)> {
+        if !self.persist_bounds {
+            return None;
+        }
+        SavedWindowBounds::load(&self.state_dir).and_then(|b| b.resolve(cx, (720.0, 520.0)))
+    }
+
     fn shown(&mut self, window: &mut Window) -> Result<(), String> {
         let handle = window.window_handle().map_err(|e| e.to_string())?;
         let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
@@ -315,7 +354,15 @@ impl Platform for MacPlatform {
         Ok(())
     }
 
-    fn close(&mut self, _window: &Window) -> i32 {
+    fn close(&mut self, window: &Window) -> i32 {
+        if self.persist_bounds
+            && let Some(bounds) = SavedWindowBounds::from_window(window)
+            && self.last_saved_bounds != Some(bounds)
+        {
+            bounds.save(&self.state_dir);
+            self.last_saved_bounds = Some(bounds);
+            self.pending_bounds = None;
+        }
         WINDOW.with(|w| *w.borrow_mut() = None);
         set_overlay(OverlayState { session: false, captures_all: true, visible_ui: true, pill: None });
         (self.callbacks.on_close)()
@@ -339,7 +386,28 @@ impl Platform for MacPlatform {
         Duration::from_millis(16)
     }
 
-    fn tick(&mut self, _window: &mut Window, cx: &mut App) -> bool {
+    fn tick(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        if self.persist_bounds && !window.is_fullscreen()
+            && let Some(bounds) = SavedWindowBounds::from_window(window)
+        {
+            if self.last_saved_bounds != Some(bounds) {
+                let now = Instant::now();
+                match self.pending_bounds {
+                    Some((pending, since)) if pending == bounds => {
+                        if now.duration_since(since) >= Duration::from_millis(500) {
+                            bounds.save(&self.state_dir);
+                            self.last_saved_bounds = Some(bounds);
+                            self.pending_bounds = None;
+                        }
+                    }
+                    _ => {
+                        self.pending_bounds = Some((bounds, now));
+                    }
+                }
+            } else {
+                self.pending_bounds = None;
+            }
+        }
         self.thumbnails.evict(cx);
         HOVER_DIRTY.with(|d| d.replace(false))
     }
@@ -369,11 +437,12 @@ pub extern "C" fn rm_viewer_window_run(
         APP.with(|a| *a.borrow_mut() = Some(cx.to_async()));
         launched(context as *mut c_void);
 
-        let mut platform: Box<dyn Platform> = Box::new(MacPlatform::new(callbacks));
+        let explicit_window = (width > 0.0 && height > 0.0).then_some((width, height));
+        let mut platform: Box<dyn Platform> = Box::new(MacPlatform::new(callbacks, explicit_window.is_none()));
         platform.init(cx);
         let options = Options {
             theme: ThemeFlavor::System,
-            window: (width > 0.0 && height > 0.0).then_some((width, height)),
+            window: explicit_window,
             engine: Vec::new(),
             state: PathBuf::new(),
             app_id: None,

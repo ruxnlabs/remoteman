@@ -2,7 +2,7 @@
 //! and what only Windows does with the window: putting it back where it was, maximising and
 //! resizing it, and keeping where it is for the next start.
 
-use gpui::{App, Bounds, DisplayId, Pixels, Window, px};
+use gpui::{App, Bounds, DisplayId, Window, WindowBounds, px};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use remoteman_viewer_app::{J, Notify, Platform, SIZE};
 use serde_json::Value;
@@ -55,7 +55,7 @@ impl Platform for Engine {
     }
 
     /// On the monitor it was on, put there once the window is made (`shown`).
-    fn bounds(&self, cx: &App) -> Option<(Option<DisplayId>, Bounds<Pixels>)> {
+    fn bounds(&self, cx: &App) -> Option<(Option<DisplayId>, WindowBounds)> {
         let p = self.place?;
         let (left, top, k) = p.monitor();
         let (x, y) = (left as f32 / k, top as f32 / k);
@@ -63,11 +63,11 @@ impl Platform for Engine {
             .displays()
             .into_iter()
             .min_by(|a, b| {
-                let d = |o: gpui::Point<Pixels>| (f32::from(o.x) - x).powi(2) + (f32::from(o.y) - y).powi(2);
+                let d = |o: gpui::Point<gpui::Pixels>| (f32::from(o.x) - x).powi(2) + (f32::from(o.y) - y).powi(2);
                 d(a.bounds().origin).total_cmp(&d(b.bounds().origin))
             })
             .map(|d| d.id());
-        Some((display, Bounds::centered(display, gpui::size(px(self.size.0), px(self.size.1)), cx)))
+        Some((display, WindowBounds::Windowed(Bounds::centered(display, gpui::size(px(self.size.0), px(self.size.1)), cx))))
     }
 
     /// The engine is given the window (sessions are shown in it from now on), and it goes where
