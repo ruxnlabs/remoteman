@@ -105,6 +105,7 @@ pub struct Computer {
     pub adapt: bool,
     /// The hardware addresses of its network cards, as it last advertised them on this
     /// network (comma-separated; empty: never seen): what waking it needs.
+    pub cards: String,
     /// Optional per-computer WAN relay override (empty = use global setting).
     pub relay: remoteman_core::RelayConfig,
     /// Expected 64-hex host key fingerprint for first-time WAN pairing.

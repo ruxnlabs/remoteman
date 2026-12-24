@@ -151,7 +151,6 @@ pub fn monotonic_us() -> i64 {
 fn main() {
     let args = match parse_args() {
         Ok(a) => a,
-    Ok(a) => a,
         Err(e) => {
             eprintln!("remoteman: {e:#}");
             std::process::exit(2);
