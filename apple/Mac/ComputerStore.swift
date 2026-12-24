@@ -193,10 +193,69 @@ final class ComputerStore: ObservableObject {
     }
 
     func updateAddress(_ id: SavedComputer.ID, _ change: (inout SavedComputer) -> Void) {
-        guard self[id] != nil else { return }
+        guard let i = computers.firstIndex(where: { $0.id == id }) else { return }
+        let existing = computers[i]
+        var updated = computers
+        change(&updated[i])
+        let newAddress = updated[i].address
+        let oldKey = ViewerSession.key(for: existing.address)
+        let newKey = ViewerSession.key(for: newAddress)
+
         withThumbnailRemoved(id) {
-            update(id, change)
-            return storageError == nil
+            guard oldKey != newKey, let stateDir = url?.deletingLastPathComponent().path else {
+                if updated != computers {
+                    guard save(updated) else { return false }
+                    computers = updated
+                }
+                return storageError == nil
+            }
+            let oldStillUsed = updated.enumerated().contains {
+                $0.offset != i && ViewerSession.key(for: $0.element.address).caseInsensitiveCompare(oldKey) == .orderedSame
+            }
+            var movedPin = false
+            var wroteNewPin = false
+            let moveError = storeErrorText("Could not move the VM key.", "Der Schlüssel der VM konnte nicht verschoben werden.")
+            if ViewerSession.knows(host: existing.address, stateDir: stateDir) {
+                if !oldStillUsed {
+                    let r = ViewerSession.renameHost(from: existing.address, to: newAddress, stateDir: stateDir)
+                    if r < 0 {
+                        storageError = moveError
+                        return false
+                    }
+                    movedPin = (r == 1)
+                } else {
+                    let fp = ViewerSession.hostPin(for: existing.address, stateDir: stateDir) ?? existing.fingerprint
+                    if !fp.isEmpty {
+                        let r = ViewerSession.pinHost(host: newAddress, fingerprint: fp, stateDir: stateDir)
+                        if r < 0 {
+                            storageError = moveError
+                            return false
+                        }
+                        wroteNewPin = (r == 1)
+                    }
+                }
+            } else if !ViewerSession.knows(host: newAddress, stateDir: stateDir),
+                      existing.paired != nil,
+                      !existing.fingerprint.isEmpty
+            {
+                let r = ViewerSession.pinHost(host: newAddress, fingerprint: existing.fingerprint, stateDir: stateDir)
+                if r < 0 {
+                    storageError = moveError
+                    return false
+                }
+                wroteNewPin = (r == 1)
+            }
+            guard save(updated) else {
+                if movedPin {
+                    _ = ViewerSession.renameHost(from: newAddress, to: existing.address, stateDir: stateDir)
+                } else if wroteNewPin {
+                    _ = rm_forget_host(stateDir, newKey)
+                }
+                return false
+            }
+            computers = updated
+            ViewerSession.migratePerHostDefaults(from: existing.address, to: newAddress, removeOld: !oldStillUsed)
+            return true
         }
     }
 

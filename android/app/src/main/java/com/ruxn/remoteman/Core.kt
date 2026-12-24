@@ -143,6 +143,15 @@ object Core {
     /** Whether this device has paired with [host]. */
     external fun knowsHost(stateDir: String, host: String): Boolean
 
+    /** Move a paired host's key from [oldHost] to [newHost]: 1 moved, 0 wasn't known, -1 failed. */
+    external fun renameHost(stateDir: String, oldHost: String, newHost: String): Int
+
+    /** Store a validated 64-hex host certificate fingerprint for [host]: 1 saved, 0 invalid, -1 failed. */
+    external fun pinHost(stateDir: String, host: String, fingerprint: String): Int
+
+    /** Confirmed 64-hex certificate fingerprint for [host], or null if unknown. */
+    external fun hostPin(stateDir: String, host: String): String?
+
     /** Display pixels; positive dy moves towards the end of a document. */
     external fun scroll(handle: Long, dx: Float, dy: Float)
 

@@ -98,6 +98,12 @@ int32_t rm_forget_host(const char *state_dir, const char *host);
 int32_t rm_knows_host(const char *state_dir, const char *host);
 // Copy the confirmed 64-character certificate fingerprint and terminating NUL. 0 if unavailable.
 int32_t rm_host_pin(const char *state_dir, const char *host, char *out, size_t len);
+// Move a paired host's key to a new address (`old_host`, `new_host` as given to rm_client_connect).
+// 1 moved, 0 old_host wasn't known, -1 on error.
+int32_t rm_rename_host(const char *state_dir, const char *old_host, const char *new_host);
+// Store a validated 64-hex host certificate fingerprint for `host`.
+// 1 saved, 0 invalid fingerprint, -1 on I/O error.
+int32_t rm_pin_host(const char *state_dir, const char *host, const char *fingerprint);
 
 // Connect to `host` ("name:port") and say hello. Blocks until the host answers, so call it off
 // the main thread. `state_dir` holds this device's identity and the hosts it knows; `name` is

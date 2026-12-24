@@ -9,6 +9,18 @@ struct ComputerSettingsScreen: View {
     let computerID: UUID
     @State private var forgetting = false
     @State private var sideChanged = 0
+    @State private var addressDraft = ""
+    @FocusState private var addressFocused: Bool
+
+    private func commitAddress() {
+        let trimmed = addressDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            if let c = store.computer(computerID) { addressDraft = c.address }
+            return
+        }
+        store.readdress(computerID, to: trimmed)
+        if let c = store.computer(computerID) { addressDraft = c.address }
+    }
 
     private var device: String { UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone" }
     private static let notes: [ViewerSession.Placement: String] = [
@@ -41,8 +53,10 @@ struct ComputerSettingsScreen: View {
                                 }
                                 Spacer(minLength: 4)
                                 Button("Connect") {
+                                    commitAddress()
+                                    let updated = store.computer(computerID) ?? c
                                     dismiss()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { model.connect(c) }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { model.connect(updated) }
                                 }
                                 .buttonStyle(WideButtonStyle(small: true))
                                 .fixedSize()
@@ -158,14 +172,15 @@ struct ComputerSettingsScreen: View {
                         }
                         InsetGroup(header: "Address", footer: c.fingerprint.map { "Key fingerprint \(short($0))" }) {
                             Row(title: "Address", last: c.fingerprint == nil) {
-                                TextField("Address", text: Binding(
-                                    get: { c.address },
-                                    set: { new in
-                                        var u = c
-                                        u.address = new.trimmingCharacters(in: .whitespaces)
-                                        store.update(u)
-                                    })
-                                )
+                                TextField("Address", text: $addressDraft)
+                                .focused($addressFocused)
+                                .submitLabel(.done)
+                                .onSubmit { commitAddress() }
+                                .onChange(of: addressFocused) { _, focused in
+                                    if !focused { commitAddress() }
+                                }
+                                .onAppear { addressDraft = c.address }
+                                .onDisappear { commitAddress() }
                                 .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
                                 .keyboardType(.URL)
                             }

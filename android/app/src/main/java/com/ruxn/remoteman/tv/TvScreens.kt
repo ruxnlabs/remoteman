@@ -653,6 +653,9 @@ fun TvComputer(model: AppModel, id: String) {
     val p = LocalRmPalette.current
     val c = model.store.get(id) ?: run { model.pop(); return }
     var confirm by remember { mutableStateOf(false) }
+    var editingAddress by remember { mutableStateOf(false) }
+    var addressDraft by remember(id, c.address) { mutableStateOf(c.address) }
+    var addressError by remember { mutableStateOf<String?>(null) }
     DisposableEffect(Unit) {
         model.lookNearby(true)
         onDispose { model.lookNearby(false) }
@@ -668,6 +671,28 @@ fun TvComputer(model: AppModel, id: String) {
             Title(c.name, listOfNotNull(c.address, c.os?.let { c.osLine }, c.usedLine() ?: if (!c.paired) "Not paired yet" else null).joinToString(" · "))
             Button(onClick = { model.connect(c) }, modifier = Modifier.focusRequester(focus)) { Text("Connect") }
             if (model.canWake(c)) OutlinedButton(onClick = { model.pop(); model.wake(c) }) { Text("Wake and connect") }
+            if (!editingAddress) {
+                OutlinedButton(onClick = { addressDraft = c.address; addressError = null; editingAddress = true }) { Text("Edit address") }
+            } else {
+                val saveAddress = {
+                    val err = model.store.readdress(c.id, addressDraft)
+                    addressError = err
+                    if (err == null) editingAddress = false
+                }
+                TvTextField(
+                    value = addressDraft,
+                    onValueChange = { addressDraft = it; addressError = null },
+                    label = "Address",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                    onDone = saveAddress,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                addressError?.let { Text(it, color = p.red, fontSize = 13.sp) }
+                Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Button(onClick = saveAddress) { Text("Save") }
+                    OutlinedButton(onClick = { editingAddress = false; addressError = null }) { Text("Cancel") }
+                }
+            }
             if (!confirm) {
                 OutlinedButton(onClick = { confirm = true }) { Text("Forget this computer") }
             } else {

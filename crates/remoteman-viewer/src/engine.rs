@@ -1531,8 +1531,10 @@ impl Engine {
                     Ok(()) => {
                         self.reach.remove(&old);
                         self.dialog = None;
-                        if matches!(self.screen, Screen::Computer(_)) {
-                            self.screen = Screen::Computer(new);
+                        match &mut self.screen {
+                            Screen::Computer(cur) if *cur == old => *cur = new,
+                            Screen::Problem(target, _) if target.address == old => target.address = new,
+                            _ => {}
                         }
                     }
                     Err(why) => self.dialog = Some(Dialog::Address { address: old, problem: Some(why) }),

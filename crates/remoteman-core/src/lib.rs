@@ -301,6 +301,58 @@ pub fn knows_host(state: &std::path::Path, host: &str) -> bool {
     known_host(state, host).exists()
 }
 
+/// The confirmed 64-character lowercase hex certificate fingerprint for `host`, if stored.
+pub fn host_pin(state: &std::path::Path, host: &str) -> Option<String> {
+    let value = std::fs::read_to_string(known_host(state, host)).ok()?;
+    parse_fingerprint(&value).ok()?;
+    Some(value.trim().to_ascii_lowercase())
+}
+
+/// Move a paired host's pinned key from `old` to `new` ("address:port").
+/// Returns `Ok(true)` if moved (or if `old` and `new` map to the same existing pin),
+/// `Ok(false)` if `old` wasn't known.
+pub fn rename_host(state: &std::path::Path, old: &str, new: &str) -> Result<bool> {
+    let from = known_host(state, old);
+    let to = known_host(state, new);
+    if from == to {
+        return Ok(from.exists());
+    }
+    if !from.exists() {
+        return Ok(false);
+    }
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    match std::fs::rename(&from, &to) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied)
+                && to.exists()
+                && !from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy()) =>
+        {
+            std::fs::remove_file(&to).with_context(|| format!("replace {new}"))?;
+            std::fs::rename(&from, &to).with_context(|| format!("rename {old} to {new}"))?;
+            Ok(true)
+        }
+        Err(e) => Err(e).with_context(|| format!("rename {old} to {new}")),
+    }
+}
+
+/// Store a validated 64-character hex certificate fingerprint for `host` ("address:port"),
+/// replacing any existing pin atomically.
+pub fn pin_host(state: &std::path::Path, host: &str, fingerprint: &str) -> Result<()> {
+    use std::io::Write;
+    parse_fingerprint(fingerprint)?;
+    let fp = fingerprint.trim().to_ascii_lowercase();
+    let known = known_host(state, host);
+    let dir = known.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut pin = tempfile::NamedTempFile::new_in(dir)?;
+    pin.write_all(fp.as_bytes())?;
+    pin.persist(&known).map_err(|e| e.error)?;
+    Ok(())
+}
+
 enum FromHost {
     Stream(StreamInfo),
     /// The second display's picture starts (afresh).
@@ -2877,5 +2929,52 @@ mod wan_client_tests {
         assert_eq!(nacks[0].missing_mask, 1);
         assert!(v.nacked_frames.contains_key(&0));
         assert_eq!(v.nack_poll_at, Some(initial_deadline + Duration::from_millis(3)));
+    }
+
+    #[test]
+    fn rename_host_moves_handles_missing_same_and_replaces_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let fp_old = "a".repeat(64);
+        let fp_stale = "b".repeat(64);
+
+        // Missing old host returns Ok(false).
+        assert!(!rename_host(dir.path(), "missing:7791", "new:7791").unwrap());
+
+        // Move existing pin to new address.
+        pin_host(dir.path(), "mini:7791", &fp_old).unwrap();
+        assert!(knows_host(dir.path(), "mini:7791"));
+        assert!(rename_host(dir.path(), "mini:7791", "10.0.0.9:7791").unwrap());
+        assert!(!knows_host(dir.path(), "mini:7791"));
+        assert!(knows_host(dir.path(), "10.0.0.9:7791"));
+        assert_eq!(std::fs::read_to_string(known_host(dir.path(), "10.0.0.9:7791")).unwrap(), fp_old);
+
+        // Same address preserves pin and returns Ok(true).
+        assert!(rename_host(dir.path(), "10.0.0.9:7791", "10.0.0.9:7791").unwrap());
+        assert!(knows_host(dir.path(), "10.0.0.9:7791"));
+
+        // Moving onto an existing stale pin replaces it.
+        pin_host(dir.path(), "stale.local:7791", &fp_stale).unwrap();
+        assert!(rename_host(dir.path(), "10.0.0.9:7791", "stale.local:7791").unwrap());
+        assert!(!knows_host(dir.path(), "10.0.0.9:7791"));
+        assert_eq!(std::fs::read_to_string(known_host(dir.path(), "stale.local:7791")).unwrap(), fp_old);
+    }
+
+    #[test]
+    fn pin_host_validates_and_normalizes_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(pin_host(dir.path(), "h:7791", "").is_err());
+        assert!(pin_host(dir.path(), "h:7791", "not-hex").is_err());
+        assert!(pin_host(dir.path(), "h:7791", &"a".repeat(63)).is_err());
+        assert!(!knows_host(dir.path(), "h:7791"));
+        assert_eq!(host_pin(dir.path(), "h:7791"), None);
+
+        let upper = format!("  {}  ", "AbCdEf01".repeat(8));
+        pin_host(dir.path(), "h:7791", &upper).unwrap();
+        assert!(knows_host(dir.path(), "h:7791"));
+        assert_eq!(host_pin(dir.path(), "h:7791"), Some("abcdef01".repeat(8)));
+        assert_eq!(
+            std::fs::read_to_string(known_host(dir.path(), "h:7791")).unwrap(),
+            "abcdef01".repeat(8)
+        );
     }
 }
