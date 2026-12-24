@@ -1577,7 +1577,14 @@ pub fn configured_vdd_gpu() -> Option<String> {
 pub fn apply_gpu_preference(driver: &Driver, preferred: Option<&str>, pc: bool) -> Result<String> {
     let explicit = preferred
         .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"));
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
+        .filter(|name| match crate::mirror::hardware_adapters() {
+            Ok(adapters) if !adapters.is_empty() && !adapters.iter().any(|g| g.name.eq_ignore_ascii_case(name)) => {
+                tracing::warn!(configured = %name, "configured GPU is no longer present; falling back to automatic selection");
+                false
+            }
+            _ => true,
+        });
     let (target, active_name) = if let Some(name) = explicit {
         anyhow::ensure!(!name.contains('"'), "invalid GPU name {name:?}");
         (name.to_owned(), name.to_owned())

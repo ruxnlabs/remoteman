@@ -36,6 +36,17 @@ pub const DEFAULT_INITIAL_WINDOW: u64 = 40 * BASE_DATAGRAM_SIZE;
 /// Default minimum congestion window (~12 KiB = 10 * 1200 B).
 pub const DEFAULT_MIN_WINDOW: u64 = 10 * BASE_DATAGRAM_SIZE;
 
+/// Minimum-RTT cutoff below which a path is treated as a low-latency LAN link.
+const LAN_RTT_THRESHOLD: Duration = Duration::from_millis(3);
+
+/// Healthy cruise floor on sub-3 ms LAN links so low-RTT BDP math and idle desktop pauses never
+/// collapse CWND to a handful of packets on Gigabit Ethernet.
+const LAN_CRUISE_FLOOR: u64 = 256 * 1024;
+
+/// Keep CWND strictly above QUIC's `ack_eliciting_threshold` (`> threshold` triggers an immediate
+/// ACK) so a minimum window can never stall waiting for `max_ack_delay`.
+const MIN_ACK_WINDOW_PACKETS: u64 = crate::ACK_ELICITING_THRESHOLD + 2;
+
 /// Upper bound on CWND so Quinn's `Pacer` (`window <= u32::MAX`) stays active even on loopback.
 const MAX_WINDOW: u64 = 32 * 1024 * 1024;
 
@@ -462,7 +473,7 @@ impl GamingCc {
     /// Construct a new congestion controller instance from `config`.
     pub fn new(config: Arc<GamingCcFactory>, _now: Instant, current_mtu: u16) -> Self {
         let mtu = u64::from(current_mtu).max(BASE_DATAGRAM_SIZE);
-        let min_win = config.min_window.max(4 * mtu);
+        let min_win = config.min_window.max(MIN_ACK_WINDOW_PACKETS * mtu);
         let init_win = config.initial_window.clamp(min_win, MAX_WINDOW);
         config.telemetry.seed_initial_if_unset(init_win, current_mtu);
         Self {
@@ -499,7 +510,9 @@ impl GamingCc {
     }
 
     fn effective_min_window(&self) -> u64 {
-        self.config.min_window.max(4 * self.current_mtu)
+        self.config
+            .min_window
+            .max(MIN_ACK_WINDOW_PACKETS * self.current_mtu)
     }
 
     fn debounce_rtt(&self) -> Duration {
@@ -758,28 +771,36 @@ impl GamingCc {
             return;
         }
 
-        // Healthy queue: grow cleanly toward BDP-derived cruise target (never 2.0 * BDP).
+        // Healthy queue: grow cleanly toward BDP-derived cruise target (never 2.0 * BDP). On
+        // sub-3 ms LANs keep a burst-friendly cruise floor so Gigabit Ethernet isn't starved by
+        // tiny sub-ms BDP estimates or delayed-ACK stalls.
+        let lan_floor = if batch.min_rtt < LAN_RTT_THRESHOLD {
+            LAN_CRUISE_FLOOR.max(min_win)
+        } else {
+            min_win
+        };
         let cruise_target = if bdp > 0 {
             ((bdp as f64 * CRUISE_CWND_GAIN) as u64)
                 .saturating_add(ack_headroom)
-                .max(min_win)
+                .max(lan_floor)
         } else {
             0
         };
         let max_cruise_cap = if bdp > 0 {
             ((bdp as f64 * MAX_PROBE_CWND_GAIN) as u64)
                 .saturating_add(ack_headroom)
-                .max(min_win)
+                .max(lan_floor)
         } else {
             MAX_WINDOW
         };
 
         if self.in_startup {
             if active_pipe && batch.queuing_delay <= QUEUE_TRIM_THRESHOLD {
-                // Brisk 1.5x/RTT startup growth without TCP's 2x overshoot burst.
+                // Brisk 1.5x/RTT startup growth without TCP's 2x overshoot burst; never shrink
+                // CWND below its current value during healthy startup rounds.
                 let grown = self.cwnd.saturating_add(batch.acked_bytes / 2);
                 self.cwnd = if bdp > 0 && self.round_count >= 2 {
-                    grown.min(max_cruise_cap)
+                    grown.min(max_cruise_cap.max(self.cwnd))
                 } else {
                     grown
                 };
@@ -1441,5 +1462,63 @@ mod tests {
             "cwnd stayed trapped at low BDP: after={}",
             cc.window()
         );
+    }
+
+    #[test]
+    fn sub_ms_lan_keeps_burst_cwnd_above_delayed_ack_threshold_and_never_collapses_to_min_window() {
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let factory = Arc::new(GamingCcFactory::new(Arc::clone(&telemetry)));
+        let t0 = Instant::now();
+        let mut cc = GamingCc::new(factory, t0, 1200);
+        cc.on_mtu_update(1452);
+        let mut pn = 0u64;
+        let mut now = t0;
+        let lan_rtt = Duration::from_micros(360);
+
+        // Drive active 30 Mbps+ bursts on a 0.36 ms LAN (BDP is only ~1.35 KB at 30 Mbps).
+        let mut min_seen = u64::MAX;
+        for _ in 0..40 {
+            drive_round(&mut cc, &mut pn, &mut now, Duration::from_millis(4), lan_rtt, 15_000, false);
+            min_seen = min_seen.min(cc.window());
+        }
+        assert!(
+            min_seen > DEFAULT_MIN_WINDOW,
+            "sub-ms LAN cwnd must never collapse to DEFAULT_MIN_WINDOW ({DEFAULT_MIN_WINDOW}), min_seen={min_seen}"
+        );
+        assert!(
+            cc.window() >= LAN_CRUISE_FLOOR,
+            "sub-ms LAN cwnd should reach LAN_CRUISE_FLOOR ({LAN_CRUISE_FLOOR}), got {}",
+            cc.window()
+        );
+
+        // Still desktop / app-limited pauses must keep the LAN cruise floor intact.
+        for _ in 0..100 {
+            drive_round(&mut cc, &mut pn, &mut now, Duration::from_millis(32), lan_rtt, 1_452, true);
+            assert!(
+                cc.window() >= LAN_CRUISE_FLOOR,
+                "idle desktop on sub-ms LAN must not drop cwnd below LAN_CRUISE_FLOOR ({LAN_CRUISE_FLOOR}), got {}",
+                cc.window()
+            );
+        }
+    }
+
+    #[test]
+    fn min_window_always_exceeds_ack_eliciting_threshold_at_lan_mtu() {
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let factory = Arc::new(GamingCcFactory::new(Arc::clone(&telemetry)));
+        let t0 = Instant::now();
+        let mut cc = GamingCc::new(factory, t0, 1200);
+
+        for mtu in [1452u16, 4000u16] {
+            cc.on_mtu_update(mtu);
+            let immediate_ack_bytes = (crate::ACK_ELICITING_THRESHOLD + 1) * u64::from(mtu);
+            assert!(
+                cc.effective_min_window() > immediate_ack_bytes,
+                "effective_min_window ({}) must exceed ({}+1)*{} ({immediate_ack_bytes})",
+                cc.effective_min_window(),
+                crate::ACK_ELICITING_THRESHOLD,
+                mtu
+            );
+        }
     }
 }

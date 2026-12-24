@@ -27,6 +27,11 @@ use remoteman_proto::control::{Message, body_len};
 /// `remoteman_core::host::wait_to_send`), so sound and the cursor never push video out of it.
 pub const DATAGRAM_SEND_BUFFER: usize = 32 << 20;
 
+/// ACK-eliciting packet threshold advertised via QUIC ACK_FREQUENCY (`> threshold` triggers an
+/// immediate ACK, so 4 means every 5th packet). Cuts ACK traffic ~2.5x vs RFC 9000's default
+/// while staying safely below `GamingCc`'s minimum window even at full 1452 B Ethernet MTU.
+pub const ACK_ELICITING_THRESHOLD: u64 = 4;
+
 /// Returns `true` when `ip` belongs to a Tailscale / WireGuard / CGNAT VPN address range where
 /// path MTU is typically 1280 B and QUIC DPLPMTUD black-hole fallback must be disabled:
 /// - IPv4 RFC 6598 CGNAT `100.64.0.0/10` (also matched when IPv4-mapped in IPv6),
@@ -92,11 +97,11 @@ pub fn transport_config_with_options(
     };
     t.congestion_controller_factory(Arc::new(cc_factory));
 
-    // Cut upstream ACK packet rate by ~4x on high-bitrate WAN streams while tightening tail ACK
-    // delay from the 25 ms RFC default down to 8 ms.
+    // Cut upstream ACK packet rate while keeping immediate ACKs well inside GamingCc's minimum
+    // window even at full 1452 B Ethernet MTU, and tighten tail ACK delay from 25 ms to 8 ms.
     let mut ack_freq = quinn::AckFrequencyConfig::default();
     ack_freq
-        .ack_eliciting_threshold(8u32.into())
+        .ack_eliciting_threshold(quinn::VarInt::from_u32(ACK_ELICITING_THRESHOLD as u32))
         .max_ack_delay(Some(Duration::from_millis(8)))
         .reordering_threshold(2u32.into());
     t.ack_frequency_config(Some(ack_freq));
@@ -607,9 +612,10 @@ mod tests {
             direct_dbg.contains("ack_frequency_config: Some("),
             "ack frequency must be configured: {direct_dbg}"
         );
-        assert!(direct_dbg.contains("ack_eliciting_threshold: 8"));
+        assert!(direct_dbg.contains("ack_eliciting_threshold: 4"));
         assert!(direct_dbg.contains("max_ack_delay: Some(8ms)"));
         assert!(direct_dbg.contains("reordering_threshold: 2"));
+        assert!(gaming_cc::DEFAULT_MIN_WINDOW >= (ACK_ELICITING_THRESHOLD + 2) * 1452);
 
         let tailnet = transport_config_with_options(false, true, Some(Arc::clone(&telemetry)));
         let tailnet_dbg = format!("{tailnet:?}");
@@ -644,7 +650,7 @@ mod tests {
                 && direct_wan_dbg.contains("upper_bound: 1452"),
             "direct WAN mode must enable DPLPMTUD up to 1452 B: {direct_wan_dbg}"
         );
-        assert!(direct_wan_dbg.contains("ack_eliciting_threshold: 8"));
+        assert!(direct_wan_dbg.contains("ack_eliciting_threshold: 4"));
     }
 
     #[test]
