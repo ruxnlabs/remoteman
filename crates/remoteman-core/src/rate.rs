@@ -50,6 +50,8 @@ pub const QDELAY_FAST_PROBE_MAX_US: u64 = 12_000;
 pub const QDELAY_CLEAN_US: u64 = 10_000;
 /// Pacer dwell time threshold indicating real outgoing queue buildup (20 ms).
 pub const PACER_DWELL_CUT_US: u64 = 20_000;
+/// Pacer dwell time threshold for desktop mode backpressure backoff (40 ms).
+pub const DESKTOP_PACER_DWELL_CUT_US: u64 = 40_000;
 /// Maximum pacer dwell time considered clean for recovery climbs and fast-probe (15 ms, leaving
 /// headroom above 60 Hz sub-frame pacing spread and OS timer slack).
 pub const PACER_DWELL_CLEAN_US: u64 = 15_000;
@@ -268,6 +270,33 @@ impl RateController {
             .min(self.ceiling);
         self.last_change = Some(now_ms);
         Some(self.target)
+    }
+
+    /// React to severe outgoing pacer stalls or ECN congestion marks during desktop sessions
+    /// without reacting to idle/low-motion RTT jitter. Shares `last_loss` with [`Self::tick`] so
+    /// desktop bitrate recovers automatically after `CLEAN_MS` once the stall clears.
+    pub fn observe_desktop_backpressure(
+        &mut self,
+        pacer_dwell_us: u64,
+        ecn_ce_delta: u64,
+        now_ms: u64,
+    ) -> Option<u32> {
+        if pacer_dwell_us <= DESKTOP_PACER_DWELL_CUT_US && ecn_ce_delta == 0 {
+            return None;
+        }
+        if self.last_loss.is_some_and(|t| now_ms.saturating_sub(t) < CUT_GAP_MS) {
+            return None;
+        }
+        self.last_loss = Some(now_ms);
+        let next = ((self.target as u64 * PROACTIVE_CUT_PERCENT / 100) as u32)
+            .max(self.floor())
+            .min(self.ceiling);
+        if next == self.target {
+            return None;
+        }
+        self.target = next;
+        self.last_change = Some(now_ms);
+        Some(next)
     }
 
     /// Observe periodic transport, queuing-delay, pacer, ECN, and FEC telemetry. Returns the new
@@ -1053,5 +1082,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c_pacer.observe_network(pacer_sig, now), Some(22_000_000));
+    }
+
+    #[test]
+    fn desktop_backpressure_cuts_on_severe_pacer_dwell_and_recovers_via_tick() {
+        let mut c = RateController::new(100_000_000);
+        // Dwell <= 40 ms without ECN CE is ignored in desktop mode.
+        assert_eq!(c.observe_desktop_backpressure(40_000, 0, 1_000), None);
+        assert_eq!(c.target(), 100_000_000);
+
+        // Severe pacer dwell (> 40 ms) cuts by 12%, debounced by CUT_GAP_MS (500 ms).
+        assert_eq!(c.observe_desktop_backpressure(60_000, 0, 1_000), Some(88_000_000));
+        assert_eq!(c.observe_desktop_backpressure(60_000, 0, 1_400), None);
+
+        // After 500 ms, ECN CE also triggers a 12% cut.
+        assert_eq!(c.observe_desktop_backpressure(0, 1, 1_500), Some(77_440_000));
+
+        // Desktop tick() waits CLEAN_MS (2 s) before climbing back toward ceiling.
+        assert_eq!(c.tick(3_000), None);
+        assert!(c.tick(3_500).is_some_and(|bps| bps > 77_440_000));
+        let mut t = 4_000;
+        while c.target() < 100_000_000 {
+            c.tick(t);
+            t += 500;
+            assert!(t < 60_000, "desktop rate never recovered");
+        }
+        assert_eq!(c.target(), 100_000_000);
     }
 }

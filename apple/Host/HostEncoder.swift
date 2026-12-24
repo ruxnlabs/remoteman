@@ -26,6 +26,9 @@ final class HostEncoder {
 
     /// RTT threshold (8 ms) separating LAN from WAN for tight VBV shaping and refinement gating.
     static let wanRttThresholdUs: UInt64 = 8_000
+    /// Tighter RTT threshold (4 ms) for 8× still-frame refinement so 6–7 ms Wi-Fi links do not
+    /// fire huge refinement bursts into a WAN-paced pipe.
+    static let refineRttThresholdUs: UInt64 = 4_000
     /// Static still-frame refinement is disabled at or below 60 Mb/s to prevent burst spikes.
     static let wanRefineBitrateThreshold = 60_000_000
 
@@ -90,7 +93,7 @@ final class HostEncoder {
     /// or when the target bitrate is constrained (`<= 60 Mb/s`) so huge refinement bursts never
     /// collide with interactive frames.
     static func allowsRefinement(bitrate: Int, gaming: Bool, rttUs: UInt64) -> Bool {
-        !gaming && rttUs < wanRttThresholdUs && bitrate > wanRefineBitrateThreshold
+        !gaming && rttUs < refineRttThresholdUs && bitrate > wanRefineBitrateThreshold
     }
 
     /// Whether this Mac's hardware encodes HEVC 4:4:4 (asked once: one small frame goes through

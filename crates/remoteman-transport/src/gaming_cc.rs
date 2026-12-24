@@ -726,7 +726,7 @@ impl GamingCc {
 
         let active_pipe = !batch.app_limited || batch.in_flight >= self.cwnd / 2;
         let sustained_queue =
-            self.high_qdelay_streak >= 2 || self.smoothed_queuing_delay > QUEUE_TRIM_THRESHOLD;
+            self.high_qdelay_streak >= 2 && self.smoothed_queuing_delay > QUEUE_TRIM_THRESHOLD;
 
         if active_pipe && sustained_queue && batch.queuing_delay > QUEUE_TRIM_THRESHOLD {
             self.in_startup = false;
@@ -785,9 +785,19 @@ impl GamingCc {
                 };
             }
         } else if bdp > 0 {
-            if self.cwnd > max_cruise_cap {
-                // Bandwidth estimate decayed downward; smoothly settle CWND back toward the new
-                // lower BDP without jarring cliffs.
+            // Keep healthy high-BDP probing capped at max_cruise_cap (1.5x BDP), but allow
+            // clean active rounds to probe up to 2x initial_window so a temporary stall cannot
+            // trap CWND at min_win via a decayed low-BDP estimate.
+            let probe_cap = max_cruise_cap
+                .max(self.config.initial_window.saturating_mul(2))
+                .min(MAX_WINDOW);
+            if self.cwnd > max_cruise_cap
+                && (batch.queuing_delay > QUEUE_CLEAR_THRESHOLD
+                    || batch.app_limited
+                    || self.cwnd > probe_cap)
+            {
+                // Bandwidth estimate decayed downward under queuing/app-limited traffic, or we
+                // probed past our upper probe bound; smoothly settle CWND back toward cruise_target.
                 if batch.is_round_start {
                     let excess = self.cwnd - cruise_target;
                     self.cwnd = self
@@ -809,11 +819,14 @@ impl GamingCc {
                         batch.now.saturating_duration_since(t) >= debounce.saturating_mul(2)
                     })
             {
-                // Gentle additive probe so CWND discovers newly freed bandwidth after a dip.
-                self.cwnd = self
-                    .cwnd
-                    .saturating_add(2 * self.current_mtu)
-                    .min(max_cruise_cap);
+                // Probe above stale low-BDP estimates so a temporary stall cannot trap CWND at
+                // min_win; step briskly until back to initial_window, then additively.
+                let step = if self.cwnd < self.config.initial_window {
+                    (self.cwnd / 4).max(2 * self.current_mtu)
+                } else {
+                    2 * self.current_mtu
+                };
+                self.cwnd = self.cwnd.saturating_add(step).min(probe_cap);
             }
         } else if !batch.app_limited
             && batch.is_round_start
@@ -1362,6 +1375,71 @@ mod tests {
             cc.window(),
             active_cwnd,
             "app-limited jitter must not collapse cwnd"
+        );
+    }
+
+    #[test]
+    fn isolated_wifi_awdl_pause_does_not_collapse_cwnd() {
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let factory = Arc::new(GamingCcFactory::new(Arc::clone(&telemetry)));
+        let t0 = Instant::now();
+        let mut cc = GamingCc::new(factory, t0, 1200);
+        let mut pn = 0u64;
+        let mut now = t0;
+        let base_rtt = Duration::from_millis(6);
+        let pause_rtt = Duration::from_millis(75);
+
+        // Warm up at ~40 Mbps (30 KB per 6 ms round).
+        for _ in 0..10 {
+            drive_round(&mut cc, &mut pn, &mut now, base_rtt, base_rtt, 30_000, false);
+        }
+        let warmed_cwnd = cc.window();
+        assert!(warmed_cwnd >= 40_000, "expected warmed cwnd, got {warmed_cwnd}");
+
+        // Alternate clean 6 ms rounds with isolated single-round 75 ms AWDL radio pauses.
+        for _ in 0..8 {
+            drive_round(&mut cc, &mut pn, &mut now, base_rtt, pause_rtt, 30_000, false);
+            for _ in 0..4 {
+                drive_round(&mut cc, &mut pn, &mut now, base_rtt, base_rtt, 30_000, false);
+            }
+        }
+        assert!(
+            cc.window() >= (warmed_cwnd * 80) / 100,
+            "isolated AWDL pauses collapsed cwnd: warmed={warmed_cwnd}, after={}",
+            cc.window()
+        );
+    }
+
+    #[test]
+    fn cwnd_escapes_low_bdp_after_temporary_stall() {
+        let telemetry = Arc::new(TransportTelemetry::new());
+        let factory = Arc::new(GamingCcFactory::new(Arc::clone(&telemetry)));
+        let t0 = Instant::now();
+        let mut cc = GamingCc::new(factory, t0, 1200);
+        let mut pn = 0u64;
+        let mut now = t0;
+        let base_rtt = Duration::from_millis(6);
+
+        // Trigger persistent congestion so CWND drops to min_win (12 KiB).
+        cc.on_congestion_event(now + base_rtt, now, true, 1200);
+        assert_eq!(cc.window(), DEFAULT_MIN_WINDOW);
+
+        // Drive low-rate rounds (~1.6 Mbps = 1200 B per 6 ms) so estimated_bps decays low enough
+        // that max_cruise_cap is clamped down to min_win.
+        for _ in 0..16 {
+            drive_round(&mut cc, &mut pn, &mut now, base_rtt, base_rtt, 1_200, false);
+        }
+        let low_cwnd = cc.window();
+        assert!(low_cwnd >= DEFAULT_MIN_WINDOW);
+
+        // Subsequent clean, non-app-limited rounds must escape low-BDP lock-in above initial_window.
+        for _ in 0..24 {
+            drive_round(&mut cc, &mut pn, &mut now, base_rtt, base_rtt, 12_000, false);
+        }
+        assert!(
+            cc.window() > DEFAULT_INITIAL_WINDOW,
+            "cwnd stayed trapped at low BDP: after={}",
+            cc.window()
         );
     }
 }
