@@ -903,14 +903,15 @@ impl Follow {
         (bitrate.is_none() && previous != Some(target)).then_some(target)
     }
 
-    fn network(&mut self, sig: NetworkSignal, now: Instant) -> Option<u32> {
+    fn network(&mut self, sig: NetworkSignal, now: Instant, now_ms: u64) -> Option<u32> {
         if sig.min_rtt_us > 0 {
             self.last_min_rtt_us = sig.min_rtt_us;
         }
-        // A quiet desktop sends very little. Its delivery rate says nothing about the
-        // available bandwidth when the next window opens. Keep following loss and tick.
+        // In desktop mode, ignore ordinary RTT jitter on idle traffic, but still back off on
+        // severe outgoing pacer stalls or ECN congestion marks.
         if !self.gaming {
-            return None;
+            let control = self.control.as_mut()?;
+            return control.observe_desktop_backpressure(sig.pacer_dwell_us, sig.ecn_ce_delta, now_ms);
         }
         let control = self.control.as_mut()?;
         let start = control.apply_wan_gentle_start(sig.min_rtt_us);
@@ -1087,7 +1088,7 @@ impl Host {
                         step = follow.control.as_mut().and_then(|c| c.loss(now));
                     }
                     Call::Network(sig) => {
-                        step = follow.network(sig, Instant::now());
+                        step = follow.network(sig, Instant::now(), now);
                     }
                     Call::RttUs(rtt_us) => {
                         handler.rtt_us(rtt_us);
@@ -2279,6 +2280,8 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
         let mut prev_sound: Option<(u32, Vec<u8>)> = None;
         let mut rumble_stop_due: [Option<tokio::time::Instant>; 4] = [None; 4];
         let mut pending_primary_capture: Option<u64> = None;
+        let mut pending_primary_key = false;
+        let mut last_stale_keyframe: Option<Instant> = None;
         // How long each frame of the last second took here, from its capture to its last piece
         // handed to the network; the client is told the median once a second (`Status`).
         let mut took: Vec<u32> = Vec::new();
@@ -2412,6 +2415,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     }
                     if video_frames_before > 0 && pacer.video_frames_queued() == 0 {
                         pacer_dwell_us.store(pacer.avg_dwell_us(), Ordering::Relaxed);
+                        pending_primary_key = false;
                         if let Some(capture_us) = pending_primary_capture.take() {
                             took.push(
                                 session_now_us()
@@ -2432,6 +2436,25 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                 PaceAction::Wait(wait) => {
                     let now_std = Instant::now();
                     let live_dwell = pacer.avg_dwell_us().max(pacer.current_dwell_us(now_std));
+                    if pacer.video_frames_queued() > 0 {
+                        let stale_limit = if pending_primary_key {
+                            Duration::from_millis(400)
+                        } else {
+                            Duration::from_millis(150)
+                        };
+                        if pacer.drop_stale_video(now_std, stale_limit) {
+                            pending_primary_capture = None;
+                            pending_primary_key = false;
+                            pacer_dwell_us.store(live_dwell, Ordering::Relaxed);
+                            if last_stale_keyframe
+                                .is_none_or(|t| now_std.saturating_duration_since(t) >= Duration::from_millis(500))
+                            {
+                                last_stale_keyframe = Some(now_std);
+                                let _ = calls.send(Call::Keyframe);
+                            }
+                            continue;
+                        }
+                    }
                     pacer_dwell_us.store(live_dwell, Ordering::Relaxed);
                     let pace_deadline = tokio::time::Instant::now() + wait;
                     let next_rumble = rumble_stop_due.iter().flatten().copied().min();
@@ -2510,6 +2533,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     pacer_spread_us.store(pacer.estimated_frame_spread_us(), Ordering::Relaxed);
                     refresh_hz = a.refresh.max(1);
                     pending_primary_capture = None;
+                    pending_primary_key = false;
                     number = 0;
                     answer.store(0, Ordering::Relaxed);
                     last[0] = None;
@@ -2611,6 +2635,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                         took.push(session_now_us().saturating_sub(proto_frame.capture_us).min(u32::MAX as u64) as u32);
                     } else {
                         pending_primary_capture = Some(proto_frame.capture_us);
+                        pending_primary_key = proto_frame.key || proto_frame.recovery;
                         pacer.enqueue_video_frame(to_send, Instant::now());
                     }
                     last[0] = Some((proto_frame, tokio::time::Instant::now() + REPEAT_AFTER, cut));
@@ -2762,8 +2787,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                 .min(u128::from(u64::MAX)) as u64;
             let fb = feedback_acc.lock().unwrap().take();
             let dwell_us = if packets_sent_delta == 0 {
-                pacer_dwell_us.store(0, Ordering::Relaxed);
-                0
+                pacer_dwell_us.load(Ordering::Relaxed)
             } else {
                 pacer_dwell_us.swap(0, Ordering::Relaxed)
             };
@@ -3355,7 +3379,7 @@ mod tests {
                 app_limited: true,
                 ..NetworkSignal::default()
             };
-            assert_eq!(f.network(sig, start + Duration::from_millis(ms)), None);
+            assert_eq!(f.network(sig, start + Duration::from_millis(ms), ms), None);
             ms += 400;
         }
         assert_eq!(f.current_target(), 300_000_000);
@@ -3372,16 +3396,16 @@ mod tests {
         let mut f = desktop_rate();
         let now = Instant::now();
         let wan = NetworkSignal { min_rtt_us: 32_000, ..NetworkSignal::default() };
-        assert_eq!(f.network(wan, now), None);
+        assert_eq!(f.network(wan, now, 0), None);
         assert_eq!(f.configured(None, false, Some(true)), None);
-        assert_eq!(f.network(wan, now), Some(30_000_000));
+        assert_eq!(f.network(wan, now, 0), Some(30_000_000));
         // A repeat hint cannot restart probing. An unrelated configure keeps the mode.
         assert_eq!(f.configured(None, false, Some(true)), None);
         assert_eq!(f.configured(None, false, None), None);
         assert_eq!(f.current_target(), 30_000_000);
-        assert_eq!(f.network(wan, now + Duration::from_millis(400)), Some(33_600_000));
+        assert_eq!(f.network(wan, now + Duration::from_millis(400), 400), Some(33_600_000));
         assert_eq!(f.configured(None, false, Some(false)), Some(300_000_000));
-        assert_eq!(f.network(wan, now + Duration::from_secs(1)), None);
+        assert_eq!(f.network(wan, now + Duration::from_secs(1), 1_000), None);
         assert_eq!(f.current_target(), 300_000_000);
         assert!(!f.control.as_ref().unwrap().is_wan_mode());
         assert_eq!(f.control.as_mut().unwrap().loss(1_000), Some(240_000_000));
@@ -3394,24 +3418,24 @@ mod tests {
         let now = Instant::now();
         let wan = NetworkSignal { min_rtt_us: 32_000, ..NetworkSignal::default() };
         f.configured(Some(80_000_000), true, Some(true));
-        assert_eq!(f.network(wan, now), Some(30_000_000));
+        assert_eq!(f.network(wan, now, 0), Some(30_000_000));
         f.configured(Some(50_000_000), false, None);
-        assert_eq!(f.network(wan, now), Some(30_000_000));
+        assert_eq!(f.network(wan, now, 0), Some(30_000_000));
         f.configured(None, true, None);
-        assert_eq!(f.network(wan, now), Some(30_000_000));
+        assert_eq!(f.network(wan, now, 0), Some(30_000_000));
         // An omitted ceiling stays at the most recent request. Zero restores the host default.
         assert_eq!(f.configured(None, false, Some(false)), Some(50_000_000));
         f.configured(Some(0), true, None);
         assert_eq!(f.current_target(), 150_000_000);
-        assert_eq!(f.network(wan, now), None);
+        assert_eq!(f.network(wan, now, 0), None);
         f.configured(Some(25_000_000), false, Some(true));
-        assert_eq!(f.network(wan, now), None);
+        assert_eq!(f.network(wan, now, 0), None);
         let c = f.control.as_mut().unwrap();
         assert_eq!(c.loss(1_000), Some(20_000_000));
         assert_eq!(c.tick(6_000), None, "gaming recovery runs on telemetry");
         assert_eq!(f.configured(Some(12_000_000), true, Some(false)), None);
         assert_eq!(f.current_target(), 12_000_000);
-        assert_eq!(f.network(wan, now), None);
+        assert_eq!(f.network(wan, now, 0), None);
     }
 
     #[test]

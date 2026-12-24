@@ -450,6 +450,25 @@ impl DatagramPacer {
         self.video_bytes = 0;
     }
 
+    /// Drops the front queued video frame if it has dwelled in the pacer for at least
+    /// `max_dwell` without completing, preventing a stalled frame from head-of-line blocking
+    /// the encoder pipeline. Returns `true` if a frame was dropped.
+    pub fn drop_stale_video(&mut self, now: Instant, max_dwell: Duration) -> bool {
+        let Some(front) = self.video.front() else {
+            return false;
+        };
+        let dwell = now.saturating_duration_since(front.enqueued_at);
+        if dwell < max_dwell {
+            return false;
+        }
+        let dropped = self.video.pop_front().expect("checked front");
+        let dropped_bytes: usize = dropped.packets.iter().map(Vec::len).sum();
+        self.video_packets = self.video_packets.saturating_sub(dropped.packets.len());
+        self.video_bytes = self.video_bytes.saturating_sub(dropped_bytes);
+        self.record_dwell(dwell.as_micros() as u64);
+        true
+    }
+
     /// Time in microseconds from enqueueing the last completed video frame until its final fragment
     /// left the pacer.
     pub fn last_frame_dwell_us(&self) -> u64 {
@@ -880,5 +899,29 @@ mod tests {
         // Heavy loss (> 1.5%): 20% overhead.
         assert_eq!(recommend_fec(35_000, 16_000, 0, false), FecPolicy { stride: 4, group_size: 5 });
         assert_eq!(recommend_fec(35_000, 12_000, 0, true), FecPolicy { stride: 4, group_size: 5 });
+    }
+
+    #[test]
+    fn drop_stale_video_evicts_stalled_frame_and_preserves_urgent() {
+        let mut pacer = DatagramPacer::new(60);
+        pacer.set_min_rtt_us(10_000);
+        let t0 = Instant::now();
+        pacer.enqueue_video_frame(make_frame(200, 1_100), t0);
+        pacer.enqueue_urgent(vec![0x99; 32]);
+
+        let limit = Duration::from_millis(150);
+        assert!(!pacer.drop_stale_video(t0 + Duration::from_millis(149), limit));
+        assert_eq!(pacer.video_frames_queued(), 1);
+        assert_eq!(pacer.video_packets_queued(), 200);
+        assert_eq!(pacer.video_bytes_queued(), 220_000);
+        assert_eq!(pacer.urgent_len(), 1);
+
+        assert!(pacer.drop_stale_video(t0 + limit, limit));
+        assert_eq!(pacer.video_frames_queued(), 0);
+        assert_eq!(pacer.video_packets_queued(), 0);
+        assert_eq!(pacer.video_bytes_queued(), 0);
+        assert_eq!(pacer.last_frame_dwell_us(), 150_000);
+        assert_eq!(pacer.urgent_len(), 1);
+        assert_eq!(pacer.poll_next(t0 + limit, 0), PaceAction::Send(vec![0x99; 32]));
     }
 }
