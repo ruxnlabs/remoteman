@@ -187,6 +187,10 @@ class Session(private val store: ComputerStore, private val stateDir: String, pr
         val listener = Conn(gen)
         val relay = RelayConfig.effective(c.relayConfig, globalRelay)
         Thread {
+            val fp = c.fingerprint
+            if (c.paired && c.expect.isNullOrEmpty() && !fp.isNullOrEmpty() && !Core.knowsHost(stateDir, c.address)) {
+                Core.pinHost(stateDir, c.address, fp)
+            }
             Log.i(TAG, "connecting to ${c.address} as ${display.width}x${display.height} at ${display.refresh} Hz, scale ${display.scale}, $placement, decoders $decoders, relay=${relay != null}")
             val h = Core.connectWithRelay(
                 c.address, stateDir, device, true, display.width, display.height, display.scale, display.refresh,

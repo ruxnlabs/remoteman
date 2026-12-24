@@ -407,7 +407,7 @@ impl Store {
 
     /// The computer's key fingerprint, if this device is paired with it.
     pub fn key(&self, address: &str) -> Option<String> {
-        std::fs::read_to_string(self.known(address)).ok().map(|k| k.trim().to_owned()).filter(|k| !k.is_empty())
+        remoteman_core::host_pin(&self.dir, address)
     }
 
     pub fn find(&self, address: &str) -> Option<&Computer> {
@@ -466,7 +466,7 @@ impl Store {
 
     /// Forget a computer: out of the list, and its key with it, so it has to be paired again.
     pub fn forget(&mut self, address: &str) {
-        let _ = std::fs::remove_file(self.known(address));
+        let _ = remoteman_core::forget_host(&self.dir, address);
         self.computers.retain(|c| c.address != address);
         self.save_computers();
     }
@@ -479,10 +479,8 @@ impl Store {
         if self.find(new).is_some() {
             return Err("Another computer in the list has that address".into());
         }
-        let (from, to) = (self.known(old), self.known(new));
-        if from.exists() {
-            std::fs::rename(&from, &to).map_err(|e| format!("Couldn't move the key: {e}"))?;
-        }
+        remoteman_core::rename_host(&self.dir, old, new)
+            .map_err(|e| format!("Couldn't move the key: {e}"))?;
         self.update(old, |c| c.address = new.to_owned());
         Ok(())
     }

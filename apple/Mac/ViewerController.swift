@@ -510,6 +510,10 @@ final class ViewerController {
             Wake.send(macs: c.macs, lastAddress: c.address)
         }
 
+        if !c.pairOnConnect, c.paired != nil, !c.fingerprint.isEmpty, !ViewerSession.knows(host: c.address) {
+            _ = ViewerSession.pinHost(host: c.address, fingerprint: c.fingerprint)
+        }
+
         session.connect(host: c.address, pair: c.pairOnConnect, name: DeviceDisplay.name, display: display, placement: mirrorOnce ? .mirror : c.place, unlock: unlock, attachOnly: c.wayIn == "attach", relay: ViewerRelay.effective(for: c), expectFingerprint: c.expect)
         effects.append(["do": "title", "text": "\(c.name) · remoteman"])
         watchForPicture()

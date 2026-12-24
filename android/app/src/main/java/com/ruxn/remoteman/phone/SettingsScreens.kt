@@ -21,6 +21,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -46,6 +47,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ruxn.remoteman.AccentChoice
@@ -386,6 +388,14 @@ fun ComputerScreen(model: AppModel, id: String) {
     val c = model.store.get(id) ?: run { model.pop(); return }
     var forgetting by remember { mutableStateOf(false) }
     var name by remember(id) { mutableStateOf(c.name) }
+    var address by remember(id, c.address) { mutableStateOf(c.address) }
+    var addressError by remember(id) { mutableStateOf<String?>(null) }
+    val saveAddress = {
+        addressError = model.store.readdress(c.id, address)
+        if (addressError == null) {
+            address = model.store.get(c.id)?.address ?: address.trim()
+        }
+    }
 
     SettingsPage(model, c.name) {
         SettingsGroup("Connection") {
@@ -401,7 +411,26 @@ fun ComputerScreen(model: AppModel, id: String) {
                 )
             }
             GroupDivider()
-            SettingsRow("Address") { Text(c.address, fontSize = 13.sp, fontFamily = FontFamily.Monospace, color = p.subtext) }
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = { address = it; addressError = null },
+                    label = { Text("Address") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { saveAddress() }),
+                    isError = addressError != null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(addressError.orEmpty(), fontSize = 12.sp, color = p.red, modifier = Modifier.weight(1f))
+                    TextButton(
+                        onClick = saveAddress,
+                        enabled = address.isNotBlank() && address.trim() != c.address,
+                    ) { Text("Save", fontWeight = FontWeight.SemiBold, color = p.accent) }
+                }
+            }
             c.os?.let {
                 GroupDivider()
                 SettingsRow("System") { Text(c.osLine, fontSize = 13.sp, color = p.subtext) }

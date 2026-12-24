@@ -1327,6 +1327,56 @@ final class ViewerSession: ObservableObject {
         rm_forget_host(stateDir, Self.key(for: host)) == 1
     }
 
+    static func knows(host: String, stateDir: String = ViewerSession.stateDir) -> Bool {
+        rm_knows_host(stateDir, Self.key(for: host)) == 1
+    }
+
+    static func hostPin(for host: String, stateDir: String = ViewerSession.stateDir) -> String? {
+        var buf = [CChar](repeating: 0, count: 65)
+        guard rm_host_pin(stateDir, Self.key(for: host), &buf, buf.count) == 1 else { return nil }
+        let fp = String(cString: buf)
+        return fp.isEmpty ? nil : fp
+    }
+
+    @discardableResult
+    static func renameHost(from oldHost: String, to newHost: String, stateDir: String = ViewerSession.stateDir) -> Int32 {
+        rm_rename_host(stateDir, Self.key(for: oldHost), Self.key(for: newHost))
+    }
+
+    @discardableResult
+    static func pinHost(host: String, fingerprint: String, stateDir: String = ViewerSession.stateDir) -> Int32 {
+        rm_pin_host(stateDir, Self.key(for: host), fingerprint)
+    }
+
+    static func migratePerHostDefaults(from oldHost: String, to newHost: String, removeOld: Bool) {
+        let oldKey = Self.key(for: oldHost)
+        let newKey = Self.key(for: newHost)
+        guard !oldKey.isEmpty, !newKey.isEmpty else { return }
+        let d = UserDefaults.standard
+        func move(_ fromKey: String, _ toKey: String) {
+            guard fromKey != toKey, let value = d.object(forKey: fromKey) else { return }
+            if d.object(forKey: toKey) == nil {
+                d.set(value, forKey: toKey)
+            }
+            if removeOld {
+                d.removeObject(forKey: fromKey)
+            }
+        }
+        if oldKey != newKey {
+            let prefixes = [
+                "pictureSize.", "bitrateCap.", "adapt.", "placement.",
+                "secondSide.", "picture.profile.", "sound.", "clipboard.",
+                "keyboard.windows.",
+            ]
+            for prefix in prefixes {
+                move(prefix + oldKey, prefix + newKey)
+            }
+        }
+        if oldHost != newHost {
+            move("moreSpace." + oldHost, "moreSpace." + newHost)
+        }
+    }
+
     /// A state directory of its own for a test run (--state), so that it keeps its own paired hosts.
     static var stateOverride: String?
     static var stateDir: String {

@@ -1991,8 +1991,10 @@ impl App {
                         // Nothing is known about the new address.
                         self.reach.remove(&address);
                         self.dialog = None;
-                        if matches!(self.screen, Screen::Computer(_)) {
-                            self.screen = Screen::Computer(new);
+                        match &mut self.screen {
+                            Screen::Computer(cur) if *cur == address => *cur = new,
+                            Screen::Problem(target, _) if target.address == address => target.address = new,
+                            _ => {}
                         }
                     }
                     Err(why) => self.dialog = Some(Dialog::Address { address, problem: Some(why) }),

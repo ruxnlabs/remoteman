@@ -98,6 +98,43 @@ final class ComputerStore: ObservableObject {
         save()
     }
 
+    func readdress(_ id: UUID, to rawAddress: String) {
+        let trimmed = rawAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let i = computers.firstIndex(where: { $0.id == id }) else { return }
+        let existing = computers[i]
+        let oldAddress = existing.address
+        let oldKey = ViewerSession.key(for: oldAddress)
+        let newKey = ViewerSession.key(for: trimmed)
+        guard !newKey.isEmpty else { return }
+        if oldKey != newKey {
+            let duplicate = computers.enumerated().contains {
+                $0.offset != i && ViewerSession.key(for: $0.element.address).caseInsensitiveCompare(newKey) == .orderedSame
+            }
+            if duplicate { return }
+            let stateDir = ViewerSession.stateDir
+            let oldStillUsed = computers.enumerated().contains {
+                $0.offset != i && ViewerSession.key(for: $0.element.address).caseInsensitiveCompare(oldKey) == .orderedSame
+            }
+            if ViewerSession.knows(host: oldAddress, stateDir: stateDir) {
+                if !oldStillUsed {
+                    _ = ViewerSession.renameHost(from: oldAddress, to: trimmed, stateDir: stateDir)
+                } else if let fp = ViewerSession.hostPin(for: oldAddress, stateDir: stateDir) ?? existing.fingerprint, !fp.isEmpty {
+                    _ = ViewerSession.pinHost(host: trimmed, fingerprint: fp, stateDir: stateDir)
+                }
+            } else if !ViewerSession.knows(host: trimmed, stateDir: stateDir),
+                      existing.paired,
+                      let fp = existing.fingerprint,
+                      !fp.isEmpty
+            {
+                _ = ViewerSession.pinHost(host: trimmed, fingerprint: fp, stateDir: stateDir)
+            }
+            ViewerSession.migratePerHostDefaults(from: oldAddress, to: trimmed, removeOld: !oldStillUsed)
+        }
+        guard computers[i].address != trimmed else { return }
+        computers[i].address = trimmed
+        save()
+    }
+
     func forget(_ c: Computer) {
         computers.removeAll { $0.id == c.id }
         // Its key goes too (unless another entry is the same computer), so it must be paired again.

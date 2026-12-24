@@ -99,6 +99,9 @@ final class AppModel: ObservableObject {
         if c.wake == true, let macs = c.macs, !macs.isEmpty, Nearby.shared.seen(fingerprint: c.fingerprint) == nil {
             Wake.send(macs: macs, lastAddress: c.address)
         }
+        if c.paired, c.expect == nil, let fp = c.fingerprint, !fp.isEmpty, !ViewerSession.knows(host: c.address) {
+            _ = ViewerSession.pinHost(host: c.address, fingerprint: fp)
+        }
         session.connect(
             host: c.address, pair: !c.paired, name: DeviceDisplay.name, display: asked(for: c), placement: c.placementChoice, unlock: unlock, attachOnly: c.wayIn == "attach",
             relay: RelayConfig.effective(override: c.relay, global: RelayConfig.load()), expectFingerprint: c.expect)

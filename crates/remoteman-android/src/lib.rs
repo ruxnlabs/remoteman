@@ -917,6 +917,64 @@ mod jni_bridge {
         })
     }
 
+    /// `Core.renameHost(stateDir, oldHost, newHost)`: move a paired host's key (1 moved,
+    /// 0 wasn't known, -1 failed).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ruxn_remoteman_Core_renameHost<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        state: JString<'l>,
+        old_host: JString<'l>,
+        new_host: JString<'l>,
+    ) -> jint {
+        guard(-1, || {
+            let (state, old, new) = (text(&mut env, &state), text(&mut env, &old_host), text(&mut env, &new_host));
+            match remoteman_core::rename_host(std::path::Path::new(&state), &with_port(&old), &with_port(&new)) {
+                Ok(moved) => moved as jint,
+                Err(_) => -1,
+            }
+        })
+    }
+
+    /// `Core.pinHost(stateDir, host, fingerprint)`: save a validated 64-hex host certificate
+    /// fingerprint (1 saved, 0 invalid, -1 failed).
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ruxn_remoteman_Core_pinHost<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        state: JString<'l>,
+        host: JString<'l>,
+        fingerprint: JString<'l>,
+    ) -> jint {
+        guard(-1, || {
+            let (state, host, fp) = (text(&mut env, &state), text(&mut env, &host), text(&mut env, &fingerprint));
+            if remoteman_core::parse_fingerprint(&fp).is_err() {
+                return 0;
+            }
+            match remoteman_core::pin_host(std::path::Path::new(&state), &with_port(&host), &fp) {
+                Ok(()) => 1,
+                Err(_) => -1,
+            }
+        })
+    }
+
+    /// `Core.hostPin(stateDir, host)`: confirmed 64-hex certificate fingerprint, or null.
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_ruxn_remoteman_Core_hostPin<'l>(
+        mut env: JNIEnv<'l>,
+        _class: JClass<'l>,
+        state: JString<'l>,
+        host: JString<'l>,
+    ) -> jstring {
+        guard(std::ptr::null_mut(), || {
+            let (state, host) = (text(&mut env, &state), text(&mut env, &host));
+            match remoteman_core::host_pin(std::path::Path::new(&state), &with_port(&host)) {
+                Some(fp) => env.new_string(fp).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut()),
+                None => std::ptr::null_mut(),
+            }
+        })
+    }
+
     /// `Core.benchSurface(path, surface)`: play a recording (RMREC1) through the decoder into the
     /// surface at its own rate; returns the results as JSON ({"error": ...} if it couldn't). The
     /// last picture stays on the surface until `Core.benchRelease()`.

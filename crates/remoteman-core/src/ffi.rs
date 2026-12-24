@@ -286,9 +286,7 @@ pub unsafe extern "C" fn rm_knows_host(state_dir: *const c_char, host: *const c_
 }
 
 fn stored_pin(state: &str, host: &str) -> Option<String> {
-    let value = std::fs::read_to_string(crate::known_host(std::path::Path::new(state), host)).ok()?;
-    crate::parse_fingerprint(&value).ok()?;
-    Some(value.trim().to_ascii_lowercase())
+    crate::host_pin(std::path::Path::new(state), host)
 }
 
 /// # Safety
@@ -299,6 +297,37 @@ pub unsafe extern "C" fn rm_host_pin(state_dir: *const c_char, host: *const c_ch
     let Some(pin) = stored_pin(&unsafe { text(state_dir) }, &unsafe { text(host) }) else { return 0 };
     report(out, len, &pin);
     1
+}
+
+/// Move a paired host's key from `old_host` to `new_host` (as given to `rm_client_connect`).
+/// Returns 1 if moved (or unchanged and present), 0 if `old_host` wasn't known, -1 on error.
+///
+/// # Safety
+/// All strings must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_rename_host(state_dir: *const c_char, old_host: *const c_char, new_host: *const c_char) -> i32 {
+    let (state, old, new) = unsafe { (text(state_dir), text(old_host), text(new_host)) };
+    match crate::rename_host(std::path::Path::new(&state), &old, &new) {
+        Ok(moved) => moved as i32,
+        Err(_) => -1,
+    }
+}
+
+/// Store a validated 64-character hex certificate fingerprint for `host`.
+/// Returns 1 if saved, 0 if `fingerprint` is invalid, -1 on I/O error.
+///
+/// # Safety
+/// All strings must be valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rm_pin_host(state_dir: *const c_char, host: *const c_char, fingerprint: *const c_char) -> i32 {
+    let (state, host, fp) = unsafe { (text(state_dir), text(host), text(fingerprint)) };
+    if crate::parse_fingerprint(&fp).is_err() {
+        return 0;
+    }
+    match crate::pin_host(std::path::Path::new(&state), &host, &fp) {
+        Ok(()) => 1,
+        Err(_) => -1,
+    }
 }
 
 pub(crate) unsafe fn text(p: *const c_char) -> String {

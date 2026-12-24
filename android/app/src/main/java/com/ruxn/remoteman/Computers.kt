@@ -180,6 +180,58 @@ class ComputerStore(context: Context) {
         save()
     }
 
+    private fun normalizeKey(address: String): String {
+        val trimmed = address.trim()
+        return if (trimmed.contains(':')) trimmed else "$trimmed:7791"
+    }
+
+    /** Change a saved computer's address while keeping its pairing key. Returns an error message or null. */
+    fun readdress(id: String, rawAddress: String): String? {
+        val trimmed = rawAddress.trim()
+        if (trimmed.isEmpty()) return "Enter a hostname or IP address."
+        val i = computers.indexOfFirst { it.id == id }
+        if (i < 0) return null
+        val existing = computers[i]
+        val oldAddress = existing.address
+        val oldKey = normalizeKey(oldAddress)
+        val newKey = normalizeKey(trimmed)
+        if (oldKey.equals(newKey, ignoreCase = true)) {
+            if (trimmed != oldAddress) {
+                computers[i] = existing.copy(address = trimmed)
+                save()
+            }
+            return null
+        }
+        val duplicate = computers.firstOrNull {
+            it.id != id && normalizeKey(it.address).equals(newKey, ignoreCase = true)
+        }
+        if (duplicate != null) return "${duplicate.name} already uses that address."
+
+        val oldStillUsed = computers.any {
+            it.id != id && normalizeKey(it.address).equals(oldKey, ignoreCase = true)
+        }
+        val storedFp = existing.fingerprint
+        if (Core.knowsHost(stateDir, oldAddress)) {
+            if (!oldStillUsed) {
+                if (Core.renameHost(stateDir, oldAddress, trimmed) < 0) {
+                    return "Couldn't move the computer's key."
+                }
+            } else {
+                val fp = Core.hostPin(stateDir, oldAddress) ?: storedFp
+                if (!fp.isNullOrEmpty() && Core.pinHost(stateDir, trimmed, fp) < 0) {
+                    return "Couldn't copy the computer's key."
+                }
+            }
+        } else if (!Core.knowsHost(stateDir, trimmed) && existing.paired && !storedFp.isNullOrEmpty()) {
+            if (Core.pinHost(stateDir, trimmed, storedFp) < 0) {
+                return "Couldn't save the computer's key."
+            }
+        }
+        computers[i] = existing.copy(address = trimmed)
+        save()
+        return null
+    }
+
     /** Gone from the list, and its key from this device, so it must be paired again. */
     fun forget(c: Computer) {
         computers.removeAll { it.id == c.id }
