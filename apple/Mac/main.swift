@@ -51,8 +51,8 @@ for sig in [SIGINT, SIGTERM] {
     signalSources.append(source)
 }
 
-let initialWidth: Float = Launch.automated ? 1376 : 1180
-let initialHeight: Float = Launch.automated ? 1032 : 760
+let initialWidth: Float = Launch.automated ? 1376 : 0
+let initialHeight: Float = Launch.automated ? 1032 : 0
 
 rm_viewer_window_run(
     initialWidth,

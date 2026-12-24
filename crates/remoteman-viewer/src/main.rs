@@ -172,7 +172,7 @@ fn main() {
         app_id: Some("dev.remoteman.Viewer"),
         session: Some(session_view::render),
     };
-    let platform = Box::new(engine::Linux { engine: engine::Engine::new(args) });
+    let platform = Box::new(engine::Linux::new(engine::Engine::new(args)));
     remoteman_viewer_app::run(options, platform);
     // Not a return: nothing still running (a stuck decoder, the core's threads) may keep the
     // process alive.

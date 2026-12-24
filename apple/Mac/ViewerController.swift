@@ -584,15 +584,24 @@ final class ViewerController {
             if w.styleMask.contains(.fullScreen) {
                 size = w.frame.size
             } else {
-                savedFrame = w.frame
+                let current = w.contentView?.bounds.size ?? w.frame.size
                 let visible = (w.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-                let target = NSSize(width: min(1280, visible.width), height: min(800, visible.height))
-                size = target
-                var f = w.frame
-                f.origin.x = max(visible.minX, min(f.midX - target.width / 2, visible.maxX - target.width))
-                f.origin.y = max(visible.minY, min(f.maxY - target.height, visible.maxY - target.height))
-                f.size = target
-                w.setFrame(f, display: true, animate: true)
+                if current.width < 1280 || current.height < 800 {
+                    savedFrame = w.frame
+                    let target = NSSize(
+                        width: min(max(current.width, 1280), visible.width),
+                        height: min(max(current.height, 800), visible.height)
+                    )
+                    size = target
+                    var f = w.frame
+                    f.origin.x = max(visible.minX, min(f.midX - target.width / 2, visible.maxX - target.width))
+                    f.origin.y = max(visible.minY, min(f.maxY - target.height, visible.maxY - target.height))
+                    f.size = target
+                    w.setFrame(f, display: true, animate: true)
+                } else {
+                    savedFrame = nil
+                    size = current
+                }
             }
         }
         let screen = overlay.window?.screen
@@ -683,7 +692,11 @@ final class ViewerController {
     private func windowResized() {
         resizeCount += 1
         let count = resizeCount
-        guard !leavingFullScreen, !fittingWindow, let id = activeId, followsWindow else { return }
+        guard !leavingFullScreen, !fittingWindow else { return }
+        if activeId != nil && hasPicture {
+            savedFrame = nil
+        }
+        guard let id = activeId, followsWindow else { return }
         if let fit = windowFit {
             guard fit.picture != overlay.pictureSize else { return }
             windowFit = nil

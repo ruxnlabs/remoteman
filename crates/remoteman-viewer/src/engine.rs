@@ -10,7 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Window};
+use gpui::{App, DisplayId, Window, WindowBounds};
+use remoteman_ui::window_placement::SavedWindowBounds;
 use remoteman_core::{Chroma, Client, Codec, Display, Message, Mode, Placement, Side};
 use remoteman_core::update::appimage::Updater;
 use remoteman_core::update::{LINUX_VIEWER, Mode as UpdateMode, State as UpdateState};
@@ -2059,6 +2060,15 @@ fn mark_of(kind: &str, bytes: &[u8]) -> u64 {
 /// The engine as the window's platform.
 pub struct Linux {
     pub engine: Engine,
+    pub last_saved_bounds: Option<SavedWindowBounds>,
+    pub pending_bounds: Option<(SavedWindowBounds, Instant)>,
+}
+
+impl Linux {
+    pub fn new(engine: Engine) -> Self {
+        let last_saved_bounds = SavedWindowBounds::load(&engine.args.state);
+        Self { engine, last_saved_bounds, pending_bounds: None }
+    }
 }
 
 impl Platform for Linux {
@@ -2101,6 +2111,10 @@ impl Platform for Linux {
         self.engine.say(line);
     }
 
+    fn bounds(&self, cx: &App) -> Option<(Option<DisplayId>, WindowBounds)> {
+        SavedWindowBounds::load(&self.engine.args.state).and_then(|b| b.resolve(cx, (720.0, 520.0)))
+    }
+
     fn shown(&mut self, window: &mut Window) -> Result<(), String> {
         // The picture's own surface, under the window's (Wayland only).
         let presenter = Presenter::new(window);
@@ -2110,7 +2124,14 @@ impl Platform for Linux {
         Ok(())
     }
 
-    fn close(&mut self, _window: &Window) -> i32 {
+    fn close(&mut self, window: &Window) -> i32 {
+        if let Some(bounds) = SavedWindowBounds::from_window(window)
+            && self.last_saved_bounds != Some(bounds)
+        {
+            bounds.save(&self.engine.args.state);
+            self.last_saved_bounds = Some(bounds);
+            self.pending_bounds = None;
+        }
         self.engine.stop(None);
         SCREEN.lock().unwrap().take();
         0
@@ -2125,6 +2146,27 @@ impl Platform for Linux {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        if !window.is_fullscreen()
+            && let Some(bounds) = SavedWindowBounds::from_window(window)
+        {
+            if self.last_saved_bounds != Some(bounds) {
+                let now = Instant::now();
+                match self.pending_bounds {
+                    Some((pending, since)) if pending == bounds => {
+                        if now.duration_since(since) >= Duration::from_millis(500) {
+                            bounds.save(&self.engine.args.state);
+                            self.last_saved_bounds = Some(bounds);
+                            self.pending_bounds = None;
+                        }
+                    }
+                    _ => {
+                        self.pending_bounds = Some((bounds, now));
+                    }
+                }
+            } else {
+                self.pending_bounds = None;
+            }
+        }
         self.engine.tick(window, cx)
     }
 

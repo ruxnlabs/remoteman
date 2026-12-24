@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Pixels, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
 };
 use remoteman_ui::text_input::{self, TextInput};
 use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, window_placement};
@@ -71,7 +71,7 @@ pub trait Platform: 'static {
     fn say(&self, line: &str);
     /// Where the window opens: a monitor, and its bounds there. None: centred on the monitor
     /// under the pointer.
-    fn bounds(&self, _cx: &App) -> Option<(Option<DisplayId>, Bounds<Pixels>)> {
+    fn bounds(&self, _cx: &App) -> Option<(Option<DisplayId>, WindowBounds)> {
         None
     }
     /// The window is made: the engine is given it, and it goes where it was.
@@ -248,14 +248,19 @@ pub fn open_viewer_window(
     cx: &mut App,
     on_close: impl Fn(&mut Viewer, &mut Window, &mut Context<Viewer>) -> bool + 'static,
 ) -> gpui::Task<Result<gpui::WindowHandle<Viewer>, String>> {
-    let size = gpui::size(px(options.window.unwrap_or(SIZE).0), px(options.window.unwrap_or(SIZE).1));
-    let (display_id, bounds) = platform.bounds(cx).unwrap_or_else(|| window_placement::centered_window_bounds(size, cx));
+    let (display_id, window_bounds) = platform.bounds(cx).unwrap_or_else(|| {
+        let (display, bounds) = match options.window {
+            Some((w, h)) => window_placement::centered_window_bounds(gpui::size(px(w), px(h)), cx),
+            None => window_placement::centered_default_window_bounds(gpui::size(px(SIZE.0), px(SIZE.1)), cx),
+        };
+        (display, WindowBounds::Windowed(bounds))
+    });
     let app_id = options.app_id;
     let tick = platform.tick_interval();
     let own_titlebar = !cfg!(target_os = "macos") || platform.launcher();
     let opened = cx.open_window(
         WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(window_bounds),
             // A Mac's window buttons sit in the shared titlebar, over the sidebar.
             titlebar: Some(TitlebarOptions {
                 title: Some("remoteman".into()),
@@ -442,11 +447,11 @@ impl Viewer {
         if (flavor, accent, backdrop) == (self.flavor, self.accent, self.backdrop) {
             return;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         if backdrop != self.backdrop {
             window.set_background_appearance(backdrop.framed_window_background());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         if backdrop != self.backdrop && !self.session_transparent {
             window.set_background_appearance(backdrop.window_background());
         }
@@ -496,7 +501,10 @@ impl Viewer {
         let kind = screen.s("kind").to_owned();
         #[cfg(any(target_os = "macos", windows))]
         {
-            let want_transparent = kind == "session" && self.session_view.is_some();
+            let session = state.o("session");
+            let has_live_surface = session.b("shown")
+                || (session.b("automated") && session.b("active") && session.s("report").is_empty());
+            let want_transparent = kind == "session" && self.session_view.is_some() && has_live_surface;
             if want_transparent != self.session_transparent {
                 self.session_transparent = want_transparent;
                 window.set_background_appearance(if want_transparent {

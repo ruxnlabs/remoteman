@@ -772,6 +772,13 @@ impl App {
 
     /// The window's client area, in the design's pixels, and what one of those is in real ones.
     pub fn resized(&mut self, w: f32, h: f32, scale: f32, maximised: bool) {
+        if self.screen == Screen::Session
+            && !self.fullscreen
+            && self.front_size.is_some()
+            && ((w - 1224.0).abs() > 24.0 || (h - 744.0).abs() > 24.0)
+        {
+            self.front_size = None;
+        }
         if (self.size, self.scale, self.maximised) != ((w, h), scale, maximised) {
             (self.size, self.scale, self.maximised) = ((w, h), scale, maximised);
             self.scroll = self.scroll.min(self.scroll_room.get());
@@ -1370,7 +1377,7 @@ impl App {
         // Room for the picture, if the list's window was small.
         if !self.maximised && !self.fullscreen && self.args.host.is_none() && (self.size.0 < 1224.0 || self.size.1 < 744.0) && self.front_size.is_none() {
             self.front_size = Some(self.size);
-            self.effects.push(Effect::Size(1224.0, 744.0));
+            self.effects.push(Effect::Size(self.size.0.max(1224.0), self.size.1.max(744.0)));
         }
         self.dialog = None;
         self.menu = None;

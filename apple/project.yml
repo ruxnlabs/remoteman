@@ -111,7 +111,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleDisplayName: remoteman
-        LSApplicationCategoryType: public.app-category.utilities
+        LSApplicationCategoryType: public.app-category.games
         LSSupportsGameMode: true
         NSLocalNetworkUsageDescription: remoteman connects to your PC on the local network to show and control its desktop.
         NSBonjourServices: [_remoteman._udp]
