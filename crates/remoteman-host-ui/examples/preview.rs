@@ -1,5 +1,5 @@
 //! The shared host window with a made-up host, on a Mac: `cargo run -p remoteman-host-ui
-//! --example preview -- devices`. Nothing is told to any host.
+//! --example preview -- [sharing|devices|about] [--light|--dark]`. Nothing is told to any host.
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -15,6 +15,7 @@ mod preview {
 
     use gpui::{AppContext, Context, IntoElement, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, px, size};
     use remoteman_host_ui::{self as shared, Act, Device, Do, Extras, Frame, Host, Look, Page, Permissions, Reach, Update, look_of};
+    use remoteman_ui::shell::TitleBarChrome;
     use remoteman_ui::{CustomThemeColors, Palette, drive};
 
     struct Preview {
@@ -75,22 +76,35 @@ mod preview {
                 })
             };
             let mut frame = Frame { host: &self.host, page: self.page, look: self.look, open_menu: self.open_menu.as_deref(), news: self.news.as_deref(), dialog: None, extras: Extras::default() };
+            let titlebar = shared::title_bar(&frame, &act, &TitleBarChrome::macos(window.is_fullscreen()), &p);
             let body = shared::body(&mut frame, &act, &p);
             let over = shared::overlays(&mut frame, &act, &p);
             drive::end_frame();
-            div().size_full().relative().text_color(p.text).flex().flex_col().child(remoteman_ui::app_window::titlebar("remoteman host", &p)).child(body).children(over)
+            div().size_full().relative().text_color(p.text).flex().flex_col().child(titlebar).child(body).children(over)
         }
     }
 
     pub fn run() {
-        let page = std::env::args().nth(1).and_then(|t| Page::from_tag(&t)).unwrap_or(Page::Sharing);
+        let mut page = Page::Sharing;
+        let mut look = Look::default();
+        for arg in std::env::args().skip(1) {
+            match arg.as_str() {
+                "--light" => look = look.with(0, 1),
+                "--dark" => look = look.with(0, 2),
+                other => {
+                    if let Some(parsed) = Page::from_tag(other) {
+                        page = parsed;
+                    }
+                }
+            }
+        }
         gpui_platform::application().run(move |cx| {
             let bounds = gpui::Bounds::centered(None, size(px(900.0), px(680.0)), cx);
-            let look = Look::default();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions { title: Some("remoteman host".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(15.0))) }),
+                    titlebar: Some(TitlebarOptions { title: Some("remoteman host".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
+                    app_owns_titlebar_drag: true,
                     window_background: look_of(look).1.window_background(),
                     ..Default::default()
                 },

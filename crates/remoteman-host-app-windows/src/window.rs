@@ -1,4 +1,4 @@
-//! The window: the titlebar and, from crates/remoteman-host-ui as on Linux and macOS, the sidebar
+//! The window: from crates/remoteman-host-ui as on Linux and macOS, the unified title bar
 //! (Sharing, Devices, About), the pages, the news line and the dialogs. What only Windows' host
 //! has goes in the shared pages' places for it: what each device may do, the authenticator code,
 //! how a locked PC lets a device in, the encoder, and Steam's microphone.
@@ -12,6 +12,7 @@ use gpui::{AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, 
 use remoteman_host_ui::{self as shared, Act, Card, Dialog, Extras, Frame, Host, Reach};
 use remoteman_ui::app_window as ui;
 use remoteman_ui::components::{BtnKind, copy_line};
+use remoteman_ui::shell::TitleBarChrome;
 use remoteman_ui::{Palette, drive, text_input};
 
 use crate::app::{AppMessage, HostApp};
@@ -23,7 +24,6 @@ impl Render for HostApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         drive::begin_frame();
         let p = self.palette(window);
-        let titlebar = ui::titlebar("remoteman host", window.is_maximized(), &p);
         let act: Act = {
             let app = cx.entity().downgrade();
             Rc::new(move |what, window, cx| {
@@ -49,10 +49,11 @@ impl Render for HostApp {
             dialog: dialog.as_ref(),
             extras: self.extras(&p, cx),
         };
+        let titlebar = shared::title_bar(&frame, &act, &TitleBarChrome::windows(window.is_maximized()), &p);
         let body = shared::body(&mut frame, &act, &p);
         let over = shared::overlays(&mut frame, &act, &p);
         drive::end_frame();
-        // No background of its own: the sidebar and the page paint theirs over the backdrop (two
+        // No background of its own: the title bar and the page paint theirs over the backdrop (two
         // translucent layers stacked would hide its blur).
         div().size_full().relative().text_color(p.text).flex().flex_col().child(titlebar).child(body).children(over)
     }

@@ -1,10 +1,11 @@
-//! The window's parts: the sidebar, the three pages, the news line and the dialogs. The app
-//! draws its own titlebar and frame around them (each system has its own).
+//! The window's parts: the unified title bar, the three pages, the news line and the dialogs.
+//! Each system's app wraps them with its own window chrome and frame.
 
-use gpui::{AnyElement, App, ClickEvent, FontWeight, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, px};
+use gpui::{AnyElement, App, ClickEvent, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px};
 use remoteman_ui::app_window as ui;
-use remoteman_ui::components::{BtnKind, pill_badge};
-use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES};
+use remoteman_ui::components::{BtnKind, large_btn, pill_badge};
+use remoteman_ui::shell::{self, TabItem, TitleBarChrome};
+use remoteman_ui::theme::{LOOK_ACCENTS, LOOK_BACKDROPS, LOOK_THEMES, monospace_family};
 use remoteman_ui::{Palette, drive};
 
 use crate::words::{code, sentence, short_key};
@@ -142,33 +143,52 @@ pub struct Frame<'a> {
     pub extras: Extras,
 }
 
-/// The sidebar and the page, under the titlebar.
-pub fn body(frame: &mut Frame, act: &Act, p: &Palette) -> AnyElement {
-    let nav = |page: Page, label: &str| ui::nav_item(page.tag(), label, frame.page == page, p, on(act, Do::Page(page))).into_any_element();
-    let side = vec![
-        nav(Page::Sharing, "Sharing"),
-        nav(Page::Devices, "Devices"),
-        nav(Page::About, "About"),
-        div().flex_1().into_any_element(),
-        div().px(px(8.0)).pb(px(4.0)).child(state_pill(frame.host, p)).into_any_element(),
+/// The unified 52px title bar: live host status pill on the left, page tabs centered, and a quick
+/// pairing button on the right while sharing is on and pairing isn't open yet.
+pub fn title_bar(frame: &Frame, act: &Act, chrome: &TitleBarChrome, p: &Palette) -> Div {
+    let tab = |page: Page, label: &str| TabItem::new(page.tag(), label, frame.page == page, on(act, Do::Page(page)));
+    let tabs = vec![
+        tab(Page::Sharing, "Sharing"),
+        tab(Page::Devices, "Devices"),
+        tab(Page::About, "About"),
     ];
+    let right = if frame.host.sharing() && !frame.host.pairing {
+        vec![shell::bar_pill("tb-pair", "Pair a device…", false, p, on(act, Do::Pair(true))).into_any_element()]
+    } else {
+        Vec::new()
+    };
+    shell::title_bar(Some(state_pill(frame.host, p)), tabs, right, chrome, p)
+}
+
+/// The active page, centered and scrollable under the title bar.
+pub fn body(frame: &mut Frame, act: &Act, p: &Palette) -> AnyElement {
     let extras = std::mem::take(&mut frame.extras.sharing);
     let parts = match frame.page {
         Page::Sharing => sharing(frame.host, extras, act, p),
         Page::Devices => devices(frame, act, p),
         Page::About => about(frame, act, p),
     };
-    let page = div()
+    div()
         .id("page")
         .flex_1()
-        .min_w_0()
-        .h_full()
+        .min_h_0()
+        .w_full()
         .bg(p.main_bg)
         .overflow_y_scroll()
-        .child(div().w_full().max_w(px(880.0)).px(px(28.0)).pt(px(18.0)).pb(px(28.0)).flex().flex_col().gap(px(14.0)).children(parts));
-    // No background of its own: the sidebar and the page paint theirs over the backdrop (two
-    // translucent layers stacked would hide its blur).
-    div().flex_1().min_h_0().flex().child(ui::sidebar(side, p)).child(page).into_any_element()
+        .child(
+            div()
+                .w_full()
+                .max_w(px(868.0))
+                .mx_auto()
+                .px(px(28.0))
+                .pt(px(20.0))
+                .pb(px(28.0))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .children(parts),
+        )
+        .into_any_element()
 }
 
 /// The news line and the dialog, over the window. One dialog at a time: the window's own first
@@ -185,7 +205,7 @@ pub fn overlays(frame: &mut Frame, act: &Act, p: &Palette) -> Vec<AnyElement> {
     over
 }
 
-/// The state in a word or two, at the bottom of the sidebar.
+/// The host's state in a word or two, shown in the title bar.
 pub fn state_pill(host: &Host, p: &Palette) -> AnyElement {
     let (fg, bg, words) = match &host.reach {
         Reach::Asking => (p.muted, p.surface0, "Asking the host…"),
@@ -195,7 +215,7 @@ pub fn state_pill(host: &Host, p: &Palette) -> AnyElement {
         Reach::Sharing => (p.green, p.green_bg, "Sharing on"),
     };
     drive::text(words);
-    pill_badge(words, fg, bg, true).into_any_element()
+    pill_badge(words, fg, bg, true).flex_shrink_0().whitespace_nowrap().into_any_element()
 }
 
 // ---- The pages ----
@@ -481,6 +501,11 @@ fn update_notice(host: &Host, u: &Update, c: &mut Cards, act: &Act, p: &Palette)
 
 // ---- The dialogs ----
 
+fn dialog_button(id: &str, label: &str, kind: BtnKind, p: &Palette, act: &Act, what: Do) -> AnyElement {
+    let press = drive::pressable(label, true, on(act, what));
+    large_btn(SharedString::from(id.to_owned()), label, kind, true, p, move |e, w, cx| press(e, w, cx)).into_any_element()
+}
+
 fn draw_dialog(dialog: &Dialog, act: &Act, p: &Palette) -> AnyElement {
     match dialog {
         Dialog::Pair { name, code: shown, key } => {
@@ -491,12 +516,15 @@ fn draw_dialog(dialog: &Dialog, act: &Act, p: &Palette) -> AnyElement {
                 dialog_words(&format!("It shows {shown} if it is the device in front of you."), p),
                 div()
                     .w_full()
-                    .py(px(6.0))
-                    .rounded(px(10.0))
+                    .py(px(10.0))
+                    .rounded(px(14.0))
                     .bg(p.well_bg)
+                    .border_1()
+                    .border_color(p.border)
                     .flex()
                     .justify_center()
-                    .text_size(px(40.0))
+                    .font_family(monospace_family())
+                    .text_size(px(36.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text)
                     .child(shown.clone())
@@ -509,8 +537,8 @@ fn draw_dialog(dialog: &Dialog, act: &Act, p: &Palette) -> AnyElement {
                 &format!("Pair with {name}?"),
                 body,
                 vec![
-                    ui::button("pair-refuse", "Refuse", BtnKind::Secondary, true, p, on(act, Do::Answer(false))),
-                    ui::button("pair-accept", "Codes match", BtnKind::Primary, true, p, on(act, Do::Answer(true))),
+                    dialog_button("pair-refuse", "Refuse", BtnKind::Secondary, p, act, Do::Answer(false)),
+                    dialog_button("pair-accept", "Codes match", BtnKind::Primary, p, act, Do::Answer(true)),
                 ],
                 p,
             )
@@ -519,8 +547,8 @@ fn draw_dialog(dialog: &Dialog, act: &Act, p: &Palette) -> AnyElement {
             &format!("Revoke {name}?"),
             vec![dialog_words("It is disconnected if it is connected now, and has to be paired again before it can connect.", p)],
             vec![
-                ui::button("revoke-cancel", "Cancel", BtnKind::Secondary, true, p, on(act, Do::Revoked(false))),
-                ui::button("revoke-yes", "Revoke", BtnKind::Danger, true, p, on(act, Do::Revoked(true))),
+                dialog_button("revoke-cancel", "Cancel", BtnKind::Secondary, p, act, Do::Revoked(false)),
+                dialog_button("revoke-yes", "Revoke", BtnKind::Danger, p, act, Do::Revoked(true)),
             ],
             p,
         ),
@@ -528,8 +556,8 @@ fn draw_dialog(dialog: &Dialog, act: &Act, p: &Palette) -> AnyElement {
             &format!("Install remoteman host {newer} now?"),
             vec![dialog_words(&format!("{device} is connected. Installing disconnects it, and no device can connect for a minute or two while the host restarts."), p)],
             vec![
-                ui::button("install-no", "Not now", BtnKind::Secondary, true, p, on(act, Do::Installed(false))),
-                ui::button("install-yes", "Disconnect and install", BtnKind::Primary, true, p, on(act, Do::Installed(true))),
+                dialog_button("install-no", "Not now", BtnKind::Secondary, p, act, Do::Installed(false)),
+                dialog_button("install-yes", "Disconnect and install", BtnKind::Primary, p, act, Do::Installed(true)),
             ],
             p,
         ),
