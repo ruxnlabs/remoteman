@@ -366,6 +366,30 @@ impl GamingModePolicy {
         GAMING_WAN_1440P60_CEILING
     }
 
+    /// Effective Gaming Mode wire bitrate in bits/s for an explicit user cap (`0` = automatic).
+    ///
+    /// - WAN (`rtt_us >= 8 ms`): clamps explicit caps down to `ceiling` (never raising a lower
+    ///   user cap) and uses `ceiling` when automatic (`0`).
+    /// - LAN (`rtt_us < 8 ms`): preserves any explicit user choice (including `200`/`300`/`500 Mb/s`
+    ///   overrides), falling back to the `150 Mb/s` default ceiling when automatic (`0`).
+    pub fn effective_bitrate_limit(
+        user_bitrate_limit: u32,
+        width: u32,
+        height: u32,
+        refresh: u32,
+        rtt_us: u64,
+    ) -> u32 {
+        let ceiling = Self::target_bitrate_ceiling(width, height, refresh, rtt_us);
+        if user_bitrate_limit == 0 {
+            return ceiling;
+        }
+        if Self::is_wan(rtt_us) {
+            user_bitrate_limit.min(ceiling)
+        } else {
+            user_bitrate_limit
+        }
+    }
+
     /// Filter and order hardware decoders for Gaming Mode:
     /// - Removes `Chroma::C444`.
     /// - Places `Codec::Av1` 4:2:0 ahead of `Codec::Hevc` 4:2:0.
@@ -439,12 +463,13 @@ impl GamingModePolicy {
     pub fn compute_gaming_plan(input: &GamingPlanInput) -> GamingPlan {
         let downscale_size = Self::wan_downscale_size(input.width, input.height, input.rtt_us);
         let (eff_w, eff_h) = downscale_size.unwrap_or((input.width, input.height));
-        let ceiling = Self::target_bitrate_ceiling(eff_w, eff_h, input.refresh, input.rtt_us);
-        let bitrate_limit = if input.current_bitrate_limit > 0 {
-            input.current_bitrate_limit.min(ceiling)
-        } else {
-            ceiling
-        };
+        let bitrate_limit = Self::effective_bitrate_limit(
+            input.current_bitrate_limit,
+            eff_w,
+            eff_h,
+            input.refresh,
+            input.rtt_us,
+        );
         let decoders = Self::prioritize_decoders(
             &input.available_decoders,
             input.hdr_active,
@@ -693,6 +718,32 @@ mod tests {
         assert_eq!(lan_low_cap.bitrate_limit, 20_000_000);
         assert_eq!(lan_low_cap.downscale_size, None);
         assert!(lan_low_cap.gaming_hint);
+
+        // Explicit LAN overrides above 150 Mbps are preserved (not clamped down).
+        let lan_300 = compute_gaming_plan(&GamingPlanInput {
+            width: 2560,
+            height: 1440,
+            refresh: 120,
+            rtt_us: 2_000,
+            current_bitrate_limit: 300_000_000,
+            available_decoders: all_10bit_decoders(),
+            hdr_active: false,
+            prefer_8bit_sdr: false,
+        });
+        assert_eq!(lan_300.bitrate_limit, 300_000_000);
+        let lan_500 = compute_gaming_plan(&GamingPlanInput {
+            width: 2560,
+            height: 1440,
+            refresh: 120,
+            rtt_us: 2_000,
+            current_bitrate_limit: 500_000_000,
+            available_decoders: all_10bit_decoders(),
+            hdr_active: false,
+            prefer_8bit_sdr: false,
+        });
+        assert_eq!(lan_500.bitrate_limit, 500_000_000);
+        assert_eq!(GamingModePolicy::effective_bitrate_limit(0, 2560, 1440, 120, 2_000), 150_000_000);
+        assert_eq!(GamingModePolicy::effective_bitrate_limit(300_000_000, 1920, 1080, 60, 30_000), 25_000_000);
 
         let wan_low_cap = compute_gaming_plan(&GamingPlanInput {
             width: 1920,

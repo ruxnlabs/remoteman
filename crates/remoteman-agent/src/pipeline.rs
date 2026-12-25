@@ -85,14 +85,14 @@ enum WaitOutcome {
 /// Default host convert+encode lead-time estimate before the first frame is measured (4 ms).
 const DEFAULT_ENCODE_EWMA_US: u64 = 4_000;
 /// Minimum client decode+present headroom applied even for legacy viewers sending smaller margins.
-const MIN_VSYNC_MARGIN_US: u64 = 4_500;
+const MIN_VSYNC_MARGIN_US: u64 = 3_500;
 /// Maximum client decode+present headroom accepted from a viewer `VsyncDatagram`.
 const MAX_VSYNC_MARGIN_US: u64 = 20_000;
 /// Upper bound on total capture-to-present lead time (150 ms).
 const MAX_VSYNC_LEAD_US: u64 = 150_000;
 
 /// Compute total capture-to-present lead time in microseconds:
-/// `one_way (rtt/2) + encode_ewma + pacer_spread + max(margin, 4_500)`, clamped to `<= 150 ms`.
+/// `one_way (rtt/2) + encode_ewma + pacer_spread + max(margin, 3_500)`, clamped to `<= 150 ms`.
 fn vsync_lead_us(rtt_us: u64, encode_ewma_us: u64, pacer_spread_us: u64, margin_us: u32) -> u64 {
     let one_way_us = rtt_us.min(300_000) / 2;
     let encode_us = encode_ewma_us.min(20_000);
@@ -828,9 +828,9 @@ mod tests {
 
     #[test]
     fn capture_pacer_compensates_wan_rtt_encode_and_pacer_lead_time() {
-        // Legacy viewer sends margin_us = 2_500 -> floored to 4_500 us.
-        // 32 ms RTT (16 ms one-way) + 4 ms encode + 4_166 us clean WAN pacer + 4_500 us margin = 28_666 us.
-        assert_eq!(vsync_lead_us(32_000, 4_000, 4_166, 2_500), 28_666);
+        // Legacy viewer sends margin_us = 2_500 -> floored to 3_500 us.
+        // 32 ms RTT (16 ms one-way) + 4 ms encode + 4_166 us clean WAN pacer + 3_500 us margin = 27_666 us.
+        assert_eq!(vsync_lead_us(32_000, 4_000, 4_166, 2_500), 27_666);
         // Live viewer margin 5_500 us is preserved verbatim.
         assert_eq!(vsync_lead_us(32_000, 4_000, 4_166, 5_500), 29_666);
         // Extreme RTT/encode/pacer inputs clamp cleanly to <= 150_000 us.

@@ -262,19 +262,13 @@ impl DirectWireInput {
     }
 }
 
-/// Best live RTT estimate in microseconds from [`Client`], prioritizing the latest ping pong.
+/// Effective path RTT in microseconds for [`Client`], ignoring stale connect-burst P50 spikes
+/// on a verified healthy LAN link while preserving real WAN P50 and sustained LAN congestion.
 pub fn live_rtt_us(client: &Client) -> u64 {
-    if let Some(us) = client.latest_round_trip_us() {
-        return us as u64;
-    }
-    let wan = client.wan_stats();
-    if wan.rtt_p50_us > 0 {
-        wan.rtt_p50_us
-    } else if wan.rtt_min_us > 0 {
-        wan.rtt_min_us
-    } else {
-        client.stats().round_trip_us as u64
-    }
+    let ws = client.wan_stats();
+    let latest_us = client.latest_round_trip_us().map_or(0, u64::from);
+    let min_us = if ws.rtt_min_us > 0 { ws.rtt_min_us } else { u64::from(client.stats().round_trip_us) };
+    remoteman_core::wan_input::effective_rtt_us(min_us, ws.rtt_p50_us, latest_us)
 }
 
 fn current_client() -> Option<Arc<Client>> {
@@ -300,8 +294,9 @@ pub fn poll_coalescer() {
         return;
     };
     let mut dw = COALESCER.0.lock().unwrap();
-    if let Some(rtt) = client.latest_round_trip_us() {
-        dw.set_rtt_us(rtt as u64);
+    let rtt = live_rtt_us(&client);
+    if rtt > 0 {
+        dw.set_rtt_us(rtt);
     }
     dw.poll_due(Instant::now(), &mut ClientSink(&client));
 }
@@ -474,8 +469,9 @@ impl Thread {
     fn flush_and_send(&self, event: Event) {
         let Some(c) = current_client() else { return };
         let mut dw = COALESCER.0.lock().unwrap();
-        if let Some(rtt) = c.latest_round_trip_us() {
-            dw.set_rtt_us(rtt as u64);
+        let rtt = live_rtt_us(&c);
+        if rtt > 0 {
+            dw.set_rtt_us(rtt);
         }
         dw.flush_before_event(event, Instant::now(), &mut ClientSink(&c));
     }
@@ -484,8 +480,9 @@ impl Thread {
         let Some(c) = current_client() else { return };
         let (lock, cv) = &*COALESCER;
         let mut dw = lock.lock().unwrap();
-        if let Some(rtt) = c.latest_round_trip_us() {
-            dw.set_rtt_us(rtt as u64);
+        let rtt = live_rtt_us(&c);
+        if rtt > 0 {
+            dw.set_rtt_us(rtt);
         }
         if dw.push_relative(dx, dy, Instant::now(), &mut ClientSink(&c)) {
             cv.notify_one();
@@ -496,8 +493,9 @@ impl Thread {
         let Some(c) = current_client() else { return };
         let (lock, cv) = &*COALESCER;
         let mut dw = lock.lock().unwrap();
-        if let Some(rtt) = c.latest_round_trip_us() {
-            dw.set_rtt_us(rtt as u64);
+        let rtt = live_rtt_us(&c);
+        if rtt > 0 {
+            dw.set_rtt_us(rtt);
         }
         if dw.push_absolute(x, y, Instant::now(), &mut ClientSink(&c)) {
             cv.notify_one();
@@ -507,8 +505,9 @@ impl Thread {
     fn flush_and_send_button(&self, held: bool, place: Option<(f32, f32)>, button: Button, down: bool) {
         let Some(c) = current_client() else { return };
         let mut dw = COALESCER.0.lock().unwrap();
-        if let Some(rtt) = c.latest_round_trip_us() {
-            dw.set_rtt_us(rtt as u64);
+        let rtt = live_rtt_us(&c);
+        if rtt > 0 {
+            dw.set_rtt_us(rtt);
         }
         dw.flush_before_button(held, place, button, down, Instant::now(), &mut ClientSink(&c));
     }

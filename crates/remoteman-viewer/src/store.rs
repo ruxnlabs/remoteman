@@ -691,13 +691,32 @@ pub struct GamingSnapshot {
     pub restore_display: Option<Display>,
     /// Original ordered decoder offer list from before Gaming Mode.
     pub original_decoders: Vec<Mode>,
-    /// Active Gaming Mode bitrate ceiling in bits/s (before user-cap clamping), so live bitrate
-    /// changes while Gaming Mode is on remain bounded by the gaming ceiling.
+    /// Active Gaming Mode bitrate ceiling in bits/s (enforced on WAN; used as the default when
+    /// Automatic `0` is selected on LAN).
     pub ceiling_bps: u32,
+    /// Whether the link RTT classified this Gaming Mode activation as WAN (`>= 8 ms`).
+    pub is_wan: bool,
     /// Effective target bitrate sent on enable, in bits/s.
     pub active_bitrate_bps: u32,
     /// Downscaled `(width, height)` requested on WAN, if any.
     pub downscaled: Option<(u32, u32)>,
+}
+
+impl GamingSnapshot {
+    /// Effective wire bitrate in bits/s for a live bitrate selection (`0` = automatic)
+    /// while Gaming Mode is active: WAN clamps to `ceiling_bps`, while LAN preserves any
+    /// explicit user override (including `200`/`300`/`500 Mb/s`) and defaults to
+    /// `ceiling_bps` when automatic (`0`).
+    pub fn effective_bitrate_bps(&self, megabits: u32) -> u32 {
+        let raw_bps = megabits.saturating_mul(1_000_000);
+        if raw_bps == 0 {
+            self.ceiling_bps
+        } else if self.is_wan {
+            raw_bps.min(self.ceiling_bps)
+        } else {
+            raw_bps
+        }
+    }
 }
 
 /// Compute the live Gaming Mode 2.0 `Message::Configure` enable message and restore snapshot
@@ -761,6 +780,7 @@ pub fn build_gaming_enable(
         restore_display,
         original_decoders,
         ceiling_bps,
+        is_wan: GamingModePolicy::is_wan(rtt_us),
         active_bitrate_bps: plan.bitrate_limit,
         downscaled: plan.downscale_size,
     };
@@ -900,6 +920,9 @@ mod tests {
         assert_eq!(snap.downscaled, Some((1920, 1080)));
         assert_eq!(snap.active_bitrate_bps, 25_000_000);
         assert_eq!(snap.ceiling_bps, 25_000_000);
+        assert!(snap.is_wan);
+        assert_eq!(snap.effective_bitrate_bps(300), 25_000_000);
+        assert_eq!(snap.effective_bitrate_bps(0), 25_000_000);
         assert_eq!(snap.restore_display, Some(base_4k));
         match enable {
             Message::Configure { display, bitrate, decoders: decs, adapt, gaming } => {
@@ -940,11 +963,28 @@ mod tests {
         let (lan_enable, lan_snap) = build_gaming_enable(base_4k, Some((3840, 2160, 120)), 2_000, 20, &decoders, sharp_order.clone(), false).unwrap();
         assert_eq!(lan_snap.downscaled, None);
         assert_eq!(lan_snap.ceiling_bps, 150_000_000);
+        assert!(!lan_snap.is_wan);
+        assert_eq!(lan_snap.effective_bitrate_bps(300), 300_000_000);
+        assert_eq!(lan_snap.effective_bitrate_bps(0), 150_000_000);
         assert_eq!(lan_snap.active_bitrate_bps, 20_000_000);
         match lan_enable {
             Message::Configure { display, bitrate, gaming, .. } => {
                 assert_eq!(display, None);
                 assert_eq!(bitrate, Some(20_000_000));
+                assert_eq!(gaming, Some(true));
+            }
+            other => panic!("expected Configure, got {other:?}"),
+        }
+
+        // LAN with explicit 300 Mbps user override: preserves 300 Mbps (not clamped to 150 Mbps).
+        let (lan_override, lan_override_snap) = build_gaming_enable(base_4k, Some((3840, 2160, 120)), 2_000, 300, &decoders, sharp_order.clone(), false).unwrap();
+        assert!(!lan_override_snap.is_wan);
+        assert_eq!(lan_override_snap.ceiling_bps, 150_000_000);
+        assert_eq!(lan_override_snap.active_bitrate_bps, 300_000_000);
+        match lan_override {
+            Message::Configure { display, bitrate, gaming, .. } => {
+                assert_eq!(display, None);
+                assert_eq!(bitrate, Some(300_000_000));
                 assert_eq!(gaming, Some(true));
             }
             other => panic!("expected Configure, got {other:?}"),
