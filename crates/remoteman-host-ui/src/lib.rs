@@ -1,5 +1,5 @@
-//! Remoteman Host's window, the same on every system: the unified title bar (Sharing, Devices,
-//! About), the three pages, the news line and the dialogs, in Guesthouse's look with the design's
+//! Remoteman Host's window, the same on every system: the unified title bar (Overview, Devices,
+//! Settings), the three pages, the news line and the dialogs, in Guesthouse's look with the design's
 //! words (docs/design/windows/Host*.dc.html).
 //!
 //! Each system's app keeps its own state and its own way to its host. It fills in a `Host` with
