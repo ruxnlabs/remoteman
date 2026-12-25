@@ -193,8 +193,9 @@ final class RefreshMeter {
             return lastNs != 0 && DispatchTime.now().uptimeNanoseconds - lastNs < 250_000_000
         }
 
-        /// Movement not sent yet, when the last went, and whether a send is already due.
-        private var sum: (Float, Float) = (0, 0)
+        /// Movement not sent yet (in Double for zero sub-pixel drift on high-rate WAN bursts),
+        /// when the last went, and whether a send is already due.
+        private var sum: (Double, Double) = (0, 0)
         private var sentNs: UInt64 = 0
         private var dueNs: UInt64?
         private var flushTimer: DispatchSourceTimer?
@@ -233,8 +234,8 @@ final class RefreshMeter {
                 guard self.captureID == captureID else { self.lock.unlock(); return }
                 self.lastNs = now
                 // Up is positive here; down is on the computer.
-                self.sum.0 += dx
-                self.sum.1 -= dy
+                self.sum.0 += Double(dx)
+                self.sum.1 -= Double(dy)
                 // Immediate send on LAN (<8 ms RTT); strict 0-leeway timer for WAN coalescing
                 // (2 ms moderate WAN, 4 ms higher WAN). Flushed immediately before any button or key edge.
                 let interval = self.coalesceNs
@@ -293,7 +294,7 @@ final class RefreshMeter {
             Self.countLock.lock()
             Self.counts.sent += 1
             Self.countLock.unlock()
-            send(dx: dx, dy: dy, source: .raw, now: sentNs)
+            send(dx: Float(dx), dy: Float(dy), source: .raw, now: sentNs)
         }
 
         func fallback(dx: Float, dy: Float) {
@@ -1006,7 +1007,7 @@ final class RefreshMeter {
             lastFreeWire = wire
             pendingPointer = wire
             let now = CACurrentMediaTime()
-            let pace: CFTimeInterval = wanRttUs >= 20_000 ? 0.004 : (wanRttUs >= 8_000 ? 0.002 : 0.00025)
+            let pace: CFTimeInterval = wanRttUs >= 20_000 ? 0.004 : (wanRttUs >= 8_000 ? 0.002 : 0)
             if now - pointerSentAt >= pace { flushPointer() }
         }
 

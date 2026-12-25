@@ -294,6 +294,15 @@ pub struct Engine {
     pads: Option<Arc<Pads<Client>>>,
 }
 
+/// Effective path RTT in microseconds for `client`, ignoring stale connect-burst P50 spikes on a
+/// verified healthy LAN link while preserving real WAN P50 and sustained LAN congestion.
+fn effective_rtt_us(client: &Client) -> u64 {
+    let ws = client.wan_stats();
+    let latest_us = client.latest_round_trip_us().map_or(0, u64::from);
+    let min_us = if ws.rtt_min_us > 0 { ws.rtt_min_us } else { u64::from(client.stats().round_trip_us) };
+    remoteman_core::wan_input::effective_rtt_us(min_us, ws.rtt_p50_us, latest_us)
+}
+
 impl Engine {
     pub fn new(args: Args) -> Self {
         let store = Store::load(&args.state);
@@ -1250,7 +1259,7 @@ impl Engine {
                 l.bitrate,
                 l.hdr || crate::present::LIGHT.lock().unwrap().is_some(),
                 *l.session.shared.format.lock().unwrap(),
-                crate::input::live_rtt_us(&l.session.client),
+                effective_rtt_us(&l.session.client),
                 l.offers("configure"),
             )
         }) else {
@@ -1907,7 +1916,7 @@ impl Engine {
             self.want_fullscreen = Some(!self.fullscreen);
         }
         if let Some(live) = self.live.as_ref() {
-            crate::input::set_rtt_us(crate::input::live_rtt_us(&live.session.client));
+            crate::input::set_rtt_us(effective_rtt_us(&live.session.client));
         }
         crate::input::poll_coalescer();
         // Game controllers: the computer's while it lists `gamepad`, the setting is on, and its

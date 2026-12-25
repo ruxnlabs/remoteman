@@ -296,14 +296,19 @@ impl PointerSink for Client {
     }
 }
 
-/// Latest measured path RTT in microseconds (falls back to shortest observed RTT before a recent
-/// pong sample is stamped).
+/// Effective path RTT in microseconds for `client`, matching Swift `GamingMode.effectiveRttUs`
+/// so transient connect-burst P50 spikes never push a healthy LAN into WAN mode.
+fn effective_rtt_us(client: &Client) -> u64 {
+    let ws = client.wan_stats();
+    let latest_us = client.latest_round_trip_us().map_or(0, u64::from);
+    let min_us = if ws.rtt_min_us > 0 { ws.rtt_min_us } else { u64::from(client.stats().round_trip_us) };
+    remoteman_core::wan_input::effective_rtt_us(min_us, ws.rtt_p50_us, latest_us)
+}
+
+/// Latest measured path RTT in microseconds (delegates to [`effective_rtt_us`]).
 #[allow(dead_code)]
 pub fn latest_rtt_us(client: &Client) -> u64 {
-    client
-        .latest_round_trip_us()
-        .map(u64::from)
-        .unwrap_or_else(|| u64::from(client.stats().round_trip_us))
+    effective_rtt_us(client)
 }
 
 /// Current host session time in microseconds (0 until clocks synchronize).
@@ -358,7 +363,7 @@ pub fn apply_gaming_mode(
     if !client.host_has_feature("configure") {
         return false;
     }
-    let rtt_us = latest_rtt_us(client);
+    let rtt_us = effective_rtt_us(client);
     let msg = state.set_gaming_mode(
         on,
         width,
@@ -815,6 +820,22 @@ mod tests {
         let events = sink.events.lock().unwrap();
         assert_eq!(events.last(), Some(&("abs", 0.60, 0.5)));
         drop(events);
+        pipe.stop();
+    }
+
+    #[test]
+    fn pointer_pipeline_relative_immediate_on_lan() {
+        let sink = Arc::new(MockSink::default());
+        let pipe = PointerPipeline::new(Arc::clone(&sink));
+
+        // LAN (< 8 ms): 0 us immediate emission for every relative move in hardware order.
+        pipe.push_relative(1.5, -0.5, 300);
+        pipe.push_relative(2.0, 1.0, 300);
+        pipe.push_relative(-0.5, 0.25, 7_999);
+        assert_eq!(
+            sink.events.lock().unwrap().as_slice(),
+            &[("fps", 1.5, -0.5), ("fps", 2.0, 1.0), ("fps", -0.5, 0.25)]
+        );
         pipe.stop();
     }
 }
