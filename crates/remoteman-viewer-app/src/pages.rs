@@ -601,6 +601,25 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             .chain(s.get("local_pointer").map(|_| {
                 setting("Draw the pointer on this Mac", "Instant local cursor; applies next connection.", Some(toggle(cx, "local-pointer", "Draw the pointer on this Mac", s.b("local_pointer"), true, &p, flag("local-pointer"))), true, false, &p)
             }))
+            .chain(s.get("input_monitoring").map(|_| {
+                let granted = s.b("input_monitoring");
+                let note = s.s("input_monitoring_note");
+                let control = if granted {
+                    pill_badge("Enabled", p.green, p.green_bg, true).into_any_element()
+                } else {
+                    button_named(
+                        "input-monitoring",
+                        "Enable…",
+                        "Direct mouse & keyboard input",
+                        BtnKind::Secondary,
+                        true,
+                        &p,
+                        Viewer::act(cx, "request-input-monitoring", Value::Null),
+                    )
+                    .into_any_element()
+                };
+                setting("Direct mouse & keyboard input", note, Some(control), true, false, &p)
+            }))
             .chain(s.get("scroll_speed").map(|options| {
                 setting("Scroll speed", "", Some(choice(v, cx, options, "Scroll speed", "scroll-speed", None, true)), true, false, &p)
             }))

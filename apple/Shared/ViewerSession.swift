@@ -2144,7 +2144,7 @@ final class ViewerSession: ObservableObject {
             private let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/remoteman-viewer.log")
             private var handle: FileHandle?
             private var half = false
-            private var mouse = (said: 0, sent: 0)
+            private var mouse = RawMouse.Counts()
             private var pendingPresentation = VideoRenderer.PresentationTelemetry()
             private let stamp: ISO8601DateFormatter = {
                 let f = ISO8601DateFormatter()
@@ -2181,6 +2181,10 @@ final class ViewerSession: ObservableObject {
                 let gpuToDispP95 = pct(pres.gpuToDispMs, 0.95)
                 let gapP99 = pct(pres.presentedGapsMs, 0.99)
                 let gapMax = pres.presentedGapsMs.max() ?? .nan
+                let cbLagP50 = pct(pres.presentCbLagMs, 0.5)
+                let inflightSorted = pres.inFlightAtCommit.sorted()
+                let inflightP50 = inflightSorted.isEmpty ? "-" : "\(inflightSorted[inflightSorted.count / 2])"
+                let inflightMax = inflightSorted.last.map(String.init) ?? "-"
                 let gridStr = pres.gridRuns.map(String.init) ?? "-"
                 let timing = s.frameLatency.map { summary in
                     let frame = summary.median
@@ -2199,8 +2203,9 @@ final class ViewerSession: ObservableObject {
                     + " gpu_to_disp_p50=\(f(gpuToDispP50, 2))ms gpu_to_disp_p95=\(f(gpuToDispP95, 2))ms"
                     + " gap_p99=\(f(gapP99, 2))ms gap_max=\(f(gapMax, 2))ms grid_runs=\(gridStr)"
                     + " metalfx=\(pres.metalFX ? 1 : 0) inflight_max=\(pres.inFlightLimit)"
+                    + " inflight_cur=\(inflightP50)/\(inflightMax) cb_lag_p50=\(f(cbLagP50, 2))ms"
                     + timing
-                    + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
+                    + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent) mouse_hid=\(mouse.hid) mouse_gc=\(mouse.gc) mouse_fps=\(mouse.fps) mouse_tracked=\(mouse.tracked)\n"
                 if handle == nil {
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
                     if size > 4_000_000 { try? FileManager.default.removeItem(at: url) }

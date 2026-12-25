@@ -302,6 +302,8 @@ final class VideoRenderer {
         var gridRuns: Int?
         var metalFX = false
         var inFlightLimit = 0
+        var inFlightAtCommit: [Int] = []
+        var presentCbLagMs: [Double] = []
 
         mutating func append(_ other: PresentationTelemetry) {
             pendingMs.append(contentsOf: other.pendingMs)
@@ -311,6 +313,8 @@ final class VideoRenderer {
             gridRuns = other.gridRuns ?? gridRuns
             metalFX = other.metalFX
             inFlightLimit = other.inFlightLimit
+            inFlightAtCommit.append(contentsOf: other.inFlightAtCommit)
+            presentCbLagMs.append(contentsOf: other.presentCbLagMs)
         }
     }
 
@@ -505,56 +509,21 @@ final class VideoRenderer {
     private var refreshDuration: Double = 0
     private var lastDrawCommitTime: Double = 0
     private var lastVideoDrawCommitTime: Double = 0
-    private var lastCommittedVBlankTarget: Double = 0
-    private var vblankPaceTimer: DispatchSourceTimer?
     private var nextInFlightID: UInt64 = 0
     private var inFlightDeadlines: [UInt64: UInt64] = [:]
     private var inFlightDrawables: Int { inFlightDeadlines.count }
     private var watchdogScheduled = false
     private var cursorDeadlineScheduled = false
-
-    deinit {
-        vblankPaceTimer?.cancel()
-    }
-
-    // Called with `lock` held. Returns the earliest upcoming VBlank target achievable given
-    // submission + MetalFX GPU lead time on high-refresh displays (>= ~118 Hz).
-    private func nextVBlankTargetLocked(now: Double) -> (target: Double, lead: Double)? {
-        guard refreshTarget > 0, refreshDuration > 0, refreshDuration <= 0.0085 else { return nil }
-        let lead = min(0.0015, 0.36 * refreshDuration)
-        var target = refreshTarget
-        if target <= now + lead {
-            let steps = floor((now + lead - target) / refreshDuration) + 1
-            target += steps * refreshDuration
-        }
-        return (target, lead)
-    }
-
-    // Called with `lock` held. Arms a strict 0-leeway timer on `presentQueue` to retry
-    // scheduling right after the current VBlank's submission cutoff.
-    private func scheduleVBlankPaceLocked(fireAt: Double, now: Double) {
-        let timer: DispatchSourceTimer
-        if let existing = vblankPaceTimer {
-            timer = existing
-        } else {
-            let created = DispatchSource.makeTimerSource(flags: .strict, queue: presentQueue)
-            created.setEventHandler { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                if self.pending != nil || self.needsRedraw {
-                    self.scheduleDrawLocked()
-                }
-                self.lock.unlock()
-            }
-            created.resume()
-            vblankPaceTimer = created
-            timer = created
-        }
-        let delay = max(0.0002, fireAt - now)
-        timer.schedule(deadline: .now() + delay, repeating: .never, leeway: .nanoseconds(0))
-    }
+    private static let inFlightLimitOverride: Int? = {
+        guard let raw = ProcessInfo.processInfo.environment["REMOTEMAN_INFLIGHT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let v = Int(raw), (1...3).contains(v) else { return nil }
+        return v
+    }()
 
     private func maxInFlightDrawablesLocked() -> Int {
+        if let override = Self.inFlightLimitOverride {
+            return override
+        }
         if refreshDuration > 0 && refreshDuration <= Self.highRefreshPeriodThreshold {
             return Self.highRefreshMaxInFlightDrawables
         }
@@ -702,6 +671,8 @@ final class VideoRenderer {
     private var pendingMsLog: [Double] = []
     private var gpuDurationLog: [Double] = []
     private var gpuToDispLog: [Double] = []
+    private var inFlightAtCommitLog: [Int] = []
+    private var presentCbLagLog: [Double] = []
     private var presentedTimesNsLog: [UInt64] = []
     private var lastPresentedTimeNs: UInt64 = 0
     private var telemetryPairSeq: UInt64 = 0
@@ -720,11 +691,15 @@ final class VideoRenderer {
         t.pendingMs = pendingMsLog
         t.gpuMs = gpuDurationLog
         t.gpuToDispMs = gpuToDispLog
+        t.inFlightAtCommit = inFlightAtCommitLog
+        t.presentCbLagMs = presentCbLagLog
         let rawTimes = presentedTimesNsLog
         let prevTime = lastPresentedTimeNs
         pendingMsLog = []
         gpuDurationLog = []
         gpuToDispLog = []
+        inFlightAtCommitLog = []
+        presentCbLagLog = []
         presentedTimesNsLog = []
         t.metalFX = lastFrameUsedMetalFX
         #if os(macOS)
@@ -999,14 +974,13 @@ final class VideoRenderer {
             cursorStamp = nil
             lastDrawCommitTime = 0
             lastVideoDrawCommitTime = 0
-            lastCommittedVBlankTarget = 0
-            vblankPaceTimer?.cancel()
-            vblankPaceTimer = nil
             inFlightDeadlines.removeAll(keepingCapacity: true)
         #endif
         pendingMsLog = []
         gpuDurationLog = []
         gpuToDispLog = []
+        inFlightAtCommitLog = []
+        presentCbLagLog = []
         presentedTimesNsLog = []
         lastPresentedTimeNs = 0
         telemetryPairs.removeAll(keepingCapacity: true)
@@ -1264,34 +1238,6 @@ final class VideoRenderer {
                     return
                 }
             }
-            var prevCommittedVBlankTarget: Double = 0
-            if Self.onArrival && pending != nil {
-                let nowCommitCheck = CACurrentMediaTime()
-                if let (target, lead) = nextVBlankTargetLocked(now: nowCommitCheck) {
-                    let minSpacing = 0.70 * refreshDuration
-                    let tooSoon = lastVideoDrawCommitTime > 0
-                        && nowCommitCheck >= lastVideoDrawCommitTime
-                        && (nowCommitCheck - lastVideoDrawCommitTime) < minSpacing
-                    let sameVBlank = lastCommittedVBlankTarget > 0
-                        && target >= lastCommittedVBlankTarget - refreshDuration * 2
-                        && lastCommittedVBlankTarget <= nowCommitCheck + 0.1
-                        && target <= lastCommittedVBlankTarget + 0.5 * refreshDuration
-                    if sameVBlank || tooSoon {
-                        var fireAt = nowCommitCheck + 0.0002
-                        if sameVBlank {
-                            fireAt = max(fireAt, lastCommittedVBlankTarget - lead + 0.00015)
-                        }
-                        if tooSoon {
-                            fireAt = max(fireAt, lastVideoDrawCommitTime + minSpacing)
-                        }
-                        scheduleVBlankPaceLocked(fireAt: fireAt, now: nowCommitCheck)
-                        lock.unlock()
-                        return
-                    }
-                    prevCommittedVBlankTarget = lastCommittedVBlankTarget
-                    lastCommittedVBlankTarget = target
-                }
-            }
         #endif
         #if REMOTEMAN_METAL_STATS
             let ticket = pending.map { _ in presentationDiagnostics.beginFrame() }
@@ -1307,6 +1253,9 @@ final class VideoRenderer {
             return
         }
         #if os(macOS)
+            if fresh != nil && inFlightAtCommitLog.count < 2_000 {
+                inFlightAtCommitLog.append(inFlightDrawables)
+            }
             nextInFlightID &+= 1
             let flightID = nextInFlightID
             inFlightDeadlines[flightID] = drawStartNs &+ Self.inFlightWatchdogNs
@@ -1335,7 +1284,6 @@ final class VideoRenderer {
             lock.lock()
             #if os(macOS)
                 inFlightDeadlines.removeValue(forKey: flightID)
-                if fresh != nil { lastCommittedVBlankTarget = prevCommittedVBlankTarget }
             #endif
             if let fresh, pending == nil { pending = fresh }
             if redraw || fresh != nil { needsRedraw = true }
@@ -1371,6 +1319,7 @@ final class VideoRenderer {
             #endif
             let trackTelemetry = fresh != nil && !keep.isEmpty
             drawable.addPresentedHandler { [weak self] d in
+                let handlerNow = CACurrentMediaTime()
                 guard let self else { return }
                 let presentedTime = d.presentedTime
                 let validTime = presentedTime.isFinite && presentedTime > 0
@@ -1387,8 +1336,12 @@ final class VideoRenderer {
                 #if !targetEnvironment(simulator)
                     if validTime {
                         if trackTelemetry, let ns = UInt64(exactly: (presentedTime * 1e9).rounded()), ns > 0 {
+                            let cbLagMs = (handlerNow - presentedTime) * 1000
                             self.lock.lock()
                             if self.presentedTimesNsLog.count < 2_000 { self.presentedTimesNsLog.append(ns) }
+                            if cbLagMs >= 0 && cbLagMs < 1_000 && self.presentCbLagLog.count < 2_000 {
+                                self.presentCbLagLog.append(cbLagMs)
+                            }
                             self.recordTelemetryPairLocked(seq: pairSeq, presented: presentedTime)
                             self.lock.unlock()
                         }

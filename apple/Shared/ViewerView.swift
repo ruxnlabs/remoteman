@@ -106,6 +106,8 @@ final class RefreshMeter {
         private let queue = DispatchQueue(label: "remoteman.raw-mouse", qos: .userInteractive)
         private let lock = NSLock()
         private var client: CoreClient?
+        private let hidMouse = RawHidMouse()
+        private var hidLastNs: UInt64 = 0
         private var lastNs: UInt64 = 0
         private var connected: NSObjectProtocol?
         private var on = false
@@ -137,16 +139,25 @@ final class RefreshMeter {
         func start(_ client: CoreClient?, output: VideoRenderer?, redraw: @escaping () -> Void) {
             guard !on else { return }
             on = true
-            lock.withLock {
-                captureID = UUID()
+            let cid: UUID = lock.withLock {
+                let id = UUID()
+                captureID = id
                 self.client = client
                 self.output = output
                 self.redraw = redraw
+                return id
+            }
+            _ = hidMouse.start { [weak self] dx, dy in
+                self?.receiveHid(dx: dx, dy: dy, captureID: cid)
             }
             GCMouse.mice().forEach(attach)
             connected = NotificationCenter.default.addObserver(forName: .GCMouseDidConnect, object: nil, queue: .main) { [weak self] n in
                 if let m = n.object as? GCMouse, self?.on == true { self?.attach(m) }
             }
+        }
+
+        var hasDirectMouse: Bool {
+            hidMouse.hasMatchedMouse || !GCMouse.mice().isEmpty
         }
 
         func targets(_ client: CoreClient) -> Bool {
@@ -156,6 +167,7 @@ final class RefreshMeter {
         func stop() {
             guard on else { return }
             on = false
+            hidMouse.stop()
             if let c = connected { NotificationCenter.default.removeObserver(c) }
             connected = nil
             GCMouse.mice().forEach { mouse in
@@ -177,6 +189,7 @@ final class RefreshMeter {
                 hostCursorVisible = false
                 prediction.reset()
                 sentNs = 0
+                hidLastNs = 0
                 lastNs = 0
                 sum = (0, 0)
                 dueNs = nil
@@ -199,15 +212,49 @@ final class RefreshMeter {
         private var sentNs: UInt64 = 0
         private var dueNs: UInt64?
         private var flushTimer: DispatchSourceTimer?
+        struct Counts {
+            var said = 0
+            var sent = 0
+            var hid = 0
+            var gc = 0
+            var fps = 0
+            var tracked = 0
+        }
+
         /// What the mice said and what was sent, since last asked (the figures log, each second).
         private static let countLock = NSLock()
-        private static var counts = (said: 0, sent: 0)
-        static func takeCounts() -> (said: Int, sent: Int) {
+        private static var counts = Counts()
+        static func takeCounts() -> Counts {
             countLock.lock()
             defer { countLock.unlock() }
             let c = counts
-            counts = (0, 0)
+            counts = Counts()
             return c
+        }
+
+        private func receiveHid(dx: Int, dy: Int, captureID: UUID) {
+            guard dx != 0 || dy != 0 else { return }
+            let now = DispatchTime.now().uptimeNanoseconds
+            lock.lock()
+            guard self.captureID == captureID else { lock.unlock(); return }
+            self.hidLastNs = now
+            self.lastNs = now
+            // USB HID +Y is already down, matching host screen coordinates.
+            self.sum.0 += Double(dx)
+            self.sum.1 += Double(dy)
+            let interval = self.coalesceNs
+            if interval == 0 || self.sentNs &+ interval <= now {
+                self.flushLocked()
+            } else if self.dueNs == nil {
+                let deadline = self.sentNs &+ interval
+                self.dueNs = deadline
+                self.scheduleTimerLocked(deadline: deadline)
+            }
+            lock.unlock()
+            Self.countLock.lock()
+            Self.counts.said += 1
+            Self.counts.hid += 1
+            Self.countLock.unlock()
         }
 
         private func attach(_ mouse: GCMouse) {
@@ -227,11 +274,13 @@ final class RefreshMeter {
             mouse.mouseInput?.mouseMovedHandler = { [weak self] _, dx, dy in
                 guard let self, dx != 0 || dy != 0 else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
-                Self.countLock.lock()
-                Self.counts.said += 1
-                Self.countLock.unlock()
                 self.lock.lock()
                 guard self.captureID == captureID else { self.lock.unlock(); return }
+                // Suppress GCMouse when direct IOHIDManager reports are actively arriving.
+                if self.hidLastNs != 0 && now &- self.hidLastNs < 250_000_000 {
+                    self.lock.unlock()
+                    return
+                }
                 self.lastNs = now
                 // Up is positive here; down is on the computer.
                 self.sum.0 += Double(dx)
@@ -247,6 +296,10 @@ final class RefreshMeter {
                     self.scheduleTimerLocked(deadline: deadline)
                 }
                 self.lock.unlock()
+                Self.countLock.lock()
+                Self.counts.said += 1
+                Self.counts.gc += 1
+                Self.countLock.unlock()
             }
         }
 
@@ -307,9 +360,15 @@ final class RefreshMeter {
             guard let captureID, let output, hostCursorVisible else {
                 // Hidden cursor (3D FPS mouselook) or no cursor feedback: send cumulative
                 // unreliable PointerBy datagrams (zero HoL blocking, recovers arbitrary lost bursts).
+                Self.countLock.lock()
+                Self.counts.fps += 1
+                Self.countLock.unlock()
                 client.pointerByFps(dx, dy)
                 return
             }
+            Self.countLock.lock()
+            Self.counts.tracked += 1
+            Self.countLock.unlock()
             let motion = client.trackedPointerBy(dx: dx, dy: dy)
             if motion == 0 {
                 prediction.reset()
@@ -636,7 +695,7 @@ final class RefreshMeter {
             // (GCMouse while captured, or FastDesktopInput's CGEventTap on the free desktop).
             // Left uncoalesced, an 8000 Hz mouse sends the window server 8000 events a second
             // that are immediately thrown away, making the pointer feel slow and behind.
-            let appKitNeedsRaw = capturing ? GCMouse.mice().isEmpty : (active && !fastInput.isRunning)
+            let appKitNeedsRaw = capturing ? !rawMouse.hasDirectMouse : (active && !fastInput.isRunning)
             NSEvent.isMouseCoalescingEnabled = !appKitNeedsRaw
         }
 
@@ -834,22 +893,23 @@ final class RefreshMeter {
             CGAssociateMouseAndMouseCursorPosition(on ? 0 : 1)
             if on { NSCursor.hide() } else { NSCursor.unhide() }
             // Every move its own event while captured, but only for a trackpad (or a mouse that
-            // isn't heard from directly): a mouse's own counts come from GCMouse, and its AppKit
-            // events are thrown away. Left uncoalesced, an 8000 Hz mouse sent the window server
-            // 8000 of them a second, and the captured pointer felt slow and behind.
-            NSEvent.isMouseCoalescingEnabled = !on || !GCMouse.mice().isEmpty
+            // isn't heard from directly): a mouse's own counts come from IOHIDManager or GCMouse,
+            // and its AppKit events are thrown away. Left uncoalesced, an 8000 Hz mouse sent the
+            // window server 8000 of them a second, and the captured pointer felt slow and behind.
             if on {
                 session.aim(index)
                 if session.has("input_relative_start_v1") {
                     session.input?.pointerBy(dx: 0, dy: 0)
                 }
                 startRawMouse()
+                NSEvent.isMouseCoalescingEnabled = !rawMouse.hasDirectMouse
                 if index == 0 {
                     let raw = rawMouse
                     session.setFlushRawBeforeKey { raw.flush() }
                 }
                 placeCapturedCursor(confirm: true)
             } else {
+                NSEvent.isMouseCoalescingEnabled = true
                 #if REMOTEMAN_METAL_STATS
                     rawMouseLocal = false
                 #endif
