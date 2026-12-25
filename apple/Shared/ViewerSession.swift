@@ -2022,6 +2022,7 @@ final class ViewerSession: ObservableObject {
             private var handle: FileHandle?
             private var half = false
             private var mouse = (said: 0, sent: 0)
+            private var pendingPresentation = VideoRenderer.PresentationTelemetry()
             private let stamp: ISO8601DateFormatter = {
                 let f = ISO8601DateFormatter()
                 f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -2031,10 +2032,33 @@ final class ViewerSession: ObservableObject {
             func add(_ s: Snapshot, streaming: Bool) {
                 // Every other half second, and nothing while there is no stream.
                 half.toggle()
+                if streaming {
+                    pendingPresentation.append(s.presentation)
+                } else {
+                    pendingPresentation = .init()
+                }
                 // (A captured mouse's reports and what was sent of them, over the second.)
                 if half { mouse = RawMouse.takeCounts() }
                 guard streaming, half, s.receivedFps > 0 || s.shownFps > 0 else { return }
+                let pres = pendingPresentation
+                pendingPresentation = .init()
                 func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "-" : String(format: "%.\(digits)f", x) }
+                func pct(_ values: [Double], _ p: Double) -> Double {
+                    guard !values.isEmpty else { return .nan }
+                    let sorted = values.sorted()
+                    if p <= 0.5 { return sorted[sorted.count / 2] }
+                    let idx = max(0, min(sorted.count - 1, (sorted.count * Int((p * 100).rounded()) - 1) / 100))
+                    return sorted[idx]
+                }
+                let pendingP50 = pct(pres.pendingMs, 0.5)
+                let pendingP95 = pct(pres.pendingMs, 0.95)
+                let gpuP50 = pct(pres.gpuMs, 0.5)
+                let gpuP95 = pct(pres.gpuMs, 0.95)
+                let gpuToDispP50 = pct(pres.gpuToDispMs, 0.5)
+                let gpuToDispP95 = pct(pres.gpuToDispMs, 0.95)
+                let gapP99 = pct(pres.presentedGapsMs, 0.99)
+                let gapMax = pres.presentedGapsMs.max() ?? .nan
+                let gridStr = pres.gridRuns.map(String.init) ?? "-"
                 let timing = s.frameLatency.map { summary in
                     let frame = summary.median
                     return " capture_to_display_est=\(f(frame.totalMs, 2))ms encode=\(f(frame.host.stages?.encodeMs ?? .nan, 2))ms"
@@ -2048,6 +2072,10 @@ final class ViewerSession: ObservableObject {
                     + " age_at_present=\(f(s.ageMs))ms arrival_age=\(f(s.arrivalMs))ms host=\(f(s.hostMs))ms network=\(f(s.networkMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
                     + " replaced_unseen=\(s.replaced) decode_errors=\(s.decodeErrors)"
                     + " arrival_to_screen_median=\(f(s.onScreenMedianMs))ms arrival_to_screen_p95=\(f(s.onScreenP95Ms))ms"
+                    + " pending_ms=\(f(pendingP50, 2))/\(f(pendingP95, 2)) gpu_ms=\(f(gpuP50, 2))/\(f(gpuP95, 2))"
+                    + " gpu_to_disp_p50=\(f(gpuToDispP50, 2))ms gpu_to_disp_p95=\(f(gpuToDispP95, 2))ms"
+                    + " gap_p99=\(f(gapP99, 2))ms gap_max=\(f(gapMax, 2))ms grid_runs=\(gridStr)"
+                    + " metalfx=\(pres.metalFX ? 1 : 0) inflight_max=\(pres.inFlightLimit)"
                     + timing
                     + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
                 if handle == nil {
@@ -2085,6 +2113,8 @@ final class ViewerSession: ObservableObject {
         /// From a picture's coming here to the screen showing it (the window server says when).
         var onScreenMedianMs = Double.nan
         var onScreenP95Ms = Double.nan
+        /// Per-interval presentation and Metal stage samples for telemetry logging.
+        var presentation = VideoRenderer.PresentationTelemetry()
         /// "AV1 10-bit" and "4:2:0", once the stream is known.
         var codec = ""
         var chroma = ""
@@ -2162,6 +2192,9 @@ final class ViewerSession: ObservableObject {
             s.onScreenP95Ms = shown[min(shown.count - 1, shown.count * 95 / 100)]
             // One consistent interval for the headline, graph and breakdown.
             s.frameLatency = FrameLatency.summary(frames, fromCapture: true)
+        }
+        if let pres = renderer?.takePresentationTelemetry() {
+            s.presentation = pres
         }
         pipeLock.lock()
         s.label = info?.label ?? "waiting for the stream"

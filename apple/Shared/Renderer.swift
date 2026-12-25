@@ -105,6 +105,8 @@ fragment float4 rm_fragment_blit(VOut in [[stage_in]], texture2d<float> tex [[te
 #if canImport(MetalFX)
 @available(macOS 14.0, iOS 16.0, *)
 private final class MetalFXCache {
+    static let slotCount = 3
+
     struct Key: Equatable {
         let videoW: Int
         let videoH: Int
@@ -114,21 +116,30 @@ private final class MetalFXCache {
         let hdr: Bool
     }
 
+    struct Lease {
+        let scaler: MTLFXSpatialScaler
+        let input: MTLTexture
+        let output: MTLTexture
+        let release: () -> Void
+    }
+
     private let lock = NSLock()
+    private var generation: UInt64 = 0
     private var key: Key?
     private var failedKey: Key?
     private var scaler: MTLFXSpatialScaler?
     private var inputs: [MTLTexture] = []
     private var outputs: [MTLTexture] = []
-    private var slot = 0
+    private var busy: [Bool] = Array(repeating: false, count: slotCount)
+    private var nextSlot = 0
 
-    func acquire(device: MTLDevice, key newKey: Key) -> (MTLFXSpatialScaler, MTLTexture, MTLTexture)? {
+    func acquire(device: MTLDevice, key newKey: Key) -> Lease? {
         lock.lock()
         defer { lock.unlock() }
         if failedKey == newKey {
             return nil
         }
-        if key != newKey || scaler == nil || inputs.count < 2 || outputs.count < 2 {
+        if key != newKey || scaler == nil || inputs.count < Self.slotCount || outputs.count < Self.slotCount {
             let desc = MTLFXSpatialScalerDescriptor()
             desc.inputWidth = newKey.videoW
             desc.inputHeight = newKey.videoH
@@ -152,25 +163,51 @@ private final class MetalFXCache {
             outDesc.usage = nextScaler.outputTextureUsage.union(.shaderRead)
             outDesc.storageMode = .private
 
-            guard let in0 = device.makeTexture(descriptor: inDesc),
-                  let in1 = device.makeTexture(descriptor: inDesc),
-                  let out0 = device.makeTexture(descriptor: outDesc),
-                  let out1 = device.makeTexture(descriptor: outDesc) else {
-                clearLocked()
-                failedKey = newKey
-                return nil
+            var newInputs: [MTLTexture] = []
+            var newOutputs: [MTLTexture] = []
+            newInputs.reserveCapacity(Self.slotCount)
+            newOutputs.reserveCapacity(Self.slotCount)
+            for _ in 0..<Self.slotCount {
+                guard let inTex = device.makeTexture(descriptor: inDesc),
+                      let outTex = device.makeTexture(descriptor: outDesc) else {
+                    clearLocked()
+                    failedKey = newKey
+                    return nil
+                }
+                newInputs.append(inTex)
+                newOutputs.append(outTex)
             }
+            generation &+= 1
             failedKey = nil
             key = newKey
             scaler = nextScaler
-            inputs = [in0, in1]
-            outputs = [out0, out1]
-            slot = 0
+            inputs = newInputs
+            outputs = newOutputs
+            busy = Array(repeating: false, count: Self.slotCount)
+            nextSlot = 0
         }
         guard let scaler else { return nil }
-        let i = slot
-        slot = (slot + 1) & 1
-        return (scaler, inputs[i], outputs[i])
+        var chosen: Int?
+        for offset in 0..<Self.slotCount {
+            let idx = (nextSlot + offset) % Self.slotCount
+            if !busy[idx] {
+                chosen = idx
+                break
+            }
+        }
+        guard let i = chosen else { return nil }
+        busy[i] = true
+        nextSlot = (i + 1) % Self.slotCount
+        let gen = generation
+        let release: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            if self.generation == gen, i < self.busy.count {
+                self.busy[i] = false
+            }
+            self.lock.unlock()
+        }
+        return Lease(scaler: scaler, input: inputs[i], output: outputs[i], release: release)
     }
 
     func clear() {
@@ -180,12 +217,14 @@ private final class MetalFXCache {
     }
 
     private func clearLocked() {
+        generation &+= 1
         key = nil
         failedKey = nil
         scaler = nil
         inputs.removeAll(keepingCapacity: false)
         outputs.removeAll(keepingCapacity: false)
-        slot = 0
+        busy = Array(repeating: false, count: Self.slotCount)
+        nextSlot = 0
     }
 }
 #endif
@@ -252,6 +291,41 @@ final class VideoRenderer {
         // Some offline callers supply arrival time alone.
         var decoding: Range<UInt64>?
         var hostTiming = HostFrameTiming()
+        var submittedNs: UInt64 = 0
+    }
+
+    struct PresentationTelemetry {
+        var pendingMs: [Double] = []
+        var gpuMs: [Double] = []
+        var gpuToDispMs: [Double] = []
+        var presentedGapsMs: [Double] = []
+        var gridRuns: Int?
+        var metalFX = false
+        var inFlightLimit = 0
+
+        mutating func append(_ other: PresentationTelemetry) {
+            pendingMs.append(contentsOf: other.pendingMs)
+            gpuMs.append(contentsOf: other.gpuMs)
+            gpuToDispMs.append(contentsOf: other.gpuToDispMs)
+            presentedGapsMs.append(contentsOf: other.presentedGapsMs)
+            gridRuns = other.gridRuns ?? gridRuns
+            metalFX = other.metalFX
+            inFlightLimit = other.inFlightLimit
+        }
+    }
+
+    /// Optional A/B toggle for MetalFX spatial upscaling: `REMOTEMAN_METALFX=0|1` overrides
+    /// `UserDefaults` key `video.metalFX` (default `true`).
+    static var metalFXEnabled: Bool {
+        if let raw = ProcessInfo.processInfo.environment["REMOTEMAN_METALFX"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !raw.isEmpty {
+            switch raw {
+            case "0", "false", "off", "no": return false
+            case "1", "true", "on", "yes": return true
+            default: break
+            }
+        }
+        return UserDefaults.standard.object(forKey: "video.metalFX") as? Bool ?? true
     }
 
     let device: MTLDevice
@@ -419,12 +493,63 @@ final class VideoRenderer {
         return true
     }
 
-    private static let maxInFlightDrawables = 2
+    private static let baseMaxInFlightDrawables = 2
+    private static let highRefreshMaxInFlightDrawables = 3
+    // Above ~133 Hz (period <= 7.5 ms, e.g. 144/165/240 Hz), `addPresentedHandler` fires
+    // ~10-14 ms after `draw()`, so a cap of 2 hard-walls throughput at ~174 fps. Matching
+    // `layer.maximumDrawableCount = 3` lifts the ceiling above 240 fps while keeping
+    // presentation gating intact. <= 120 Hz keeps 2 to avoid queuing extra refreshes ahead.
+    private static let highRefreshPeriodThreshold: Double = 0.0075
+    private static let inFlightWatchdogNs: UInt64 = 50_000_000
     private var refreshTarget: Double = 0
     private var refreshDuration: Double = 0
     private var lastDrawCommitTime: Double = 0
-    private var inFlightDrawables = 0
+    private var nextInFlightID: UInt64 = 0
+    private var inFlightDeadlines: [UInt64: UInt64] = [:]
+    private var inFlightDrawables: Int { inFlightDeadlines.count }
+    private var watchdogScheduled = false
     private var cursorDeadlineScheduled = false
+
+    private func maxInFlightDrawablesLocked() -> Int {
+        if refreshDuration > 0 && refreshDuration <= Self.highRefreshPeriodThreshold {
+            return Self.highRefreshMaxInFlightDrawables
+        }
+        return Self.baseMaxInFlightDrawables
+    }
+
+    private func releaseInFlightLocked(_ flightID: UInt64) {
+        guard inFlightDeadlines.removeValue(forKey: flightID) != nil else { return }
+        if pending != nil || needsRedraw {
+            scheduleDrawLocked()
+        }
+    }
+
+    // Called with `lock` held. Arms at most one 50 ms coalesced watchdog while any drawable is
+    // in flight, avoiding a per-frame `asyncAfter` timer closure at 180-240 Hz.
+    private func scheduleWatchdogLocked() {
+        guard !watchdogScheduled, let earliest = inFlightDeadlines.values.min() else { return }
+        watchdogScheduled = true
+        let now = DispatchTime.now().uptimeNanoseconds
+        let delayNs = earliest > now ? max(1_000_000, earliest - now) : 1_000_000
+        presentQueue.asyncAfter(deadline: .now() + .nanoseconds(Int(min(delayNs, UInt64(Int.max))))) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.watchdogScheduled = false
+            let now = DispatchTime.now().uptimeNanoseconds
+            var expired = false
+            for (id, deadline) in self.inFlightDeadlines where deadline <= now {
+                self.inFlightDeadlines.removeValue(forKey: id)
+                expired = true
+            }
+            if expired && (self.pending != nil || self.needsRedraw) {
+                self.scheduleDrawLocked()
+            }
+            if !self.inFlightDeadlines.isEmpty {
+                self.scheduleWatchdogLocked()
+            }
+            self.lock.unlock()
+        }
+    }
 
     // Called with lock held. Share the queued draw with incoming video.
     private func endCursorUpdate(changed: Bool) {
@@ -514,10 +639,77 @@ final class VideoRenderer {
     private var onScreenLog: [Double] = []
     /// From a picture's coming to its drawing being handed to the GPU, and to the GPU finishing it.
     private var commitLog: [Double] = [], gpuDoneLog: [Double] = []
+    private var pendingMsLog: [Double] = []
+    private var gpuDurationLog: [Double] = []
+    private var gpuToDispLog: [Double] = []
+    private var presentedTimesNsLog: [UInt64] = []
+    private var lastPresentedTimeNs: UInt64 = 0
+    private var telemetryPairSeq: UInt64 = 0
+    private var telemetryPairs: [UInt64: (gpuEnd: Double, presented: Double)] = [:]
+    private var lastFrameUsedMetalFX = false
+
     func takeStageLogs() -> (commit: [Double], gpu: [Double]) {
         lock.lock()
         defer { commitLog = []; gpuDoneLog = []; lock.unlock() }
         return (commitLog, gpuDoneLog)
+    }
+
+    func takePresentationTelemetry() -> PresentationTelemetry {
+        lock.lock()
+        var t = PresentationTelemetry()
+        t.pendingMs = pendingMsLog
+        t.gpuMs = gpuDurationLog
+        t.gpuToDispMs = gpuToDispLog
+        let rawTimes = presentedTimesNsLog
+        let prevTime = lastPresentedTimeNs
+        pendingMsLog = []
+        gpuDurationLog = []
+        gpuToDispLog = []
+        presentedTimesNsLog = []
+        t.metalFX = lastFrameUsedMetalFX
+        #if os(macOS)
+            t.inFlightLimit = maxInFlightDrawablesLocked()
+        #else
+            t.inFlightLimit = 1
+        #endif
+        lock.unlock()
+
+        if !rawTimes.isEmpty {
+            let sorted = rawTimes.sorted()
+            var last = prevTime
+            t.presentedGapsMs.reserveCapacity(sorted.count)
+            for ts in sorted {
+                if last > 0 && ts > last {
+                    t.presentedGapsMs.append(Double(ts - last) / 1e6)
+                }
+                if ts > last { last = ts }
+            }
+            lock.lock()
+            if last > lastPresentedTimeNs { lastPresentedTimeNs = last }
+            lock.unlock()
+        }
+        #if REMOTEMAN_METAL_STATS
+            t.gridRuns = presentationDiagnostics.snapshot().gridRuns
+        #endif
+        return t
+    }
+
+    // Called with `lock` held.
+    private func recordTelemetryPairLocked(seq: UInt64, gpuEnd: Double? = nil, presented: Double? = nil) {
+        var pair = telemetryPairs[seq] ?? (gpuEnd: 0, presented: 0)
+        if let gpuEnd, gpuEnd > 0 { pair.gpuEnd = gpuEnd }
+        if let presented, presented > 0 { pair.presented = presented }
+        if pair.gpuEnd > 0 && pair.presented > 0 {
+            telemetryPairs.removeValue(forKey: seq)
+            if pair.presented >= pair.gpuEnd, gpuToDispLog.count < 2_000 {
+                gpuToDispLog.append((pair.presented - pair.gpuEnd) * 1000)
+            }
+        } else {
+            telemetryPairs[seq] = pair
+            if telemetryPairs.count > 64, let oldest = telemetryPairs.keys.min() {
+                telemetryPairs.removeValue(forKey: oldest)
+            }
+        }
     }
 
     /// Each frame is drawn and presented the moment it is handed over, instead of at the next tick of
@@ -612,11 +804,10 @@ final class VideoRenderer {
         layer.isOpaque = true
         #if os(macOS)
             // Handed to the window server at once, not held for the next refresh (see `onArrival`).
-            // Keep at most 2 unpresented drawables queued at WindowServer (`maxInFlightDrawables`),
-            // while giving the layer 3 swapchain buffers (1 scanning out + up to 2 queued) so
-            // `nextDrawable()` never blocks `presentQueue` and brief compositing windows don't
-            // halve framerate. Release the gate on actual display presentation
-            // (`addPresentedHandler`) with a 50 ms watchdog if occluded.
+            // Keep 3 swapchain buffers (`maximumDrawableCount = 3`) and gate unpresented drawables
+            // on `addPresentedHandler` with a refresh-aware cap (2 at <= 120 Hz to avoid queuing
+            // extra refreshes ahead, 3 above ~133 Hz to avoid the ~174 fps callback-lag wall on
+            // 240 Hz displays). A single coalesced 50 ms watchdog releases stuck occluded entries.
             layer.displaySyncEnabled = false
             layer.maximumDrawableCount = 3
             layer.allowsNextDrawableTimeout = true
@@ -659,11 +850,14 @@ final class VideoRenderer {
     }
 
     // Called with `lock` held. Keeps at most one draw queued and never dispatches when all
-    // swapchain drawables are already in flight, so newer frames supersede older pending ones.
+    // allowed unpresented drawables are already in flight, so newer frames supersede older pending ones.
     private func scheduleDrawLocked() {
         guard Self.onArrival, !drawQueued else { return }
         #if os(macOS)
-            if inFlightDrawables >= Self.maxInFlightDrawables { return }
+            if inFlightDrawables >= maxInFlightDrawablesLocked() {
+                scheduleWatchdogLocked()
+                return
+            }
         #endif
         drawQueued = true
         presentQueue.async { [weak self] in
@@ -682,6 +876,8 @@ final class VideoRenderer {
     }
 
     func submit(_ f: Frame) {
+        var f = f
+        if f.submittedNs == 0 { f.submittedNs = DispatchTime.now().uptimeNanoseconds }
         lock.lock()
         if pending != nil { superseded += 1 }
         pending = f
@@ -703,7 +899,15 @@ final class VideoRenderer {
         cursorOverlay.visible = false
         #if os(macOS)
             cursorStamp = nil
+            inFlightDeadlines.removeAll(keepingCapacity: true)
         #endif
+        pendingMsLog = []
+        gpuDurationLog = []
+        gpuToDispLog = []
+        presentedTimesNsLog = []
+        lastPresentedTimeNs = 0
+        telemetryPairs.removeAll(keepingCapacity: true)
+        lastFrameUsedMetalFX = false
         needsRedraw = true
         lock.unlock()
         #if canImport(MetalFX)
@@ -796,6 +1000,8 @@ final class VideoRenderer {
         var videoDims: (vw: Double, vh: Double, rect: CGRect)?
         var directVideo: (ty: MTLTexture, tc: MTLTexture, p: MTLRenderPipelineState, rect: CGRect, vw: Double, vh: Double)?
 
+        var usedMetalFX = false
+
         if let pb, let (ty, tc, ky, kc, eightBit) = textures(pb), let p = pipeline(format, hdr: hdr, eightBit: eightBit) {
             let videoW = CVPixelBufferGetWidth(pb), videoH = CVPixelBufferGetHeight(pb)
             let vw = Double(videoW), vh = Double(videoH)
@@ -805,12 +1011,13 @@ final class VideoRenderer {
 
             #if canImport(MetalFX)
             if #available(macOS 14.0, iOS 16.0, *),
+               Self.metalFXEnabled,
                (!zoomed || zoom <= 1),
                (outW > videoW || outH > videoH), outW >= videoW, outH >= videoH,
                videoW > 0, videoH > 0, outW <= target.width, outH <= target.height,
                MTLFXSpatialScalerDescriptor.supportsDevice(device),
                let fxCache = metalFXStorage as? MetalFXCache,
-               let (scaler, inTex, outTex) = fxCache.acquire(
+               let lease = fxCache.acquire(
                    device: device,
                    key: MetalFXCache.Key(videoW: videoW, videoH: videoH, outW: outW, outH: outH, format: format, hdr: hdr)
                ),
@@ -818,7 +1025,7 @@ final class VideoRenderer {
             {
                 // Pass 1: YCbCr -> RGB/HDR into cached video-resolution intermediate texture.
                 let colorPass = MTLRenderPassDescriptor()
-                colorPass.colorAttachments[0].texture = inTex
+                colorPass.colorAttachments[0].texture = lease.input
                 colorPass.colorAttachments[0].loadAction = .dontCare
                 colorPass.colorAttachments[0].storeAction = .store
                 if let colorEnc = commandBuffer.makeRenderCommandEncoder(descriptor: colorPass) {
@@ -835,16 +1042,22 @@ final class VideoRenderer {
                     colorEnc.endEncoding()
 
                     // Pass 2: MetalFX Spatial Scaler into cached output-resolution texture.
-                    scaler.colorTexture = inTex
-                    scaler.outputTexture = outTex
-                    scaler.inputContentWidth = videoW
-                    scaler.inputContentHeight = videoH
-                    scaler.encode(commandBuffer: commandBuffer)
+                    lease.scaler.colorTexture = lease.input
+                    lease.scaler.outputTexture = lease.output
+                    lease.scaler.inputContentWidth = videoW
+                    lease.scaler.inputContentHeight = videoH
+                    lease.scaler.encode(commandBuffer: commandBuffer)
 
-                    upscaledTexture = outTex
+                    let releaseFX = lease.release
+                    commandBuffer.addCompletedHandler { _ in releaseFX() }
+
+                    upscaledTexture = lease.output
                     videoDims = (vw, vh, r)
-                    keep.append(inTex)
-                    keep.append(outTex)
+                    usedMetalFX = true
+                    keep.append(lease.input)
+                    keep.append(lease.output)
+                } else {
+                    lease.release()
                 }
             }
             #endif
@@ -855,12 +1068,24 @@ final class VideoRenderer {
             }
         }
 
+        if overlays, pb != nil {
+            lock.lock()
+            lastFrameUsedMetalFX = usedMetalFX
+            lock.unlock()
+        }
+
         // Final pass onto `target` (keeps `layer.framebufferOnly = true` intact): either composites
         // the MetalFX-upscaled texture or converts YCbCr directly, then overlays stats & cursor.
+        // Skip the full-screen 4K `.clear` when the video quad covers every pixel of `target`.
+        let coversTarget = videoDims.map {
+            $0.rect.minX <= 0 && $0.rect.minY <= 0 && $0.rect.maxX >= tw && $0.rect.maxY >= th
+        } ?? false
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.colorAttachments[0].loadAction = coversTarget ? .dontCare : .clear
+        if !coversTarget {
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        }
         pass.colorAttachments[0].storeAction = .store
         guard let enc = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return [] }
 
@@ -921,12 +1146,14 @@ final class VideoRenderer {
 
     /// Draw the newest frame if there is one that hasn't been shown. Call at each display refresh.
     func draw(sized: Bool = true) {
+        let drawStartNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         #if os(macOS)
-            // Never block presentQueue waiting inside nextDrawable() when all swapchain drawables
-            // are already in flight: leave the newest frame in `pending` so subsequent decoded
-            // frames supersede it, and let completion trigger the next draw immediately.
-            if Self.onArrival, inFlightDrawables >= Self.maxInFlightDrawables {
+            // Never block presentQueue waiting inside nextDrawable() when all allowed unpresented
+            // drawables are already in flight: leave the newest frame in `pending` so subsequent
+            // decoded frames supersede it, and let presentation completion trigger the next draw.
+            if Self.onArrival, inFlightDrawables >= maxInFlightDrawablesLocked() {
+                scheduleWatchdogLocked()
                 lock.unlock()
                 return
             }
@@ -945,9 +1172,17 @@ final class VideoRenderer {
             return
         }
         #if os(macOS)
-            inFlightDrawables += 1
+            nextInFlightID &+= 1
+            let flightID = nextInFlightID
+            inFlightDeadlines[flightID] = drawStartNs &+ Self.inFlightWatchdogNs
             lastDrawCommitTime = CACurrentMediaTime()
+            scheduleWatchdogLocked()
         #endif
+        var pairSeq: UInt64 = 0
+        if fresh != nil {
+            telemetryPairSeq &+= 1
+            pairSeq = telemetryPairSeq
+        }
         lock.unlock()
         // With no picture the layer is black whatever its size: a few pixels then, so that the
         // full-size buffers behind the view go back until there is a picture again.
@@ -962,7 +1197,7 @@ final class VideoRenderer {
         guard let drawable, let cb = queue.makeCommandBuffer() else {
             lock.lock()
             #if os(macOS)
-                inFlightDrawables = max(0, inFlightDrawables - 1)
+                inFlightDeadlines.removeValue(forKey: flightID)
             #endif
             if let fresh, pending == nil { pending = fresh }
             if redraw || fresh != nil { needsRedraw = true }
@@ -972,55 +1207,69 @@ final class VideoRenderer {
         }
         let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
         #if os(macOS)
-            var released = false
-            let releaseDrawable: () -> Void = { [weak self] in
-                guard let self else { return }
-                self.lock.lock()
-                guard !released else {
-                    self.lock.unlock()
-                    return
-                }
-                released = true
-                self.inFlightDrawables = max(0, self.inFlightDrawables - 1)
-                if self.pending != nil || self.needsRedraw {
-                    self.scheduleDrawLocked()
-                }
-                self.lock.unlock()
-            }
-            drawable.addPresentedHandler { _ in releaseDrawable() }
+            let hasPresentedWork = true
+        #elseif !targetEnvironment(simulator)
+            let hasPresentedWork = fresh != nil && !keep.isEmpty
+        #else
+            let hasPresentedWork = false
         #endif
-        #if REMOTEMAN_METAL_STATS
-            if let ticket, !keep.isEmpty {
-                drawable.addPresentedHandler { [weak self] d in
-                    self?.presentationDiagnostics.presented(ticket, at: d.presentedTime)
-                }
-            }
-        #endif
-        #if !targetEnvironment(simulator)  // the simulator's drawables have no presented handler
-        if let fresh, !keep.isEmpty {
-            // When the screen really showed it, against when it came.
-            let came = fresh.receivedNs
-            #if MAC_GPUI_REPLAY
-                let number = fresh.number
-                ReplayTrace.shared.add("drawable", number, waiting, DispatchTime.now().uptimeNanoseconds)
-            #endif
-            // Capture only timestamps so the handler never holds a decoder surface.
-            let age = fresh.ageUs, host = fresh.hostTiming
-            let decode = fresh.decoding ?? came..<came
-            drawable.addPresentedHandler { [weak self] d in
-                guard d.presentedTime.isFinite, d.presentedTime > 0, let self else { return }
+        if hasPresentedWork {
+            #if !targetEnvironment(simulator)
+                let freshForPresent = !keep.isEmpty ? fresh : nil
+                let came = freshForPresent?.receivedNs ?? 0
+                let age = freshForPresent?.ageUs ?? -1
+                let host = freshForPresent?.hostTiming ?? HostFrameTiming()
+                let decode = freshForPresent.flatMap { $0.decoding ?? $0.receivedNs..<$0.receivedNs }
                 #if MAC_GPUI_REPLAY
-                    ReplayTrace.shared.add("display", number, UInt64(d.presentedTime * 1e9), 0)
+                    let waitingForReplay = waiting
+                    let number = freshForPresent?.number ?? 0
+                    if freshForPresent != nil {
+                        ReplayTrace.shared.add("drawable", number, waitingForReplay, DispatchTime.now().uptimeNanoseconds)
+                    }
                 #endif
-                guard let timing = FrameLatency(ageUs: age, receivedNs: came, decodeStartNs: decode.lowerBound,
-                                                decodedNs: decode.upperBound, presentedTime: d.presentedTime, host: host) else { return }
-                self.lock.lock()
-                if self.onScreenLog.count < 200_000 { self.onScreenLog.append(timing.localMs) }
-                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(timing) }
-                self.lock.unlock()
+            #endif
+            #if REMOTEMAN_METAL_STATS
+                let diagTicket = !keep.isEmpty ? ticket : nil
+            #endif
+            let trackTelemetry = fresh != nil && !keep.isEmpty
+            drawable.addPresentedHandler { [weak self] d in
+                guard let self else { return }
+                let presentedTime = d.presentedTime
+                let validTime = presentedTime.isFinite && presentedTime > 0
+                #if os(macOS)
+                    self.lock.lock()
+                    self.releaseInFlightLocked(flightID)
+                    self.lock.unlock()
+                #endif
+                #if REMOTEMAN_METAL_STATS
+                    if let diagTicket, validTime {
+                        self.presentationDiagnostics.presented(diagTicket, at: presentedTime)
+                    }
+                #endif
+                #if !targetEnvironment(simulator)
+                    if validTime {
+                        if trackTelemetry, let ns = UInt64(exactly: (presentedTime * 1e9).rounded()), ns > 0 {
+                            self.lock.lock()
+                            if self.presentedTimesNsLog.count < 2_000 { self.presentedTimesNsLog.append(ns) }
+                            self.recordTelemetryPairLocked(seq: pairSeq, presented: presentedTime)
+                            self.lock.unlock()
+                        }
+                        if freshForPresent != nil, let decode {
+                            #if MAC_GPUI_REPLAY
+                                ReplayTrace.shared.add("display", number, UInt64(presentedTime * 1e9), 0)
+                            #endif
+                            if let timing = FrameLatency(ageUs: age, receivedNs: came, decodeStartNs: decode.lowerBound,
+                                                         decodedNs: decode.upperBound, presentedTime: presentedTime, host: host) {
+                                self.lock.lock()
+                                if self.onScreenLog.count < 200_000 { self.onScreenLog.append(timing.localMs) }
+                                if self.onScreenRecent.count < 2_000 { self.onScreenRecent.append(timing) }
+                                self.lock.unlock()
+                            }
+                        }
+                    }
+                #endif
             }
         }
-        #endif
         cb.present(drawable)
         // With no picture left to show, the decoded pictures the texture cache still holds go
         // back once this (black) frame is done.
@@ -1032,36 +1281,46 @@ final class VideoRenderer {
         cb.addCompletedHandler { [weak self] done in
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
+            guard let self else { return }
             #if os(macOS)
                 if done.status != .completed {
-                    releaseDrawable()
-                } else {
-                    self?.presentQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
-                        releaseDrawable()
-                    }
+                    self.lock.lock()
+                    self.releaseInFlightLocked(flightID)
+                    self.lock.unlock()
                 }
             #endif
             // When the GPU had finished drawing it, against when it came.
             #if REMOTEMAN_METAL_STATS
                 if let ticket, !keep.isEmpty, done.status == .completed {
-                    self?.presentationDiagnostics.gpuEnded(ticket, at: done.gpuEndTime)
+                    self.presentationDiagnostics.gpuEnded(ticket, at: done.gpuEndTime)
                 }
             #endif
-            if let came, let self, done.gpuEndTime > 0 {
+            if let came, done.gpuEndTime > 0 {
                 #if MAC_GPUI_REPLAY
                     if let n = gpuFrame { ReplayTrace.shared.add("gpu", n, UInt64(done.gpuEndTime * 1e9), 0) }
                 #endif
                 let ms = (done.gpuEndTime * 1e9 - Double(came)) / 1e6
+                let gpuMs = done.gpuStartTime > 0 && done.gpuEndTime >= done.gpuStartTime
+                    ? (done.gpuEndTime - done.gpuStartTime) * 1000 : -1
                 self.lock.lock()
                 if self.gpuDoneLog.count < 200_000 { self.gpuDoneLog.append(ms) }
+                if !keep.isEmpty, done.status == .completed {
+                    if gpuMs >= 0, self.gpuDurationLog.count < 2_000 { self.gpuDurationLog.append(gpuMs) }
+                    if pairSeq > 0 { self.recordTelemetryPairLocked(seq: pairSeq, gpuEnd: done.gpuEndTime) }
+                }
                 self.lock.unlock()
             }
         }
         cb.commit()
         if let came {
-            let ms = Double(DispatchTime.now().uptimeNanoseconds - came) / 1e6
+            let nowNs = DispatchTime.now().uptimeNanoseconds
+            let ms = Double(nowNs - came) / 1e6
+            let waitBase = (fresh?.submittedNs ?? 0) > 0 && drawStartNs >= (fresh?.submittedNs ?? 0)
+                ? fresh!.submittedNs : came
+            let waitMs = drawStartNs >= waitBase ? Double(drawStartNs - waitBase) / 1e6 : 0
             lock.lock()
             if commitLog.count < 200_000 { commitLog.append(ms) }
+            if pendingMsLog.count < 2_000 { pendingMsLog.append(waitMs) }
             lock.unlock()
         }
         if let fresh {
