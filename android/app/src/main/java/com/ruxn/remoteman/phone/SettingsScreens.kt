@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -76,20 +77,27 @@ private fun SettingsPage(model: AppModel, title: String, content: @Composable ()
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(
-            Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
-                    .background(p.card)
-                    .border(1.dp, p.border, CircleShape)
                     .clickable { model.pop() },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = p.text, modifier = Modifier.size(18.dp))
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(p.card)
+                        .border(1.dp, p.border, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = p.text, modifier = Modifier.size(18.dp))
+                }
             }
             Text(title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = p.text)
         }
@@ -99,7 +107,7 @@ private fun SettingsPage(model: AppModel, title: String, content: @Composable ()
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             content()
             Spacer(Modifier.height(16.dp))
@@ -112,10 +120,9 @@ private fun SettingsGroup(title: String, footer: String? = null, content: @Compo
     val p = LocalRmPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            title.uppercase(),
-            fontSize = 11.sp,
+            title,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.8.sp,
             color = p.muted,
             modifier = Modifier.padding(horizontal = 4.dp),
         )
@@ -148,16 +155,67 @@ private fun SettingsRow(
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.text)
-            subtitle?.let { Text(it, fontSize = 12.sp, color = p.muted) }
+            Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.text, maxLines = 1)
+            subtitle?.let { Text(it, fontSize = 12.sp, color = p.muted, maxLines = 1) }
         }
         trailing()
+    }
+}
+
+@Composable
+private fun <T> SegmentedPillRow(
+    title: String,
+    value: T,
+    choices: List<Pair<T, String>>,
+    onChoose: (T) -> Unit,
+) {
+    val p = LocalRmPalette.current
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Text(title, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.text, modifier = Modifier.weight(1f))
+        Row(
+            Modifier
+                .clip(CircleShape)
+                .background(p.surface0)
+                .border(1.dp, p.border, CircleShape)
+                .padding(3.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            choices.forEach { (item, label) ->
+                val active = item == value
+                Box(
+                    Modifier
+                        .heightIn(min = 32.dp)
+                        .clip(CircleShape)
+                        .background(if (active) p.accent else androidx.compose.ui.graphics.Color.Transparent)
+                        .clickable { onChoose(item) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        fontSize = 12.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (active) p.onAccent else p.subtext,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -246,12 +304,39 @@ fun SettingsScreen(model: AppModel) {
     val prefs = model.prefs
     val p = LocalRmPalette.current
     SettingsPage(model, "Settings") {
-        SettingsGroup("Display & Video", footer = "Each computer can have its own display placement in its settings.") {
-            ChoiceRow("On the computer, this ${model.session.deviceKind} is", value = prefs.placement, choices = Placement.entries, label = { it.title }, detail = { it.detail }) { prefs.placement(it) }
+        SettingsGroup("Appearance", footer = "Applies across remoteman on this ${model.session.deviceKind}.") {
+            SegmentedPillRow(
+                title = "Theme",
+                value = prefs.theme,
+                choices = listOf(
+                    ThemeChoice.Dark to "Dark",
+                    ThemeChoice.Light to "Light",
+                    ThemeChoice.System to "System",
+                ),
+                onChoose = { prefs.theme(it) },
+            )
             GroupDivider()
-            ChoiceRow("Resolution", subtitle = "Reconfigures automatically on rotation", value = prefs.resolution, choices = Resolution.entries, label = { it.title }) { prefs.resolution(it) }
+            SegmentedPillRow(
+                title = "Accent",
+                value = prefs.accent,
+                choices = AccentChoice.entries.map { it to it.title },
+                onChoose = { prefs.accent(it) },
+            )
+        }
+
+        SettingsGroup("Session & Picture", footer = "Per-computer placement can be overridden in card settings.") {
+            ChoiceRow(
+                title = "Display placement",
+                subtitle = "How this ${model.session.deviceKind} appears on the computer",
+                value = prefs.placement,
+                choices = Placement.entries,
+                label = { it.title },
+                detail = { it.detail },
+            ) { prefs.placement(it) }
             GroupDivider()
-            ChoiceRow("Refresh rate", value = prefs.refresh, choices = refreshChoices, label = ::refreshTitle) { prefs.refresh(it) }
+            ChoiceRow("Resolution", subtitle = "Updates automatically on rotation", value = prefs.resolution, choices = Resolution.entries, label = { it.title }) { prefs.resolution(it) }
+            GroupDivider()
+            ChoiceRow("Refresh rate", subtitle = "Target frame rate for sessions", value = prefs.refresh, choices = refreshChoices, label = ::refreshTitle) { prefs.refresh(it) }
             GroupDivider()
             ChoiceRow(
                 title = "Video codec",
@@ -265,13 +350,27 @@ fun SettingsScreen(model: AppModel) {
             GroupDivider()
             ToggleRow(
                 title = "Gaming Mode",
-                subtitle = "Low-latency WAN profile: AV1 / 8-bit SDR and adaptive bitrate cap",
+                subtitle = "Low-latency WAN profile and adaptive cap",
                 checked = prefs.gamingMode,
                 onToggle = { model.gamingMode(it) },
             )
+            GroupDivider()
+            ToggleRow(
+                title = "Play the computer's sound",
+                subtitle = "Stream host audio when a session starts",
+                checked = prefs.sound,
+                onToggle = { model.sound(it) },
+            )
+            GroupDivider()
+            ToggleRow(
+                title = "Show stats",
+                subtitle = "FPS, latency, bitrate, and buffer HUD",
+                checked = prefs.showStats,
+                onToggle = { prefs.showStats(it) },
+            )
         }
 
-        SettingsGroup("Input & Controllers") {
+        SettingsGroup("Input") {
             ChoiceRow(
                 title = "Touch mode",
                 subtitle = "Trackpad moves cursor; Direct taps screen",
@@ -284,36 +383,20 @@ fun SettingsScreen(model: AppModel) {
             GroupDivider()
             ToggleRow(
                 title = "Mouse pointer capture",
-                subtitle = "Relative mouse over QUIC datagrams for games",
+                subtitle = "Relative mouse over QUIC datagrams",
                 checked = prefs.pointerCapture,
                 onToggle = { model.pointerCapture(it) },
             )
             GroupDivider()
             ToggleRow(
                 title = "Controller rumble",
-                subtitle = "Dual-motor vibration feedback from the computer",
+                subtitle = "Dual-motor vibration from the computer",
                 checked = prefs.rumble,
                 onToggle = { model.rumble(it) },
             )
         }
 
-        SettingsGroup("Audio & Session") {
-            ToggleRow(
-                title = "Play the computer's sound",
-                subtitle = "On this ${model.session.deviceKind} as soon as a session starts",
-                checked = prefs.sound,
-                onToggle = { model.sound(it) },
-            )
-            GroupDivider()
-            ToggleRow(
-                title = "Show statistics HUD",
-                subtitle = "FPS, latency, bitrate, and sound buffer over the picture",
-                checked = prefs.showStats,
-                onToggle = { prefs.showStats(it) },
-            )
-        }
-
-        SettingsGroup("WAN Relay", footer = "Self-hosted remoteman-relay for reaching computers outside your home network. Direct LAN is always tried first.") {
+        SettingsGroup("Network & Relay", footer = "Direct LAN is always tried before the relay.") {
             var rAddr by remember { mutableStateOf(prefs.relayAddr) }
             var rTls by remember { mutableStateOf(prefs.relayTls) }
             var rFp by remember { mutableStateOf(prefs.relayTlsFp) }
@@ -335,13 +418,7 @@ fun SettingsScreen(model: AppModel) {
             }
         }
 
-        SettingsGroup("Appearance") {
-            ChoiceRow("Theme", subtitle = "Matches desktop remoteman", value = prefs.theme, choices = ThemeChoice.entries, label = { it.title }) { prefs.theme(it) }
-            GroupDivider()
-            ChoiceRow("Accent color", value = prefs.accent, choices = AccentChoice.entries, label = { it.title }, tinted = true) { prefs.accent(it) }
-        }
-
-        SettingsGroup("This ${model.session.deviceKind}") {
+        SettingsGroup("About") {
             val caps = remember { Decoders.capabilities() }
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Hardware decoders", fontSize = 14.sp, fontWeight = FontWeight.Medium, color = p.text)

@@ -22,23 +22,92 @@ extension Color {
     }
 }
 
+enum AppAppearance: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+    static let storageKey = "look.theme"
+
+    var label: String {
+        switch self {
+        case .system: return "System"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        }
+    }
+
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
+enum AppAccent: String, CaseIterable, Identifiable {
+    case blue
+    case mauve
+    case lavender
+
+    var id: String { rawValue }
+    static let storageKey = "look.accent"
+
+    var label: String {
+        switch self {
+        case .blue: return "Blue"
+        case .mauve: return "Mauve"
+        case .lavender: return "Lavender"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .blue: return Color(light: 0x1E66F5, dark: 0x89B4FA)
+        case .mauve: return Color(light: 0x7D33E0, dark: 0xCBA6F7)
+        case .lavender: return Color(light: 0x5566DD, dark: 0xB4BEFE)
+        }
+    }
+
+    static var current: AppAccent {
+        AppAccent(rawValue: UserDefaults.standard.string(forKey: storageKey) ?? "") ?? .blue
+    }
+}
+
+private struct AppAccentKey: EnvironmentKey {
+    static let defaultValue: AppAccent = .blue
+}
+
+extension EnvironmentValues {
+    var appAccent: AppAccent {
+        get { self[AppAccentKey.self] }
+        set { self[AppAccentKey.self] = newValue }
+    }
+}
+
 enum Theme {
-    static let bg = Color(light: 0xF2F2F7, dark: 0x000000)
-    static let card = Color(light: 0xFFFFFF, dark: 0x1C1C1E)
-    static let label = Color(light: 0x000000, dark: 0xFFFFFF)
-    static let secondary = Color(light: 0x5C5C61, dark: 0xA6A6AE)
-    static let tertiary = Color(light: 0x6E6E73, dark: 0x93939B)
-    static let separator = Color(light: 0x3C3C43, dark: 0x787880, lightAlpha: 0.20, darkAlpha: 0.36)
-    static let tint = Color(light: 0x0A66D6, dark: 0x4AA3FF)
-    static let onTint = Color(light: 0xFFFFFF, dark: 0x00213F)
-    static let fill = Color(light: 0x767680, dark: 0x787880, lightAlpha: 0.14, darkAlpha: 0.28)
-    static let green = Color(light: 0x1F7A37, dark: 0x45D166)
-    static let orange = Color(light: 0xA84A00, dark: 0xFFA53D)
-    static let red = Color(light: 0xC4221A, dark: 0xFF6259)
-    static let live = Color(hex: 0x1F8F3D)
-    static let sessionRed = Color(hex: 0xFF7A70)
-    static let sessionGlass = Color(hex: 0x16161A, alpha: 0.70)
-    static let hudGlass = Color(hex: 0x121216, alpha: 0.66)
+    static let bg = Color(light: 0xF3F4F8, dark: 0x0C0C0E)
+    static let bar = Color(light: 0xEAECF2, dark: 0x070709)
+    static let card = Color(light: 0xFFFFFF, dark: 0x1D1D20)
+    static let sheet = Color(light: 0xFBFBFD, dark: 0x1C1C1F)
+    static let float = Color(light: 0xE2E4EB, dark: 0x29292D)
+    static let label = Color(light: 0x181A28, dark: 0xF4F4F6)
+    static let secondary = Color(light: 0x40435A, dark: 0xD2D2D7)
+    static let tertiary = Color(light: 0x53576E, dark: 0xA3A3AB)
+    static let separator = Color(light: 0x181A28, dark: 0xFFFFFF, lightAlpha: 0.08, darkAlpha: 0.08)
+    static let border = Color(light: 0x181A28, dark: 0xFFFFFF, lightAlpha: 0.09, darkAlpha: 0.10)
+    static var tint: Color { AppAccent.current.color }
+    static let onTint = Color(light: 0xFFFFFF, dark: 0x08090D)
+    static let fill = Color(light: 0x181A28, dark: 0xFFFFFF, lightAlpha: 0.08, darkAlpha: 0.12)
+    static let green = Color(light: 0x17652A, dark: 0xA6E3A1)
+    static let live = Color(light: 0x2FA84F, dark: 0x7FD08A)
+    static let orange = Color(light: 0x8A5200, dark: 0xF9E2AF)
+    static let red = Color(light: 0xB30B2F, dark: 0xF58FAB)
+    static let sessionRed = Color(hex: 0xF58FAB)
+    static let sessionGlass = Color(hex: 0x141417, alpha: 0.82)
+    static let hudGlass = Color(hex: 0x0E0E11, alpha: 0.82)
 
     static let largeTitle = Font.system(size: 34, weight: .bold)
     static let stateHeadline = Font.system(size: 28, weight: .bold)
@@ -49,7 +118,16 @@ enum Theme {
     static let groupHeader = Font.system(size: 15, weight: .semibold)
     static let footnote = Font.system(size: 13)
 
-    static let cardRadius: CGFloat = 26
+    static let cardRadius: CGFloat = 18
+
+    static func osTint(for os: String) -> Color {
+        switch os.lowercased() {
+        case "macos", "darwin": return Color(hex: 0x7287FD)
+        case "windows": return Color(hex: 0x1E66F5)
+        case "linux": return Color(hex: 0xFE640B)
+        default: return Color(hex: 0x179299)
+        }
+    }
 }
 
 /// A glass capsule, as the toolbars and round buttons use.
@@ -58,7 +136,7 @@ struct Glass: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
             .shadow(color: .black.opacity(0.14), radius: 14, y: 8)
     }
 }
@@ -87,6 +165,7 @@ extension View {
 
 /// A round glass button with an icon, 44 points across.
 struct CircleButton: View {
+    @Environment(\.appAccent) private var accent
     let icon: String
     let label: String
     var tinted = false
@@ -96,7 +175,7 @@ struct CircleButton: View {
             Image(systemName: icon).font(.system(size: 19, weight: .medium))
                 .foregroundStyle(tinted ? Theme.onTint : Theme.label)
                 .frame(width: 44, height: 44)
-                .background { if tinted { Circle().fill(Theme.tint) } }
+                .background { if tinted { Circle().fill(accent.color) } }
         }
         .buttonStyle(.plain)
         .modifier(GlassIf(on: !tinted, radius: 22))
@@ -118,12 +197,23 @@ struct WideButtonStyle: ButtonStyle {
     var kind: Kind = .primary
     var small = false
     func makeBody(configuration: Configuration) -> some View {
+        WideButtonBody(configuration: configuration, kind: kind, small: small)
+    }
+}
+
+private struct WideButtonBody: View {
+    @Environment(\.appAccent) private var accent
+    let configuration: ButtonStyle.Configuration
+    let kind: WideButtonStyle.Kind
+    let small: Bool
+
+    var body: some View {
         configuration.label
             .font(.system(size: small ? 15 : 17, weight: .semibold))
             .foregroundStyle(kind == .primary ? Theme.onTint : kind == .destructive ? Theme.red : Theme.label)
             .padding(.horizontal, small ? 18 : 24)
             .frame(maxWidth: small ? nil : .infinity, minHeight: small ? 44 : 50)
-            .background(kind == .primary ? Theme.tint : Theme.fill, in: Capsule())
+            .background(kind == .primary ? accent.color : Theme.fill, in: Capsule())
             .opacity(configuration.isPressed ? 0.7 : 1)
     }
 }
@@ -141,6 +231,7 @@ struct InsetGroup<Content: View>: View {
             }
             VStack(spacing: 0) { content }
                 .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
             if let footer {
                 Text(footer).font(Theme.footnote).foregroundStyle(Theme.secondary)
                     .padding(.horizontal, 20).padding(.top, 8)

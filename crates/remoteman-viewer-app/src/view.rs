@@ -1,13 +1,6 @@
-//! The one window: the page the engine's state calls for, in Guesthouse's look (a titlebar, a
-//! sidebar with Computers and Settings, the page), its dialogs, and a line of news. The words are
-//! the design's (docs/design/windows); what each control does is the engine's to decide, through
-//! its commands. The engine is the platform's ([`Platform`]): on Windows it shows a session itself,
-//! in a window of its own over this one's client area, and this one waits under it; on Linux the
-//! session's layer is drawn here (`Options::session`), over a picture the platform puts under the
-//! window's surface.
-//!
-//! The engine says when its state has changed (from any thread); that only marks it, and the
-//! state is read on the next tick (every 16 ms), never from inside the call.
+//! The one window: Guesthouse's unified 52px title bar, the active page, a floating bottom switcher
+//! on a computer's pages, its dialogs, and a line of news. The engine is the platform's ([`Platform`]);
+//! state changes mark a flag read on the next 16 ms tick.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,11 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Styled, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, div, px,
 };
 use remoteman_ui::text_input::{self, TextInput};
-use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, window_placement};
+use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, shell, window_placement};
 use serde_json::{Value, json};
 
 /// What the process ends with, set when the window closes and the engine stops.
@@ -33,11 +27,7 @@ pub fn exit_code() -> i32 {
 pub const SIZE: (f32, f32) = (1180.0, 760.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 
-const LAUNCHER_BACKDROP: BackdropMode = if cfg!(target_os = "macos") {
-    BackdropMode::Solid
-} else {
-    BackdropMode::FrostedGlass
-};
+const LAUNCHER_BACKDROP: BackdropMode = BackdropMode::FrostedGlass;
 
 /// Says the engine's state has changed. It may be called on any thread.
 pub type Notify = Box<dyn Fn() + Send + Sync>;
@@ -123,21 +113,11 @@ pub trait J {
 static NULL: Value = Value::Null;
 
 impl J for Value {
-    fn o(&self, key: &str) -> &Value {
-        self.get(key).unwrap_or(&NULL)
-    }
-    fn s(&self, key: &str) -> &str {
-        self.get(key).and_then(Value::as_str).unwrap_or("")
-    }
-    fn b(&self, key: &str) -> bool {
-        self.get(key).and_then(Value::as_bool).unwrap_or(false)
-    }
-    fn n(&self, key: &str) -> f64 {
-        self.get(key).and_then(Value::as_f64).unwrap_or(0.0)
-    }
-    fn a(&self, key: &str) -> &[Value] {
-        self.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
-    }
+    fn o(&self, key: &str) -> &Value { self.get(key).unwrap_or(&NULL) }
+    fn s(&self, key: &str) -> &str { self.get(key).and_then(Value::as_str).unwrap_or("") }
+    fn b(&self, key: &str) -> bool { self.get(key).and_then(Value::as_bool).unwrap_or(false) }
+    fn n(&self, key: &str) -> f64 { self.get(key).and_then(Value::as_f64).unwrap_or(0.0) }
+    fn a(&self, key: &str) -> &[Value] { self.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) }
 }
 
 static GERMAN: AtomicBool = AtomicBool::new(false);
@@ -177,6 +157,10 @@ pub struct Viewer {
     pub failed: Option<String>,
     pub state: Value,
     pub(crate) selected: String,
+    /// Computer currently shown in the focused Overview page (or whose Settings tab is open).
+    pub(crate) viewing_computer: Option<String>,
+    /// Active filter on the All Computers grid.
+    pub(crate) filter: crate::overview::ComputerFilter,
     pub platform: Box<dyn Platform>,
     flavor: ThemeFlavor,
     /// The theme the app was started with (`--theme`): it stands over the one in the settings.
@@ -261,11 +245,11 @@ pub fn open_viewer_window(
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(window_bounds),
-            // A Mac's window buttons sit in the shared titlebar, over the sidebar.
+            // A Mac's window buttons sit in the unified 52px title bar.
             titlebar: Some(TitlebarOptions {
                 title: Some("remoteman".into()),
                 appears_transparent: own_titlebar,
-                traffic_light_position: (cfg!(target_os = "macos") && own_titlebar).then(|| gpui::point(px(16.0), px(15.0))),
+                traffic_light_position: (cfg!(target_os = "macos") && own_titlebar).then(|| gpui::point(px(16.0), px(18.0))),
             }),
             app_owns_titlebar_drag: cfg!(target_os = "macos") && own_titlebar,
             window_background: LAUNCHER_BACKDROP.window_background(),
@@ -390,6 +374,8 @@ impl Viewer {
             failed,
             state: Value::Null,
             selected: String::new(),
+            viewing_computer: None,
+            filter: crate::overview::ComputerFilter::All,
             platform,
             flavor: options.theme,
             asked: options.theme,
@@ -588,10 +574,77 @@ impl Viewer {
             self.open_menu = None;
         }
         if state.get("toast") != self.state.get("toast") { self.toast_closed = None; }
-        if kind == "computers" && !state.a("computers").iter().any(|c| c.s("address") == self.selected) {
-            self.selected = state.a("computers").first().map(|c| c.s("address").to_owned()).unwrap_or_default();
+        let computers = state.a("computers");
+        if kind == "overview" {
+            let addr = screen.s("address");
+            let chosen = if !addr.is_empty() && computers.iter().any(|c| c.s("address") == addr) {
+                Some(addr.to_owned())
+            } else {
+                computers.first().map(|c| c.s("address").to_owned())
+            };
+            self.viewing_computer = chosen;
+        } else if kind == "computer" {
+            let addr = screen.s("address");
+            if !addr.is_empty() {
+                self.viewing_computer = Some(addr.to_owned());
+            }
+        } else if kind == "settings" {
+            self.viewing_computer = None;
+        } else if matches!(kind.as_str(), "" | "computers")
+            && let Some(addr) = self.viewing_computer.as_deref()
+            && !computers.iter().any(|c| c.s("address") == addr)
+        {
+            self.viewing_computer = None;
+        }
+        if matches!(kind.as_str(), "computers" | "overview") && !computers.iter().any(|c| c.s("address") == self.selected) {
+            self.selected = computers.first().map(|c| c.s("address").to_owned()).unwrap_or_default();
         }
         self.state = state;
+    }
+
+    /// Address of the computer currently shown on Overview or per-computer Settings, if present.
+    pub(crate) fn active_computer(&self) -> Option<String> {
+        let kind = self.state.o("screen").s("kind");
+        let computers = self.state.a("computers");
+        let exists = |addr: &str| !addr.is_empty() && computers.iter().any(|c| c.s("address") == addr);
+        if kind == "computer" {
+            let addr = self.state.o("screen").s("address");
+            exists(addr).then(|| addr.to_owned())
+        } else if matches!(kind, "" | "computers" | "overview") {
+            self.viewing_computer.clone().filter(|addr| exists(addr))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the focused Overview page is currently displayed.
+    pub(crate) fn is_overview(&self) -> bool {
+        matches!(self.state.o("screen").s("kind"), "" | "computers" | "overview") && self.active_computer().is_some()
+    }
+
+    /// Navigate to a computer's Overview page without altering the engine screen when already on `computers`.
+    pub(crate) fn open_overview(&mut self, address: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected.clone_from(&address);
+        self.viewing_computer = Some(address);
+        if self.state.o("screen").s("kind") == "computer" {
+            self.command(&cmd("back", Value::Null), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Navigate to the All Computers grid.
+    pub(crate) fn show_all_computers(&mut self, platform_page: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewing_computer = None;
+        if cfg!(target_os = "macos") && platform_page {
+            self.command(&cmd("computers", Value::Null), window, cx);
+            return;
+        }
+        match self.state.o("screen").s("kind") {
+            "" | "computers" => cx.notify(),
+            "connecting" => self.command(&cmd("cancel-connect", Value::Null), window, cx),
+            _ => self.command(&cmd("back", Value::Null), window, cx),
+        }
     }
 
     fn effect(&mut self, e: &Value, window: &mut Window, cx: &mut Context<Self>) {
@@ -726,7 +779,7 @@ impl Viewer {
             }
             "enter" if self.state.o("screen").o("problem").s("kind") == "locked" => self.unlock(window, cx),
             "up" | "down" | "enter" if cfg!(target_os = "macos") && self.open_menu.is_none()
-                && self.dialog_key.is_empty() && self.state.o("screen").s("kind") == "computers" => {
+                && self.dialog_key.is_empty() && self.state.o("screen").s("kind") == "computers" && !self.is_overview() => {
                 let rows = self.state.a("computers");
                 if rows.is_empty() { return; }
                 let index = rows.iter().position(|c| c.s("address") == self.selected).unwrap_or(0);
@@ -737,6 +790,14 @@ impl Viewer {
                         self.selected = rows[next].s("address").to_owned();
                         cx.notify();
                     }
+                }
+            }
+            "escape" if cfg!(target_os = "macos") && self.is_overview() => {
+                self.viewing_computer = None;
+                if self.state.o("screen").s("kind") == "overview" {
+                    self.command(&cmd("back", Value::Null), window, cx);
+                } else {
+                    cx.notify();
                 }
             }
             "escape" if cfg!(target_os = "macos") && !matches!(self.state.o("screen").s("kind"), "computers" | "session") => {
@@ -754,9 +815,7 @@ impl Viewer {
 }
 
 impl Focusable for Viewer {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus.clone()
-    }
+    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus.clone() }
 }
 
 impl Render for Viewer {
@@ -775,9 +834,10 @@ impl Render for Viewer {
             .font_family(".SystemUIFont")
             .text_color(p.text);
         if let Some(page) = self.platform.foreground_page(window, cx) {
-            #[cfg(target_os = "macos")]
-            { root = root.child(self.titlebar(window, cx)); }
-            root = root.child(crate::pages::body(self, window, cx, Some(page)));
+            let overlays = self.overlays(window, cx);
+            let content = crate::pages::body(self, window, cx, Some(page));
+            let titlebar = self.titlebar(true, window, cx);
+            root = root.child(shell::shell_window(titlebar, content, None, overlays, &p));
             drive::end_frame();
             return self.frame(root, window);
         }
@@ -795,24 +855,28 @@ impl Render for Viewer {
                     return root.into_any_element();
                 }
             }
-        } else {
-            #[cfg(not(target_os = "macos"))]
-            { root = root.child(self.titlebar(window, cx)); }
+            for overlay in self.overlays(window, cx) {
+                root = root.child(overlay);
+            }
+        } else if cfg!(target_os = "macos") && self.state.b("sessionWindow") {
             // A Mac's session window, while it connects, is the page alone under the system's bar.
-            #[cfg(target_os = "macos")]
-            if !self.state.b("sessionWindow") { root = root.child(self.titlebar(window, cx)); }
             let body: AnyElement = match &self.failed {
                 Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("{} {why}", label("remoteman can't start:", "Remoteman kann nicht gestartet werden:")), &p)).into_any_element(),
-                None => crate::pages::body(self, window, cx, None),
+                None => div().size_full().bg(p.main_bg).child(crate::pages::body(self, window, cx, None)).into_any_element(),
             };
             root = root.child(body);
-        }
-        if let Some(toast) = self.state.get("toast").and_then(Value::as_str).filter(|t| self.toast_closed.as_deref() != Some(*t)) {
-            let toast = toast.to_owned();
-            root = root.child(remoteman_ui::app_window::toast(&toast, &p, cx.listener(|v, _: &ClickEvent, _, cx| v.dismiss_toast(cx))));
-        }
-        if let Some(dialog) = crate::dialogs::dialog(self, window, cx) {
-            root = root.child(dialog);
+            for overlay in self.overlays(window, cx) {
+                root = root.child(overlay);
+            }
+        } else {
+            let body: AnyElement = match &self.failed {
+                Some(why) => div().size_full().p(px(32.0)).child(remoteman_ui::app_window::words(&format!("{} {why}", label("remoteman can't start:", "Remoteman kann nicht gestartet werden:")), &p)).into_any_element(),
+                None => crate::pages::body(self, window, cx, None),
+            };
+            let titlebar = self.titlebar(false, window, cx);
+            let bar = crate::pages::floating_bar(self, cx);
+            let overlays = self.overlays(window, cx);
+            root = root.child(shell::shell_window(titlebar, body, bar, overlays, &p));
         }
         drive::end_frame();
         self.frame(root, window)
@@ -820,14 +884,45 @@ impl Render for Viewer {
 }
 
 impl Viewer {
+    fn overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = self.palette;
+        let mut out = Vec::new();
+        if let Some(toast) = self.state.get("toast").and_then(Value::as_str).filter(|t| self.toast_closed.as_deref() != Some(*t)) {
+            let toast = toast.to_owned();
+            out.push(remoteman_ui::app_window::toast(&toast, &p, cx.listener(|v, _: &ClickEvent, _, cx| v.dismiss_toast(cx))));
+        }
+        if let Some(dialog) = crate::dialogs::dialog(self, window, cx) {
+            out.push(dialog);
+        }
+        out
+    }
+
+    fn titlebar(&mut self, platform_page: bool, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let chrome = self.title_bar_chrome(window, cx);
+        crate::pages::titlebar(self, platform_page, &chrome, cx)
+    }
+
     #[cfg(target_os = "macos")]
-    fn titlebar(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
-        remoteman_ui::app_window::titlebar("remoteman", &self.palette)
+    fn title_bar_chrome(&self, window: &Window, _cx: &mut Context<Self>) -> shell::TitleBarChrome {
+        shell::TitleBarChrome::macos(window.is_fullscreen())
     }
 
     #[cfg(windows)]
-    fn titlebar(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
-        remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &self.palette)
+    fn title_bar_chrome(&self, window: &Window, _cx: &mut Context<Self>) -> shell::TitleBarChrome {
+        shell::TitleBarChrome::windows(window.is_maximized())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn title_bar_chrome(&self, window: &Window, cx: &mut Context<Self>) -> shell::TitleBarChrome {
+        let layout = self.buttons.clone().unwrap_or_default();
+        let corner = if self.palette.main_bg.a < 1.0 { remoteman_ui::frame::corner_radius(window) } else { px(0.0) };
+        let view = cx.entity().downgrade();
+        let on_close: shell::OnClose = std::rc::Rc::new(move |window, cx| {
+            let _ = view.update(cx, |v, cx| v.close(window, cx));
+            window.remove_window();
+            cx.quit();
+        });
+        shell::TitleBarChrome::linux(layout, window.is_maximized(), corner, on_close)
     }
 
     /// Windows caption buttons for the floating session pill (hidden in full screen), wired to
@@ -847,18 +942,6 @@ impl Viewer {
             })
         };
         Some(window_buttons(&[WindowButton::Minimize, WindowButton::Maximize, WindowButton::Close], window.is_maximized(), &self.palette, &hook))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let layout = self.buttons.clone().unwrap_or_default();
-        let view = cx.entity().downgrade();
-        let on_close: remoteman_ui::app_window::OnClose = std::rc::Rc::new(move |window, cx| {
-            let _ = view.update(cx, |v, cx| v.close(window, cx));
-            window.remove_window();
-            cx.quit();
-        });
-        remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &layout, on_close, &self.palette)
     }
 
     /// The window's own buttons, for the session's pill (which stands in for the title bar): all

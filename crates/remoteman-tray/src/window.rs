@@ -1,5 +1,5 @@
-//! The window: the titlebar and, from crates/remoteman-host-ui as on Windows and macOS, the
-//! sidebar (Sharing, Devices, About), the pages, the news line and the dialogs. What only Linux's
+//! The window: from crates/remoteman-host-ui as on Windows and macOS, the unified title bar
+//! (Sharing, Devices, About), the pages, the news line and the dialogs. What only Linux's
 //! host has goes in the shared pages' places for it: this app's start at sign-in, the
 //! whole-computer install, the graphics card, how a locked computer lets a device in, this
 //! AppImage's own updates.
@@ -17,6 +17,7 @@ use remoteman_host_ui::{self as shared, Act, Card, Do, Extras, Frame, Host, Look
 use remoteman_ui::app_window as ui;
 use remoteman_ui::components::BtnKind;
 use remoteman_ui::frame;
+use remoteman_ui::shell::TitleBarChrome;
 use remoteman_ui::window_buttons::ButtonLayout;
 use remoteman_ui::{CustomThemeColors, Palette, ThemeFlavor, drive, window_placement};
 
@@ -293,7 +294,7 @@ impl Render for HostWindow {
         self.seen = core.changes;
         let p = self.palette(window);
         let layout = self.buttons.clone().unwrap_or_else(|| ButtonLayout { left: Vec::new(), right: Vec::new() });
-        let titlebar = ui::titlebar("remoteman host", window.is_maximized(), &layout, Rc::new(|window, _| window.remove_window()), &p);
+        let corner = if p.main_bg.a < 1.0 { frame::corner_radius(window) } else { px(0.0) };
         let act: Act = {
             let view = cx.entity().downgrade();
             Rc::new(move |what, window, cx| {
@@ -321,10 +322,11 @@ impl Render for HostWindow {
             dialog: dialog.as_ref(),
             extras: self.extras(&core, &p, cx),
         };
+        let titlebar = shared::title_bar(&frame, &act, &TitleBarChrome::linux(layout, window.is_maximized(), corner, Rc::new(|window, _| window.remove_window())), &p);
         let body = shared::body(&mut frame, &act, &p);
         let over = shared::overlays(&mut frame, &act, &p);
         drive::end_frame();
-        // No background of its own: the sidebar and the page paint theirs over the backdrop (two
+        // No background of its own: the title bar and the page paint theirs over the backdrop (two
         // translucent layers stacked would hide its blur).
         let root = div().size_full().relative().text_color(p.text).flex().flex_col().child(titlebar).child(body).children(over);
         frame::framed(root, &p, window)

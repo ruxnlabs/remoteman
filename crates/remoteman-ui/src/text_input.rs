@@ -1,5 +1,5 @@
 //! A one-line text field: typing, the caret and the selection, the mouse, the clipboard, and what
-//! an input method composes, in Guesthouse's field look (34px, 7px corners, the accent's border
+//! an input method composes, in Guesthouse's pill field look (34px, rounded-full, accent border
 //! while it has the keyboard).
 //!
 //! After GPUI's own `examples/input.rs` (Apache-2.0): the element registers the platform's input
@@ -597,16 +597,17 @@ impl Render for TextInput {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(34.0))
-            .px(px(10.0))
-            .rounded(px(7.0))
+            .flex_shrink_0()
+            .px(px(14.0))
+            .rounded_full()
             .border_1()
             .overflow_hidden()
             .flex()
             .items_center()
-            .text_size(px(13.0))
+            .text_size(px(13.5))
             .line_height(px(20.0));
         if let Some(p) = &p {
-            field = field.bg(p.surface0).text_color(p.text).border_color(if focused { p.accent } else { p.border_strong });
+            field = field.bg(p.surface0).text_color(p.text).border_color(if focused { p.accent } else { p.border });
         }
         field.child(TextElement { input: cx.entity() })
     }

@@ -145,7 +145,10 @@ pub fn dialog(v: &mut Viewer, _window: &mut Window, cx: &mut Context<Viewer>) ->
             body.extend(problem(&d, &p));
             frame(label("Edit address", "Adresse bearbeiten"), body, vec![close(label("Cancel", "Abbrechen"), cx), go(label("Save", "Speichern"), BtnKind::Primary, true, cx)], &p)
         }
-        "about" => frame("remoteman", vec![words(&localized_format!("Version {}\nSee and use another computer's screen from this one.", "Version {}\nDen Bildschirm eines Computers auf diesem Gerät anzeigen und steuern.", d.s("version")), &p)], vec![close(label("Close", "Schließen"), cx)], &p),
+        "about" => {
+            let ver = if d.s("version").is_empty() { env!("CARGO_PKG_VERSION") } else { d.s("version") };
+            frame("remoteman", vec![words(&localized_format!("Version {}\nSee and use another computer's screen from this one.", "Version {}\nDen Bildschirm eines Computers auf diesem Gerät anzeigen und steuern.", ver), &p)], vec![close(label("Close", "Schließen"), cx)], &p)
+        }
         _ => return None,
     })
 }

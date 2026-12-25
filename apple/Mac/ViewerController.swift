@@ -142,12 +142,16 @@ final class ViewerController {
         if automated {
             screen = .session
         }
-        UserDefaults.standard.register(defaults: [
+        let defaults = UserDefaults.standard
+        defaults.register(defaults: [
             Keys.windowControls: "titleBar",
             Keys.lookTheme: "system",
-            Keys.lookBackdrop: "frosted",
+            Keys.lookBackdrop: "frosted-glass",
             Keys.lookAccent: "blue",
         ])
+        if defaults.string(forKey: Keys.lookBackdrop) == "frosted" {
+            defaults.set("frosted-glass", forKey: Keys.lookBackdrop)
+        }
     }
 
     deinit {
@@ -1299,12 +1303,13 @@ final class ViewerController {
     private func buildSettings() -> [String: Any] {
         let d = UserDefaults.standard
         let themeRaw = d.string(forKey: Keys.lookTheme) ?? "system"
-        let backdropRaw = d.string(forKey: Keys.lookBackdrop) ?? "frosted"
+        let storedBackdrop = d.string(forKey: Keys.lookBackdrop) ?? "frosted-glass"
+        let backdropRaw = storedBackdrop == "frosted" ? "frosted-glass" : storedBackdrop
         let accentRaw = d.string(forKey: Keys.lookAccent) ?? "blue"
 
-        let themes = ["system", "dark", "light"]
-        let themeLabels = ["Match macOS", "Dark", "Light"]
-        let backdrops = ["frosted", "subtle", "solid"]
+        let themes = ["system", "light", "dark"]
+        let themeLabels = ["Same as the desktop", "Light", "Dark"]
+        let backdrops = ["frosted-glass", "subtle", "solid"]
         let backdropLabels = ["Frosted Glass", "Subtle", "Solid"]
         let accents = ["blue", "mauve", "lavender"]
         let accentLabels = ["Blue", "Mauve", "Lavender"]
@@ -1983,10 +1988,10 @@ final class ViewerController {
         let d = UserDefaults.standard
         switch choice {
         case "theme":
-            let vals = ["system", "dark", "light"]
+            let vals = ["system", "light", "dark"]
             if vals.indices.contains(index) { d.set(vals[index], forKey: Keys.lookTheme) }
         case "backdrop":
-            let vals = ["frosted", "subtle", "solid"]
+            let vals = ["frosted-glass", "subtle", "solid"]
             if vals.indices.contains(index) { d.set(vals[index], forKey: Keys.lookBackdrop) }
         case "accent":
             let vals = ["blue", "mauve", "lavender"]

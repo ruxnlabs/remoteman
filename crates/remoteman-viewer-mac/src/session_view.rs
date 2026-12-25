@@ -16,12 +16,16 @@ use gpui::{
 use remoteman_ui::app_window::{
     MenuItem, button, icon_button, menu, menu_button, moves_window,
 };
-use remoteman_ui::components::BtnKind;
+use remoteman_ui::components::{BtnKind, floating};
 use remoteman_ui::window_buttons::{WindowButton, window_buttons};
 use remoteman_viewer_app::{J, Viewer};
 use serde_json::{Value, json};
 
 use crate::{OverlayState, RectF64, hover_near, set_hover_local, set_overlay, set_overlay_pill};
+
+fn glass_bg(p: &remoteman_ui::Palette) -> Rgba {
+    if p.is_dark { rgba(0x141418eb) } else { Rgba { a: 0.92, ..p.modal_bg } }
+}
 
 /// How close to the top the pointer must come for a hidden pill to appear, in points.
 const REACH: f32 = 6.0;
@@ -53,12 +57,12 @@ fn render_automated(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Con
         return div()
             .id("auto-report")
             .size_full()
-            .bg(rgb(0x101010))
+            .bg(Rgba { a: 1.0, ..p.main_bg })
             .overflow_y_scroll()
             .p(px(24.0))
             .font_family(remoteman_ui::theme::monospace_family())
             .text_size(px(12.0))
-            .text_color(rgb(0xFFFFFF))
+            .text_color(p.text)
             .child(report.to_owned())
             .into_any_element();
     }
@@ -68,7 +72,7 @@ fn render_automated(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Con
         return div()
             .id("auto-idle")
             .size_full()
-            .bg(rgb(0x101010))
+            .bg(Rgba { a: 1.0, ..p.main_bg })
             .flex()
             .flex_col()
             .items_center()
@@ -105,8 +109,11 @@ fn render_automated(v: &mut Viewer, s: &Value, window: &mut Window, cx: &mut Con
         .items_center()
         .gap(px(6.0))
         .p(px(4.0))
-        .rounded(px(8.0))
-        .bg(rgba(0x141418CC))
+        .rounded_full()
+        .bg(glass_bg(&p))
+        .border_1()
+        .border_color(p.border_strong)
+        .shadow(floating())
         .occlude()
         .child(
             canvas(
@@ -547,41 +554,17 @@ fn build_pill(
     let second_shown = s.b("second_shown");
     let mut display_items = vec![
         MenuItem::note("Use this display as"),
-        MenuItem::new("Extra display", Viewer::act(cx, "place", json!({"placement": "extend"})))
-            .checked(placement == "extend"),
-        MenuItem::new("Main display", Viewer::act(cx, "place", json!({"placement": "main"})))
-            .checked(placement == "main"),
-        MenuItem::new("Only display", Viewer::act(cx, "place", json!({"placement": "only"})))
-            .checked(placement == "only"),
-        MenuItem::new("Mirror its main monitor", Viewer::act(cx, "place", json!({"placement": "mirror"})))
-            .checked(placement == "mirror")
-            .enabled(has_mirror),
+        MenuItem::new("Extra display", Viewer::act(cx, "place", json!({"placement": "extend"}))).checked(placement == "extend"),
+        MenuItem::new("Main display", Viewer::act(cx, "place", json!({"placement": "main"}))).checked(placement == "main"),
+        MenuItem::new("Only display", Viewer::act(cx, "place", json!({"placement": "only"}))).checked(placement == "only"),
+        MenuItem::new("Mirror its main monitor", Viewer::act(cx, "place", json!({"placement": "mirror"}))).checked(placement == "mirror").enabled(has_mirror),
         MenuItem::note("Windows"),
-        MenuItem::new(
-            if second_shown { "Remove second display" } else { "Add a second display" },
-            Viewer::act(cx, "second-display", Value::Null),
-        )
-        .checked(second_shown)
-        .enabled(has_displays),
+        MenuItem::new(if second_shown { "Remove second display" } else { "Add a second display" }, Viewer::act(cx, "second-display", Value::Null)).checked(second_shown).enabled(has_displays),
         MenuItem::new("Save thumbnail", Viewer::act(cx, "save-thumbnail", Value::Null)),
-        MenuItem::new(
-            if fullscreen { "Exit Full Screen  ⌃⌘F" } else { "Enter Full Screen  ⌃⌘F" },
-            Viewer::act(cx, "fullscreen", Value::Null),
-        ),
+        MenuItem::new(if fullscreen { "Exit Full Screen  ⌃⌘F" } else { "Enter Full Screen  ⌃⌘F" }, Viewer::act(cx, "fullscreen", Value::Null)),
     ];
-    if !has_mirror && !has_displays {
-        let _ = &mut display_items;
-    }
-    let display_menu = menu(
-        "session.display",
-        "Display",
-        menu_button("session-display", "Display", &p),
-        display_items,
-        v.is_open("session.display"),
-        true,
-        &p,
-        Viewer::menu_open(cx, "session.display"),
-    );
+    let _ = &mut display_items;
+    let display_menu = menu("session.display", "Display", menu_button("session-display", "Display", &p), display_items, v.is_open("session.display"), true, &p, Viewer::menu_open(cx, "session.display"));
 
     // ---- Picture menu ----
     let profile = s.s("profile").to_owned();
@@ -828,10 +811,10 @@ fn build_pill(
         .items_center()
         .gap(px(5.0))
         .rounded_full()
-        .bg(Rgba { a: 0.94, ..p.modal_bg })
+        .bg(glass_bg(&p))
         .border_1()
         .border_color(p.border_strong)
-        .shadow_lg()
+        .shadow(floating())
         .cursor(CursorStyle::Arrow)
         .occlude()
         .child(
@@ -886,16 +869,16 @@ fn toggle_pill_btn(
     let mut el = div()
         .id(id)
         .flex_shrink_0()
-        .h(px(30.0))
-        .px(px(9.0))
+        .h(px(32.0))
+        .px(px(12.0))
         .gap(px(5.0))
-        .rounded(px(7.0))
+        .rounded_full()
         .bg(if active { p.accent_bg } else { p.surface0 })
         .border_1()
-        .border_color(if active { p.accent } else { p.border_strong })
+        .border_color(if active { p.accent } else { p.border })
         .flex()
         .items_center()
-        .text_size(px(12.5))
+        .text_size(px(13.0))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .text_color(if active { p.accent } else { p.text })
         .child(label.to_owned())
@@ -920,15 +903,15 @@ fn direct_toggle_btn(
     let mut el = div()
         .id(id)
         .flex_shrink_0()
-        .h(px(30.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
+        .h(px(32.0))
+        .px(px(12.0))
+        .rounded_full()
         .bg(if active { p.accent_bg } else { p.surface0 })
         .border_1()
-        .border_color(if active { p.accent } else { p.border_strong })
+        .border_color(if active { p.accent } else { p.border })
         .flex()
         .items_center()
-        .text_size(px(12.5))
+        .text_size(px(13.0))
         .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .text_color(if active { p.accent } else { p.text })
         .child(label.to_owned());
@@ -954,10 +937,11 @@ fn build_figures(s: &Value, p: &remoteman_ui::Palette) -> Option<AnyElement> {
             .max_w_full()
             .px(px(12.0))
             .py(px(4.0))
-            .rounded(px(8.0))
-            .bg(Rgba { a: 0.84, ..p.modal_bg })
+            .rounded_full()
+            .bg(glass_bg(p))
             .border_1()
-            .border_color(p.border)
+            .border_color(p.border_strong)
+            .shadow(floating())
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
@@ -978,12 +962,13 @@ fn build_notes(s: &Value, p: &remoteman_ui::Palette) -> Option<AnyElement> {
     let note_pill = |text: &str, warn: bool| {
         div()
             .max_w(px(520.0))
-            .px(px(12.0))
+            .px(px(14.0))
             .py(px(7.0))
-            .rounded(px(10.0))
-            .bg(Rgba { a: 0.86, ..p.modal_bg })
+            .rounded_full()
+            .bg(glass_bg(p))
             .border_1()
             .border_color(if warn { p.amber } else { p.border_strong })
+            .shadow(floating())
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if warn { p.amber } else { p.text })

@@ -32,14 +32,14 @@ final class FastCard {
     }
 
     private var background: (key: Template, bitmap: CGContext)?
-    private let primary = CGColor(gray: 1, alpha: 0.96)
-    private let secondary = CGColor(srgbRed: 0.76, green: 0.80, blue: 0.87, alpha: 1)
-    private let divider = CGColor(gray: 1, alpha: 0.15)
-    private let cyan = NSColor(srgbRed: 0.44, green: 0.83, blue: 1, alpha: 1)
-    private let mint = NSColor(srgbRed: 0.45, green: 0.91, blue: 0.76, alpha: 1)
-    private let violet = NSColor(srgbRed: 0.76, green: 0.66, blue: 1, alpha: 1)
-    private let amber = NSColor(srgbRed: 1, green: 0.82, blue: 0.53, alpha: 1)
-    private let red = NSColor(srgbRed: 1, green: 0.6, blue: 0.55, alpha: 1)
+    private let primary = CGColor(srgbRed: 0xf4 / 255, green: 0xf4 / 255, blue: 0xf6 / 255, alpha: 1)
+    private let secondary = CGColor(srgbRed: 0xa3 / 255, green: 0xa3 / 255, blue: 0xab / 255, alpha: 1)
+    private let divider = CGColor(gray: 1, alpha: 0.10)
+    private let blue = NSColor(srgbRed: 0x89 / 255, green: 0xb4 / 255, blue: 0xfa / 255, alpha: 1)
+    private let green = NSColor(srgbRed: 0xa6 / 255, green: 0xe3 / 255, blue: 0xa1 / 255, alpha: 1)
+    private let lavender = NSColor(srgbRed: 0xb4 / 255, green: 0xbe / 255, blue: 0xfe / 255, alpha: 1)
+    private let amber = NSColor(srgbRed: 0xf9 / 255, green: 0xe2 / 255, blue: 0xaf / 255, alpha: 1)
+    private let red = NSColor(srgbRed: 0xf5 / 255, green: 0x8f / 255, blue: 0xab / 255, alpha: 1)
 
     private enum Style: Hashable {
         case title, label, caption, value, stage, duration
@@ -107,27 +107,27 @@ final class FastCard {
     private func drawTemplate(_ c: CGContext, _ t: Template) {
         c.clear(t.bounds)
         c.saveGState()
-        c.addPath(rounded(t.bounds, 18))
+        c.addPath(rounded(t.bounds, 16))
         c.clip()
-        let top = CGColor(srgbRed: 0.13, green: 0.17, blue: 0.24, alpha: 0.95)
-        let bottom = CGColor(srgbRed: 0.06, green: 0.10, blue: 0.16, alpha: 0.94)
+        let top = CGColor(srgbRed: 0x0e / 255, green: 0x0e / 255, blue: 0x11 / 255, alpha: 0.88)
+        let bottom = CGColor(srgbRed: 0x0a / 255, green: 0x0a / 255, blue: 0x0d / 255, alpha: 0.90)
         if let gradient = CGGradient(colorsSpace: c.colorSpace, colors: [top, bottom] as CFArray, locations: nil) {
             c.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: 360, y: t.height), options: [])
         }
         c.restoreGState()
-        c.setStrokeColor(CGColor(gray: 1, alpha: 0.22))
+        c.setStrokeColor(CGColor(gray: 1, alpha: 0.16))
         c.setLineWidth(1)
-        c.addPath(rounded(t.bounds.insetBy(dx: 0.5, dy: 0.5), 17.5))
+        c.addPath(rounded(t.bounds.insetBy(dx: 0.5, dy: 0.5), 15.5))
         c.strokePath()
-        symbol(c, "waveform.path.ecg", 14, .medium, cyan, 25, 22)
+        symbol(c, "waveform.path.ecg", 14, .medium, blue, 25, 22)
         text(c, "Connection", .title, primary, 41, 27)
         symbol(c, "xmark.circle.fill", 17, .regular, .white.withAlphaComponent(0.7), t.close.midX, t.close.midY)
         c.setFillColor(divider)
         c.fill(CGRect(x: 16, y: 44, width: 328, height: 1))
         for x: CGFloat in [125, 234] { c.fill(CGRect(x: x, y: 59, width: 1, height: 80)) }
         c.fill(CGRect(x: 16, y: t.footer, width: 328, height: 1))
-        text(c, "Details", .duration, cyan.cgColor, 324, t.footer + 26, right: true)
-        symbol(c, t.details ? "chevron.up" : "chevron.down", 10, .semibold, cyan, 337, t.footer + 22)
+        text(c, "Details", .duration, blue.cgColor, 324, t.footer + 26, right: true)
+        symbol(c, t.details ? "chevron.up" : "chevron.down", 10, .semibold, blue, 337, t.footer + 22)
         if let help = t.explanation {
             c.setFillColor(CGColor(gray: 1, alpha: 0.075))
             c.addPath(rounded(CGRect(x: 16, y: 149, width: 328, height: 45), 9))
@@ -140,8 +140,8 @@ final class FastCard {
             c.setFillColor(divider)
             for y in [t.footer + 44, t.footer + 144] { c.fill(CGRect(x: 16, y: y, width: 328, height: 1)) }
             let more = t.expert ? "Back" : "Advanced"
-            text(c, more, .label, cyan.cgColor, 327, t.more.midY + 4, right: true)
-            symbol(c, t.expert ? "chevron.left" : "chevron.right", 9, .semibold, cyan, 338, t.more.midY)
+            text(c, more, .label, blue.cgColor, 327, t.more.midY + 4, right: true)
+            symbol(c, t.expert ? "chevron.left" : "chevron.right", 9, .semibold, blue, 338, t.more.midY)
         }
     }
 
@@ -212,7 +212,7 @@ final class FastCard {
             drawValues(c, t, layout, data, history)
         }
         if let focus, let rect = layout.frames[focus] {
-            c.setStrokeColor(cyan.cgColor)
+            c.setStrokeColor(blue.cgColor)
             c.setLineWidth(2)
             c.addPath(rounded(rect.insetBy(dx: -2, dy: -2), 7))
             c.strokePath()
@@ -227,7 +227,7 @@ final class FastCard {
         layout.record(.details, t.expand)
         layout.record(.loss, CGRect(x: 16, y: t.footer + 5, width: 244, height: 34))
         text(c, data.screen, .stage, secondary, 131, 27, limit: 178)
-        let colors = [mint.cgColor, violet.cgColor, cyan.cgColor]
+        let colors = [green.cgColor, lavender.cgColor, blue.cgColor]
         let alert = data.warning == .high ? red : amber
         for (i, metric) in data.metrics.enumerated() {
             let left: CGFloat = [16, 138, 247][i]
@@ -243,7 +243,7 @@ final class FastCard {
             chart(c, history.samples, metric.field, colors[i], x: left, width: width)
         }
         let icon = data.waiting ? "clock" : data.warning == .none ? "checkmark.circle" : "exclamationmark.circle"
-        symbol(c, icon, 13, .medium, data.waiting ? .lightGray : data.warning == .none ? mint : alert, 24, t.footer + 22)
+        symbol(c, icon, 13, .medium, data.waiting ? .lightGray : data.warning == .none ? green : alert, 24, t.footer + 22)
         text(c, data.status, .stage, primary, 38, t.footer + 26, limit: 225)
         guard t.details else { return }
         layout.record(.expert, t.more)

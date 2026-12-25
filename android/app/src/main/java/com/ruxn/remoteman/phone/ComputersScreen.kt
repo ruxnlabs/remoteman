@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -72,6 +73,18 @@ fun ComputersScreen(model: AppModel) {
     }
     val computers = model.store.computers.sortedByDescending { it.lastUsed ?: it.added }
     val nearby = model.nearbyNew
+    val onlineCount = computers.count { model.seen(it) != null }
+    val asleepCount = computers.count { model.seen(it) == null && model.canWake(it) }
+    val summaryLine = when {
+        computers.isEmpty() -> "No computers paired"
+        else -> {
+            val parts = buildList {
+                if (onlineCount > 0) add("$onlineCount online")
+                if (asleepCount > 0) add("$asleepCount asleep")
+            }
+            if (parts.isEmpty()) "${computers.size} paired" else parts.joinToString(" · ")
+        }
+    }
 
     Column(
         Modifier
@@ -92,31 +105,48 @@ fun ComputersScreen(model: AppModel) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 RemotemanMark(size = 30.dp)
-                Text("Computers", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                Column {
+                    Text("Computers", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                    Text(summaryLine, fontSize = 12.sp, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Box(
+                    Modifier
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
-                        .background(p.accent)
-                        .clickable { model.push(Screen.Add) }
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .clickable { model.push(Screen.Add) },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(16.dp))
-                    Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.onAccent)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(p.accent)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(16.dp))
+                        Text("Pair", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.onAccent)
+                    }
                 }
                 Box(
                     Modifier
-                        .size(38.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(p.card)
-                        .border(1.dp, p.border, CircleShape)
                         .clickable { model.push(Screen.Settings) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Default.Settings, contentDescription = "Settings", tint = p.text, modifier = Modifier.size(18.dp))
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(p.card)
+                            .border(1.dp, p.border, CircleShape),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = "Settings", tint = p.text, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }
@@ -131,9 +161,9 @@ fun ComputersScreen(model: AppModel) {
                     Box(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(18.dp))
                             .background(p.redBg)
-                            .border(1.dp, p.red.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .border(1.dp, p.red.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
                             .padding(14.dp),
                     ) {
                         Text(note, fontSize = 13.sp, color = p.red)
@@ -145,9 +175,9 @@ fun ComputersScreen(model: AppModel) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
+                            .clip(RoundedCornerShape(18.dp))
                             .background(p.accentBg)
-                            .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                            .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
                             .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -183,16 +213,15 @@ fun ComputersScreen(model: AppModel) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            "NEARBY ON THIS NETWORK",
-                            fontSize = 11.sp,
+                            "Nearby on this network",
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.8.sp,
                             color = p.muted,
                         )
                         if (model.nearby.looking && !model.nearbyNeedsPermission) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                Box(Modifier.size(6.dp).clip(CircleShape).background(p.green))
-                                Text("Scanning", fontSize = 11.sp, color = p.green)
+                                Box(Modifier.size(6.dp).clip(CircleShape).background(p.live))
+                                Text("Scanning", fontSize = 11.sp, color = p.live)
                             }
                         }
                     }
@@ -242,18 +271,26 @@ fun ComputersScreen(model: AppModel) {
                     }
 
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text("Or pair by QR code or address", fontSize = 12.sp, color = p.muted)
-                        Text(
-                            "Scan QR",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = p.accent,
-                            modifier = Modifier.clickable { model.push(Screen.Scan) }.padding(vertical = 4.dp, horizontal = 4.dp),
-                        )
+                        Box(
+                            Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(CircleShape)
+                                .clickable { model.push(Screen.Scan) }
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "Scan QR",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = p.accent,
+                            )
+                        }
                     }
                 }
             }
@@ -268,9 +305,9 @@ private fun Empty(model: AppModel) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(p.card)
-            .border(1.dp, p.border, RoundedCornerShape(22.dp))
+            .border(1.dp, p.border, RoundedCornerShape(18.dp))
             .padding(28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -286,6 +323,7 @@ private fun Empty(model: AppModel) {
         Spacer(Modifier.height(4.dp))
         Button(
             onClick = { model.push(Screen.Add) },
+            modifier = Modifier.heightIn(min = 48.dp),
             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
             shape = CircleShape,
         ) {
@@ -306,7 +344,7 @@ private fun ComputerCard(
 ) {
     val p = LocalRmPalette.current
     var menu by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(18.dp)
     Column(
         Modifier
             .fillMaxWidth()
@@ -331,11 +369,11 @@ private fun ComputerCard(
 
         // Card footer with host details + primary action + overflow
         Row(
-            Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f).padding(end = 4.dp)) {
                 Text(c.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = p.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.height(2.dp))
                 val meta = listOfNotNull(c.address, c.usedLine() ?: if (!c.paired) "Not paired yet" else null).joinToString(" · ")
@@ -345,37 +383,58 @@ private fun ComputerCard(
             if (!online && canWake) {
                 Box(
                     Modifier
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
-                        .background(p.surface0)
-                        .border(1.dp, p.borderStrong, CircleShape)
-                        .clickable(onClick = onWake)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .clickable(onClick = onWake),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text("Wake", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(p.surface0)
+                            .border(1.dp, p.borderStrong, CircleShape)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("Wake", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                    }
                 }
             } else {
                 Box(
                     Modifier
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
-                        .background(if (online) p.accent else p.surface0)
-                        .border(if (online) 0.dp else 1.dp, if (online) Color.Transparent else p.borderStrong, CircleShape)
-                        .clickable(onClick = onConnect)
-                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                        .clickable(onClick = onConnect),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text("Connect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (online) p.onAccent else p.text)
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(p.surface0)
+                            .border(1.dp, p.borderStrong, CircleShape)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text("Connect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                    }
                 }
             }
 
             Box {
                 Box(
                     Modifier
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(p.surface0)
                         .clickable { menu = true },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(Icons.Default.MoreVert, contentDescription = "More for ${c.name}", tint = p.subtext, modifier = Modifier.size(18.dp))
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .clip(CircleShape)
+                            .background(p.surface0),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "More for ${c.name}", tint = p.subtext, modifier = Modifier.size(18.dp))
+                    }
                 }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text("Connect") }, onClick = { menu = false; onConnect() })
@@ -421,19 +480,26 @@ private fun NearbyRow(f: Found, onPair: () -> Unit) {
         }
         Box(
             Modifier
+                .heightIn(min = 48.dp)
                 .clip(CircleShape)
-                .background(p.surface0)
-                .border(1.dp, p.borderStrong, CircleShape)
-                .clickable(enabled = f.address != null, onClick = onPair)
-                .padding(horizontal = 13.dp, vertical = 6.dp),
+                .clickable(enabled = f.address != null, onClick = onPair),
+            contentAlignment = Alignment.Center,
         ) {
-            Text("Pair", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (f.address != null) p.text else p.muted)
+            Box(
+                Modifier
+                    .clip(CircleShape)
+                    .background(p.surface0)
+                    .border(1.dp, p.borderStrong, CircleShape)
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
+            ) {
+                Text("Pair", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = if (f.address != null) p.text else p.muted)
+            }
         }
     }
 }
 
 /** The dot of a computer seen on this network (kept for TV/compatibility). */
-val OnlineGreen = Color(0xFFA6E3A1)
+val OnlineGreen = Color(0xFF7FD08A)
 
 @Composable
 fun ForgetDialog(model: AppModel, c: Computer, onDone: () -> Unit, after: () -> Unit = {}) {

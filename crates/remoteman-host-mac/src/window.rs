@@ -8,6 +8,7 @@ use gpui::{AnyElement, App, AppContext, Context, IntoElement, ParentElement, Ren
 use remoteman_host_ui::{self as shared, Act, Card, Do, Extras, Frame, Host, Look, Page, Permissions, Reach, look_of, short_key};
 use remoteman_ui::app_window as ui;
 use remoteman_ui::components::BtnKind;
+use remoteman_ui::shell::TitleBarChrome;
 use remoteman_ui::{CustomThemeColors, Palette, drive};
 use serde_json::json;
 
@@ -70,7 +71,8 @@ pub fn show(page: Option<Page>, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
-        titlebar: Some(TitlebarOptions { title: Some("remoteman host".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(15.0))) }),
+        titlebar: Some(TitlebarOptions { title: Some("remoteman host".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
+        app_owns_titlebar_drag: true,
         window_background: look_of(look).1.window_background(),
         ..Default::default()
     };
@@ -264,10 +266,11 @@ impl Render for HostWindow {
             dialog: dialog.as_ref(),
             extras: self.extras(&mac, &p, cx),
         };
+        let titlebar = shared::title_bar(&frame, &act, &TitleBarChrome::macos(window.is_fullscreen()), &p);
         let body = shared::body(&mut frame, &act, &p);
         let over = shared::overlays(&mut frame, &act, &p);
         drive::end_frame();
-        div().size_full().relative().text_color(p.text).flex().flex_col().child(ui::titlebar("remoteman host", &p)).child(body).children(over)
+        div().size_full().relative().text_color(p.text).flex().flex_col().child(titlebar).child(body).children(over)
     }
 }
 

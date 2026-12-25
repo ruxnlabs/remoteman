@@ -1,6 +1,6 @@
-//! Remoteman Host's window, the same on every system: the sidebar (Sharing, Devices, About), the
-//! three pages, the news line and the dialogs, in Guesthouse's look with the design's words
-//! (docs/design/windows/Host*.dc.html).
+//! Remoteman Host's window, the same on every system: the unified title bar (Overview, Devices,
+//! Settings), the three pages, the news line and the dialogs, in Guesthouse's look with the design's
+//! words (docs/design/windows/Host*.dc.html).
 //!
 //! Each system's app keeps its own state and its own way to its host. It fills in a `Host` with
 //! what its host says, adds what only it has as `Extras` in fixed places on the pages, and gets
@@ -12,7 +12,7 @@ mod view;
 mod words;
 
 pub use look::{Look, look_of};
-pub use view::{Card, Extras, Frame, body, dialog_words, on, on_switch, overlays, state_pill, value};
+pub use view::{Card, Extras, Frame, body, dialog_words, on, on_switch, overlays, state_pill, title_bar, value};
 pub use words::{code, sentence, short_key};
 
 use std::rc::Rc;

@@ -6,6 +6,7 @@ struct ComputerSettingsScreen: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var store: ComputerStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appAccent) private var accent
     let computerID: UUID
     @State private var forgetting = false
     @State private var sideChanged = 0
@@ -74,7 +75,7 @@ struct ComputerSettingsScreen: View {
                                     store.update(u)
                                 } label: {
                                     Row(title: p.label, subtitle: Self.notes[p], last: i == 2) {
-                                        Image(systemName: "checkmark").font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.tint)
+                                        Image(systemName: "checkmark").font(.system(size: 17, weight: .bold)).foregroundStyle(accent.color)
                                             .opacity(c.placementChoice == p ? 1 : 0)
                                     }
                                 }
@@ -256,12 +257,12 @@ struct ComputerSettingsScreen: View {
 }
 
 struct SettingsScreen: View {
-    @EnvironmentObject private var store: ComputerStore
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @AppStorage("figuresInNewSessions") private var figures = false
     @AppStorage(SessionHandle.shownKey) private var showHandle = true
-    @State private var editing: Computer?
+    @AppStorage(AppAppearance.storageKey) private var theme = AppAppearance.system.rawValue
+    @AppStorage(AppAccent.storageKey) private var accent = AppAccent.blue.rawValue
     @AppStorage(InputSettings.commandKey) private var command = "super"
     @AppStorage(InputSettings.controlKey) private var control = "ctrl"
     @AppStorage(InputSettings.touchModeKey) private var touch = "trackpad"
@@ -294,9 +295,72 @@ struct SettingsScreen: View {
             ScrollView {
                 VStack(spacing: 22) {
                     InsetGroup(
-                        header: "Keyboard",
-                        footer: "For a keyboard connected to this \(device). A Mac gets the keys unchanged. Other keys go by position, so the computer's own layout decides what they type."
+                        header: "Appearance",
+                        footer: "Applies across remoteman on this \(device)."
                     ) {
+                        SegmentedRow(
+                            title: "Theme",
+                            value: $theme,
+                            choices: AppAppearance.allCases.map { ($0.rawValue, $0.label) }
+                        )
+                        SegmentedRow(
+                            title: "Accent",
+                            last: true,
+                            value: $accent,
+                            choices: AppAccent.allCases.map { ($0.rawValue, $0.label) }
+                        )
+                    }
+                    InsetGroup(
+                        header: "Session & Picture",
+                        footer: "Tap the edge handle or use three fingers for session controls."
+                    ) {
+                        ChoiceRow(
+                            title: "Video format",
+                            value: Binding(
+                                get: { PictureProfile(rawValue: quality)?.rawValue ?? PictureProfile.auto.rawValue },
+                                set: { quality = PictureProfile(rawValue: $0)?.rawValue ?? PictureProfile.auto.rawValue }
+                            ),
+                            choices: PictureProfile.allCases.map { ($0.rawValue, $0.label) }
+                        )
+                        .available(Features.pictureQuality)
+                        ChoiceRow(
+                            title: "On mobile data",
+                            value: Binding(get: { saveData ? "save" : "same" }, set: { saveData = $0 == "save" }),
+                            choices: [("save", "Save data (5 Mb/s)"), ("same", "As on Wi-Fi")]
+                        )
+                        .available(Features.mobileData)
+                        Row(title: "Play the computer's sound", subtitle: "Default when not set per computer") {
+                            Toggle("", isOn: $soundDefault).labelsHidden()
+                        }
+                        .available(Features.soundChoice)
+                        ChoiceRow(
+                            title: "Microphone and camera",
+                            value: Binding(get: { rememberMedia ? "left" : "off" }, set: { rememberMedia = $0 == "left" }),
+                            choices: [("off", "Off until I turn them on"), ("left", "As I left them")]
+                        )
+                        .available(Features.soundChoice)
+                        Row(title: "Show stats in new sessions") { Toggle("", isOn: $figures).labelsHidden() }
+                        Row(title: "Show the session handle", last: true) { Toggle("", isOn: $showHandle).labelsHidden() }
+                    }
+                    InsetGroup(
+                        header: "Input & Display",
+                        footer: "Hardware keys remap on non-Mac hosts; trackpad moves the pointer."
+                    ) {
+                        ChoiceRow(title: "Touch", value: $touch, choices: [("direct", "Direct"), ("trackpad", "Trackpad")])
+                            .available(Features.trackpadMode)
+                        Row(title: "Tap to click") { Toggle("", isOn: $tapToClick).labelsHidden() }
+                            .available(Features.pointerOptions && touch == "trackpad")
+                        Row(title: "Two-finger tap for right click") { Toggle("", isOn: $twoFinger).labelsHidden() }
+                            .available(Features.pointerOptions && touch == "trackpad")
+                        Row(title: "Natural scrolling") { Toggle("", isOn: $natural).labelsHidden() }
+                            .available(Features.pointerOptions)
+                        Row(title: "Pinch to zoom the view") { Toggle("", isOn: $viewZoom).labelsHidden() }
+                            .available(Features.viewZoom)
+                        ChoiceRow(
+                            title: "Pointer speed", value: $pointerSpeed,
+                            choices: [("slow", "Slow"), ("medium", "Medium"), ("fast", "Fast")]
+                        )
+                        .available(Features.pointerOptions && touch == "trackpad")
                         ChoiceRow(title: "Command sends", value: $command, choices: [("super", "Super"), ("ctrl", "Ctrl")])
                             .available(Features.keyRemapping)
                         ChoiceRow(title: "Control sends", value: $control, choices: [("ctrl", "Ctrl"), ("super", "Super")])
@@ -308,63 +372,14 @@ struct SettingsScreen: View {
                         .buttonStyle(.plain).available(Features.keyStripEditing)
                     }
                     InsetGroup(
-                        header: "Pointer and touch",
-                        footer: "Direct: your finger touches the computer's screen where it lands. Trackpad: drag anywhere to move the pointer, tap to click, tap then hold to drag, two fingers to scroll."
+                        header: "Security",
+                        footer: "Keys stay in Keychain; direct LAN is always tried before the relay."
                     ) {
-                        ChoiceRow(title: "Touch", value: $touch, choices: [("direct", "Direct"), ("trackpad", "Trackpad")])
-                            .available(Features.trackpadMode)
-                        Row(title: "Tap to click") { Toggle("", isOn: $tapToClick).labelsHidden() }
-                            .available(Features.pointerOptions && touch == "trackpad")
-                        Row(title: "Two-finger tap for right click") { Toggle("", isOn: $twoFinger).labelsHidden() }
-                            .available(Features.pointerOptions && touch == "trackpad")
-                        Row(title: "Natural scrolling") { Toggle("", isOn: $natural).labelsHidden() }.available(Features.pointerOptions)
-                        Row(title: "Pinch to zoom the view") { Toggle("", isOn: $viewZoom).labelsHidden() }
-                            .available(Features.viewZoom)
-                        ChoiceRow(
-                            title: "Pointer speed", last: true, value: $pointerSpeed,
-                            choices: [("slow", "Slow"), ("medium", "Medium"), ("fast", "Fast")]
-                        )
-                        .available(Features.pointerOptions && touch == "trackpad")
-                    }
-                    InsetGroup(
-                        header: "During a session",
-                        footer: "The handle is the small bar at the edge of the picture; tap it for the controls, drag it to move it. With it off, tap with three fingers, or press Control-Option-Command-M on a keyboard."
-                    ) {
-                        Row(title: "Show the session handle", last: true) { Toggle("", isOn: $showHandle).labelsHidden() }
-                    }
-                    InsetGroup(header: "Picture and sound") {
-                        ChoiceRow(
-                            title: "Video format",
-                            value: Binding(
-                                get: { PictureProfile(rawValue: quality)?.rawValue ?? PictureProfile.auto.rawValue },
-                                set: { quality = PictureProfile(rawValue: $0)?.rawValue ?? PictureProfile.auto.rawValue }
-                            ),
-                            choices: PictureProfile.allCases.map { ($0.rawValue, $0.label) }
-                        )
-                            .available(Features.pictureQuality)
-                        ChoiceRow(
-                            title: "On mobile data",
-                            value: Binding(get: { saveData ? "save" : "same" }, set: { saveData = $0 == "save" }),
-                            choices: [("save", "Save data (5 Mb/s)"), ("same", "As on Wi-Fi")]
-                        )
-                        .available(Features.mobileData)
-                        Row(title: "Play the computer's sound", subtitle: "For a computer where you haven't chosen yet") {
-                            Toggle("", isOn: $soundDefault).labelsHidden()
-                        }
-                        .available(Features.soundChoice)
-                        ChoiceRow(
-                            title: "Microphone and camera",
-                            value: Binding(get: { rememberMedia ? "left" : "off" }, set: { rememberMedia = $0 == "left" }),
-                            choices: [("off", "Off until I turn them on"), ("left", "As I left them")]
-                        )
-                        .available(Features.soundChoice)
-                        Row(title: "Show figures in new sessions", last: true) { Toggle("", isOn: $figures).labelsHidden() }
-                    }
-                    InsetGroup(
-                        header: "WAN Relay",
-                        footer: "Self-hosted remoteman-relay for reaching your computers outside your home network. Direct LAN is always tried first."
-                    ) {
-                        Row(title: "Relay address") {
+                        Row(title: "Require \(Gate.name) to connect") { Toggle("", isOn: $requireAuth).labelsHidden() }
+                            .available(Features.faceID)
+                        Row(title: "Ask before sharing the camera") { Toggle("", isOn: $askCamera).labelsHidden() }
+                            .available(Features.cameraAsk)
+                        Row(title: "WAN relay") {
                             TextField("host:3478 or tls://...", text: $relayAddr)
                                 .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
                                 .keyboardType(.URL)
@@ -378,32 +393,9 @@ struct SettingsScreen: View {
                             TextField("64-hex pin (optional)", text: $relayTlsFp)
                                 .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
                         }
-                        Row(title: "Token", last: true) {
+                        Row(title: "Relay token", last: true) {
                             SecureField("Optional", text: $relayToken)
                                 .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
-                        }
-                    }
-                    InsetGroup(
-                        header: "Security",
-                        footer: "A locked computer's password, if you choose to keep it when it is asked for, stays in this \(device)'s keychain behind \(Gate.name) and travels only over the encrypted link to that computer."
-                    ) {
-                        Row(title: "Require \(Gate.name) to connect") { Toggle("", isOn: $requireAuth).labelsHidden() }.available(Features.faceID)
-                        Row(title: "Ask before sharing the camera", last: true) { Toggle("", isOn: $askCamera).labelsHidden() }
-                            .available(Features.cameraAsk)
-                    }
-                    if !store.computers.isEmpty {
-                        InsetGroup(
-                            header: "Paired computers",
-                            footer: "Forgetting a computer here removes its key from this \(device). Revoke this \(device) on the computer too."
-                        ) {
-                            ForEach(Array(store.computers.enumerated()), id: \.element.id) { i, c in
-                                Button { editing = c } label: {
-                                    Row(title: c.name, subtitle: "\(c.osLine) · added \(added(c))", last: i == store.computers.count - 1) {
-                                        RowValue(text: "", chevron: true)
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                            }
                         }
                     }
                     InsetGroup(header: "About") {
@@ -423,7 +415,6 @@ struct SettingsScreen: View {
         }
         .background(Theme.bg.ignoresSafeArea())
         .presentationCornerRadius(40)
-        .sheet(item: $editing) { ComputerSettingsScreen(computerID: $0.id) }
         .sheet(isPresented: $editingStrip) { KeyStripEditor() }
     }
 
@@ -434,11 +425,26 @@ struct SettingsScreen: View {
         if short.isEmpty { return build }
         return build.isEmpty ? short : "\(short) (\(build))"
     }
+}
 
-    private func added(_ c: Computer) -> String {
-        let f = DateFormatter()
-        f.dateFormat = "d MMM"
-        return f.string(from: c.added)
+/// A row with an inline segmented picker for a few short choices.
+private struct SegmentedRow: View {
+    let title: String
+    var last = false
+    @Binding var value: String
+    let choices: [(String, String)]
+    var body: some View {
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title).font(Theme.body).foregroundStyle(Theme.label)
+                Picker(title, selection: $value) {
+                    ForEach(choices, id: \.0) { Text($0.1).tag($0.0) }
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(.horizontal, 20).padding(.vertical, 12)
+            if !last { Rectangle().fill(Theme.separator).frame(height: 0.5).padding(.leading, 20) }
+        }
     }
 }
 
@@ -469,6 +475,7 @@ struct ChoiceRow: View {
 /// Choosing the keys of the strip above the keyboard.
 struct KeyStripEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appAccent) private var accent
     @State private var chosen = KeyStrip.chosen
     private let sections: [(String, [KeyStrip.Key])] = [
         ("Keys", KeyStrip.all[0]), ("Modifiers", KeyStrip.all[1]), ("Arrows", KeyStrip.all[2]), ("Function keys", KeyStrip.all[3]),
@@ -504,7 +511,7 @@ struct KeyStripEditor: View {
                         UserDefaults.standard.removeObject(forKey: KeyStrip.shownKey)
                         chosen = KeyStrip.chosen
                     }
-                    .font(Theme.body).foregroundStyle(Theme.tint)
+                    .font(Theme.body).foregroundStyle(accent.color)
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
             }

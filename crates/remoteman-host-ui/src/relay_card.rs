@@ -9,7 +9,7 @@ use crate::view::{Card, on};
 use crate::{Act, Do, RelayDisplay};
 
 pub fn draw(relay: &RelayDisplay, editable: bool, act: &Act, p: &Palette) -> Card {
-    let mut c = Card::new(Some("WAN relay"));
+    let mut c = Card::new(Some("WAN Relay"));
     let (label, fg, bg) = match relay.state.as_str() {
         "connected" => ("Connected", p.green, p.green_bg),
         "connected_tls" => ("Connected (TLS)", p.green, p.green_bg),

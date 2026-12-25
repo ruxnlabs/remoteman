@@ -7,11 +7,15 @@
 //! With "Show when the pointer is at the top" (and in full screen) the pill is drawn only while
 //! the pointer is near the window's top edge, or while one of its menus is open.
 
-use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Styled, Window, div, px};
-use remoteman_ui::components::BtnKind;
+use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Rgba, Styled, Window, div, px, rgba};
+use remoteman_ui::components::{BtnKind, floating};
 use remoteman_ui::app_window::{MenuItem, button, icon_button, menu, menu_button, moves_window};
 use remoteman_viewer_app::{J, Viewer, cmd};
 use serde_json::{Value, json};
+
+fn glass_bg(p: &remoteman_ui::Palette) -> Rgba {
+    if p.is_dark { rgba(0x141418eb) } else { Rgba { a: 0.92, ..p.modal_bg } }
+}
 
 /// How close to the top the pointer must come for a hidden pill to come out, in the app's units.
 const REACH: f32 = 6.0;
@@ -82,9 +86,9 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     // and this one's hidden. `input` puts it on, again after GPUI puts on its own (GPUI 0.3 has no
     // hidden style to ask for), and only on Wayland: on X11 GPUI's arrow stays.
     if !s.b("shown") {
-        // Nothing shown yet: say so, in the middle of the dark window.
-        root = root.bg(gpui::rgb(0x101010)).child(
-            div().absolute().inset_0().flex().items_center().justify_center().text_size(px(13.0)).text_color(gpui::rgb(0xb0b0b0)).child(format!("Waiting for {}'s picture…", s.s("name"))),
+        // Nothing shown yet: say so, in the middle of the waiting surface.
+        root = root.bg(Rgba { a: 1.0, ..p.main_bg }).child(
+            div().absolute().inset_0().flex().items_center().justify_center().text_size(px(13.0)).text_color(p.muted).child(format!("Waiting for {}'s picture…", s.s("name"))),
         );
     }
     if !shown {
@@ -102,10 +106,10 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         .items_center()
         .gap(px(6.0))
         .rounded_full()
-        .bg(gpui::Rgba { a: 0.94, ..p.modal_bg })
+        .bg(glass_bg(&p))
         .border_1()
         .border_color(p.border_strong)
-        .shadow_lg()
+        .shadow(floating())
         .cursor(gpui::CursorStyle::Arrow)
         .occlude()
         // Where the pill covers the picture: nothing goes to the computer there.
@@ -223,12 +227,12 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
             f.n("lost")
         );
         top = top.child(
-            div().max_w_full().px(px(10.0)).py(px(3.0)).rounded(px(8.0)).bg(gpui::Rgba { a: 0.8, ..p.modal_bg }).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(text),
+            div().max_w_full().px(px(12.0)).py(px(4.0)).rounded_full().bg(glass_bg(&p)).border_1().border_color(p.border_strong).shadow(floating()).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(text),
         );
         let wan_line = f.s("wan_line");
         if !wan_line.is_empty() {
             top = top.child(
-                div().max_w_full().px(px(10.0)).py(px(3.0)).rounded(px(8.0)).bg(gpui::Rgba { a: 0.8, ..p.modal_bg }).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(wan_line.to_owned()),
+                div().max_w_full().px(px(12.0)).py(px(4.0)).rounded_full().bg(glass_bg(&p)).border_1().border_color(p.border_strong).shadow(floating()).overflow_hidden().whitespace_nowrap().text_ellipsis().text_size(px(11.0)).text_color(p.subtext).child(wan_line.to_owned()),
             );
         }
     }
