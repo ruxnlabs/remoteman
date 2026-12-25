@@ -180,19 +180,52 @@ pub fn centered_default_window_bounds(base_size: Size<Pixels>, cx: &App) -> (Opt
 
 const SAVED_BOUNDS_FILE: &str = "viewer-window";
 
+fn is_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, &b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
+
+fn pick_display_by_overlap(
+    ox: f32,
+    oy: f32,
+    w: f32,
+    h: f32,
+    displays: &[(f32, f32, f32, f32)],
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &(dx, dy, dw, dh)) in displays.iter().enumerate() {
+        let ix = (ox + w).min(dx + dw) - ox.max(dx);
+        let iy = (oy + h).min(dy + dh) - oy.max(dy);
+        if ix > 0.0 && iy > 0.0 {
+            let area = ix * iy;
+            if best.is_none_or(|(_, best_area)| area > best_area) {
+                best = Some((i, area));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 /// Persisted logical window bounds shared by the macOS and Linux viewers.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SavedWindowBounds {
     pub origin: Option<(f32, f32)>,
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
+    pub display: Option<String>,
 }
 
 impl SavedWindowBounds {
     /// Reads the current window bounds. When in fullscreen, GPUI returns the restore bounds so
     /// closing while fullscreen preserves the windowed size.
-    pub fn from_window(window: &gpui::Window) -> Option<Self> {
+    pub fn from_window(window: &gpui::Window, cx: &App) -> Option<Self> {
         let (bounds, maximized) = match window.window_bounds() {
             WindowBounds::Maximized(b) => (b, true),
             WindowBounds::Windowed(b) | WindowBounds::Fullscreen(b) => (b, false),
@@ -210,16 +243,24 @@ impl SavedWindowBounds {
         } else {
             Some((x, y))
         };
-        Some(Self { origin, width, height, maximized })
+        let display = window
+            .display(cx)
+            .and_then(|d| d.uuid().ok())
+            .map(|u| u.to_string().to_ascii_lowercase());
+        Some(Self { origin, width, height, maximized, display })
     }
 
-    /// Formats the bounds as a single line (`ox oy w h max`), using `-` when origin is omitted.
+    /// Formats the bounds as a single line (`ox oy w h max [display-uuid]`), using `-` when origin
+    /// is omitted.
     pub fn format(&self) -> String {
         let (ox, oy) = match self.origin {
             Some((x, y)) => (format!("{x:.1}"), format!("{y:.1}")),
             None => ("-".to_owned(), "-".to_owned()),
         };
-        format!("{ox} {oy} {:.1} {:.1} {}\n", self.width, self.height, u8::from(self.maximized))
+        match self.display.as_deref() {
+            Some(id) => format!("{ox} {oy} {:.1} {:.1} {} {id}\n", self.width, self.height, u8::from(self.maximized)),
+            None => format!("{ox} {oy} {:.1} {:.1} {}\n", self.width, self.height, u8::from(self.maximized)),
+        }
     }
 
     /// Parses a line produced by [`Self::format`], rejecting invalid or tiny sizes.
@@ -230,6 +271,11 @@ impl SavedWindowBounds {
         let width: f32 = parts.next()?.parse().ok()?;
         let height: f32 = parts.next()?.parse().ok()?;
         let max_raw: u8 = parts.next()?.parse().ok()?;
+        let display = match parts.next() {
+            None | Some("-") => None,
+            Some(tok) if is_uuid(tok) => Some(tok.to_ascii_lowercase()),
+            Some(_) => return None,
+        };
         if parts.next().is_some() || !width.is_finite() || !height.is_finite() || width < 320.0 || height < 240.0 {
             return None;
         }
@@ -244,7 +290,7 @@ impl SavedWindowBounds {
                 Some((x, y))
             }
         };
-        Some(Self { origin, width, height, maximized: max_raw != 0 })
+        Some(Self { origin, width, height, maximized: max_raw != 0, display })
     }
 
     pub fn load(dir: &Path) -> Option<Self> {
@@ -259,7 +305,7 @@ impl SavedWindowBounds {
 
     /// Clamps these bounds to `visible`, keeping at least `min_size` (capped by `visible`) and
     /// centering when `origin` is `None`.
-    pub fn clamp_to_visible(self, visible: Bounds<Pixels>, min_size: (f32, f32)) -> Bounds<Pixels> {
+    pub fn clamp_to_visible(&self, visible: Bounds<Pixels>, min_size: (f32, f32)) -> Bounds<Pixels> {
         let vis_x = f32::from(visible.origin.x);
         let vis_y = f32::from(visible.origin.y);
         let vis_w = f32::from(visible.size.width).max(1.0);
@@ -278,9 +324,10 @@ impl SavedWindowBounds {
         Bounds::new(point(px(x), px(y)), Size::new(px(w), px(h)))
     }
 
-    /// Resolves saved bounds against the currently connected displays. If the saved origin no
-    /// longer intersects any display, keeps the saved size and centers it on the active/primary
-    /// display.
+    /// Resolves saved bounds against the currently connected displays. If a saved display UUID is
+    /// present, restores directly to that display (or centers on the active/primary display if it
+    /// is disconnected). Otherwise falls back to coordinate overlap (except on macOS, where GPUI
+    /// uses display-local coordinates and zeroed display origins).
     pub fn resolve(self, cx: &App, min_size: (f32, f32)) -> Option<(Option<DisplayId>, WindowBounds)> {
         if !self.width.is_finite() || !self.height.is_finite() || self.width < 320.0 || self.height < 240.0 {
             return None;
@@ -288,28 +335,43 @@ impl SavedWindowBounds {
         let wrap = |b: Bounds<Pixels>| {
             if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }
         };
-        if let Some((ox, oy)) = self.origin {
-            let best = cx
-                .displays()
-                .into_iter()
-                .filter_map(|display| {
-                    let db = display.bounds();
-                    let dx = f32::from(db.origin.x);
-                    let dy = f32::from(db.origin.y);
-                    let dw = f32::from(db.size.width);
-                    let dh = f32::from(db.size.height);
-                    let ix = (ox + self.width).min(dx + dw) - ox.max(dx);
-                    let iy = (oy + self.height).min(dy + dh) - oy.max(dy);
-                    (ix > 0.0 && iy > 0.0).then_some((ix * iy, display))
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, d)| d);
-            if let Some(display) = best {
+        if let Some(saved_uuid) = self.display.as_deref() {
+            if let Some(display) = cx.displays().into_iter().find(|d| {
+                d.uuid()
+                    .ok()
+                    .is_some_and(|u| u.to_string().eq_ignore_ascii_case(saved_uuid))
+            }) {
                 let b = self.clamp_to_visible(display.visible_bounds(), min_size);
                 return Some((Some(display.id()), wrap(b)));
             }
+        } else if let Some((ox, oy)) = self.origin {
+            if cfg!(target_os = "macos") {
+                if let Some(display) = cx.active_display().or_else(|| cx.primary_display()) {
+                    let b = self.clamp_to_visible(display.visible_bounds(), min_size);
+                    return Some((Some(display.id()), wrap(b)));
+                }
+            } else {
+                let displays = cx.displays();
+                let rects: Vec<(f32, f32, f32, f32)> = displays
+                    .iter()
+                    .map(|display| {
+                        let db = display.bounds();
+                        (
+                            f32::from(db.origin.x),
+                            f32::from(db.origin.y),
+                            f32::from(db.size.width),
+                            f32::from(db.size.height),
+                        )
+                    })
+                    .collect();
+                if let Some(idx) = pick_display_by_overlap(ox, oy, self.width, self.height, &rects) {
+                    let display = &displays[idx];
+                    let b = self.clamp_to_visible(display.visible_bounds(), min_size);
+                    return Some((Some(display.id()), wrap(b)));
+                }
+            }
         }
-        let centered = Self { origin: None, ..self };
+        let centered = Self { origin: None, display: None, ..self };
         if let Some(display) = cx.active_display().or_else(|| cx.primary_display()) {
             let b = centered.clamp_to_visible(display.visible_bounds(), min_size);
             Some((Some(display.id()), wrap(b)))
@@ -364,7 +426,9 @@ pub fn place_window_centered_on_cursor_monitor(window: &gpui::Window, logical_w:
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedWindowBounds, WorkAreaPx, compute_centered_rect, default_window_size};
+    use super::{
+        SavedWindowBounds, WorkAreaPx, compute_centered_rect, default_window_size, pick_display_by_overlap,
+    };
     use gpui::{Bounds, Size, point, px};
 
     #[test]
@@ -409,36 +473,107 @@ mod tests {
 
     #[test]
     fn saved_window_bounds_round_trip_and_reject_invalid() {
-        let with_origin = SavedWindowBounds { origin: Some((120.5, -40.0)), width: 1920.0, height: 1080.0, maximized: true };
+        let with_origin = SavedWindowBounds {
+            origin: Some((120.5, -40.0)),
+            width: 1920.0,
+            height: 1080.0,
+            maximized: true,
+            display: None,
+        };
         assert_eq!(SavedWindowBounds::parse(&with_origin.format()), Some(with_origin));
 
-        let no_origin = SavedWindowBounds { origin: None, width: 1600.0, height: 900.0, maximized: false };
+        let no_origin = SavedWindowBounds {
+            origin: None,
+            width: 1600.0,
+            height: 900.0,
+            maximized: false,
+            display: None,
+        };
         assert_eq!(SavedWindowBounds::parse(&no_origin.format()), Some(no_origin));
+
+        let uuid = "37d8832a-2d66-02ca-b9f7-8f30a301b230";
+        let with_display = SavedWindowBounds {
+            origin: Some((100.0, 200.0)),
+            width: 2235.0,
+            height: 1144.0,
+            maximized: false,
+            display: Some(uuid.to_owned()),
+        };
+        let formatted = with_display.format();
+        assert_eq!(formatted, format!("100.0 200.0 2235.0 1144.0 0 {uuid}\n"));
+        assert_eq!(SavedWindowBounds::parse(&formatted), Some(with_display.clone()));
+
+        let upper = format!("100.0 200.0 2235.0 1144.0 0 {}\n", uuid.to_ascii_uppercase());
+        assert_eq!(SavedWindowBounds::parse(&upper), Some(with_display));
+
+        let dash_display = SavedWindowBounds::parse("100.0 200.0 1200.0 800.0 0 -");
+        assert_eq!(
+            dash_display,
+            Some(SavedWindowBounds {
+                origin: Some((100.0, 200.0)),
+                width: 1200.0,
+                height: 800.0,
+                maximized: false,
+                display: None,
+            })
+        );
+
+        let legacy_five = SavedWindowBounds::parse("1217.0 753.0 2235.0 1144.0 0");
+        assert_eq!(
+            legacy_five,
+            Some(SavedWindowBounds {
+                origin: Some((1217.0, 753.0)),
+                width: 2235.0,
+                height: 1144.0,
+                maximized: false,
+                display: None,
+            })
+        );
 
         assert_eq!(SavedWindowBounds::parse("0 0 200 200 0"), None);
         assert_eq!(SavedWindowBounds::parse("- - 1200 800 0 extra"), None);
+        assert_eq!(SavedWindowBounds::parse(&format!("- - 1200 800 0 {uuid} extra")), None);
         assert_eq!(SavedWindowBounds::parse("NaN 0 1200 800 0"), None);
         assert_eq!(SavedWindowBounds::parse("- 10 1200 800 0"), None);
         assert_eq!(SavedWindowBounds::parse("garbage"), None);
     }
 
     #[test]
+    fn pick_display_by_overlap_prefers_first_on_tie() {
+        let identical = [
+            (0.0, 0.0, 3840.0, 2160.0),
+            (0.0, 0.0, 3840.0, 2160.0),
+            (0.0, 0.0, 3840.0, 2160.0),
+        ];
+        assert_eq!(pick_display_by_overlap(1217.0, 753.0, 2235.0, 1144.0, &identical), Some(0));
+
+        let distinct = [
+            (0.0, 0.0, 3840.0, 2160.0),
+            (3840.0, 0.0, 3840.0, 2160.0),
+            (7680.0, -2160.0, 3840.0, 2160.0),
+        ];
+        assert_eq!(pick_display_by_overlap(4000.0, 200.0, 1200.0, 800.0, &distinct), Some(1));
+        assert_eq!(pick_display_by_overlap(3500.0, 200.0, 1200.0, 800.0, &distinct), Some(1));
+        assert_eq!(pick_display_by_overlap(20000.0, 20000.0, 1200.0, 800.0, &distinct), None);
+    }
+
+    #[test]
     fn saved_window_bounds_clamps_and_centers() {
         let visible = Bounds::new(point(px(100.0), px(50.0)), Size::new(px(1920.0), px(1080.0)));
 
-        let normal = SavedWindowBounds { origin: Some((200.0, 150.0)), width: 1400.0, height: 900.0, maximized: false };
+        let normal = SavedWindowBounds { origin: Some((200.0, 150.0)), width: 1400.0, height: 900.0, maximized: false, display: None };
         let b = normal.clamp_to_visible(visible, (720.0, 520.0));
         assert_eq!((f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)), (200.0, 150.0, 1400.0, 900.0));
 
-        let offscreen = SavedWindowBounds { origin: Some((2500.0, 2000.0)), width: 1400.0, height: 900.0, maximized: false };
+        let offscreen = SavedWindowBounds { origin: Some((2500.0, 2000.0)), width: 1400.0, height: 900.0, maximized: false, display: None };
         let b = offscreen.clamp_to_visible(visible, (720.0, 520.0));
         assert_eq!((f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)), (620.0, 230.0, 1400.0, 900.0));
 
-        let oversized = SavedWindowBounds { origin: Some((0.0, 0.0)), width: 3000.0, height: 2000.0, maximized: false };
+        let oversized = SavedWindowBounds { origin: Some((0.0, 0.0)), width: 3000.0, height: 2000.0, maximized: false, display: None };
         let b = oversized.clamp_to_visible(visible, (720.0, 520.0));
         assert_eq!((f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)), (100.0, 50.0, 1920.0, 1080.0));
 
-        let centered = SavedWindowBounds { origin: None, width: 1200.0, height: 800.0, maximized: false };
+        let centered = SavedWindowBounds { origin: None, width: 1200.0, height: 800.0, maximized: false, display: None };
         let b = centered.clamp_to_visible(visible, (720.0, 520.0));
         assert_eq!((f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height)), (460.0, 190.0, 1200.0, 800.0));
     }

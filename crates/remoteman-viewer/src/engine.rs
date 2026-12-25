@@ -2126,9 +2126,9 @@ impl Platform for Linux {
         Ok(())
     }
 
-    fn close(&mut self, window: &Window) -> i32 {
-        if let Some(bounds) = SavedWindowBounds::from_window(window)
-            && self.last_saved_bounds != Some(bounds)
+    fn close(&mut self, window: &Window, cx: &App) -> i32 {
+        if let Some(bounds) = SavedWindowBounds::from_window(window, cx)
+            && self.last_saved_bounds.as_ref() != Some(&bounds)
         {
             bounds.save(&self.engine.args.state);
             self.last_saved_bounds = Some(bounds);
@@ -2149,13 +2149,13 @@ impl Platform for Linux {
 
     fn tick(&mut self, window: &mut Window, cx: &mut App) -> bool {
         if !window.is_fullscreen()
-            && let Some(bounds) = SavedWindowBounds::from_window(window)
+            && let Some(bounds) = SavedWindowBounds::from_window(window, cx)
         {
-            if self.last_saved_bounds != Some(bounds) {
+            if self.last_saved_bounds.as_ref() != Some(&bounds) {
                 let now = Instant::now();
-                match self.pending_bounds {
-                    Some((pending, since)) if pending == bounds => {
-                        if now.duration_since(since) >= Duration::from_millis(500) {
+                match &self.pending_bounds {
+                    Some((pending, since)) if *pending == bounds => {
+                        if now.duration_since(*since) >= Duration::from_millis(500) {
                             bounds.save(&self.engine.args.state);
                             self.last_saved_bounds = Some(bounds);
                             self.pending_bounds = None;

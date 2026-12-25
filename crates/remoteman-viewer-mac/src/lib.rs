@@ -257,14 +257,14 @@ impl Platform for MacPlatform {
         cx.on_action(|_: &CloseWindow, cx| {
             let handle = WINDOW.with(|w| *w.borrow());
             if let Some(handle) = handle {
-                let _ = handle.update(cx, |v, window, _| v.close(window));
+                let _ = handle.update(cx, |v, window, cx| v.close(window, cx));
             }
             cx.quit();
         });
         cx.on_action(|_: &QuitApp, cx| {
             let handle = WINDOW.with(|w| *w.borrow());
             if let Some(handle) = handle {
-                let _ = handle.update(cx, |v, window, _| v.close(window));
+                let _ = handle.update(cx, |v, window, cx| v.close(window, cx));
             }
             cx.quit();
         });
@@ -354,10 +354,10 @@ impl Platform for MacPlatform {
         Ok(())
     }
 
-    fn close(&mut self, window: &Window) -> i32 {
+    fn close(&mut self, window: &Window, cx: &App) -> i32 {
         if self.persist_bounds
-            && let Some(bounds) = SavedWindowBounds::from_window(window)
-            && self.last_saved_bounds != Some(bounds)
+            && let Some(bounds) = SavedWindowBounds::from_window(window, cx)
+            && self.last_saved_bounds.as_ref() != Some(&bounds)
         {
             bounds.save(&self.state_dir);
             self.last_saved_bounds = Some(bounds);
@@ -388,13 +388,13 @@ impl Platform for MacPlatform {
 
     fn tick(&mut self, window: &mut Window, cx: &mut App) -> bool {
         if self.persist_bounds && !window.is_fullscreen()
-            && let Some(bounds) = SavedWindowBounds::from_window(window)
+            && let Some(bounds) = SavedWindowBounds::from_window(window, cx)
         {
-            if self.last_saved_bounds != Some(bounds) {
+            if self.last_saved_bounds.as_ref() != Some(&bounds) {
                 let now = Instant::now();
-                match self.pending_bounds {
-                    Some((pending, since)) if pending == bounds => {
-                        if now.duration_since(since) >= Duration::from_millis(500) {
+                match &self.pending_bounds {
+                    Some((pending, since)) if *pending == bounds => {
+                        if now.duration_since(*since) >= Duration::from_millis(500) {
                             bounds.save(&self.state_dir);
                             self.last_saved_bounds = Some(bounds);
                             self.pending_bounds = None;
@@ -449,7 +449,7 @@ pub extern "C" fn rm_viewer_window_run(
             session: Some(session_view::render),
         };
         let opened = open_viewer_window(options, platform, cx, |v, window, cx| {
-            v.close(window);
+            v.close(window, cx);
             cx.quit();
             true
         });
@@ -533,7 +533,7 @@ pub extern "C" fn rm_viewer_window_quit() {
         app.update(|cx| {
             let handle = WINDOW.with(|w| *w.borrow());
             if let Some(handle) = handle {
-                let _ = handle.update(cx, |v, window, _| v.close(window));
+                let _ = handle.update(cx, |v, window, cx| v.close(window, cx));
             }
             cx.quit();
         });

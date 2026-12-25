@@ -674,7 +674,11 @@ final class ViewerController {
 
     private var followsWindow: Bool {
         guard let c = activeComputer, hasPicture, !automated, c.place != .mirror else { return false }
-        return ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)) == .window
+        return ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)) != .own
+    }
+
+    private func fitted(_ d: ViewerSession.Display, for c: SavedComputer) -> ViewerSession.Display {
+        ViewerSession.PictureSize.saved(for: ViewerSession.key(for: c.address)).fit(d)
     }
 
     private func fitWindowToPicture(_ video: CGSize) {
@@ -709,7 +713,8 @@ final class ViewerController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, count == self.resizeCount, self.activeId == id, self.hasPicture,
                   !self.reconnecting, !self.leavingFullScreen, self.windowFit == nil,
-                  self.followsWindow, self.session.has("configure")
+                  self.followsWindow, self.session.has("configure"),
+                  let c = self.store[id]
             else { return }
             let size = self.overlay.pictureSize
             guard size.width > 0, size.height > 0 else { return }
@@ -720,7 +725,11 @@ final class ViewerController {
                 displayScale: DeviceDisplay.panelScale(of: screen),
                 measured: self.session.refreshMeter.rate
             ))
-            if let r = self.requested, abs(r.width - d.width) < 8, abs(r.height - d.height) < 8 { return }
+            if let r = self.requested {
+                let prev = self.fitted(r, for: c)
+                let next = self.fitted(d, for: c)
+                if abs(prev.width - next.width) < 8, abs(prev.height - next.height) < 8 { return }
+            }
             self.reconnect()
         }
     }
@@ -733,20 +742,24 @@ final class ViewerController {
         defer { notifyChanged() }
         guard let id = activeId, followsWindow else { return }
         if !on, session.has("configure"), let last = requested,
-           let video = session.renderer?.videoSize {
+           let video = session.renderer?.videoSize,
+           let c = store[id] {
             overlay.window?.contentView?.layoutSubtreeIfNeeded()
             let current = capped(DeviceDisplay.current(for: overlay.pictureSize, on: overlay.window?.screen,
                                                 displayScale: DeviceDisplay.panelScale(of: overlay.window?.screen),
                                                 measured: session.refreshMeter.rate))
-            if WindowFit.shouldPreserve(width: last.width, height: last.height,
-                                        windowWidth: current.width, windowHeight: current.height) {
+            let prev = fitted(last, for: c)
+            let next = fitted(current, for: c)
+            if WindowFit.shouldPreserve(width: prev.width, height: prev.height,
+                                        windowWidth: next.width, windowHeight: next.height) {
                 fitWindowToPicture(video)
                 if windowFit != nil { return }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             guard let self, self.activeId == id, self.fullScreen == on, self.followsWindow,
-                  !self.leavingFullScreen, self.windowFit == nil else { return }
+                  !self.leavingFullScreen, self.windowFit == nil,
+                  let c = self.store[id] else { return }
             let size = self.overlay.pictureSize
             guard size.width > 0, size.height > 0 else { return }
             let screen = self.overlay.window?.screen
@@ -756,7 +769,11 @@ final class ViewerController {
                 displayScale: DeviceDisplay.panelScale(of: screen),
                 measured: self.session.refreshMeter.rate
             ))
-            if let r = self.requested, abs(r.width - d.width) < 8, abs(r.height - d.height) < 8 { return }
+            if let r = self.requested {
+                let prev = self.fitted(r, for: c)
+                let next = self.fitted(d, for: c)
+                if abs(prev.width - next.width) < 8, abs(prev.height - next.height) < 8 { return }
+            }
             self.reconnect()
         }
     }
