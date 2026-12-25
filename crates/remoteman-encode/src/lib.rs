@@ -125,13 +125,20 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
     };
 
     let (preset, multi_pass, spatial_aq, aq_strength) = if input.gaming && !input.is_444 {
-        // Interactive gaming: always 1-pass for deterministic low encode latency without
-        // second-pass p99 spikes on Ampere/Ada under 10-bit HDR and >= 60 fps motion.
-        // P3 for normal loads (< 8 Mpx, < 400 Mpx/s, <= 90 fps) and P2 for heavy loads
-        // (>= 8 Mpx, >= 400 Mpx/s, or > 90 fps), with moderate Spatial AQ (5).
-        let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000 || fps > 90;
-        let preset = if heavy { 2 } else { 3 };
-        (preset, 0, true, 5)
+        if input.bitrate_bps > 80_000_000 {
+            // High-bitrate LAN Gaming Mode: run purely on dedicated NVENC silicon (P1, 1-pass,
+            // no Spatial AQ) so CUDA/3D AQ shaders never contend with the game on the same GPU.
+            // Gated on bitrate (not RTT) so transient link jitter cannot reopen the encoder.
+            (1, 0, false, 0)
+        } else {
+            // WAN / bandwidth-constrained interactive gaming: always 1-pass for deterministic low
+            // encode latency without second-pass p99 spikes on Ampere/Ada under 10-bit HDR and
+            // >= 60 fps motion. P3 for normal loads (< 8 Mpx, < 400 Mpx/s, <= 90 fps) and P2 for
+            // heavy loads (>= 8 Mpx, >= 400 Mpx/s, or > 90 fps), with moderate Spatial AQ (5).
+            let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000 || fps > 90;
+            let preset = if heavy { 2 } else { 3 };
+            (preset, 0, true, 5)
+        }
     } else if !input.is_444 && input.bitrate_bps <= 80_000_000 {
         // Bandwidth-constrained 4:2:0 desktop and video: a looser latency budget permits
         // quarter-res 2-pass + P3/P4 + Spatial AQ 7. Skip quarter-res 2-pass when fps > 90 on
@@ -1179,7 +1186,8 @@ mod tests {
 
     #[test]
     fn allow_refine_gating_and_config_raw_mapping() {
-        // Gaming mode disables refine even on LAN at 150 Mbps.
+        // High-bitrate LAN gaming mode disables refine and runs P1 1-pass with no Spatial AQ
+        // so CUDA/3D AQ shaders never compete with the game on the GPU.
         let gaming_lan = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: false,
             is_444: false,
@@ -1191,10 +1199,33 @@ mod tests {
             wan_rtt_us: 1_000,
         });
         assert!(!gaming_lan.allow_refine);
-        assert_eq!(gaming_lan.preset, 2);
+        assert_eq!(gaming_lan.preset, 1);
         assert_eq!(gaming_lan.multi_pass, 0);
-        assert_eq!(gaming_lan.aq_strength, 5);
+        assert!(!gaming_lan.spatial_aq);
+        assert_eq!(gaming_lan.aq_strength, 0);
         assert_eq!(gaming_lan.vbv_fps, 120);
+
+        // Constrained gaming mode (<= 80 Mbps) keeps P2/P3 + Spatial AQ 5.
+        let gaming_wan = choose_wan_encode_tuning(EncodeTuningInput {
+            bitrate_bps: 50_000_000,
+            wan_rtt_us: 25_000,
+            ..EncodeTuningInput {
+                codec_is_av1: false,
+                is_444: false,
+                width: 2560,
+                height: 1440,
+                fps: 120,
+                bitrate_bps: 150_000_000,
+                gaming: true,
+                wan_rtt_us: 1_000,
+            }
+        });
+        assert!(!gaming_wan.allow_refine);
+        assert_eq!(gaming_wan.preset, 2);
+        assert_eq!(gaming_wan.multi_pass, 0);
+        assert!(gaming_wan.spatial_aq);
+        assert_eq!(gaming_wan.aq_strength, 5);
+        assert_eq!(gaming_wan.vbv_fps, 120);
 
         // Crossing 8 ms is not a request for gaming.
         let wan_rtt = choose_wan_encode_tuning(EncodeTuningInput {
@@ -1237,11 +1268,11 @@ mod tests {
             slices: 0,
             split: 0,
         };
-        let raw = cfg.raw_with_tuning(&gaming_lan);
+        let raw = cfg.raw_with_tuning(&gaming_wan);
         assert_eq!(raw.preset, 2);
         assert_eq!(raw.split, 3);
         assert_eq!(raw.rate_buffer_div, 120);
-        let raw_t = gaming_lan.raw();
+        let raw_t = gaming_wan.raw();
         assert_eq!(raw_t.multi_pass, 0);
         assert_eq!(raw_t.spatial_aq, 1);
         assert_eq!(raw_t.aq_strength, 5);
@@ -1250,8 +1281,12 @@ mod tests {
         assert_eq!(raw_t.vbv_div, 120);
         assert_eq!(raw_t.depth, 10);
 
+        let raw_lan = gaming_lan.raw();
+        assert_eq!(raw_lan.spatial_aq, 0);
+        assert_eq!(raw_lan.aq_strength, 0);
+
         let cfg_explicit_split = Config { split: 1, ..cfg };
-        assert_eq!(cfg_explicit_split.raw_with_tuning(&gaming_lan).split, 1);
+        assert_eq!(cfg_explicit_split.raw_with_tuning(&gaming_wan).split, 1);
     }
 
     #[test]

@@ -364,6 +364,7 @@ final class RefreshMeter {
 
         func setHostCursorVisible(_ visible: Bool) {
             lock.withLock {
+                guard hostCursorVisible != visible else { return }
                 hostCursorVisible = visible
                 if !visible { prediction.reset() }
             }
@@ -767,14 +768,12 @@ final class RefreshMeter {
         private var cursorVideoSize: CGSize?
 
         @objc private func tick(_ displayLink: CADisplayLink) {
-            renderer?.noteDisplayRefresh(target: displayLink.targetTimestamp, duration: displayLink.duration)
             if index == 0 {
                 session.reportVsyncPhase(targetTimestamp: displayLink.targetTimestamp, duration: displayLink.duration)
             }
             flushPointer(includeRaw: false)
-            renderer?.tick()
-            // The cursor's size follows the picture's, which is known once a frame is in.
-            let v = renderer?.videoSize
+            // Single lock acquisition in steady state for refresh timing, redraw check, and videoSize.
+            let v = renderer?.displayRefreshTick(target: displayLink.targetTimestamp, duration: displayLink.duration)
             let resized = v != cursorVideoSize
             if resized {
                 cursorVideoSize = v
@@ -796,7 +795,9 @@ final class RefreshMeter {
                     let rttUs = session.wanRttUs > 0 ? session.wanRttUs : UInt64(client.stats.latestRoundTripUs)
                     if rttUs > 0 { updateWanRttUs(rttUs) }
                 }
-                placeCapturedCursor(confirm: resized)
+                if resized || session.hostCursorAt?.visible == true {
+                    placeCapturedCursor(confirm: resized)
+                }
             }
         }
 

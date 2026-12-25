@@ -505,11 +505,54 @@ final class VideoRenderer {
     private var refreshDuration: Double = 0
     private var lastDrawCommitTime: Double = 0
     private var lastVideoDrawCommitTime: Double = 0
+    private var lastCommittedVBlankTarget: Double = 0
+    private var vblankPaceTimer: DispatchSourceTimer?
     private var nextInFlightID: UInt64 = 0
     private var inFlightDeadlines: [UInt64: UInt64] = [:]
     private var inFlightDrawables: Int { inFlightDeadlines.count }
     private var watchdogScheduled = false
     private var cursorDeadlineScheduled = false
+
+    deinit {
+        vblankPaceTimer?.cancel()
+    }
+
+    // Called with `lock` held. Returns the earliest upcoming VBlank target achievable given
+    // submission + MetalFX GPU lead time on high-refresh displays (>= ~118 Hz).
+    private func nextVBlankTargetLocked(now: Double) -> (target: Double, lead: Double)? {
+        guard refreshTarget > 0, refreshDuration > 0, refreshDuration <= 0.0085 else { return nil }
+        let lead = min(0.0012, 0.3 * refreshDuration)
+        var target = refreshTarget
+        if target <= now + lead {
+            let steps = floor((now + lead - target) / refreshDuration) + 1
+            target += steps * refreshDuration
+        }
+        return (target, lead)
+    }
+
+    // Called with `lock` held. Arms a strict 0-leeway timer on `presentQueue` to retry
+    // scheduling right after the current VBlank's submission cutoff.
+    private func scheduleVBlankPaceLocked(fireAt: Double, now: Double) {
+        let timer: DispatchSourceTimer
+        if let existing = vblankPaceTimer {
+            timer = existing
+        } else {
+            let created = DispatchSource.makeTimerSource(flags: .strict, queue: presentQueue)
+            created.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                if self.pending != nil || self.needsRedraw {
+                    self.scheduleDrawLocked()
+                }
+                self.lock.unlock()
+            }
+            created.resume()
+            vblankPaceTimer = created
+            timer = created
+        }
+        let delay = max(0.0002, fireAt - now)
+        timer.schedule(deadline: .now() + delay, repeating: .never, leeway: .nanoseconds(0))
+    }
 
     private func maxInFlightDrawablesLocked() -> Int {
         if refreshDuration > 0 && refreshDuration <= Self.highRefreshPeriodThreshold {
@@ -782,6 +825,43 @@ final class VideoRenderer {
         layerSize = layer.drawableSize
     }
 
+    /// Main thread: combined display-refresh update + layer sync + draw scheduling + video size
+    /// query under a single lock acquisition per tick in steady state.
+    func displayRefreshTick(target: Double, duration: Double) -> CGSize? {
+        let validTiming = target.isFinite && target > 0 && duration.isFinite && duration >= 0.001 && duration <= 0.1
+        guard Self.onArrival else {
+            noteDisplayRefresh(target: target, duration: duration)
+            draw()
+            return videoSize
+        }
+        lock.lock()
+        if validTiming {
+            #if os(macOS)
+                refreshTarget = target
+                refreshDuration = duration
+            #endif
+        }
+        let callback = validTiming ? onDisplayRefresh : nil
+        let pb = (pending ?? current)?.pixelBuffer
+        let hasFrame = pb != nil
+        let vSize = pb.map { CGSize(width: CVPixelBufferGetWidth($0), height: CVPixelBufferGetHeight($0)) }
+        let wantedSize = hasFrame ? drawableSize : CGSize(width: 16, height: 16)
+        if layerSize == wantedSize, needsRedraw || pending != nil {
+            scheduleDrawLocked()
+        }
+        lock.unlock()
+        callback?(target, duration)
+        if wantedSize.width >= 1, wantedSize.height >= 1, layer.drawableSize != wantedSize {
+            layer.drawableSize = wantedSize
+            lock.lock()
+            needsRedraw = true
+            scheduleDrawLocked()
+            lock.unlock()
+        }
+        layerSize = layer.drawableSize
+        return vSize
+    }
+
     /// Main thread: keep the layer's size and, when frames are drawn as they come, draw what needs
     /// drawing again (a zoom, a new size, the end of a picture). Call at each display refresh.
     func tick() {
@@ -919,6 +999,9 @@ final class VideoRenderer {
             cursorStamp = nil
             lastDrawCommitTime = 0
             lastVideoDrawCommitTime = 0
+            lastCommittedVBlankTarget = 0
+            vblankPaceTimer?.cancel()
+            vblankPaceTimer = nil
             inFlightDeadlines.removeAll(keepingCapacity: true)
         #endif
         pendingMsLog = []
@@ -1181,6 +1264,23 @@ final class VideoRenderer {
                     return
                 }
             }
+            var prevCommittedVBlankTarget: Double = 0
+            if Self.onArrival && pending != nil {
+                let nowCommitCheck = CACurrentMediaTime()
+                if let (target, lead) = nextVBlankTargetLocked(now: nowCommitCheck) {
+                    if lastCommittedVBlankTarget > 0,
+                       target >= lastCommittedVBlankTarget - refreshDuration * 2,
+                       lastCommittedVBlankTarget <= nowCommitCheck + 0.1,
+                       target <= lastCommittedVBlankTarget + 0.5 * refreshDuration {
+                        let fireAt = max(nowCommitCheck + 0.0002, lastCommittedVBlankTarget - lead + 0.00015)
+                        scheduleVBlankPaceLocked(fireAt: fireAt, now: nowCommitCheck)
+                        lock.unlock()
+                        return
+                    }
+                    prevCommittedVBlankTarget = lastCommittedVBlankTarget
+                    lastCommittedVBlankTarget = target
+                }
+            }
         #endif
         #if REMOTEMAN_METAL_STATS
             let ticket = pending.map { _ in presentationDiagnostics.beginFrame() }
@@ -1224,6 +1324,7 @@ final class VideoRenderer {
             lock.lock()
             #if os(macOS)
                 inFlightDeadlines.removeValue(forKey: flightID)
+                if fresh != nil { lastCommittedVBlankTarget = prevCommittedVBlankTarget }
             #endif
             if let fresh, pending == nil { pending = fresh }
             if redraw || fresh != nil { needsRedraw = true }
