@@ -123,12 +123,45 @@ pub(crate) fn last_used_value(c: &Value) -> String {
     }
 }
 
+/// Compact relative timestamp for narrow computer card footers (`"2 min ago"` -> `"2m"`).
+fn compact_last_used(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    if lower == "yesterday" || lower == "gestern" {
+        return "1d".to_owned();
+    }
+    if lower == "just now" || lower == "now" || lower == "jetzt" {
+        return label("now", "jetzt").to_owned();
+    }
+    let parts: Vec<&str> = lower.split_whitespace().collect();
+    if parts.len() == 3 && parts[2] == "ago" && parts[0].chars().all(|ch| ch.is_ascii_digit()) {
+        let unit = match parts[1] {
+            "s" | "sec" | "secs" | "second" | "seconds" => "s",
+            "m" | "min" | "mins" | "minute" | "minutes" => "m",
+            "h" | "hr" | "hrs" | "hour" | "hours" => "h",
+            "d" | "day" | "days" => "d",
+            "w" | "wk" | "wks" | "week" | "weeks" => "w",
+            "mo" | "month" | "months" => "mo",
+            _ => return trimmed.to_owned(),
+        };
+        return format!("{}{unit}", parts[0]);
+    }
+    trimmed.to_owned()
+}
+
 /// Single-line status metadata shown on compact computer cards.
 pub(crate) fn card_status_line(c: &Value) -> String {
-    if c.b("connected") || c.b("pairing") || c.s("last").is_empty() {
+    if c.b("connected") || c.b("pairing") {
+        return status_label(c).to_owned();
+    }
+    let compact = compact_last_used(c.s("last"));
+    if compact.is_empty() {
         status_label(c).to_owned()
     } else {
-        format!("{} · {}", status_label(c), c.s("last"))
+        format!("{} · {compact}", status_label(c))
     }
 }
 
@@ -640,15 +673,15 @@ pub(crate) fn computer_card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &
 
     let bottom = div()
         .w_full()
-        .pt(px(11.0))
-        .px(px(6.0))
-        .pb(px(5.0))
+        .pt(px(10.0))
+        .px(px(4.0))
+        .pb(px(4.0))
         .flex()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .child(shell::icon_tile(os_tint(c.s("os")), os_glyph(c.s("os")), 32.0, false))
         .child(about)
-        .child(div().flex_shrink_0().flex().items_center().gap(px(6.0)).child(action).child(more));
+        .child(div().flex_shrink_0().flex().items_center().gap(px(4.0)).child(action).child(more));
 
     let selected = cfg!(target_os = "macos") && v.selected == address;
     div()
@@ -711,4 +744,25 @@ pub(crate) fn floating_bar(v: &Viewer, cx: &mut Context<Viewer>) -> Option<Div> 
         .collect();
     let trailing = shell::round_button("bar-pair", "+", label("Pair a computer", "Computer koppeln"), false, &p, Viewer::act(cx, "pair", Value::Null));
     Some(shell::floating_bar(items, Some(trailing.into_any_element()), shell::FLOATING_BAR_OFFSET, &p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_status_line_compacts_verbose_timestamps() {
+        let studio = json!({ "reach": "online", "connected": false, "last": "2 min ago" });
+        let linux = json!({ "reach": "online", "connected": false, "last": "yesterday" });
+        let asleep = json!({ "reach": "asleep", "connected": false, "last": "3 days ago" });
+        let connected = json!({ "reach": "online", "connected": true, "last": "now" });
+        let pending = json!({ "reach": "online", "pairing": true, "last": "1 hour ago" });
+        let never = json!({ "reach": "unreachable", "connected": false, "last": "" });
+        assert_eq!(card_status_line(&studio), "Online · 2m");
+        assert_eq!(card_status_line(&linux), "Online · 1d");
+        assert_eq!(card_status_line(&asleep), "Asleep · 3d");
+        assert_eq!(card_status_line(&connected), "Connected now");
+        assert_eq!(card_status_line(&pending), "Pairing pending");
+        assert_eq!(card_status_line(&never), "Not reachable");
+    }
 }
