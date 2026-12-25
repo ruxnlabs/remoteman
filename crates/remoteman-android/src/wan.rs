@@ -298,7 +298,7 @@ impl PointerSink for Client {
 
 /// Effective path RTT in microseconds for `client`, matching Swift `GamingMode.effectiveRttUs`
 /// so transient connect-burst P50 spikes never push a healthy LAN into WAN mode.
-fn effective_rtt_us(client: &Client) -> u64 {
+pub(crate) fn effective_rtt_us(client: &Client) -> u64 {
     let ws = client.wan_stats();
     let latest_us = client.latest_round_trip_us().map_or(0, u64::from);
     let min_us = if ws.rtt_min_us > 0 { ws.rtt_min_us } else { u64::from(client.stats().round_trip_us) };
