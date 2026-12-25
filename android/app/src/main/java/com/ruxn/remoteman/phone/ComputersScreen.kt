@@ -73,6 +73,18 @@ fun ComputersScreen(model: AppModel) {
     }
     val computers = model.store.computers.sortedByDescending { it.lastUsed ?: it.added }
     val nearby = model.nearbyNew
+    val onlineCount = computers.count { model.seen(it) != null }
+    val asleepCount = computers.count { model.seen(it) == null && model.canWake(it) }
+    val summaryLine = when {
+        computers.isEmpty() -> "No computers paired"
+        else -> {
+            val parts = buildList {
+                if (onlineCount > 0) add("$onlineCount online")
+                if (asleepCount > 0) add("$asleepCount asleep")
+            }
+            if (parts.isEmpty()) "${computers.size} paired" else parts.joinToString(" · ")
+        }
+    }
 
     Column(
         Modifier
@@ -93,7 +105,10 @@ fun ComputersScreen(model: AppModel) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 RemotemanMark(size = 30.dp)
-                Text("Computers", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                Column {
+                    Text("Computers", fontSize = 22.sp, fontWeight = FontWeight.SemiBold, color = p.text)
+                    Text(summaryLine, fontSize = 12.sp, color = p.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(
@@ -394,11 +409,11 @@ private fun ComputerCard(
                     Box(
                         Modifier
                             .clip(CircleShape)
-                            .background(if (online) p.accent else p.surface0)
-                            .border(if (online) 0.dp else 1.dp, if (online) Color.Transparent else p.borderStrong, CircleShape)
+                            .background(p.surface0)
+                            .border(1.dp, p.borderStrong, CircleShape)
                             .padding(horizontal = 14.dp, vertical = 8.dp),
                     ) {
-                        Text("Connect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = if (online) p.onAccent else p.text)
+                        Text("Connect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.text)
                     }
                 }
             }
