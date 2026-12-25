@@ -521,7 +521,7 @@ final class VideoRenderer {
     // submission + MetalFX GPU lead time on high-refresh displays (>= ~118 Hz).
     private func nextVBlankTargetLocked(now: Double) -> (target: Double, lead: Double)? {
         guard refreshTarget > 0, refreshDuration > 0, refreshDuration <= 0.0085 else { return nil }
-        let lead = min(0.0012, 0.3 * refreshDuration)
+        let lead = min(0.0020, 0.48 * refreshDuration)
         var target = refreshTarget
         if target <= now + lead {
             let steps = floor((now + lead - target) / refreshDuration) + 1
@@ -1268,11 +1268,22 @@ final class VideoRenderer {
             if Self.onArrival && pending != nil {
                 let nowCommitCheck = CACurrentMediaTime()
                 if let (target, lead) = nextVBlankTargetLocked(now: nowCommitCheck) {
-                    if lastCommittedVBlankTarget > 0,
-                       target >= lastCommittedVBlankTarget - refreshDuration * 2,
-                       lastCommittedVBlankTarget <= nowCommitCheck + 0.1,
-                       target <= lastCommittedVBlankTarget + 0.5 * refreshDuration {
-                        let fireAt = max(nowCommitCheck + 0.0002, lastCommittedVBlankTarget - lead + 0.00015)
+                    let minSpacing = 0.80 * refreshDuration
+                    let tooSoon = lastVideoDrawCommitTime > 0
+                        && nowCommitCheck >= lastVideoDrawCommitTime
+                        && (nowCommitCheck - lastVideoDrawCommitTime) < minSpacing
+                    let sameVBlank = lastCommittedVBlankTarget > 0
+                        && target >= lastCommittedVBlankTarget - refreshDuration * 2
+                        && lastCommittedVBlankTarget <= nowCommitCheck + 0.1
+                        && target <= lastCommittedVBlankTarget + 0.5 * refreshDuration
+                    if sameVBlank || tooSoon {
+                        var fireAt = nowCommitCheck + 0.0002
+                        if sameVBlank {
+                            fireAt = max(fireAt, lastCommittedVBlankTarget - lead + 0.00015)
+                        }
+                        if tooSoon {
+                            fireAt = max(fireAt, lastVideoDrawCommitTime + minSpacing)
+                        }
                         scheduleVBlankPaceLocked(fireAt: fireAt, now: nowCommitCheck)
                         lock.unlock()
                         return

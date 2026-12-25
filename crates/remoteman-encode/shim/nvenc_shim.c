@@ -545,9 +545,10 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
         const char *mp_name = e->multi_pass_used == NV_ENC_TWO_PASS_FULL_RESOLUTION ? "2pass-full"
                             : e->multi_pass_used == NV_ENC_TWO_PASS_QUARTER_RESOLUTION ? "2pass-qres"
                             : "1pass";
-        snprintf(err, errlen, "ref invalidation %s, %u long-term frames, %u-bit P%u %s aq=%u key=%ux",
+        snprintf(err, errlen, "ref invalidation %s, %u long-term frames, %u-bit P%u %s aq=%u key=%ux split=%u/%u",
                  cap(e, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) ? "supported" : "NOT supported",
-                 e->long_term, e->depth_used, e->preset_used, mp_name, e->spatial_aq_used, (unsigned)e->first_key_scale);
+                 e->long_term, e->depth_used, e->preset_used, mp_name, e->spatial_aq_used, (unsigned)e->first_key_scale,
+                 e->split == NV_ENC_SPLIT_DISABLE_MODE ? 1u : (unsigned)e->split, (unsigned)e->engines);
     } else {
         snprintf(err, errlen, "ref invalidation %s, %u long-term frames",
                  cap(e, codec, NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION) ? "supported" : "NOT supported",

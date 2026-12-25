@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11CreateDevice, ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11Multithread, ID3D11ShaderResourceView,
     ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4, IDXGIKeyedMutex};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4, IDXGIKeyedMutex};
 use windows::core::Interface;
 
 use crate::vdd::{Channel, Metadata};
@@ -57,8 +57,13 @@ impl Gpu {
             let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device.context("no device")?, context.context("no device context")?);
             // The encoder works on this device from threads of its own.
             let _ = context.cast::<ID3D11Multithread>().context("ID3D11Multithread")?.SetMultithreadProtected(true);
+            let gpu_priority = device
+                .cast::<IDXGIDevice>()
+                .ok()
+                .and_then(|dxgi| dxgi.SetGPUThreadPriority(7).ok().map(|()| 7))
+                .unwrap_or(0);
             let device1 = device.cast::<ID3D11Device1>().context("ID3D11Device1 (Direct3D 11.1), which opening the driver's textures needs")?;
-            tracing::info!(adapter = %name, vendor = format!("{:04x}", desc.VendorId), feature_level = format!("{:x}", level.0), "Direct3D device");
+            tracing::info!(adapter = %name, vendor = format!("{:04x}", desc.VendorId), feature_level = format!("{:x}", level.0), gpu_priority, "Direct3D device");
             Ok(Self { device, device1, context, adapter: name, luid, vendor: desc.VendorId })
         }
     }

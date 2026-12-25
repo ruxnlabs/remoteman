@@ -6,11 +6,61 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS, SetPriorityClass, SetThreadPriority,
+    THREAD_PRIORITY_HIGHEST,
+};
 use windows::core::{BOOL, HSTRING, PCWSTR, s, w};
 
 type AvSetFn = unsafe extern "system" fn(PCWSTR, *mut u32) -> HANDLE;
 type AvRevertFn = unsafe extern "system" fn(HANDLE) -> BOOL;
+type D3dkmtSetProcSchedPriFn = unsafe extern "system" fn(HANDLE, u32) -> i32;
+
+const D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH: u32 = 4;
+const D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME: u32 = 5;
+
+fn d3dkmt_set_proc_sched_priority() -> Option<D3dkmtSetProcSchedPriFn> {
+    static API: OnceLock<Option<D3dkmtSetProcSchedPriFn>> = OnceLock::new();
+    *API.get_or_init(|| {
+        // SAFETY: `gdi32.dll` stays loaded for the process lifetime.
+        unsafe {
+            let module = LoadLibraryW(w!("gdi32.dll")).ok()?;
+            let sym = GetProcAddress(module, s!("D3DKMTSetProcessSchedulingPriorityClass"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, D3dkmtSetProcSchedPriFn>(sym))
+        }
+    })
+}
+
+/// Raise the host process to `HIGH_PRIORITY_CLASS` and request real-time (falling back to high)
+/// GPU scheduling priority via `D3DKMTSetProcessSchedulingPriorityClass` so AAA game load cannot
+/// starve `convert_p010_cs`, QUIC I/O, or mouse threads.
+pub fn boost_process_priority() {
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the calling process.
+    let cpu_priority = unsafe {
+        match SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) {
+            Ok(()) => "high",
+            Err(e) => {
+                tracing::warn!("could not raise process priority class: {e}");
+                "unchanged"
+            }
+        }
+    };
+    let gpu_scheduling = match d3dkmt_set_proc_sched_priority() {
+        Some(set_sched) => {
+            // SAFETY: `GetCurrentProcess` is valid for the call; non-zero NTSTATUS falls back cleanly.
+            let proc = unsafe { GetCurrentProcess() };
+            if unsafe { set_sched(proc, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME) } == 0 {
+                "realtime"
+            } else if unsafe { set_sched(proc, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH) } == 0 {
+                "high"
+            } else {
+                "unchanged"
+            }
+        }
+        None => "unavailable",
+    };
+    tracing::info!(cpu_priority, gpu_scheduling, "process priority boosted");
+}
 
 struct AvrtApi {
     set: AvSetFn,

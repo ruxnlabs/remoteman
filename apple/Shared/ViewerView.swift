@@ -576,6 +576,7 @@ final class RefreshMeter {
             l.isPaused = isHiddenOrHasHiddenAncestor
             l.add(to: .main, forMode: .common)
             link = l
+            configureDisplayLinkRate()
             window.acceptsMouseMovedEvents = true
             // Don't steal first responder from the launcher UI when mounted hidden under GPUIView.
             if !isHiddenOrHasHiddenAncestor {
@@ -590,7 +591,14 @@ final class RefreshMeter {
         }
 
         @objc private func screenChanged() {
+            configureDisplayLinkRate()
             resize()
+        }
+
+        private func configureDisplayLinkRate() {
+            guard let link else { return }
+            let top = Float(max(60, window?.screen?.maximumFramesPerSecond ?? 60))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(120, top), maximum: top, preferred: top)
         }
 
         func syncFastInputIfNeeded() {
