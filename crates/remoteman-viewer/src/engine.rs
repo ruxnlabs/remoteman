@@ -297,10 +297,7 @@ pub struct Engine {
 /// Effective path RTT in microseconds for `client`, ignoring stale connect-burst P50 spikes on a
 /// verified healthy LAN link while preserving real WAN P50 and sustained LAN congestion.
 fn effective_rtt_us(client: &Client) -> u64 {
-    let ws = client.wan_stats();
-    let latest_us = client.latest_round_trip_us().map_or(0, u64::from);
-    let min_us = if ws.rtt_min_us > 0 { ws.rtt_min_us } else { u64::from(client.stats().round_trip_us) };
-    remoteman_core::wan_input::effective_rtt_us(min_us, ws.rtt_p50_us, latest_us)
+    crate::input::live_rtt_us(client)
 }
 
 impl Engine {
@@ -1221,9 +1218,9 @@ impl Engine {
         live.bitrate = megabits;
         let wire_bps = match live.gaming.as_mut() {
             Some(g) => {
-                let capped = if megabits > 0 { megabits.saturating_mul(1_000_000).min(g.ceiling_bps) } else { g.ceiling_bps };
-                g.active_bitrate_bps = capped;
-                capped
+                let effective = g.effective_bitrate_bps(megabits);
+                g.active_bitrate_bps = effective;
+                effective
             }
             None => megabits.saturating_mul(1_000_000),
         };

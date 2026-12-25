@@ -2673,15 +2673,15 @@ fn build_gaming_configure(
 }
 
 /// Compute the outgoing wire bitrate in bits/s for a user-selected `megabits` cap (`0` = unlimited).
-/// While Gaming Mode is active, clamps to `GamingModePolicy::target_bitrate_ceiling` (including
-/// when `megabits == 0`), matching the Linux viewer.
+/// While Gaming Mode is active, delegates to `GamingModePolicy::effective_bitrate_limit`:
+/// WAN clamps to the gaming ceiling (and defaults `0` to it), while LAN preserves explicit user
+/// overrides (including `200`/`300`/`500 Mb/s`) and defaults `0` to `150 Mb/s`.
 fn effective_bitrate_bps(megabits: u32, gaming_on: bool, width: u32, height: u32, refresh: u32, rtt_us: u64) -> u32 {
     let raw_bps = megabits.saturating_mul(1_000_000);
     if !gaming_on {
         return raw_bps;
     }
-    let ceiling = remoteman_core::wan_input::GamingModePolicy::target_bitrate_ceiling(width, height, refresh, rtt_us);
-    if raw_bps > 0 { raw_bps.min(ceiling) } else { ceiling }
+    remoteman_core::wan_input::GamingModePolicy::effective_bitrate_limit(raw_bps, width, height, refresh, rtt_us)
 }
 
 /// Build the `Display` for an HDR toggle (`follow_hdr`), updating `hdr` and `headroom` from
@@ -2820,9 +2820,11 @@ mod tests {
         assert_eq!(effective_bitrate_bps(0, true, 2560, 1440, 60, 30_000), 50_000_000);
         assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 120, 30_000), 65_000_000);
 
-        // Gaming Mode ON on LAN (2 ms RTT -> 150 Mbps ceiling):
+        // Gaming Mode ON on LAN (2 ms RTT): automatic (0) defaults to 150 Mbps, explicit user
+        // overrides (including 300/500 Mbps) are preserved, and lower caps (50 Mbps) stay as-is.
         assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 60, 2_000), 150_000_000);
-        assert_eq!(effective_bitrate_bps(300, true, 3840, 2160, 60, 2_000), 150_000_000);
+        assert_eq!(effective_bitrate_bps(300, true, 3840, 2160, 60, 2_000), 300_000_000);
+        assert_eq!(effective_bitrate_bps(500, true, 3840, 2160, 60, 2_000), 500_000_000);
         assert_eq!(effective_bitrate_bps(50, true, 3840, 2160, 60, 2_000), 50_000_000);
     }
 
