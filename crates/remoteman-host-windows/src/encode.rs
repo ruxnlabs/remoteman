@@ -121,7 +121,7 @@ fn tuning_for_split(split_said: u32, mode: Mode, width: u32, height: u32, fps: u
         },
         mode.depth,
     );
-    let split = split_for(split_said, mode, width, height);
+    let split = split_for(split_said, mode, width, height, wan.gaming, fps);
     if split_said != u32::MAX || split != 0 {
         tuning.split_mode = split;
     }
@@ -166,17 +166,23 @@ pub static SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::n
 /// all it has.
 /// - HEVC 4:2:0, any size: three strips. 2.7 ms to 2.0 at 3840x2160, 2.2 to 1.2 at 2560x1440, 1.4
 ///   to 0.9 at 1920x1080; from 11% fewer bits to 8% more, moving game pictures or a scrolling page.
-/// - AV1 at 3840x2160 and larger: three strips. 2.7 ms to 2.0; within a few percent of the bits.
-/// - AV1 below that: the driver's choice. Three strips take 2.3 ms to 1.2 at 2560x1440 and cost
-///   game pictures 5% more bits, but a scrolling page 30% more.
+/// - AV1 at 3840x2160 and larger (>= 8 Mpx): three strips. 2.7 ms to 2.0; within a few percent
+///   of the bits.
+/// - AV1 at 2560x1440 and larger (>= 3.5 Mpx) when gaming or high-refresh (>= 120 fps): three
+///   strips. 2.3 ms to 1.2 at 2560x1440 (+5% bits on games).
+/// - AV1 below that (or <= 60 Hz non-gaming desktop below 4K): the driver's choice so scrolling
+///   pages don't pay 30% more bits.
 /// - 4:4:4: the driver's choice. At 3840x2160 a third strip made it no faster (3.9 ms) and its
 ///   frames larger; below that it is faster (3.3 ms to 1.7 at 2560x1440) but the picture was not
 ///   measured.
-fn split_for(said: u32, mode: Mode, width: u32, height: u32) -> u32 {
-    let large = width as u64 * height as u64 >= 3840 * 2160;
+fn split_for(said: u32, mode: Mode, width: u32, height: u32, gaming: bool, fps: u32) -> u32 {
+    let fps = if fps == 0 { 60 } else { fps };
+    let pixels = width as u64 * height as u64;
+    let large = pixels >= 8_000_000;
+    let qhd_fast = pixels >= 3_500_000 && (gaming || fps >= 120);
     match said {
         u32::MAX if mode.chroma == Chroma::C444 => 0,
-        u32::MAX if mode.codec == Codec::Av1 && !large => 0,
+        u32::MAX if mode.codec == Codec::Av1 && !large && !qhd_fast => 0,
         u32::MAX => 3,
         said => said,
     }
@@ -622,20 +628,28 @@ mod tests {
 
     #[test]
     fn three_strips_where_they_were_measured_to_cost_little() {
-        assert_eq!(split_for(u32::MAX, HEVC, 3840, 2160), 3);
-        assert_eq!(split_for(u32::MAX, HEVC, 2560, 1440), 3);
-        assert_eq!(split_for(u32::MAX, HEVC, 1920, 1080), 3);
-        assert_eq!(split_for(u32::MAX, AV1, 3840, 2160), 3);
-        assert_eq!(split_for(u32::MAX, AV1, 5120, 2880), 3);
-        // AV1 below 3840x2160 and 4:4:4 at any size: as the driver likes.
-        assert_eq!(split_for(u32::MAX, AV1, 2560, 1440), 0);
-        assert_eq!(split_for(u32::MAX, AV1, 3440, 1440), 0);
-        assert_eq!(split_for(u32::MAX, HEVC444, 3840, 2160), 0);
-        assert_eq!(split_for(u32::MAX, HEVC444, 2560, 1440), 0);
+        assert_eq!(split_for(u32::MAX, HEVC, 3840, 2160, false, 60), 3);
+        assert_eq!(split_for(u32::MAX, HEVC, 2560, 1440, false, 60), 3);
+        assert_eq!(split_for(u32::MAX, HEVC, 1920, 1080, false, 60), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 3840, 2160, false, 60), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 5120, 2880, false, 60), 3);
+        // AV1 >= 1440p when gaming or high-refresh (>= 120 fps): three strips.
+        assert_eq!(split_for(u32::MAX, AV1, 2560, 1440, true, 60), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 2560, 1440, false, 120), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 2560, 1440, false, 240), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 3440, 1440, true, 60), 3);
+        assert_eq!(split_for(u32::MAX, AV1, 3440, 1440, false, 120), 3);
+        // Non-gaming <= 60 Hz AV1 below 4K, 1080p AV1, and 4:4:4 at any size: as the driver likes.
+        assert_eq!(split_for(u32::MAX, AV1, 2560, 1440, false, 60), 0);
+        assert_eq!(split_for(u32::MAX, AV1, 3440, 1440, false, 60), 0);
+        assert_eq!(split_for(u32::MAX, AV1, 1920, 1080, true, 120), 0);
+        assert_eq!(split_for(u32::MAX, HEVC444, 3840, 2160, true, 120), 0);
+        assert_eq!(split_for(u32::MAX, HEVC444, 2560, 1440, false, 60), 0);
         // What `--split-encode` said stands, whatever the picture.
         for said in [0, 1, 2, 3, 4] {
-            assert_eq!(split_for(said, HEVC444, 3840, 2160), said);
-            assert_eq!(split_for(said, AV1, 1920, 1080), said);
+            assert_eq!(split_for(said, HEVC444, 3840, 2160, true, 120), said);
+            assert_eq!(split_for(said, AV1, 1920, 1080, false, 60), said);
+            assert_eq!(split_for(said, AV1, 2560, 1440, true, 240), said);
         }
     }
 
@@ -864,6 +878,16 @@ mod tests {
         assert_eq!(t_av1_8.split_mode, 0);
         assert_eq!(t_av1_8.preset, 2);
         assert_eq!(t_av1_8.multi_pass, 0);
+
+        let t_av1_1440_game = tuning_for_split(u32::MAX, AV1_8, 2560, 1440, 60, 30_000_000, WanContext { gaming: true, rtt_us: 20_000 });
+        assert_eq!(t_av1_1440_game.depth, 8);
+        assert_eq!(t_av1_1440_game.split_mode, 3);
+        let t_av1_1440_lan_hi = tuning_for_split(u32::MAX, AV1, 2560, 1440, 240, 50_000_000, WanContext { gaming: false, rtt_us: 500 });
+        assert_eq!(t_av1_1440_lan_hi.split_mode, 3);
+        assert_eq!(t_av1_1440_lan_hi.multi_pass, 0);
+        let t_av1_1440_desk_60 = tuning_for_split(u32::MAX, AV1, 2560, 1440, 60, 30_000_000, WanContext { gaming: false, rtt_us: 500 });
+        assert_eq!(t_av1_1440_desk_60.split_mode, 0);
+        assert_eq!(t_av1_1440_desk_60.multi_pass, 1);
     }
 
     #[test]

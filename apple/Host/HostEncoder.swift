@@ -89,9 +89,9 @@ final class HostEncoder {
         return [NSNumber(value: bytes), NSNumber(value: 1.0)]
     }
 
-    /// Static still-frame refinement is disabled during Gaming Mode, on WAN (`rttUs >= 8_000`),
-    /// or when the target bitrate is constrained (`<= 60 Mb/s`) so huge refinement bursts never
-    /// collide with interactive frames.
+    /// Static still-frame refinement is disabled during Gaming Mode, when RTT >= 4 ms
+    /// (`refineRttThresholdUs`), or when the target bitrate is constrained (`<= 60 Mb/s`) so huge
+    /// refinement bursts never collide with interactive frames.
     static func allowsRefinement(bitrate: Int, gaming: Bool, rttUs: UInt64) -> Bool {
         !gaming && rttUs < refineRttThresholdUs && bitrate > wanRefineBitrateThreshold
     }
@@ -154,9 +154,9 @@ final class HostEncoder {
             outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         guard status == noErr, let s else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
         let limits = Self.dataRateLimits(bitrate: bitrate, gaming: gaming, rttUs: rttUs)
+        let realTime = Self.testMode != "nonrealtime"
         let props: [(CFString, Any)] = [
-            (kVTCompressionPropertyKey_RealTime, Self.testMode == "nonrealtime" ? kCFBooleanFalse! : kCFBooleanTrue!),
-            (kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse!),
+            (kVTCompressionPropertyKey_RealTime, realTime ? kCFBooleanTrue! : kCFBooleanFalse!),
             (kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse!),
             (kVTCompressionPropertyKey_ExpectedFrameRate, fps as CFNumber),
             (kVTCompressionPropertyKey_AverageBitRate, bitrate as CFNumber),
@@ -168,7 +168,8 @@ final class HostEncoder {
             (kVTCompressionPropertyKey_ColorPrimaries, hdr ? kCVImageBufferColorPrimaries_ITU_R_2020 : kCVImageBufferColorPrimaries_ITU_R_709_2),
             (kVTCompressionPropertyKey_TransferFunction, hdr ? kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ : kCVImageBufferTransferFunction_ITU_R_709_2),
             (kVTCompressionPropertyKey_YCbCrMatrix, hdr ? kCVImageBufferYCbCrMatrix_ITU_R_2020 : kCVImageBufferYCbCrMatrix_ITU_R_709_2),
-        ] + (hdr ? [(kVTCompressionPropertyKey_HDRMetadataInsertionMode, kVTHDRMetadataInsertionMode_Auto as Any)] : [])
+        ] + (realTime ? [] : [(kVTCompressionPropertyKey_MaximizePowerEfficiency, kCFBooleanFalse! as Any)])
+            + (hdr ? [(kVTCompressionPropertyKey_HDRMetadataInsertionMode, kVTHDRMetadataInsertionMode_Auto as Any)] : [])
             // 4:4:4 has no profile to name: left alone, the encoder takes the one the frames need
             // (range extensions). Naming Main or Main10 would make it 4:2:0.
             + (chroma444 ? [] : [(kVTCompressionPropertyKey_ProfileLevel, (tenBit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) as Any)])
@@ -369,26 +370,43 @@ final class HostEncoder {
         let keyframe = !((attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false)
         var nalLength: Int32 = 4
         let params = HostEncoder.parameterSets(desc, nalLength: &nalLength)
+        var lengthAtOffset = 0
         var length = 0
         var pointer: UnsafeMutablePointer<CChar>?
         guard
             CMBlockBufferGetDataPointer(
-                block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr,
+                block, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: &length,
+                dataPointerOut: &pointer) == noErr,
             let pointer
         else { return }
         var annexB = Data(capacity: length + 256)
         if keyframe, let params { annexB.append(params) }
-        let bytes = UnsafeRawPointer(pointer).assumingMemoryBound(to: UInt8.self)
-        var offset = 0
-        let n = Int(nalLength)
-        while offset + n <= length {
-            var size = 0
-            for i in 0..<n { size = size << 8 | Int(bytes[offset + i]) }
-            offset += n
-            guard size > 0, offset + size <= length else { break }
-            annexB.append(contentsOf: [0, 0, 0, 1])
-            annexB.append(bytes + offset, count: size)
-            offset += size
+        let appendAnnexB = { (bytes: UnsafePointer<UInt8>) in
+            var offset = 0
+            let n = Int(nalLength)
+            while offset + n <= length {
+                var size = 0
+                for i in 0..<n { size = size << 8 | Int(bytes[offset + i]) }
+                offset += n
+                guard size > 0, offset + size <= length else { break }
+                annexB.append(contentsOf: [0, 0, 0, 1])
+                annexB.append(bytes + offset, count: size)
+                offset += size
+            }
+        }
+        if lengthAtOffset == length {
+            appendAnnexB(UnsafeRawPointer(pointer).assumingMemoryBound(to: UInt8.self))
+        } else {
+            var copy = Data(count: length)
+            let copied = copy.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress else { return kCMBlockBufferBadLengthParameterErr }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: base)
+            }
+            guard copied == noErr else { return }
+            copy.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                appendAnnexB(base.assumingMemoryBound(to: UInt8.self))
+            }
         }
         onFrame?(Output(annexB: annexB, keyframe: keyframe, pts: sb.presentationTimeStamp, encodeMs: encodeMs))
     }

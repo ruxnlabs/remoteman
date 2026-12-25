@@ -486,10 +486,16 @@ static rm_nvenc *nvenc_open(rm_cuda *cuda, NV_ENC_DEVICE_TYPE device_type, void 
     // Split encoding: the picture cut into strips, each encoded by one of the card's encoder
     // engines at the same time. Left to itself the driver does it for large pictures only and
     // with two engines (measured 2026-12-16 on an RTX 5090, which has three: nothing below 4K,
-    // two strips at 4K). A card with one engine encodes as ever whatever is asked.
+    // two strips at 4K). Clamp forced strip counts to the reported engine count when known so
+    // 1-engine cards avoid a failed init round-trip and 2-engine cards get 2-strip split rather
+    // than falling back to AUTO (which disables split below 4K).
     e->engines = (uint32_t)cap(e, codec, NV_ENC_CAPS_NUM_ENCODER_ENGINES);
     if (cfg->split == 1) req_split = NV_ENC_SPLIT_DISABLE_MODE;
-    else if (cfg->split >= 2 && cfg->split <= 4) req_split = (NV_ENC_SPLIT_ENCODE_MODE)cfg->split;
+    else if (cfg->split >= 2 && cfg->split <= 4) {
+        if (e->engines == 1) req_split = NV_ENC_SPLIT_AUTO_MODE;
+        else if (e->engines >= 2 && cfg->split > e->engines) req_split = (NV_ENC_SPLIT_ENCODE_MODE)e->engines;
+        else req_split = (NV_ENC_SPLIT_ENCODE_MODE)cfg->split;
+    }
 
     if (tuning) {
         if (tuning->multi_pass == 1) req_mp = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
@@ -862,16 +868,28 @@ int rm_nvenc_encode(rm_nvenc *e, int idx, uint64_t timestamp, int force_idr, int
 // Change the target bitrate on the running encoder, with no keyframe.
 int rm_nvenc_set_bitrate(rm_nvenc *e, uint32_t bitrate) {
     NV_ENC_RECONFIGURE_PARAMS r = { NV_ENC_RECONFIGURE_PARAMS_VER };
+    NV_ENC_RC_PARAMS saved_rc;
+    uint32_t new_vbv = bitrate / (e->vbv_div ? e->vbv_div : 60);
     NVENCSTATUS s;
+    if (e->config.rcParams.averageBitRate == bitrate
+        && e->config.rcParams.maxBitRate == bitrate
+        && e->config.rcParams.vbvBufferSize == new_vbv
+        && e->config.rcParams.vbvInitialDelay == new_vbv) {
+        return 0;
+    }
+    saved_rc = e->config.rcParams;
     e->config.rcParams.averageBitRate = bitrate;
     e->config.rcParams.maxBitRate = bitrate;
-    e->config.rcParams.vbvBufferSize = bitrate / (e->vbv_div ? e->vbv_div : 60);
-    e->config.rcParams.vbvInitialDelay = e->config.rcParams.vbvBufferSize;
+    e->config.rcParams.vbvBufferSize = new_vbv;
+    e->config.rcParams.vbvInitialDelay = new_vbv;
     r.reInitEncodeParams = e->init;
     r.reInitEncodeParams.encodeConfig = &e->config;
     r.resetEncoder = 0;
     r.forceIDR = 0;
-    if ((s = e->f.nvEncReconfigureEncoder(e->enc, &r))) return nv_fail(e, s, "reconfigure");
+    if ((s = e->f.nvEncReconfigureEncoder(e->enc, &r))) {
+        e->config.rcParams = saved_rc;
+        return nv_fail(e, s, "reconfigure");
+    }
     return 0;
 }
 

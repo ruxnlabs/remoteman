@@ -111,8 +111,14 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
     let pixels = input.width as u64 * input.height as u64;
     let pixels_per_sec = pixels.saturating_mul(fps as u64);
 
-    // 3-strip split encoding: HEVC 4:2:0 at all resolutions and AV1 4:2:0 at >= 4K.
-    let split_mode = if !input.is_444 && (!input.codec_is_av1 || pixels >= 8_000_000) {
+    // 3-strip split encoding:
+    // - HEVC 4:2:0 at all resolutions
+    // - AV1 4:2:0 at >= 4K (>= 8 Mpx) always
+    // - AV1 4:2:0 at >= 1440p (>= 3.5 Mpx) when gaming or high-refresh (>= 120 fps)
+    // - 4:4:4 and <= 60 Hz non-gaming desktop AV1 below 4K stay auto (0) so scrolling pages
+    //   don't pay +30% bits.
+    let av1_split = pixels >= 8_000_000 || (pixels >= 3_500_000 && (input.gaming || fps >= 120));
+    let split_mode = if !input.is_444 && (!input.codec_is_av1 || av1_split) {
         3
     } else {
         0
@@ -128,10 +134,12 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
         (preset, 0, true, 5)
     } else if !input.is_444 && input.bitrate_bps <= 80_000_000 {
         // Bandwidth-constrained 4:2:0 desktop and video: a looser latency budget permits
-        // quarter-res 2-pass + P3/P4 + Spatial AQ 7.
+        // quarter-res 2-pass + P3/P4 + Spatial AQ 7. Skip quarter-res 2-pass when fps > 90 on
+        // LAN (RTT < 8 ms) so high-refresh LAN stays 1-pass low-latency under a 50-80 Mb/s cap.
         let heavy = pixels >= 8_000_000 || pixels_per_sec >= 400_000_000;
         let preset = if heavy { 3 } else { 4 };
-        (preset, 1, true, 7)
+        let multi_pass = if fps > 90 && input.wan_rtt_us < 8_000 { 0 } else { 1 };
+        (preset, multi_pass, true, 7)
     } else {
         (1, 0, false, 0)
     };
@@ -923,7 +931,7 @@ mod tests {
         assert_eq!(t1080_120.vbv_fps, 120);
         assert_eq!(t1080_120.split_mode, 3);
 
-        // WAN Gaming 1440p60 AV1 -> P3, 1-pass, AQ 5, AV1 < 4K keeps auto split (0), no HEVC VUI.
+        // WAN Gaming 1440p60 AV1 -> P3, 1-pass, AQ 5, 3-strip split enabled for >= 1440p gaming, no HEVC VUI.
         let t1440_60 = choose_wan_encode_tuning(EncodeTuningInput {
             codec_is_av1: true,
             is_444: false,
@@ -938,10 +946,49 @@ mod tests {
         assert_eq!(t1440_60.multi_pass, 0);
         assert!(t1440_60.spatial_aq);
         assert_eq!(t1440_60.aq_strength, 5);
-        assert_eq!(t1440_60.split_mode, 0);
+        assert_eq!(t1440_60.split_mode, 3);
         assert!(!t1440_60.bitstream_restriction_vui);
         assert!(!t1440_60.allow_refine);
         assert_eq!(t1440_60.first_key_scale, 2);
+
+        // Non-gaming desktop 1440p60 AV1 stays auto split (0) so scrolling pages avoid +30% bits.
+        let t1440_60_desk = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: true,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            bitrate_bps: 30_000_000,
+            gaming: false,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t1440_60_desk.split_mode, 0);
+        assert_eq!(t1440_60_desk.multi_pass, 1);
+
+        // Non-gaming high-refresh 1440p120/240 AV1 gets 3-strip split; 1080p120 gaming AV1 stays auto (0).
+        let t1440_120_av1_desk = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: true,
+            is_444: false,
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_bps: 150_000_000,
+            gaming: false,
+            wan_rtt_us: 1_000,
+        });
+        assert_eq!(t1440_120_av1_desk.split_mode, 3);
+        assert_eq!(t1440_120_av1_desk.multi_pass, 0);
+        let t1080_120_av1_game = choose_wan_encode_tuning(EncodeTuningInput {
+            codec_is_av1: true,
+            is_444: false,
+            width: 1920,
+            height: 1080,
+            fps: 120,
+            bitrate_bps: 35_000_000,
+            gaming: true,
+            wan_rtt_us: 32_000,
+        });
+        assert_eq!(t1080_120_av1_game.split_mode, 0);
 
         // WAN Gaming 1440p120 HEVC -> P2 (heavy pixel throughput + fps > 90), 1-pass, AQ 5, 3-strip.
         let t1440_120 = choose_wan_encode_tuning(EncodeTuningInput {
@@ -1096,8 +1143,37 @@ mod tests {
                 let game = choose_wan_encode_tuning(EncodeTuningInput { gaming: true, ..input });
                 assert_eq!((game.vbv_fps, game.first_key_scale, game.allow_refine), (240, 2, false));
                 let video = EncodeTuningInput { is_444: false, ..input };
-                assert_eq!(choose_wan_encode_tuning(video), choose_wan_encode_tuning(EncodeTuningInput { wan_rtt_us: 0, ..video }));
+                let got_video = choose_wan_encode_tuning(video);
+                let expected_mp = if bitrate_bps <= 80_000_000 && wan_rtt_us >= 8_000 { 1 } else { 0 };
+                assert_eq!(got_video.multi_pass, expected_mp);
+                assert_eq!(got_video.split_mode, 3);
+                assert_eq!(
+                    WanEncodeTuning { multi_pass: 0, ..got_video },
+                    WanEncodeTuning { multi_pass: 0, ..choose_wan_encode_tuning(EncodeTuningInput { wan_rtt_us: 0, ..video }) },
+                );
             }
+        }
+
+        // High-refresh LAN (fps > 90, RTT < 8 ms) under a 50-80 Mb/s cap skips quarter-res 2-pass.
+        for bitrate_bps in [50_000_000, 80_000_000] {
+            let lan_hi = choose_wan_encode_tuning(EncodeTuningInput {
+                codec_is_av1: true, is_444: false, width: 2560, height: 1440, fps: 120,
+                bitrate_bps, gaming: false, wan_rtt_us: 500,
+            });
+            assert_eq!(lan_hi.multi_pass, 0);
+            assert_eq!(lan_hi.split_mode, 3);
+            let wan_hi = choose_wan_encode_tuning(EncodeTuningInput {
+                codec_is_av1: true, is_444: false, width: 2560, height: 1440, fps: 120,
+                bitrate_bps, gaming: false, wan_rtt_us: 8_000,
+            });
+            assert_eq!(wan_hi.multi_pass, 1);
+            assert_eq!(wan_hi.split_mode, 3);
+            let lan_60 = choose_wan_encode_tuning(EncodeTuningInput {
+                codec_is_av1: true, is_444: false, width: 2560, height: 1440, fps: 60,
+                bitrate_bps, gaming: false, wan_rtt_us: 500,
+            });
+            assert_eq!(lan_60.multi_pass, 1);
+            assert_eq!(lan_60.split_mode, 0);
         }
     }
 
