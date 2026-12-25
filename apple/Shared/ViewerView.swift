@@ -121,12 +121,16 @@ final class RefreshMeter {
         private var rttUs: UInt64 = 0
 
         /// RTT-adaptive mouse coalescing interval in nanoseconds:
-        /// LAN (<8 ms): 500 us (2000 Hz); moderate WAN (8..20 ms): 2 ms (500 Hz);
-        /// higher WAN (>=20 ms): 4 ms (250 Hz).
+        /// LAN (<8 ms): 0 (immediate hardware-order delivery, matching FastDesktopInput);
+        /// moderate WAN (8..20 ms): 2 ms (500 Hz); higher WAN (>=20 ms): 4 ms (250 Hz).
         private var coalesceNs: UInt64 {
             if rttUs >= 20_000 { return 4_000_000 }
             if rttUs >= 8_000 { return 2_000_000 }
-            return 500_000
+            return 0
+        }
+
+        deinit {
+            flushTimer?.cancel()
         }
 
         /// Only a primary display with negotiated cursor feedback supplies an output.
@@ -162,7 +166,9 @@ final class RefreshMeter {
                 input.middleButton?.pressedChangedHandler = nil
                 input.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
             }
-            lock.withLock {
+            let timer: DispatchSourceTimer? = lock.withLock {
+                let t = flushTimer
+                flushTimer = nil
                 captureID = nil
                 client = nil
                 output = nil
@@ -174,7 +180,9 @@ final class RefreshMeter {
                 lastNs = 0
                 sum = (0, 0)
                 dueNs = nil
+                return t
             }
+            timer?.cancel()
         }
 
         /// Whether a mouse is saying its own movement just now: AppKit's events for the same
@@ -189,6 +197,7 @@ final class RefreshMeter {
         private var sum: (Float, Float) = (0, 0)
         private var sentNs: UInt64 = 0
         private var dueNs: UInt64?
+        private var flushTimer: DispatchSourceTimer?
         /// What the mice said and what was sent, since last asked (the figures log, each second).
         private static let countLock = NSLock()
         private static var counts = (said: 0, sent: 0)
@@ -226,19 +235,40 @@ final class RefreshMeter {
                 // Up is positive here; down is on the computer.
                 self.sum.0 += dx
                 self.sum.1 -= dy
-                // RTT-adaptive coalescing: 500 us on LAN (2000 Hz), 2 ms on moderate WAN (500 Hz),
-                // 4 ms on higher WAN (250 Hz); flushed immediately before any button or key edge.
-                let deadline = self.sentNs &+ self.coalesceNs
-                let schedule = deadline > now && self.dueNs == nil
-                if schedule { self.dueNs = deadline }
-                self.lock.unlock()
-                if deadline <= now {
-                    self.flush(captureID: captureID)
-                } else if schedule {
-                    self.queue.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: deadline)) { [weak self] in
-                        self?.flush(captureID: captureID, deadline: deadline)
-                    }
+                // Immediate send on LAN (<8 ms RTT); strict 0-leeway timer for WAN coalescing
+                // (2 ms moderate WAN, 4 ms higher WAN). Flushed immediately before any button or key edge.
+                let interval = self.coalesceNs
+                if interval == 0 || self.sentNs &+ interval <= now {
+                    self.flushLocked()
+                } else if self.dueNs == nil {
+                    let deadline = self.sentNs &+ interval
+                    self.dueNs = deadline
+                    self.scheduleTimerLocked(deadline: deadline)
                 }
+                self.lock.unlock()
+            }
+        }
+
+        private func scheduleTimerLocked(deadline: UInt64) {
+            let timer: DispatchSourceTimer
+            if let existing = flushTimer {
+                timer = existing
+            } else {
+                let created = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+                created.setEventHandler { [weak self] in
+                    self?.flushFromTimer()
+                }
+                created.resume()
+                flushTimer = created
+                timer = created
+            }
+            timer.schedule(deadline: DispatchTime(uptimeNanoseconds: deadline), repeating: .never, leeway: .nanoseconds(0))
+        }
+
+        private func flushFromTimer() {
+            lock.withLock {
+                guard captureID != nil, dueNs != nil else { return }
+                flushLocked()
             }
         }
 
@@ -254,7 +284,10 @@ final class RefreshMeter {
         private func flushLocked() {
             let (dx, dy) = sum
             sum = (0, 0)
-            dueNs = nil
+            if dueNs != nil {
+                dueNs = nil
+                flushTimer?.schedule(deadline: .distantFuture)
+            }
             guard dx != 0 || dy != 0 else { return }
             sentNs = DispatchTime.now().uptimeNanoseconds
             Self.countLock.lock()
@@ -737,7 +770,7 @@ final class RefreshMeter {
             if index == 0 {
                 session.reportVsyncPhase(targetTimestamp: displayLink.targetTimestamp, duration: displayLink.duration)
             }
-            flushPointer()
+            flushPointer(includeRaw: false)
             renderer?.tick()
             // The cursor's size follows the picture's, which is known once a frame is in.
             let v = renderer?.videoSize
@@ -922,8 +955,8 @@ final class RefreshMeter {
 
         // MARK: Pointer
 
-        private func flushPointer() {
-            if capturing { rawMouse.flush() }
+        private func flushPointer(includeRaw: Bool = true) {
+            if includeRaw && capturing { rawMouse.flush() }
             fastInput.flushPendingMove()
             guard let p = pendingPointer else { return }
             pendingPointer = nil
