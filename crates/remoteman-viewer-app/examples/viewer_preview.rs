@@ -1,8 +1,10 @@
 //! macOS GPUI preview of `remoteman-viewer-app` with mock computers and nearby hosts.
 //!
 //! Run with:
-//! `cargo run -p remoteman-viewer-app --example preview -- --dark`
-//! `cargo run -p remoteman-viewer-app --example preview -- --light`
+//! `cargo run -p remoteman-viewer-app --example viewer_preview -- --dark`
+//! `cargo run -p remoteman-viewer-app --example viewer_preview -- --light --all`
+//! `cargo run -p remoteman-viewer-app --example viewer_preview -- --dark --overview`
+//! `cargo run -p remoteman-viewer-app --example viewer_preview -- --light --settings`
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -21,6 +23,8 @@ mod preview {
     use remoteman_viewer_app::{J, Notify, Options, Platform, SIZE};
     use serde_json::{Value, json};
 
+    const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
     struct MockPlatform {
         state: Value,
         dirty: bool,
@@ -29,8 +33,14 @@ mod preview {
 
     impl MockPlatform {
         fn new(initial_screen: &str, theme_key: &str) -> Self {
+            let screen = match initial_screen {
+                "overview" => json!({ "kind": "overview", "address": "studio-mac.local:7791" }),
+                "computer" => json!({ "kind": "computer", "address": "studio-mac.local:7791" }),
+                "settings" => json!({ "kind": "settings" }),
+                _ => json!({ "kind": "computers" }),
+            };
             let state = json!({
-                "screen": { "kind": initial_screen },
+                "screen": screen,
                 "discovery": "ready",
                 "computers": [
                     {
@@ -168,8 +178,8 @@ mod preview {
                     "clipboard": true,
                     "folder": "~/Downloads",
                     "updates": {
-                        "version": "0.1.24",
-                        "newer": "0.1.25",
+                        "version": APP_VERSION,
+                        "newer": "",
                         "mode": "auto",
                         "words": "Up to date.",
                         "can": true,
@@ -221,10 +231,41 @@ mod preview {
                 "settings" => self.state["screen"] = json!({ "kind": "settings" }),
                 "computers" | "back" | "cancel-connect" => self.state["screen"] = json!({ "kind": "computers" }),
                 "computer" => self.state["screen"] = json!({ "kind": "computer", "address": v.s("address") }),
-                "connect" => {
+                "connect" | "wake" => {
                     let addr = v.s("address");
                     let name = self.state.a("computers").iter().find(|c| c.s("address") == addr).map(|c| c.s("name").to_owned()).unwrap_or_else(|| addr.to_owned());
-                    self.state["screen"] = json!({ "kind": "connecting", "address": addr, "name": name, "message": "Asking for display…" });
+                    let msg = if v.s("do") == "wake" { "Sending wake signal…" } else { "Asking for display…" };
+                    self.state["screen"] = json!({ "kind": "connecting", "address": addr, "name": name, "message": msg });
+                }
+                "choose" => {
+                    let idx = v.n("index") as usize;
+                    match v.s("choice") {
+                        "theme" => {
+                            self.state["settings"]["theme"]["at"] = json!(idx);
+                            let key = ["system", "light", "dark"].get(idx).copied().unwrap_or("system");
+                            self.state["settings"]["look"]["theme"] = json!(key);
+                        }
+                        "backdrop" => {
+                            self.state["settings"]["backdrop"]["at"] = json!(idx);
+                            let key = ["frosted-glass", "subtle", "solid"].get(idx).copied().unwrap_or("frosted-glass");
+                            self.state["settings"]["look"]["backdrop"] = json!(key);
+                        }
+                        "accent" => {
+                            self.state["settings"]["accent"]["at"] = json!(idx);
+                            let key = ["blue", "mauve", "lavender"].get(idx).copied().unwrap_or("blue");
+                            self.state["settings"]["look"]["accent"] = json!(key);
+                        }
+                        "controls" => self.state["settings"]["controls"]["at"] = json!(idx),
+                        "default-quality" => self.state["settings"]["default_quality"]["at"] = json!(idx),
+                        "windows-key" => self.state["settings"]["windows_key"]["at"] = json!(idx),
+                        "pointer" => self.state["settings"]["pointer"]["at"] = json!(idx),
+                        "scroll" => self.state["settings"]["scroll"]["at"] = json!(idx),
+                        key @ ("way-in" | "placement" | "size" | "side" | "quality" | "bitrate") => {
+                            let field = key.replace('-', "_");
+                            self.state["computer"][field]["at"] = json!(idx);
+                        }
+                        _ => {}
+                    }
                 }
                 "pair" => self.state["dialog"] = json!({ "kind": "pair", "address": v.s("address") }),
                 "edit-address" => self.state["dialog"] = json!({ "kind": "address", "address": v.s("address") }),
@@ -233,10 +274,10 @@ mod preview {
                     let name = self.state.a("computers").iter().find(|c| c.s("address") == addr).map(|c| c.s("name").to_owned()).unwrap_or_else(|| addr.to_owned());
                     self.state["dialog"] = json!({ "kind": "forget", "name": name });
                 }
-                "about" => self.state["dialog"] = json!({ "kind": "about", "version": "0.1.24" }),
+                "about" => self.state["dialog"] = json!({ "kind": "about", "version": APP_VERSION }),
                 "cancel" | "ok" => self.state["dialog"] = Value::Null,
                 "update-later" => self.state["settings"]["updates"]["sidebar_notice"] = json!(false),
-                "update-check" => self.state["toast"] = json!("Checked for updates: 0.1.25 is available."),
+                "update-check" => self.state["toast"] = json!(format!("remoteman {APP_VERSION} is up to date.")),
                 _ => self.state["toast"] = json!(format!("Preview command: {}", v.s("do"))),
             }
             self.mark_dirty();
@@ -286,6 +327,8 @@ mod preview {
         let args: Vec<String> = std::env::args().collect();
         if args.iter().any(|a| a == "--settings") {
             "settings"
+        } else if args.iter().any(|a| a == "--overview") {
+            "overview"
         } else if args.iter().any(|a| a == "--computer") {
             "computer"
         } else {
