@@ -125,6 +125,7 @@ final class ViewerController {
     private var gaming = GamingMode()
     private var gamingActivity: NSObjectProtocol?
     private var shortcutsNote = ""
+    private var inputMonitoringNote = ""
     private var askedAccessForPC = false
     private var automationStarted = false
 
@@ -413,6 +414,10 @@ final class ViewerController {
                 NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                     guard let self, !self.automated else { return }
                     self.systemKeys.refresh()
+                    if RawHidMouse.hasListenPermission {
+                        self.inputMonitoringNote = ""
+                    }
+                    self.notifyChanged()
                 }
             )
         }
@@ -1350,6 +1355,12 @@ final class ViewerController {
             "right_altgr": InputSettings.rightCommandAltGr,
             "pointer": choiceDict(["Normal", "Captured (⌃⌥ to release)"], at: InputSettings.captured ? 1 : 0),
             "local_pointer": InputSettings.localPointer,
+            "input_monitoring": RawHidMouse.hasListenPermission,
+            "input_monitoring_note": RawHidMouse.hasListenPermission
+                ? "Enabled — high-polling USB mice (1000 Hz+) and keys bypass macOS WindowServer for lowest input latency."
+                : (inputMonitoringNote.isEmpty
+                    ? "Reads high-polling USB mice (1000 Hz+) and keys directly from macOS, bypassing WindowServer lag for smoother gaming aim. Requires Input Monitoring permission."
+                    : inputMonitoringNote),
             "scroll": choiceDict(["Natural, as on this Mac", "Reversed"], at: InputSettings.naturalScroll ? 0 : 1),
             "scroll_speed": choiceDict(["Slow", "Medium-slow", "Normal", "Medium-fast", "Fast"], at: scrollSpeedIdx),
             "pinch_zooms": InputSettings.pinchZooms,
@@ -1767,6 +1778,16 @@ final class ViewerController {
             )
         case "toggle":
             handleToggle(flag: (cmd["flag"] as? String) ?? "", address: cmd["address"] as? String)
+        case "request-input-monitoring":
+            let granted = RawHidMouse.requestListenPermission() || RawHidMouse.hasListenPermission
+            if granted {
+                inputMonitoringNote = ""
+            } else {
+                inputMonitoringNote = "Allow remoteman under System Settings → Privacy & Security → Input Monitoring, then reopen remoteman."
+                if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+                    NSWorkspace.shared.open(u)
+                }
+            }
         case "set":
             handleSet(what: (cmd["what"] as? String) ?? "", address: cmd["address"] as? String)
 
