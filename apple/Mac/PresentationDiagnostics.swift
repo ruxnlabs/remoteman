@@ -98,10 +98,18 @@ final class PresentationDiagnostics: @unchecked Sendable {
         }
     }
 
-    func configureDisplay(id: UInt32?, minimumRefreshInterval: Double, maximumRefreshInterval: Double) {
-        let interval = minimumRefreshInterval * 1e9
-        let period = (id ?? 0) != 0 && interval.isFinite && interval > 0 &&
-            minimumRefreshInterval == maximumRefreshInterval ? interval : nil
+    func configureDisplay(id: UInt32?, minimumRefreshInterval: Double, maximumRefreshInterval: Double,
+                          fallbackRefreshInterval: Double = 0) {
+        let rawInterval: Double
+        if minimumRefreshInterval > 0 && minimumRefreshInterval == maximumRefreshInterval {
+            rawInterval = minimumRefreshInterval
+        } else if fallbackRefreshInterval > 0 {
+            rawInterval = fallbackRefreshInterval
+        } else {
+            rawInterval = 0
+        }
+        let interval = rawInterval * 1e9
+        let period = (id ?? 0) != 0 && interval.isFinite && interval > 0 ? interval : nil
         lock.withLock {
             guard displayID != id || periodNs != period else { return }
             displayID = id

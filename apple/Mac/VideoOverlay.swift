@@ -342,6 +342,7 @@ final class VideoOverlay {
                 self?.lastHoverNear = false
                 rm_viewer_window_set_hover(false)
                 if let gpuiView = self?.gpuiView { self?.videoHost?.frame = gpuiView.frame }
+                MainActor.assumeIsolated { self?.statistics?.refreshDisplay() }
                 self?.applyChrome()
                 self?.onFullScreenChanged?(true)
             }
@@ -351,6 +352,7 @@ final class VideoOverlay {
                 self?.lastHoverNear = false
                 rm_viewer_window_set_hover(false)
                 if let gpuiView = self?.gpuiView { self?.videoHost?.frame = gpuiView.frame }
+                MainActor.assumeIsolated { self?.statistics?.refreshDisplay() }
                 self?.applyChrome()
                 self?.onFullScreenChanged?(false)
             }

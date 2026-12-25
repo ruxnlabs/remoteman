@@ -504,6 +504,7 @@ final class VideoRenderer {
     private var refreshTarget: Double = 0
     private var refreshDuration: Double = 0
     private var lastDrawCommitTime: Double = 0
+    private var lastVideoDrawCommitTime: Double = 0
     private var nextInFlightID: UInt64 = 0
     private var inFlightDeadlines: [UInt64: UInt64] = [:]
     private var inFlightDrawables: Int { inFlightDeadlines.count }
@@ -517,9 +518,16 @@ final class VideoRenderer {
         return Self.baseMaxInFlightDrawables
     }
 
+    // Always reserve at least one drawable slot exclusively for incoming video frames so
+    // cursor-only redraws never stall 180-240 fps video presentation in `pending`.
+    private func maxCursorInFlightDrawablesLocked() -> Int {
+        max(1, maxInFlightDrawablesLocked() - 1)
+    }
+
     private func releaseInFlightLocked(_ flightID: UInt64) {
         guard inFlightDeadlines.removeValue(forKey: flightID) != nil else { return }
-        if pending != nil || needsRedraw {
+        let limit = pending != nil ? maxInFlightDrawablesLocked() : maxCursorInFlightDrawablesLocked()
+        if (pending != nil || needsRedraw) && inFlightDrawables < limit {
             scheduleDrawLocked()
         }
     }
@@ -551,7 +559,8 @@ final class VideoRenderer {
         }
     }
 
-    // Called with lock held. Share the queued draw with incoming video.
+    // Called with lock held. Share the queued draw with incoming video and never contend with
+    // video frames for the final in-flight drawable slot.
     private func endCursorUpdate(changed: Bool) {
         if changed { needsRedraw = true }
         guard changed && Self.onArrival else {
@@ -559,33 +568,41 @@ final class VideoRenderer {
             return
         }
         let cursorOnly = pending == nil
-        if cursorOnly && refreshDuration > 0 {
-            let now = CACurrentMediaTime()
-            let duration = refreshDuration
-            var target = refreshTarget
-            if target <= now {
-                let steps = floor((now - target) / duration) + 1
-                target += steps * duration
-            }
-            let lead = min(0.0020, 0.45 * duration)
-            let fireAt = target - lead
-            let busy = inFlightDrawables >= 1 || (now - lastDrawCommitTime) < duration * 0.6
-            if busy && fireAt > now + 0.00025 {
-                let schedule = !cursorDeadlineScheduled
-                if schedule { cursorDeadlineScheduled = true }
+        if cursorOnly {
+            if inFlightDrawables >= maxCursorInFlightDrawablesLocked() {
+                scheduleWatchdogLocked()
                 lock.unlock()
-                if schedule {
-                    presentQueue.asyncAfter(deadline: .now() + (fireAt - now)) { [weak self] in
-                        guard let self else { return }
-                        self.lock.lock()
-                        self.cursorDeadlineScheduled = false
-                        if self.pending != nil || self.needsRedraw {
-                            self.scheduleDrawLocked()
-                        }
-                        self.lock.unlock()
-                    }
-                }
                 return
+            }
+            if refreshDuration > 0 {
+                let now = CACurrentMediaTime()
+                let duration = refreshDuration
+                var target = refreshTarget
+                if target <= now {
+                    let steps = floor((now - target) / duration) + 1
+                    target += steps * duration
+                }
+                let lead = min(0.0020, 0.45 * duration)
+                let fireAt = target - lead
+                let videoActive = lastVideoDrawCommitTime > 0 && (now - lastVideoDrawCommitTime) < max(duration * 2.0, 0.012)
+                let busy = videoActive || inFlightDrawables >= 1 || (now - lastDrawCommitTime) < duration * 0.6
+                if busy && fireAt > now + 0.00025 {
+                    let schedule = !cursorDeadlineScheduled
+                    if schedule { cursorDeadlineScheduled = true }
+                    lock.unlock()
+                    if schedule {
+                        presentQueue.asyncAfter(deadline: .now() + (fireAt - now)) { [weak self] in
+                            guard let self else { return }
+                            self.lock.lock()
+                            self.cursorDeadlineScheduled = false
+                            if self.pending != nil || (self.needsRedraw && self.inFlightDrawables < self.maxCursorInFlightDrawablesLocked()) {
+                                self.scheduleDrawLocked()
+                            }
+                            self.lock.unlock()
+                        }
+                    }
+                    return
+                }
             }
         }
         scheduleDrawLocked()
@@ -854,7 +871,8 @@ final class VideoRenderer {
     private func scheduleDrawLocked() {
         guard Self.onArrival, !drawQueued else { return }
         #if os(macOS)
-            if inFlightDrawables >= maxInFlightDrawablesLocked() {
+            let limit = pending != nil ? maxInFlightDrawablesLocked() : maxCursorInFlightDrawablesLocked()
+            if inFlightDrawables >= limit {
                 scheduleWatchdogLocked()
                 return
             }
@@ -899,6 +917,8 @@ final class VideoRenderer {
         cursorOverlay.visible = false
         #if os(macOS)
             cursorStamp = nil
+            lastDrawCommitTime = 0
+            lastVideoDrawCommitTime = 0
             inFlightDeadlines.removeAll(keepingCapacity: true)
         #endif
         pendingMsLog = []
@@ -1152,10 +1172,14 @@ final class VideoRenderer {
             // Never block presentQueue waiting inside nextDrawable() when all allowed unpresented
             // drawables are already in flight: leave the newest frame in `pending` so subsequent
             // decoded frames supersede it, and let presentation completion trigger the next draw.
-            if Self.onArrival, inFlightDrawables >= maxInFlightDrawablesLocked() {
-                scheduleWatchdogLocked()
-                lock.unlock()
-                return
+            // Cursor-only/redraw work also leaves one slot reserved for incoming video frames.
+            if Self.onArrival {
+                let limit = pending != nil ? maxInFlightDrawablesLocked() : maxCursorInFlightDrawablesLocked()
+                if inFlightDrawables >= limit {
+                    scheduleWatchdogLocked()
+                    lock.unlock()
+                    return
+                }
             }
         #endif
         #if REMOTEMAN_METAL_STATS
@@ -1175,7 +1199,9 @@ final class VideoRenderer {
             nextInFlightID &+= 1
             let flightID = nextInFlightID
             inFlightDeadlines[flightID] = drawStartNs &+ Self.inFlightWatchdogNs
-            lastDrawCommitTime = CACurrentMediaTime()
+            let nowCommit = CACurrentMediaTime()
+            lastDrawCommitTime = nowCommit
+            if fresh != nil { lastVideoDrawCommitTime = nowCommit }
             scheduleWatchdogLocked()
         #endif
         var pairSeq: UInt64 = 0
