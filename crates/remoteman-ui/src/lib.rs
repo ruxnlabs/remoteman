@@ -2,6 +2,7 @@
 //!
 //! - `theme`: the palette (Dark, Light, Custom; accent; Frosted Glass, Subtle, Solid);
 //! - `components`: cards, setting rows, buttons, switches, badges, banners;
+//! - `shell`: Guesthouse's unified 52px title bar, floating bottom bar, and window shell;
 //! - `setup`: the installers' window: titlebar, page, steps;
 //! - `app_window`: an app's main window: titlebar, sidebar, cards of rows, switches, dialog, toast;
 //! - `text_input`: a one-line text field;
@@ -33,6 +34,8 @@ pub mod drive;
 pub mod file_chooser;
 #[cfg(any(windows, target_os = "linux"))]
 pub mod setup;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub mod shell;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub mod text_input;
 pub mod theme;

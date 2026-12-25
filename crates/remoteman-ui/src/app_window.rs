@@ -14,7 +14,7 @@ use gpui::{
     div, point, px,
 };
 
-use crate::components::{BtnKind, DivWhenExt, clickable_btn, toggle_switch};
+use crate::components::{BtnKind, DivWhenExt, clickable_btn, floating, lifted, segmented, toggle_switch};
 use crate::drive;
 use crate::theme::Palette;
 #[cfg(any(windows, target_os = "linux"))]
@@ -96,7 +96,7 @@ fn titlebar_parts(title: &str, left_buttons: Option<Div>, right_buttons: Option<
             .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_shrink_0()
-            .bg(p.sidebar_bg)
+            .bg(p.bar_bg)
             .border_r_1()
             .border_b_1()
             .border_color(p.border)
@@ -112,7 +112,7 @@ fn titlebar_parts(title: &str, left_buttons: Option<Div>, right_buttons: Option<
         .flex_1()
         .min_w_0()
         .h_full()
-        .bg(p.main_bg)
+        .bg(p.bar_bg)
         .border_b_1()
         .border_color(p.border)
         .pr(px(8.0))
@@ -182,39 +182,52 @@ pub fn page_title(text: &str, p: &Palette) -> AnyElement {
     div()
         .pt(px(4.0))
         .pb(px(2.0))
-        .text_size(px(22.0))
-        .font_weight(FontWeight::BOLD)
+        .text_size(px(26.0))
+        .line_height(px(30.0))
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(p.text)
         .child(text.to_string())
         .into_any_element()
 }
 
-/// A card of rows, with a heading at its top if it has one.
+/// A card of rows, with a plain-case heading above the card if it has one (Guesthouse style).
 pub fn section(heading: Option<&str>, rows: Vec<AnyElement>, p: &Palette) -> AnyElement {
-    let mut card = div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(12.0))
-        .bg(p.card_bg)
-        .border_1()
-        .border_color(p.border)
-        .px(px(16.0))
-        .py(px(6.0))
-        .flex()
-        .flex_col();
+    let mut outer = div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap(px(6.0));
     if let Some(h) = heading {
         drive::text(h);
-        card = card.child(
+        outer = outer.child(
             div()
-                .pt(px(8.0))
-                .pb(px(6.0))
-                .text_size(px(11.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.muted)
-                .child(h.to_uppercase()),
+                .w_full()
+                .min_h(px(28.0))
+                .pl(px(6.0))
+                .pr(px(4.0))
+                .flex()
+                .items_center()
+                .child(div().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(h.to_string())),
         );
     }
-    card.children(rows).into_any_element()
+    if !rows.is_empty() {
+        let card = div()
+            .w_full()
+            .min_w_0()
+            .rounded(px(18.0))
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border)
+            .pl(px(18.0))
+            .pr(px(16.0))
+            .py(px(2.0))
+            .child(
+                // The first row's top rule is moved up out of this box, which clips it cleanly.
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(div().w_full().mt(px(-1.0)).flex().flex_col().children(rows)),
+            );
+        outer = outer.child(card);
+    }
+    outer.into_any_element()
 }
 
 /// A setting row: a title and the words under it on the left, something on the right. `first`:
@@ -222,19 +235,19 @@ pub fn section(heading: Option<&str>, rows: Vec<AnyElement>, p: &Palette) -> Any
 pub fn row(title: &str, words: Option<&str>, right: Option<AnyElement>, first: bool, p: &Palette) -> AnyElement {
     drive::text(title);
     let mut left = div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(
-        div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(title.to_string()),
+        div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(p.text).child(title.to_string()),
     );
     if let Some(words) = words.filter(|w| !w.is_empty()) {
         for line in words.lines() {
             drive::text(line);
         }
-        left = left.child(div().text_size(px(12.0)).line_height(px(17.0)).text_color(p.subtext).child(words.to_string()));
+        left = left.child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(p.muted).child(words.to_string()));
     }
     div()
         .w_full()
         .min_h(px(52.0))
         .py(px(10.0))
-        .when(!first, |d| d.border_t_1().border_color(p.border))
+        .when(!first, |d| d.border_t_1().border_color(p.rule))
         .flex()
         .items_center()
         .justify_between()
@@ -251,7 +264,7 @@ pub fn inset(children: Vec<AnyElement>, p: &Palette) -> AnyElement {
         .w_full()
         .mb(px(10.0))
         .ml(px(0.0))
-        .rounded(px(9.0))
+        .rounded(px(14.0))
         .bg(p.well_bg)
         .border_1()
         .border_color(p.border)
@@ -333,40 +346,19 @@ pub fn choices(
 ) -> AnyElement {
     let on_pick: Pick = Rc::new(on_pick);
     drive::text(&format!("choice: {name} = {}", options.get(selected).copied().unwrap_or_default()));
-    let mut bar = div()
-        .flex()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(8.0))
-        .bg(p.surface0)
-        .border_1()
-        .border_color(p.border)
-        .when(!enabled, |d| d.opacity(0.5));
-    for (i, option) in options.iter().enumerate() {
-        let is = i == selected;
-        let pick = on_pick.clone();
-        let press = drive::pressable(&format!("{name}: {option}"), enabled && !is, move |_, w, cx| pick(i, w, cx));
-        let hover = p.hover_bg;
-        let mut seg = div()
-            .id(SharedString::from(format!("{id}-{i}")))
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded(px(6.0))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .text_size(px(12.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if is { p.text } else { p.subtext })
-            .when(is, |d| d.bg(p.card_bg).border_1().border_color(p.border_strong))
-            .child(option.to_string());
-        if enabled && !is {
-            seg = seg.cursor(CursorStyle::PointingHand).hover(move |s| s.bg(hover)).on_click(move |e, w, cx| press(e, w, cx));
-        }
-        bar = bar.child(seg);
-    }
-    bar.into_any_element()
+    let handlers: Vec<Handler> = options
+        .iter()
+        .enumerate()
+        .map(|(i, option)| {
+            let pick = on_pick.clone();
+            drive::pressable(&format!("{name}: {option}"), enabled && i != selected, move |_, w, cx| pick(i, w, cx))
+        })
+        .collect();
+    segmented(id, options, Some(selected), enabled, p, move |i| {
+        let press = handlers[i].clone();
+        move |e: &ClickEvent, w: &mut Window, cx: &mut App| press(e, w, cx)
+    })
+    .into_any_element()
 }
 
 /// A dialog over the window, on a scrim that takes the pointer: its title, what it holds, and its
@@ -376,19 +368,19 @@ pub fn dialog(title: &str, body: Vec<AnyElement>, buttons: Vec<AnyElement>, p: &
     let card = div()
         .id("dialog")
         .w(px(440.0))
-        .rounded(px(14.0))
+        .rounded(px(24.0))
         // Opaque, as menus and toasts are: what is under it must not show through its words.
         .bg(gpui::Rgba { a: 1.0, ..p.modal_bg })
-        .shadow_xl()
+        .shadow(lifted(p))
         .border_1()
-        .border_color(p.border_strong)
-        .p(px(20.0))
+        .border_color(p.border)
+        .p(px(22.0))
         .flex()
         .flex_col()
         .gap(px(12.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
-        .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).text_color(p.text).child(title.to_string()))
+        .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(title.to_string()))
         .children(body)
         .child(div().w_full().pt(px(6.0)).flex().justify_end().gap(px(8.0)).children(buttons));
     div()
@@ -406,36 +398,35 @@ pub fn dialog(title: &str, body: Vec<AnyElement>, buttons: Vec<AnyElement>, p: &
         .into_any_element()
 }
 
-/// A line of news in the bottom right corner, with a button that closes it.
+/// A floating pill of news centered at the bottom edge, with a button that closes it.
 pub fn toast(message: &str, p: &Palette, on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> AnyElement {
     drive::text(message);
     let press = drive::pressable("Close the news", true, on_close);
-    let hover = p.hover_bg;
-    div()
-        .absolute()
-        .bottom(px(18.0))
-        .right(px(18.0))
-        .max_w(px(420.0))
-        .rounded(px(10.0))
+    let hover = p.surface0;
+    let pill = div()
+        .id("toast")
+        .occlude()
+        .max_w(px(480.0))
+        .rounded_full()
         .bg(gpui::Rgba { a: 1.0, ..p.modal_bg })
-        .shadow_lg()
+        .shadow(floating())
         .border_1()
-        .border_color(p.border_strong)
-        .pl(px(14.0))
+        .border_color(p.border)
+        .pl(px(16.0))
         .pr(px(6.0))
-        .py(px(8.0))
+        .py(px(6.0))
         .flex()
         .items_center()
         .gap(px(10.0))
         .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().rounded_full().bg(p.accent))
-        .child(div().flex_1().min_w_0().text_size(px(12.5)).text_color(p.text).child(message.to_string()))
+        .child(div().flex_1().min_w_0().text_size(px(13.0)).text_color(p.text).child(message.to_string()))
         .child(
             div()
                 .id("toast-close")
                 .flex_shrink_0()
                 .w(px(26.0))
                 .h(px(26.0))
-                .rounded(px(6.0))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -445,7 +436,15 @@ pub fn toast(message: &str, p: &Palette, on_close: impl Fn(&ClickEvent, &mut Win
                 .hover(move |s| s.bg(hover))
                 .on_click(move |e, w, cx| press(e, w, cx))
                 .child("×"),
-        )
+        );
+    div()
+        .absolute()
+        .left(px(18.0))
+        .right(px(18.0))
+        .bottom(px(18.0))
+        .flex()
+        .justify_center()
+        .child(pill)
         .into_any_element()
 }
 
@@ -508,13 +507,14 @@ pub fn menu(
         let can = item.enabled && item.on_pick.is_some();
         let mut line = div()
             .id(SharedString::from(format!("{id}-item-{i}")))
-            .min_h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
+            .min_h(px(32.0))
+            .px(px(12.0))
+            .rounded(px(12.0))
             .flex()
             .items_center()
             .gap(px(8.0))
-            .text_size(px(12.5))
+            .text_size(px(13.5))
+            .font_weight(FontWeight::MEDIUM)
             .text_color(if can { p.text } else if item.on_pick.is_some() { p.muted } else { p.subtext })
             .child(div().w(px(14.0)).flex_shrink_0().text_color(p.accent).child(if item.checked { "✓" } else { "" }))
             .child(div().flex_1().min_w_0().child(item.label.clone()));
@@ -525,11 +525,11 @@ pub fn menu(
                 pick(e, w, cx);
             });
             if can {
-                let hover = p.hover_bg;
+                let hover = p.surface0;
                 line = line.cursor(CursorStyle::PointingHand).hover(move |s| s.bg(hover)).on_click(move |e, w, cx| choose(e, w, cx));
             }
         } else if item.label.is_empty() {
-            line = div().id(SharedString::from(format!("{id}-item-{i}"))).my(px(4.0)).h(px(1.0)).bg(p.border);
+            line = div().id(SharedString::from(format!("{id}-item-{i}"))).mx(px(12.0)).my(px(5.0)).h(px(1.0)).bg(p.rule);
         }
         lines.push(line.into_any_element());
     }
@@ -541,13 +541,13 @@ pub fn menu(
             .occlude()
             .min_w(px(220.0))
             .max_w(px(420.0))
-            .rounded(px(10.0))
+            .rounded(px(18.0))
             // Opaque: a list lies over controls, and they must not show through it.
             .bg(gpui::Rgba { a: 1.0, ..p.modal_bg })
-            .shadow_lg()
+            .shadow(lifted(p))
             .border_1()
-            .border_color(p.border_strong)
-            .p(px(4.0))
+            .border_color(p.border)
+            .p(px(6.0))
             .flex()
             .flex_col()
             .on_mouse_down_out(move |_, w, cx| close(false, w, cx))
@@ -588,21 +588,24 @@ pub fn dropdown(
             MenuItem::new(o.clone(), move |_, w, cx| pick(i, w, cx)).checked(i == selected)
         })
         .collect();
+    let hover = p.surface1;
     let button = div()
         .id(SharedString::from(format!("{id}-button")))
-        .h(px(30.0))
+        .h(px(32.0))
         .min_w(px(180.0))
         .max_w(px(280.0))
-        .px(px(10.0))
-        .rounded(px(7.0))
+        .px(px(14.0))
+        .rounded_full()
         .bg(p.surface0)
         .border_1()
-        .border_color(if open { p.accent } else { p.border_strong })
+        .border_color(if open { p.accent } else { p.border })
+        .when(enabled, |d| d.hover(move |s| s.bg(hover)))
         .when(!enabled, |d| d.opacity(0.5))
         .flex()
         .items_center()
         .gap(px(8.0))
-        .text_size(px(12.5))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(p.text)
         .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().child(shown))
         .child(div().text_size(px(10.0)).text_color(p.subtext).child("▾"));
@@ -624,38 +627,39 @@ pub fn moves_window(d: Div) -> Div {
 
 /// A button with words on it and a mark that it opens a menu ("Display ▾").
 pub fn menu_button(id: &str, label: &str, p: &Palette) -> Stateful<Div> {
-    let hover = p.hover_bg;
+    let hover = p.surface1;
     div()
         .id(SharedString::from(id.to_owned()))
         .flex_shrink_0()
-        .h(px(30.0))
-        .px(px(10.0))
+        .h(px(32.0))
+        .px(px(14.0))
         .gap(px(6.0))
-        .rounded(px(7.0))
+        .rounded_full()
         .bg(p.surface0)
         .border_1()
-        .border_color(p.border_strong)
+        .border_color(p.border)
         .flex()
         .items_center()
         .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(p.text)
         .hover(move |s| s.bg(hover))
         .child(label.to_owned())
         .child(div().text_size(px(10.0)).text_color(p.subtext).child("▼"))
 }
 
-/// A small square button with a sign on it (the "…" that opens a menu, a back arrow).
+/// A small round button with a sign on it (the "…" that opens a menu, a back arrow).
 pub fn icon_button(id: &str, sign: &str, p: &Palette) -> Stateful<Div> {
-    let hover = p.hover_bg;
+    let hover = p.surface1;
     div()
         .id(SharedString::from(id.to_owned()))
         .flex_shrink_0()
-        .w(px(30.0))
-        .h(px(30.0))
-        .rounded(px(7.0))
+        .w(px(32.0))
+        .h(px(32.0))
+        .rounded_full()
         .bg(p.surface0)
         .border_1()
-        .border_color(p.border_strong)
+        .border_color(p.border)
         .flex()
         .items_center()
         .justify_center()
