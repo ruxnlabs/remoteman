@@ -26,3 +26,8 @@ webpki-roots = "1"
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
+
+# macOS only: enable quinn-udp's batched recvmsg_x / sendmsg_x datapath.
+# Strictly excluded on iOS to avoid private Darwin socket APIs in App Store builds.
+[target.'cfg(target_os = "macos")'.dependencies]
+quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple-datapath"] }

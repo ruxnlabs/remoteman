@@ -2393,14 +2393,17 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
             }
             fire_rumble_repeats(&mut pacer, &mut rumble_stop_due);
 
-            let quinn_queued = remoteman_transport::DATAGRAM_SEND_BUFFER
+            let mut quinn_queued = remoteman_transport::DATAGRAM_SEND_BUFFER
                 .saturating_sub(conn.datagram_send_buffer_space());
+            let mut now_std = Instant::now();
             let video_pkts_before = pacer.video_packets_queued();
             let video_frames_before = pacer.video_frames_queued();
-            let action = pacer.poll_next(Instant::now(), quinn_queued);
+            let action = pacer.poll_next(now_std, quinn_queued);
             let incoming_out = match action {
                 PaceAction::Send(pkt) => {
-                    let pkt_len = pkt.len() as u64;
+                    let mut last_pkt_len = pkt.len() as u64;
+                    let mut sent_video_pkts = 0u64;
+                    let mut sent_video_bytes = 0u64;
                     if let Err(e) = conn.send_datagram(pkt.into()) {
                         if let Some(reason) = conn.close_reason() {
                             bail!("{reason}");
@@ -2410,8 +2413,41 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                         }
                     }
                     if pacer.video_packets_queued() < video_pkts_before {
-                        packets_sent.fetch_add(1, Ordering::Relaxed);
-                        bytes_sent.fetch_add(pkt_len, Ordering::Relaxed);
+                        sent_video_pkts += 1;
+                        sent_video_bytes += last_pkt_len;
+                        quinn_queued = quinn_queued.saturating_add(last_pkt_len as usize);
+                        // On zero-delay LAN bypass with ample Quinn queue headroom, drain up to 15
+                        // more video packets in a tight burst before re-checking urgent/buffer space.
+                        if pacer.is_lan_bypass() {
+                            let burst_cap = pacer.max_quinn_queued_bytes();
+                            for _ in 0..15 {
+                                if pacer.video_packets_queued() == 0 || quinn_queued >= burst_cap {
+                                    break;
+                                }
+                                let before = pacer.video_packets_queued();
+                                match pacer.poll_next(now_std, quinn_queued) {
+                                    PaceAction::Send(next_pkt) => {
+                                        last_pkt_len = next_pkt.len() as u64;
+                                        if let Err(e) = conn.send_datagram(next_pkt.into()) {
+                                            if let Some(reason) = conn.close_reason() {
+                                                bail!("{reason}");
+                                            }
+                                            if !e.to_string().contains("too large") {
+                                                return Err(e.into());
+                                            }
+                                        }
+                                        if pacer.video_packets_queued() < before {
+                                            sent_video_pkts += 1;
+                                            sent_video_bytes += last_pkt_len;
+                                            quinn_queued = quinn_queued.saturating_add(last_pkt_len as usize);
+                                        }
+                                    }
+                                    PaceAction::Wait(_) | PaceAction::Idle => break,
+                                }
+                            }
+                        }
+                        packets_sent.fetch_add(sent_video_pkts, Ordering::Relaxed);
+                        bytes_sent.fetch_add(sent_video_bytes, Ordering::Relaxed);
                     }
                     if video_frames_before > 0 && pacer.video_frames_queued() == 0 {
                         pacer_dwell_us.store(pacer.avg_dwell_us(), Ordering::Relaxed);
@@ -2434,7 +2470,7 @@ async fn serve_admitted(adm: Admitted, gate: Arc<Gate>, options: &HostOptions, c
                     continue;
                 }
                 PaceAction::Wait(wait) => {
-                    let now_std = Instant::now();
+                    now_std = Instant::now();
                     let live_dwell = pacer.avg_dwell_us().max(pacer.current_dwell_us(now_std));
                     if pacer.video_frames_queued() > 0 {
                         let stale_limit = if pending_primary_key {

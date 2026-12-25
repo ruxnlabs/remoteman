@@ -147,18 +147,17 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     }
     bar = bar.child(menu("session.display", "Display", menu_button("session-display", "Display", &p), items, v.is_open("session.display"), true, &p, Viewer::menu_open(cx, "session.display")));
 
-    // The picture's quality: each choice needs a decoder for it.
+    // The picture's video format: each choice needs a decoder for it.
     let quality = s.s("quality").to_owned();
     let decodes = v.state.o("decodes");
     let gaming = s.b("gaming_mode");
-    let gaming_label = if gaming { "Gaming Mode (4:2:0)" } else { "Gaming Mode (4:2:0, low latency)" };
     let mut items = vec![
-        MenuItem::new(gaming_label, Viewer::act(cx, "gaming-mode", Value::Null)).checked(gaming).enabled(s.b("gaming_can")),
-        MenuItem::note("Picture quality"),
-        MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "auto"}))).checked(quality == "auto"),
-        MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(decodes.b("hevc444")),
-        MenuItem::new("HEVC", Viewer::act(cx, "pick", json!({"quality": "hevc"}))).checked(quality == "hevc").enabled(decodes.b("hevc")),
-        MenuItem::new("AV1", Viewer::act(cx, "pick", json!({"quality": "av1"}))).checked(quality == "av1").enabled(decodes.b("av1")),
+        MenuItem::new("Gaming Mode", Viewer::act(cx, "gaming-mode", Value::Null)).checked(gaming).enabled(s.b("gaming_can")),
+        MenuItem::note("Video format"),
+        MenuItem::new("Auto", Viewer::act(cx, "pick", json!({"quality": "auto"}))).checked(quality == "auto"),
+        MenuItem::new("AV1 4:2:0", Viewer::act(cx, "pick", json!({"quality": "av1"}))).checked(quality == "av1").enabled(decodes.b("av1")),
+        MenuItem::new("HEVC 4:2:0", Viewer::act(cx, "pick", json!({"quality": "hevc"}))).checked(quality == "hevc").enabled(decodes.b("hevc")),
+        MenuItem::new("HEVC 4:4:4 (Sharp Text)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(decodes.b("hevc444")),
         MenuItem::note("Picture size"),
     ];
     // How many pixels the computer is asked for: a change is asked of it in this session.

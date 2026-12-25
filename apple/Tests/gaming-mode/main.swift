@@ -16,6 +16,7 @@ private final class Session: GamingSession {
     var primaryHdr = false
     var hostBitrate = 0
     var bitrateLimit = 0
+    var preGamingBitrateLimit: Int? { limitBeforeOverride }
     var wanRttUs: UInt64 = 0
     var primarySize: (width: Int, height: Int, refresh: Int)? = (1920, 1080, 60)
     var isGamingMode = false
@@ -48,6 +49,19 @@ private final class Session: GamingSession {
             primarySize = prev
             sizeBeforeOverride = nil
         }
+        return true
+    }
+
+    func relaxWanOverride(toLimit: Int) -> Bool {
+        guard accepts else { return false }
+        var restored: (width: Int, height: Int, scale: Float, refresh: Int)?
+        if let prev = sizeBeforeOverride {
+            primarySize = prev
+            restored = (prev.width, prev.height, 1.0, prev.refresh)
+            sizeBeforeOverride = nil
+        }
+        requests.append(Request(decoders: nil, limit: toLimit, gaming: true, displayOverride: restored))
+        bitrateLimit = toLimit
         return true
     }
 
@@ -366,4 +380,86 @@ do {
     check(fit(CGSize(width: 1000, height: 2000)) == CGRect(x: -700, y: 40, width: 480, height: 900),
           "tall desktop stays inside the visible frame")
 }
+// 12. Transient connect jitter spike classifying LAN as WAN relaxes back to 150 Mbps + native size.
+do {
+    let host = Session()
+    host.wanRttUs = 230_000  // transient connect spike during toggle
+    host.primaryChroma = 420
+    host.primaryCodec = "av1"
+    host.primaryDepth = 8
+    host.primarySize = (2560, 1440, 240)
+    host.bitrateLimit = 300_000_000
+    var mode = GamingMode()
+    check(mode.toggle(host, now: 0) == nil && mode.appliedWanCap, "spike triggered temporary WAN cap")
+    check(host.requests.last?.limit == 50_000_000, "initial cap was 50 Mbps")
+    check(mode.update(host, now: 2) == nil && mode.state == .on, "confirmed on")
+    // RTT settles to 0.28 ms LAN; brief jitter does not trigger early relaxation.
+    host.wanRttUs = 280
+    check(mode.update(host, now: 3) == nil && mode.appliedWanCap && host.bitrateLimit == 50_000_000, "waits for delay")
+    host.wanRttUs = 9_000
+    check(mode.update(host, now: 4) == nil && mode.appliedWanCap, "RTT bump resets recovery timer")
+    host.wanRttUs = 280
+    check(mode.update(host, now: 5) == nil && mode.appliedWanCap, "restarted timer")
+    check(mode.update(host, now: 7.4) == nil && mode.appliedWanCap, "still below 2.5s delay")
+    check(mode.update(host, now: 7.6) == nil && !mode.appliedWanCap && host.bitrateLimit == 300_000_000,
+          "relaxed back to original 300 Mbps user limit after sustained <5ms RTT")
+    check(mode.toggle(host, now: 8) == nil && host.bitrateLimit == 300_000_000,
+          "turning Gaming Mode off still restores original 300 Mbps user limit")
+
+    // On LAN, an explicit user bitrate override above 150 Mbps (e.g. 300 Mbps) is preserved
+    // when entering Gaming Mode and stays active while streaming.
+    let lanHigh = Session()
+    lanHigh.wanRttUs = 300
+    lanHigh.primaryChroma = 420
+    lanHigh.primaryCodec = "av1"
+    lanHigh.primaryDepth = 10
+    lanHigh.primaryHdr = true
+    lanHigh.primarySize = (2560, 1440, 240)
+    lanHigh.bitrateLimit = 300_000_000
+    var lanHighMode = GamingMode()
+    check(lanHighMode.toggle(lanHigh, now: 0) == nil && !lanHighMode.appliedWanCap,
+          "LAN Gaming Mode with 300 Mbps override starts without WAN cap")
+    check(lanHigh.bitrateLimit == 300_000_000 && lanHigh.requests.last?.limit == 300_000_000,
+          "LAN Gaming Mode preserves explicit 300 Mbps override")
+    lanHigh.hostBitrate = 300_000_000
+    lanHighMode.bitrateReported()
+    check(lanHighMode.update(lanHigh, now: 1) == nil && lanHighMode.state == .on,
+          "LAN Gaming Mode stays on at 300 Mbps")
+    check(lanHighMode.toggle(lanHigh, now: 2) == nil && lanHigh.bitrateLimit == 300_000_000,
+          "turning LAN Gaming Mode off restores 300 Mbps limit")
+
+    // Respects a lower pre-existing user cap when relaxing WAN -> LAN.
+    let capped = Session()
+    capped.wanRttUs = 50_000
+    capped.primaryChroma = 420
+    capped.primaryCodec = "av1"
+    capped.primaryDepth = 8
+    capped.primarySize = (2560, 1664, 60)
+    capped.bitrateLimit = 80_000_000
+    var cappedMode = GamingMode()
+    check(cappedMode.toggle(capped, now: 0) == nil && cappedMode.appliedWanCap && cappedMode.pendingDisplayRestore,
+          "WAN downscale + cap applied")
+    check(capped.bitrateLimit == 25_000_000, "capped to 25 Mbps for downscaled WAN")
+    check(cappedMode.update(capped, now: 2) == nil && cappedMode.state == .on, "confirmed")
+    capped.wanRttUs = 300
+    check(cappedMode.update(capped, now: 2.5) == nil && cappedMode.appliedWanCap, "timer started")
+    check(cappedMode.update(capped, now: 5.1) == nil && !cappedMode.appliedWanCap && !cappedMode.pendingDisplayRestore,
+          "relaxed cap and display override")
+    check(capped.bitrateLimit == 80_000_000 && capped.primarySize?.width == 2560 && capped.primarySize?.height == 1664,
+          "restored 80 Mbps user cap and original 2560x1664 Retina display")
+
+    // effectiveRttUs ignores stale connect-burst spikes in P50 on verified LAN while preserving
+    // real WAN RTT and sustained LAN bufferbloat detection.
+    check(GamingMode.effectiveRttUs(minUs: 280, p50Us: 230_000, latestUs: 280) == 280,
+          "LAN with healthy latest pong ignores connect-spike P50")
+    check(GamingMode.effectiveRttUs(minUs: 280, p50Us: 25_000, latestUs: 25_000) == 25_000,
+          "sustained LAN bufferbloat still uses P50")
+    check(GamingMode.effectiveRttUs(minUs: 22_000, p50Us: 28_000, latestUs: 24_000) == 28_000,
+          "real WAN link continues using P50")
+    check(GamingMode.effectiveRttUs(minUs: 0, p50Us: 0, latestUs: 320) == 320,
+          "falls back to latest when min/p50 are zero")
+    check(GamingMode.effectiveRttUs(minUs: 400, p50Us: 0, latestUs: 0) == 400,
+          "falls back to min when p50/latest are zero")
+}
+
 print("Gaming Mode and fullscreen exit: \(checks) checks passed")

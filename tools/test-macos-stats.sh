@@ -24,7 +24,7 @@ xcrun --sdk macosx swiftc -swift-version 5 -whole-module-optimization -Onone -ta
     -D REMOTEMAN_METAL_STATS ${extra[@]+"${extra[@]}"} -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework SystemConfiguration -framework Security -framework MetalFX \
     Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,RelayConfig,ViewerSession,ViewerView,HIDKeys}.swift \
-    Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,PictureProfile,PictureSizeMigration,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
+    Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,GamingMode,PictureProfile,PictureSizeMigration,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
     Mac/{ConnectionHistory,ConnectionValues,FastCard,MetalStats,PresentationDiagnostics,StatsAccessibility,StatsTexture}.swift \
     Tests/metal-stats/main.swift -o "$tmp/card"
 CFFIXED_USER_HOME="$tmp" "$tmp/card"

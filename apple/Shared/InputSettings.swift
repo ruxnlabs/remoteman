@@ -97,7 +97,7 @@ enum InputSettings {
 
 /// What a session starts with, and what guards starting one.
 enum ViewerPrefs {
-    static let qualityKey = "picture.quality"  // a PictureProfile's raw value ("auto", "sharp", "best", "games")
+    static let qualityKey = "picture.quality"  // a PictureProfile's raw value ("auto", "av1", "hevc", "sharp"; legacy "best", "games" migrate)
     static let fullRefreshKey = "picture.fullRefresh"  // the Mac: ask for the display's own rate, not 60
     static let soundDefaultKey = "sound.default"  // for a computer where it was never chosen
     static let clipboardDefaultKey = "clipboard.default"
@@ -109,8 +109,8 @@ enum ViewerPrefs {
     static let mobileLimit = 5_000_000
 
     private static var d: UserDefaults { .standard }
-    /// The picture profile for a computer that has none of its own.
-    static var profile: PictureProfile { PictureProfile(rawValue: d.string(forKey: qualityKey) ?? "") ?? .balanced }
+    /// The video format for a computer that has none of its own.
+    static var profile: PictureProfile { PictureProfile(rawValue: d.string(forKey: qualityKey) ?? "") ?? .auto }
     /// The profile chosen for one computer (as sessions know its address), if any.
     static func ownProfile(for host: String) -> PictureProfile? { d.string(forKey: "picture.profile." + host).flatMap(PictureProfile.init) }
     /// The profile a session with this computer uses.

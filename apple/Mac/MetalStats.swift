@@ -126,12 +126,45 @@ final class MetalStats {
         screenChanged()
     }
 
-    private func screenChanged() {
-        let screen = view.window?.screen
+    func refreshDisplay() {
+        screenChanged()
+    }
+
+    private static func displayRefreshConfig(for screen: NSScreen?) -> (id: UInt32?, min: Double, max: Double, fallback: Double) {
         let number = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-        renderer.presentationDiagnostics.configureDisplay(id: number?.uint32Value,
-            minimumRefreshInterval: screen?.minimumRefreshInterval ?? 0,
-            maximumRefreshInterval: screen?.maximumRefreshInterval ?? 0)
+        let id = number?.uint32Value
+        let minInterval = screen?.minimumRefreshInterval ?? 0
+        let maxInterval = screen?.maximumRefreshInterval ?? 0
+        let fallback: Double
+        if minInterval > 0 && minInterval == maxInterval {
+            fallback = 0
+        } else if let id, id != 0,
+                  let rate = CGDisplayCopyDisplayMode(id)?.refreshRate,
+                  rate.isFinite, rate > 0 {
+            let modeInterval = 1.0 / rate
+            // Prefer NSScreen's exact hardware minimum interval when it agrees with
+            // CGDisplayMode.refreshRate (e.g. XG32UCWMG reports min=0.004166375s matching
+            // 99993/24_000_000 while CGDisplayMode reports 240.0 Hz).
+            if minInterval > 0 && abs(minInterval - modeInterval) / modeInterval <= 0.01 {
+                fallback = minInterval
+            } else {
+                fallback = modeInterval
+            }
+        } else if minInterval == 0 && maxInterval == 0, let maxFPS = screen?.maximumFramesPerSecond, maxFPS > 0 {
+            fallback = 1.0 / Double(maxFPS)
+        } else {
+            fallback = 0
+        }
+        return (id, minInterval, maxInterval, fallback)
+    }
+
+    private func screenChanged() {
+        let cfg = Self.displayRefreshConfig(for: view.window?.screen)
+        renderer.presentationDiagnostics.configureDisplay(
+            id: cfg.id,
+            minimumRefreshInterval: cfg.min,
+            maximumRefreshInterval: cfg.max,
+            fallbackRefreshInterval: cfg.fallback)
         geometryChanged()
     }
 

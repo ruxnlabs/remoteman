@@ -5003,6 +5003,7 @@ dependencies = [
  "hex",
  "quinn",
  "quinn-proto",
+ "quinn-udp",
  "rcgen",
  "remoteman-proto",
  "rustls",

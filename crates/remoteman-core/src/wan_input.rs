@@ -8,13 +8,15 @@ use std::time::{Duration, Instant};
 
 use remoteman_proto::control::{Chroma, Codec, Mode};
 
+/// RTT threshold (5 ms) below which a link is verified as LAN for ignoring transient P50 spikes.
+pub const LAN_RECOVERY_THRESHOLD_US: u64 = 5_000;
 /// RTT threshold (8 ms) separating low-latency LAN links from WAN / Internet paths.
 pub const WAN_RTT_THRESHOLD_US: u64 = 8_000;
 /// RTT threshold (20 ms) stepping WAN pointer coalescing from 500 Hz to 250 Hz.
 pub const HIGH_WAN_RTT_THRESHOLD_US: u64 = 20_000;
 
-/// Relative pointer coalescing interval on LAN (`< 8 ms` RTT): 500 µs (2000 Hz).
-pub const LAN_RELATIVE_COALESCE: Duration = Duration::from_micros(500);
+/// Relative pointer coalescing interval on LAN (`< 8 ms` RTT): immediate (0 µs).
+pub const LAN_RELATIVE_COALESCE: Duration = Duration::ZERO;
 /// Desktop absolute pointer coalescing interval on LAN (`< 8 ms` RTT): immediate (0 µs).
 pub const LAN_ABSOLUTE_COALESCE: Duration = Duration::ZERO;
 /// Pointer coalescing interval on moderate WAN (`8..20 ms` RTT): 2 ms (500 Hz).
@@ -37,6 +39,28 @@ pub const GAMING_WAN_4K_CEILING: u32 = 65_000_000;
 pub const WAN_DOWNSCALE_MAX_PIXELS: u64 = 2_600_000;
 /// Target short side in pixels for WAN Retina / 4K downscaling.
 pub const WAN_DOWNSCALE_SHORT_SIDE: u32 = 1_080;
+
+/// Effective path RTT for WAN classification (pointer coalescing, Gaming Mode, and input policy).
+///
+/// Matches Swift `GamingMode.effectiveRttUs`: on a verified LAN link (`min_us < 5 ms`) whose
+/// latest pong is healthy (`< 8 ms`), ignore early connect/keyframe burst spikes lingering in the
+/// 64-sample P50 ring. Preserves real WAN P50 and sustained LAN congestion/bufferbloat.
+pub fn effective_rtt_us(min_us: u64, p50_us: u64, latest_us: u64) -> u64 {
+    if min_us > 0
+        && min_us < LAN_RECOVERY_THRESHOLD_US
+        && latest_us > 0
+        && latest_us < WAN_RTT_THRESHOLD_US
+    {
+        return latest_us;
+    }
+    if p50_us > 0 {
+        return p50_us;
+    }
+    if latest_us > 0 {
+        return latest_us;
+    }
+    min_us
+}
 
 /// Due relative and desktop-absolute pointer updates returned by [`WanPointerCoalescer::poll_due`].
 pub type DuePointerMoves = (Option<(f32, f32)>, Option<(f32, f32)>);
@@ -447,11 +471,11 @@ mod tests {
     #[test]
     fn coalescer_intervals_across_lan_moderate_wan_and_high_wan() {
         let mut c = WanPointerCoalescer::new();
-        assert_eq!(c.relative_interval(), Duration::from_micros(500));
+        assert_eq!(c.relative_interval(), Duration::ZERO);
         assert_eq!(c.absolute_interval(), Duration::ZERO);
 
         c.set_rtt_us(7_999);
-        assert_eq!(c.relative_interval(), Duration::from_micros(500));
+        assert_eq!(c.relative_interval(), Duration::ZERO);
         assert_eq!(c.absolute_interval(), Duration::ZERO);
 
         // 12 ms moderate WAN -> 2 ms (500 Hz) for both relative and desktop.
@@ -478,15 +502,11 @@ mod tests {
     fn lan_vs_wan_coalescing_timing_and_dedup() {
         let t0 = Instant::now();
 
-        // LAN: relative coalesces at 500 us; absolute is immediate (0 us) with repeat dedup.
+        // LAN: both relative and absolute are immediate (0 us) with zero buffering delay.
         let mut lan = WanPointerCoalescer::with_rtt_us(2_000);
         assert_eq!(lan.push_relative(1.0, 2.0, t0), Some((1.0, 2.0)));
-        assert_eq!(lan.push_relative(3.0, -1.0, t0 + Duration::from_micros(200)), None);
-        assert_eq!(lan.next_deadline(), Some(t0 + Duration::from_micros(500)));
-        assert_eq!(
-            lan.push_relative(2.0, 4.0, t0 + Duration::from_micros(500)),
-            Some((5.0, 3.0))
-        );
+        assert_eq!(lan.push_relative(3.0, -1.0, t0 + Duration::from_micros(50)), Some((3.0, -1.0)));
+        assert_eq!(lan.push_relative(2.0, 4.0, t0 + Duration::from_micros(100)), Some((2.0, 4.0)));
         assert_eq!(lan.next_deadline(), None);
 
         // LAN desktop absolute emits immediately on every distinct move, dedupes exact repeats.
@@ -903,5 +923,27 @@ mod tests {
             prefer_8bit_sdr: true,
         });
         assert_eq!(p_no_av1.decoders, vec![hevc_8, hevc_10]);
+    }
+
+    #[test]
+    fn effective_rtt_us_ignores_lan_connect_burst_and_preserves_real_wan_and_congestion() {
+        // Verified LAN (< 5 ms min) with healthy latest pong (< 8 ms) ignores poisoned P50.
+        assert_eq!(effective_rtt_us(280, 230_000, 310), 310);
+        assert_eq!(effective_rtt_us(4_999, 35_000, 7_999), 7_999);
+
+        // Sustained LAN congestion/bufferbloat (latest >= 8 ms) preserves P50.
+        assert_eq!(effective_rtt_us(280, 230_000, 8_000), 230_000);
+        assert_eq!(effective_rtt_us(280, 18_000, 14_000), 18_000);
+
+        // Real WAN (min >= 5 ms) always prefers P50 even on one lucky fast pong.
+        assert_eq!(effective_rtt_us(5_000, 25_000, 3_000), 25_000);
+        assert_eq!(effective_rtt_us(22_000, 31_000, 7_500), 31_000);
+
+        // Missing/zero fallbacks.
+        assert_eq!(effective_rtt_us(0, 12_000, 400), 12_000);
+        assert_eq!(effective_rtt_us(0, 0, 400), 400);
+        assert_eq!(effective_rtt_us(280, 0, 0), 280);
+        assert_eq!(effective_rtt_us(280, 350, 0), 350);
+        assert_eq!(effective_rtt_us(0, 0, 0), 0);
     }
 }

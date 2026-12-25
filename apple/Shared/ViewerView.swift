@@ -193,8 +193,9 @@ final class RefreshMeter {
             return lastNs != 0 && DispatchTime.now().uptimeNanoseconds - lastNs < 250_000_000
         }
 
-        /// Movement not sent yet, when the last went, and whether a send is already due.
-        private var sum: (Float, Float) = (0, 0)
+        /// Movement not sent yet (in Double for zero sub-pixel drift on high-rate WAN bursts),
+        /// when the last went, and whether a send is already due.
+        private var sum: (Double, Double) = (0, 0)
         private var sentNs: UInt64 = 0
         private var dueNs: UInt64?
         private var flushTimer: DispatchSourceTimer?
@@ -233,8 +234,8 @@ final class RefreshMeter {
                 guard self.captureID == captureID else { self.lock.unlock(); return }
                 self.lastNs = now
                 // Up is positive here; down is on the computer.
-                self.sum.0 += dx
-                self.sum.1 -= dy
+                self.sum.0 += Double(dx)
+                self.sum.1 -= Double(dy)
                 // Immediate send on LAN (<8 ms RTT); strict 0-leeway timer for WAN coalescing
                 // (2 ms moderate WAN, 4 ms higher WAN). Flushed immediately before any button or key edge.
                 let interval = self.coalesceNs
@@ -293,7 +294,7 @@ final class RefreshMeter {
             Self.countLock.lock()
             Self.counts.sent += 1
             Self.countLock.unlock()
-            send(dx: dx, dy: dy, source: .raw, now: sentNs)
+            send(dx: Float(dx), dy: Float(dy), source: .raw, now: sentNs)
         }
 
         func fallback(dx: Float, dy: Float) {
@@ -363,6 +364,7 @@ final class RefreshMeter {
 
         func setHostCursorVisible(_ visible: Bool) {
             lock.withLock {
+                guard hostCursorVisible != visible else { return }
                 hostCursorVisible = visible
                 if !visible { prediction.reset() }
             }
@@ -574,6 +576,7 @@ final class RefreshMeter {
             l.isPaused = isHiddenOrHasHiddenAncestor
             l.add(to: .main, forMode: .common)
             link = l
+            configureDisplayLinkRate()
             window.acceptsMouseMovedEvents = true
             // Don't steal first responder from the launcher UI when mounted hidden under GPUIView.
             if !isHiddenOrHasHiddenAncestor {
@@ -588,7 +591,14 @@ final class RefreshMeter {
         }
 
         @objc private func screenChanged() {
+            configureDisplayLinkRate()
             resize()
+        }
+
+        private func configureDisplayLinkRate() {
+            guard let link else { return }
+            let top = Float(max(60, window?.screen?.maximumFramesPerSecond ?? 60))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(120, top), maximum: top, preferred: top)
         }
 
         func syncFastInputIfNeeded() {
@@ -766,14 +776,12 @@ final class RefreshMeter {
         private var cursorVideoSize: CGSize?
 
         @objc private func tick(_ displayLink: CADisplayLink) {
-            renderer?.noteDisplayRefresh(target: displayLink.targetTimestamp, duration: displayLink.duration)
             if index == 0 {
                 session.reportVsyncPhase(targetTimestamp: displayLink.targetTimestamp, duration: displayLink.duration)
             }
             flushPointer(includeRaw: false)
-            renderer?.tick()
-            // The cursor's size follows the picture's, which is known once a frame is in.
-            let v = renderer?.videoSize
+            // Single lock acquisition in steady state for refresh timing, redraw check, and videoSize.
+            let v = renderer?.displayRefreshTick(target: displayLink.targetTimestamp, duration: displayLink.duration)
             let resized = v != cursorVideoSize
             if resized {
                 cursorVideoSize = v
@@ -795,7 +803,9 @@ final class RefreshMeter {
                     let rttUs = session.wanRttUs > 0 ? session.wanRttUs : UInt64(client.stats.latestRoundTripUs)
                     if rttUs > 0 { updateWanRttUs(rttUs) }
                 }
-                placeCapturedCursor(confirm: resized)
+                if resized || session.hostCursorAt?.visible == true {
+                    placeCapturedCursor(confirm: resized)
+                }
             }
         }
 
@@ -1006,7 +1016,7 @@ final class RefreshMeter {
             lastFreeWire = wire
             pendingPointer = wire
             let now = CACurrentMediaTime()
-            let pace: CFTimeInterval = wanRttUs >= 20_000 ? 0.004 : (wanRttUs >= 8_000 ? 0.002 : 0.00025)
+            let pace: CFTimeInterval = wanRttUs >= 20_000 ? 0.004 : (wanRttUs >= 8_000 ? 0.002 : 0)
             if now - pointerSentAt >= pace { flushPointer() }
         }
 

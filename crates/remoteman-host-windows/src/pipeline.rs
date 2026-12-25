@@ -910,14 +910,15 @@ fn vsync_period_matches(period_us: u32, stream_period_us: u64) -> bool {
 }
 
 /// Minimum client decode+present headroom applied even for legacy viewers sending smaller margins.
-const MIN_VSYNC_MARGIN_US: u64 = 4_500;
+/// Aligned with Mac viewer `vsyncMarginUs` floor (`3_500 us`).
+const MIN_VSYNC_MARGIN_US: u64 = 3_500;
 /// Maximum client decode+present headroom accepted from a viewer `VsyncDatagram`.
 const MAX_VSYNC_MARGIN_US: u64 = 20_000;
 /// Upper bound on total capture-to-present lead time (150 ms).
 const MAX_VSYNC_LEAD_US: u64 = 150_000;
 
 /// Compute total capture-to-present lead time in microseconds:
-/// `encode_us + one_way (rtt_us / 2) + pacer_spread_us + max(margin_us, 4_500)`, clamped `<= 150 ms`.
+/// `encode_us + one_way (rtt_us / 2) + pacer_spread_us + max(margin_us, 3_500)`, clamped `<= 150 ms`.
 fn vsync_lead_us(encode_us: u64, rtt_us: u64, pacer_spread_us: u64, margin_us: u32) -> u64 {
     let one_way_us = rtt_us.min(300_000) / 2;
     let decode_margin_us = (margin_us as u64).clamp(MIN_VSYNC_MARGIN_US, MAX_VSYNC_MARGIN_US);
@@ -926,7 +927,7 @@ fn vsync_lead_us(encode_us: u64, rtt_us: u64, pacer_spread_us: u64, margin_us: u
 }
 
 /// Compute a bounded per-frame phase nudge (in microseconds) for `beat` so host capture starts
-/// just-in-time for `next_vsync - (encode_us + rtt_us / 2 + pacer_spread_us + max(margin_us, 4_500))`.
+/// just-in-time for `next_vsync - (encode_us + rtt_us / 2 + pacer_spread_us + max(margin_us, 3_500))`.
 /// Returns `None` when `!fast` (matching-rate display whose DWM scanout phase cannot be slewed
 /// without adding latency or dropping frames) or when `vsync.period_us` does not match
 /// `stream_period_us` within ±5%.
@@ -1602,27 +1603,27 @@ mod wan_pacing_tests {
         let v120 = VsyncDatagram { next_vsync_host_us: 100_000, period_us: 8_333, margin_us: 2_000 };
         assert_eq!(compute_vsync_slew_us(92_000, v120, stream_60, 2_500, 2_000, 0, true), None);
 
-        // Matching 60 Hz period (within 5%), LAN (`pacer_spread_us = 0`), legacy margin 2_000 -> floored to 4_500:
-        // lead = 2_500 + 1_000 + 0 + 4_500 = 8_000 -> target phase = 92_000 (mod 16_667).
+        // Matching 60 Hz period (within 5%), LAN (`pacer_spread_us = 0`), legacy margin 2_000 -> floored to 3_500:
+        // lead = 2_500 + 1_000 + 0 + 3_500 = 7_000 -> target phase = 93_000 (mod 16_667).
         // Already within 250 us deadband -> 0 slew.
-        assert_eq!(compute_vsync_slew_us(92_100, v60, stream_60, 2_500, 2_000, 0, true), Some(0));
-        // 2.5 ms late (beat at 94_500) -> pulls earlier by -1250 us.
-        assert_eq!(compute_vsync_slew_us(94_500, v60, stream_60, 2_500, 2_000, 0, true), Some(-1_250));
-        // 7 ms early (beat at 85_000) -> nudges later, clamped to +1500 us.
-        assert_eq!(compute_vsync_slew_us(85_000, v60, stream_60, 2_500, 2_000, 0, true), Some(1_500));
-        // 7 ms late (beat at 99_000) -> pulls earlier, clamped to -1500 us.
-        assert_eq!(compute_vsync_slew_us(99_000, v60, stream_60, 2_500, 2_000, 0, true), Some(-1_500));
+        assert_eq!(compute_vsync_slew_us(93_100, v60, stream_60, 2_500, 2_000, 0, true), Some(0));
+        // 2.5 ms late (beat at 95_500) -> pulls earlier by -1250 us.
+        assert_eq!(compute_vsync_slew_us(95_500, v60, stream_60, 2_500, 2_000, 0, true), Some(-1_250));
+        // 7 ms early (beat at 86_000) -> nudges later, clamped to +1500 us.
+        assert_eq!(compute_vsync_slew_us(86_000, v60, stream_60, 2_500, 2_000, 0, true), Some(1_500));
+        // 7 ms late (beat at 100_000) -> pulls earlier, clamped to -1500 us.
+        assert_eq!(compute_vsync_slew_us(100_000, v60, stream_60, 2_500, 2_000, 0, true), Some(-1_500));
     }
 
     #[test]
     fn vsync_slew_compensates_wan_rtt_encode_pacer_and_margin_floor() {
         let stream_60 = 16_667u64;
-        // Legacy viewer sending 2_500 us margin gets floored to 4_500 us.
+        // Legacy viewer sending 2_500 us margin gets floored to 3_500 us.
         let v_legacy = VsyncDatagram { next_vsync_host_us: 100_000, period_us: 16_667, margin_us: 2_500 };
         let clean_spread = wan_frame_spread_us(60, true);
         assert_eq!(clean_spread, 6_999);
-        assert_eq!(vsync_lead_us(4_000, 32_000, clean_spread, 2_500), 31_499);
-        let clean_target = 100_000i128 - 31_499;
+        assert_eq!(vsync_lead_us(4_000, 32_000, clean_spread, 2_500), 30_499);
+        let clean_target = 100_000i128 - 30_499;
         assert_eq!(compute_vsync_slew_us(clean_target, v_legacy, stream_60, 4_000, 32_000, clean_spread, true), Some(0));
         // 2 ms late relative to WAN target -> pulls earlier by -1000 us.
         assert_eq!(

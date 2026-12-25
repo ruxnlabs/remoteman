@@ -89,10 +89,16 @@ final class CoreClient: SharingLink {
     /// -1 it ended some other way (the network, this side leaving).
     private(set) var closeCode = -1
     private var handle: OpaquePointer?
-    private let lock = NSLock()
+    private var rwLock = pthread_rwlock_t()
     private var closedSeen = false
 
-    private init() {}
+    private init() {
+        pthread_rwlock_init(&rwLock, nil)
+    }
+
+    deinit {
+        pthread_rwlock_destroy(&rwLock)
+    }
 
     /// Owned by the session and the connecting thread until the handshake ends.
     final class Attempt {
@@ -122,14 +128,12 @@ final class CoreClient: SharingLink {
             },
             on_closed: { ctx, reason in
                 let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
-                me.lock.lock()
+                pthread_rwlock_wrlock(&me.rwLock)
                 let first = !me.closedSeen
                 me.closedSeen = true
-                me.lock.unlock()
+                if first, let h = me.handle { me.closeCode = Int(rm_client_close_code(h)) }
+                pthread_rwlock_unlock(&me.rwLock)
                 guard first else { return }
-                me.lock.lock()
-                if let h = me.handle { me.closeCode = Int(rm_client_close_code(h)) }
-                me.lock.unlock()
                 me.onClosed?(reason.map { String(cString: $0) } ?? "closed")
                 Unmanaged<CoreClient>.fromOpaque(ctx!).release()
             },
@@ -214,16 +218,16 @@ final class CoreClient: SharingLink {
             Unmanaged<CoreClient>.fromOpaque(ctx).release()
             throw BitstreamError(String(cString: err))
         }
-        client.lock.lock()
+        pthread_rwlock_wrlock(&client.rwLock)
         client.handle = h
-        client.lock.unlock()
+        pthread_rwlock_unlock(&client.rwLock)
         return client
     }
 
     private func with(_ body: (OpaquePointer) -> Void) {
-        lock.lock()
+        pthread_rwlock_rdlock(&rwLock)
         if let h = handle { body(h) }
-        lock.unlock()
+        pthread_rwlock_unlock(&rwLock)
     }
 
     /// "name", "os", "fingerprint" of the host.
@@ -424,10 +428,10 @@ final class CoreClient: SharingLink {
 
     /// Leave. Safe to call more than once.
     func close() {
-        lock.lock()
+        pthread_rwlock_wrlock(&rwLock)
         let h = handle
         handle = nil
-        lock.unlock()
+        pthread_rwlock_unlock(&rwLock)
         if let h { rm_client_close(h) }
     }
 }

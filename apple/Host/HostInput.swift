@@ -23,6 +23,9 @@ final class HostInput {
     private var last = CGPoint.zero
     /// Subpixel fractional remainder for relative `mouseEventDeltaX`/`Y` so small deltas never vanish.
     private var fracDeltaX = 0.0, fracDeltaY = 0.0
+    /// Subpixel fractional remainder for continuous scroll wheel events so slow scrolls on Retina don't vanish.
+    private var fracScrollX = 0.0, fracScrollY = 0.0
+    private var lastScrollAt = 0.0
     /// When this host last put the pointer somewhere (uptime seconds).
     private var movedAt = 0.0
     private var lastDown: (button: CGMouseButton, at: CGPoint, time: TimeInterval, count: Int)?
@@ -80,8 +83,8 @@ final class HostInput {
     /// reports that arrive while one is queued are summed into it with zero lost movement; any
     /// click, key, scroll, or absolute move seals it so ordering stays exact.
     private final class Delta {
-        var dx: Float, dy: Float
-        init(_ dx: Float, _ dy: Float) { self.dx = dx; self.dy = dy }
+        var dx: Double, dy: Double
+        init(_ dx: Double, _ dy: Double) { self.dx = dx; self.dy = dy }
     }
     private let moveLock = NSLock()
     private var waitingMove: Move?
@@ -135,14 +138,22 @@ final class HostInput {
                 return
             }
             waitingMove = nil
+            // Zero-delta `(0, 0)` marks a relative capture boundary: seal any prior burst first
+            // so the boundary resets fractional remainders without merging into or dropping deltas.
+            if dx == 0 && dy == 0 {
+                waitingDelta = nil
+                moveLock.unlock()
+                queue.async { [self] in run(.pointerBy(0, 0), queued: queued) }
+                return
+            }
             if let d = waitingDelta {
-                d.dx += dx
-                d.dy += dy
+                d.dx += Double(dx)
+                d.dy += Double(dy)
                 merged += 1
                 moveLock.unlock()
                 return
             }
-            let d = Delta(dx, dy)
+            let d = Delta(Double(dx), Double(dy))
             waitingDelta = d
             moveLock.unlock()
             queue.async { [self] in
@@ -150,7 +161,7 @@ final class HostInput {
                 if waitingDelta === d { waitingDelta = nil }
                 let dx = d.dx, dy = d.dy
                 moveLock.unlock()
-                run(.pointerBy(dx, dy), queued: queued)
+                run(.pointerBy(Float(dx), Float(dy)), queued: queued)
             }
             return
         default:
@@ -174,10 +185,18 @@ final class HostInput {
             }
             switch e {
             case .pointerTo(let x, let y):
+                fracDeltaX = 0
+                fracDeltaY = 0
                 move(to: at(x, y))
                 onMoved?(last, b)
             case .pointerBy(let dx, let dy):
                 guard dx.isFinite && dy.isFinite, scale.isFinite, scale > 0 else { return }
+                if dx == 0 && dy == 0 {
+                    if let real = CGEvent(source: source)?.location { last = real }
+                    fracDeltaX = 0
+                    fracDeltaY = 0
+                    return
+                }
                 // From where the pointer really is, when this host hasn't just put it somewhere
                 // itself: the first relative movement of a session used to start from the display's
                 // corner, and so did the first after anything else had moved the pointer. Between
@@ -215,9 +234,24 @@ final class HostInput {
                 button(n <= 4 ? CGMouseButton(rawValue: UInt32(n)) ?? .left : .left, down: down)
             case .scroll(let dx, let dy):
                 // Positive dy means towards the end of the document, which is a negative wheel delta.
+                guard dx.isFinite && dy.isFinite, scale.isFinite, scale > 0 else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastScrollAt > 0.3 {
+                    fracScrollX = 0
+                    fracScrollY = 0
+                }
+                lastScrollAt = now
+                let totalY = -Double(dy) / Double(scale) + fracScrollY
+                let totalX = -Double(dx) / Double(scale) + fracScrollX
+                let stepY = totalY.rounded(.towardZero)
+                let stepX = totalX.rounded(.towardZero)
+                fracScrollY = totalY - stepY
+                fracScrollX = totalX - stepX
+                if stepY == 0 && stepX == 0 { return }
                 let e = CGEvent(
                     scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                    wheel1: Int32((-CGFloat(dy) / scale).rounded()), wheel2: Int32((-CGFloat(dx) / scale).rounded()),
+                    wheel1: Int32(min(100_000.0, max(-100_000.0, stepY))),
+                    wheel2: Int32(min(100_000.0, max(-100_000.0, stepX))),
                     wheel3: 0)
                 e?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
                 e?.location = last
@@ -226,6 +260,8 @@ final class HostInput {
                 key(usage: usage, down: down)
             case .touch(let phase, let slot, let x, let y):
                 // The first finger down is the mouse; other fingers are ignored for now.
+                fracDeltaX = 0
+                fracDeltaY = 0
                 switch phase {
                 case 0 where touchSlot == nil:
                     touchSlot = slot
@@ -404,6 +440,9 @@ final class HostInput {
             touchSlot = nil
             fracDeltaX = 0
             fracDeltaY = 0
+            fracScrollX = 0
+            fracScrollY = 0
+            lastScrollAt = 0
             if !modifiers.isEmpty {
                 modifiers = []
                 let e = CGEvent(source: source)

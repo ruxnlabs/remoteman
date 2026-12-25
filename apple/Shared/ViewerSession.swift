@@ -675,7 +675,7 @@ final class ViewerSession: ObservableObject {
     /// The ceiling this device asked for (0: the host chooses).
     @Published private(set) var bitrateLimit = 0
     private var manualBitrate = false
-    private(set) var activeProfile: PictureProfile = .balanced
+    @Published private(set) var activeProfile: PictureProfile = .auto
     private static let viewOnlyNotice = ViewerText(
         "View only: this computer shows its screen but takes no input from this device.",
         "Die VM zeigt ihren Bildschirm im Ansichtsmodus und nimmt keine Eingaben von diesem Gerät an."
@@ -988,6 +988,7 @@ final class ViewerSession: ObservableObject {
     private(set) var primaryCodec: String?
     /// Whether the active primary stream is HDR (BT.2020 PQ).
     var primaryHdr: Bool { streamHDR }
+    var preGamingBitrateLimit: Int? { limitBeforeOverride }
     private var limitBeforeOverride: Int?
     private var displayBeforeOverride: Display?
 
@@ -1073,9 +1074,137 @@ final class ViewerSession: ObservableObject {
         return true
     }
 
+    /// Relax a temporary WAN bitrate cap and restore any WAN display downscale back to the
+    /// original display while staying in Gaming Mode and keeping `limitBeforeOverride`.
+    func relaxWanOverride(toLimit: Int) -> Bool {
+        guard case .streaming = state, has("configure"), let client else { return false }
+        var message: [String: Any] = ["t": "configure", "gaming": true, "bitrate": toLimit]
+        var restoredDisplay: Display?
+        if let saved = displayBeforeOverride {
+            var dispMsg: [String: Any] = [
+                "width": saved.width,
+                "height": saved.height,
+                "scale": Double(saved.scale),
+                "refresh": saved.refresh,
+                "placement": placement.rawValue,
+            ]
+            if let headroom = currentHDRAsk {
+                dispMsg["hdr"] = true
+                dispMsg["headroom"] = Double(headroom)
+            }
+            message["display"] = dispMsg
+            restoredDisplay = saved
+        }
+        guard client.send(message) else { return false }
+        bitrateLimit = toLimit
+        if let restoredDisplay {
+            displayBeforeOverride = nil
+            sentDisplay = restoredDisplay
+            sentHeadroom = currentHDRAsk
+        }
+        return true
+    }
+
+    /// Converts hardware decoder token names into `configure` message mode dictionaries.
+    static func decoderModes(for names: [String]) -> [[String: Any]] {
+        names.compactMap { name -> [String: Any]? in
+            switch name {
+            case "av1": return ["codec": "av1", "chroma": "420", "depth": 10]
+            case "av1_8": return ["codec": "av1", "chroma": "420", "depth": 8]
+            case "hevc444": return ["codec": "hevc", "chroma": "444", "depth": 10]
+            case "hevc": return ["codec": "hevc", "chroma": "420", "depth": 10]
+            case "hevc_8": return ["codec": "hevc", "chroma": "420", "depth": 8]
+            default: return nil
+            }
+        }
+    }
+
+    /// Builds a Gaming-compatible 4:2:0 decoder list ordered by `profile`, keeping 8-bit SDR
+    /// ahead of 10-bit fallbacks when not in HDR.
+    static func gamingDecoderModes(for profile: PictureProfile, hdr: Bool) -> [[String: Any]] {
+        let ordered = profile.order(hardwareDecoders)
+        var codecs: [String] = []
+        var hasTen: Set<String> = []
+        var hasEight: Set<String> = []
+        for name in ordered {
+            switch name {
+            case "av1":
+                if !codecs.contains("av1") { codecs.append("av1") }
+                hasTen.insert("av1")
+            case "av1_8":
+                if !codecs.contains("av1") { codecs.append("av1") }
+                hasEight.insert("av1")
+            case "hevc":
+                if !codecs.contains("hevc") { codecs.append("hevc") }
+                hasTen.insert("hevc")
+            case "hevc_8":
+                if !codecs.contains("hevc") { codecs.append("hevc") }
+                hasEight.insert("hevc")
+            default:
+                break
+            }
+        }
+        var out: [[String: Any]] = []
+        if !hdr {
+            for codec in codecs {
+                out.append(["codec": codec, "chroma": "420", "depth": 8])
+            }
+        }
+        for codec in codecs where hasTen.contains(codec) {
+            out.append(["codec": codec, "chroma": "420", "depth": 10])
+        }
+        if out.isEmpty {
+            for codec in codecs where hasEight.contains(codec) {
+                out.append(["codec": codec, "chroma": "420", "depth": 8])
+            }
+        }
+        return out
+    }
+
+    /// Switches the active video format live via `configure` without dropping the session.
+    /// When `exitGamingMode` is true (e.g. picking HEVC 4:4:4 while Gaming Mode is active),
+    /// atomically clears Gaming Mode, restores any temporary bitrate cap and display override,
+    /// and sends the new format's decoders in one message. When Gaming Mode stays active, keeps
+    /// bitrate and display overrides intact while updating `initialDecoders` to the new choice.
+    @discardableResult
+    func applyPictureProfile(_ profile: PictureProfile, exitGamingMode: Bool = false) -> Bool {
+        guard case .streaming = state, has("configure"), let client else { return false }
+        let ordered = profile.order(Self.hardwareDecoders)
+        guard !ordered.isEmpty else { return false }
+
+        if exitGamingMode {
+            let modes = Self.decoderModes(for: ordered)
+            guard !modes.isEmpty else { return false }
+            guard configurePicture(decoders: modes, temporaryLimit: nil, gaming: false, displayOverride: nil) else {
+                return false
+            }
+            activeProfile = profile
+            initialDecoders = ordered
+            return true
+        }
+
+        if isGamingMode {
+            let modes = Self.gamingDecoderModes(for: profile, hdr: streamHDR)
+            guard !modes.isEmpty else { return false }
+            guard client.send(["t": "configure", "decoders": modes, "gaming": true]) else { return false }
+            activeProfile = profile
+            initialDecoders = ordered
+            return true
+        }
+
+        let modes = Self.decoderModes(for: ordered)
+        guard !modes.isEmpty else { return false }
+        guard configurePicture(decoders: modes, temporaryLimit: nil, gaming: nil, displayOverride: nil) else {
+            return false
+        }
+        activeProfile = profile
+        initialDecoders = ordered
+        return true
+    }
+
     private func preferredBitrate(for d: Display) -> Int {
         let chosen = BitrateCap.saved(for: target) * 1_000_000
-        var bits = chosen > 0 ? chosen : activeProfile.ceiling(width: d.width, height: d.height, refresh: d.refresh)
+        var bits = chosen
         #if os(iOS)
             if Self.onMobileData, ViewerPrefs.saveData, bits == 0 || bits > ViewerPrefs.mobileLimit {
                 bits = ViewerPrefs.mobileLimit
@@ -1313,12 +1442,10 @@ final class ViewerSession: ObservableObject {
         #endif
     }
 
-    /// What is asked of a computer for this screen: the size chosen for it, and no faster than
-    /// its picture profile wants.
+    /// What is asked of a computer for this screen: the size chosen for it.
     static func asked(_ display: Display, for target: String, profile: PictureProfile) -> Display {
-        var d = PictureSize.saved(for: target).fit(display)
-        if let cap = profile.refreshCap { d.refresh = min(d.refresh, cap) }
-        return d
+        let _ = profile
+        return PictureSize.saved(for: target).fit(display)
     }
 
     /// Forget a computer's key, so that it has to be paired again. `host` as given to connect.
@@ -1892,12 +2019,8 @@ final class ViewerSession: ObservableObject {
         pipeLock.lock()
         defer { pipeLock.unlock() }
         guard primaryGeneration == gen, let decoder else { return }
-        do {
-            try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
-                               receivedNs: receivedNs, hostTiming: hostTiming)
-        } catch {
-            note(error: "\(error)")
-        }
+        decoder.enqueue(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
+                        receivedNs: receivedNs, hostTiming: hostTiming)
     }
 
     // MARK: Run summary (for unattended measurements)
@@ -2022,6 +2145,7 @@ final class ViewerSession: ObservableObject {
             private var handle: FileHandle?
             private var half = false
             private var mouse = (said: 0, sent: 0)
+            private var pendingPresentation = VideoRenderer.PresentationTelemetry()
             private let stamp: ISO8601DateFormatter = {
                 let f = ISO8601DateFormatter()
                 f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -2031,10 +2155,33 @@ final class ViewerSession: ObservableObject {
             func add(_ s: Snapshot, streaming: Bool) {
                 // Every other half second, and nothing while there is no stream.
                 half.toggle()
+                if streaming {
+                    pendingPresentation.append(s.presentation)
+                } else {
+                    pendingPresentation = .init()
+                }
                 // (A captured mouse's reports and what was sent of them, over the second.)
                 if half { mouse = RawMouse.takeCounts() }
                 guard streaming, half, s.receivedFps > 0 || s.shownFps > 0 else { return }
+                let pres = pendingPresentation
+                pendingPresentation = .init()
                 func f(_ x: Double, _ digits: Int = 1) -> String { x.isNaN ? "-" : String(format: "%.\(digits)f", x) }
+                func pct(_ values: [Double], _ p: Double) -> Double {
+                    guard !values.isEmpty else { return .nan }
+                    let sorted = values.sorted()
+                    if p <= 0.5 { return sorted[sorted.count / 2] }
+                    let idx = max(0, min(sorted.count - 1, (sorted.count * Int((p * 100).rounded()) - 1) / 100))
+                    return sorted[idx]
+                }
+                let pendingP50 = pct(pres.pendingMs, 0.5)
+                let pendingP95 = pct(pres.pendingMs, 0.95)
+                let gpuP50 = pct(pres.gpuMs, 0.5)
+                let gpuP95 = pct(pres.gpuMs, 0.95)
+                let gpuToDispP50 = pct(pres.gpuToDispMs, 0.5)
+                let gpuToDispP95 = pct(pres.gpuToDispMs, 0.95)
+                let gapP99 = pct(pres.presentedGapsMs, 0.99)
+                let gapMax = pres.presentedGapsMs.max() ?? .nan
+                let gridStr = pres.gridRuns.map(String.init) ?? "-"
                 let timing = s.frameLatency.map { summary in
                     let frame = summary.median
                     return " capture_to_display_est=\(f(frame.totalMs, 2))ms encode=\(f(frame.host.stages?.encodeMs ?? .nan, 2))ms"
@@ -2048,6 +2195,10 @@ final class ViewerSession: ObservableObject {
                     + " age_at_present=\(f(s.ageMs))ms arrival_age=\(f(s.arrivalMs))ms host=\(f(s.hostMs))ms network=\(f(s.networkMs))ms round_trip=\(f(s.roundTripMs, 2))ms lost=\(s.lost) loss_reports=\(s.keyframeRequests)"
                     + " replaced_unseen=\(s.replaced) decode_errors=\(s.decodeErrors)"
                     + " arrival_to_screen_median=\(f(s.onScreenMedianMs))ms arrival_to_screen_p95=\(f(s.onScreenP95Ms))ms"
+                    + " pending_ms=\(f(pendingP50, 2))/\(f(pendingP95, 2)) gpu_ms=\(f(gpuP50, 2))/\(f(gpuP95, 2))"
+                    + " gpu_to_disp_p50=\(f(gpuToDispP50, 2))ms gpu_to_disp_p95=\(f(gpuToDispP95, 2))ms"
+                    + " gap_p99=\(f(gapP99, 2))ms gap_max=\(f(gapMax, 2))ms grid_runs=\(gridStr)"
+                    + " metalfx=\(pres.metalFX ? 1 : 0) inflight_max=\(pres.inFlightLimit)"
                     + timing
                     + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
                 if handle == nil {
@@ -2085,6 +2236,8 @@ final class ViewerSession: ObservableObject {
         /// From a picture's coming here to the screen showing it (the window server says when).
         var onScreenMedianMs = Double.nan
         var onScreenP95Ms = Double.nan
+        /// Per-interval presentation and Metal stage samples for telemetry logging.
+        var presentation = VideoRenderer.PresentationTelemetry()
         /// "AV1 10-bit" and "4:2:0", once the stream is known.
         var codec = ""
         var chroma = ""
@@ -2163,6 +2316,9 @@ final class ViewerSession: ObservableObject {
             // One consistent interval for the headline, graph and breakdown.
             s.frameLatency = FrameLatency.summary(frames, fromCapture: true)
         }
+        if let pres = renderer?.takePresentationTelemetry() {
+            s.presentation = pres
+        }
         pipeLock.lock()
         s.label = info?.label ?? "waiting for the stream"
         if let info {
@@ -2175,16 +2331,9 @@ final class ViewerSession: ObservableObject {
             let cs = c.stats
             let ws = c.wanStats()
             wanStats = ws
-            let rttUs: UInt64
-            if ws.rttP50Us > 0 {
-                rttUs = ws.rttP50Us
-            } else if cs.latestRoundTripUs > 0 {
-                rttUs = UInt64(cs.latestRoundTripUs)
-            } else if cs.roundTripUs > 0 {
-                rttUs = UInt64(cs.roundTripUs)
-            } else {
-                rttUs = ws.rttMinUs
-            }
+            let minUs = ws.rttMinUs > 0 ? ws.rttMinUs : UInt64(cs.roundTripUs)
+            let latestUs = UInt64(cs.latestRoundTripUs)
+            let rttUs = GamingMode.effectiveRttUs(minUs: minUs, p50Us: ws.rttP50Us, latestUs: latestUs)
             wanRttUs = rttUs
             gamepads?.setRoundTripUs(rttUs)
             #if os(macOS)

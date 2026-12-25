@@ -590,20 +590,19 @@ fn build_pill(
         "turningOn" => "Starting Gaming Mode…",
         "turningOff" => "Restoring picture settings…",
         "restoreFailed" => "Retry restoring picture settings",
-        "on" => "Gaming Mode (4:2:0)",
-        _ => "Gaming Mode (4:2:0, up to 80 Mb/s)",
+        _ => "Gaming Mode",
     };
     let mut pic_items = vec![
         MenuItem::new(label, Viewer::act(cx, "gaming-mode", Value::Null))
             .checked(gaming == "on")
             .enabled(s.b("has_configure") && matches!(gaming, "on" | "off" | "restoreFailed")),
-        MenuItem::note("Picture profile"),
+        MenuItem::note("Video format"),
     ];
     for (key, lbl) in [
-        ("auto", "Balanced"),
-        ("sharp", "Sharp Text (4:4:4)"),
-        ("best", "Best Picture (up to 300 Mb/s)"),
-        ("games", "Games (4:2:0, low latency)"),
+        ("auto", "Auto"),
+        ("av1", "AV1 4:2:0"),
+        ("hevc", "HEVC 4:2:0"),
+        ("sharp", "HEVC 4:4:4 (Sharp Text)"),
     ] {
         pic_items.push(
             MenuItem::new(lbl, Viewer::act(cx, "pick", json!({"quality": key})))

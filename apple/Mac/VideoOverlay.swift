@@ -103,6 +103,8 @@ final class VideoOverlay {
     private var lastOverlayCapturesAll = true
     private var lastHoverNear = false
     private var opaqueForDirectScanout = false
+    private var savedHasShadow: Bool?
+    private var savedContentLayerOpaque: Bool?
 
     private func setDirectScanoutWindow(_ on: Bool) {
         guard on != opaqueForDirectScanout else { return }
@@ -111,6 +113,22 @@ final class VideoOverlay {
         if let window {
             window.isOpaque = on
             window.backgroundColor = on ? .black : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.0001)
+            if on {
+                if savedHasShadow == nil { savedHasShadow = window.hasShadow }
+                window.hasShadow = false
+            } else if let prev = savedHasShadow {
+                window.hasShadow = prev
+                savedHasShadow = nil
+            }
+        }
+        if let contentLayer = gpuiView?.superview?.layer {
+            if on {
+                if savedContentLayerOpaque == nil { savedContentLayerOpaque = contentLayer.isOpaque }
+                contentLayer.isOpaque = true
+            } else if let prev = savedContentLayerOpaque {
+                contentLayer.isOpaque = prev
+                savedContentLayerOpaque = nil
+            }
         }
     }
 
@@ -324,6 +342,7 @@ final class VideoOverlay {
                 self?.lastHoverNear = false
                 rm_viewer_window_set_hover(false)
                 if let gpuiView = self?.gpuiView { self?.videoHost?.frame = gpuiView.frame }
+                MainActor.assumeIsolated { self?.statistics?.refreshDisplay() }
                 self?.applyChrome()
                 self?.onFullScreenChanged?(true)
             }
@@ -333,6 +352,7 @@ final class VideoOverlay {
                 self?.lastHoverNear = false
                 rm_viewer_window_set_hover(false)
                 if let gpuiView = self?.gpuiView { self?.videoHost?.frame = gpuiView.frame }
+                MainActor.assumeIsolated { self?.statistics?.refreshDisplay() }
                 self?.applyChrome()
                 self?.onFullScreenChanged?(false)
             }

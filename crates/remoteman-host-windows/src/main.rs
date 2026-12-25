@@ -562,6 +562,7 @@ mod windows_main {
         if let Some(picture) = probing {
             return probe::run(picture);
         }
+        crate::priority::boost_process_priority();
 
         std::fs::create_dir_all(&state).with_context(|| format!("making {}", state.display()))?;
         let mirror_only = MIRROR_ONLY.load(Ordering::Relaxed);

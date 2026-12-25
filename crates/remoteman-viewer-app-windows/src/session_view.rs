@@ -204,15 +204,18 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         Viewer::menu_open(cx, "session.display"),
     ));
 
-    // Picture menu: quality, live picture size, bitrate limit, adaptive downscale, figures.
+    // Picture menu: Gaming Mode, video format, live picture size, bitrate limit, adaptive downscale, figures.
     let quality = s.s("quality").to_owned();
     let decodes = v.state.o("decodes");
+    let gaming = s.b("gaming");
+    let can_configure = offers("configure");
     let mut pic_items = vec![
-        MenuItem::note("Picture quality"),
-        MenuItem::new("Automatic", Viewer::act(cx, "pick", json!({"quality": "auto"}))).checked(quality == "auto"),
-        MenuItem::new("Sharp text (4:4:4)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(decodes.b("hevc444")),
-        MenuItem::new("HEVC", Viewer::act(cx, "pick", json!({"quality": "hevc"}))).checked(quality == "hevc").enabled(decodes.b("hevc")),
-        MenuItem::new("AV1", Viewer::act(cx, "pick", json!({"quality": "av1"}))).checked(quality == "av1").enabled(decodes.b("av1")),
+        MenuItem::new("Gaming Mode", Viewer::act(cx, "gaming", Value::Null)).checked(gaming).enabled(can_configure),
+        MenuItem::note("Video format"),
+        MenuItem::new("Auto", Viewer::act(cx, "pick", json!({"quality": "auto"}))).checked(quality == "auto"),
+        MenuItem::new("AV1 4:2:0", Viewer::act(cx, "pick", json!({"quality": "av1"}))).checked(quality == "av1").enabled(decodes.b("av1")),
+        MenuItem::new("HEVC 4:2:0", Viewer::act(cx, "pick", json!({"quality": "hevc"}))).checked(quality == "hevc").enabled(decodes.b("hevc")),
+        MenuItem::new("HEVC 4:4:4 (Sharp Text)", Viewer::act(cx, "pick", json!({"quality": "sharp"}))).checked(quality == "sharp").enabled(decodes.b("hevc444")),
         MenuItem::note("Picture size"),
     ];
     let (size_idx, size_can) = (s.n("size") as usize, s.b("size_can"));
@@ -221,7 +224,6 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
     }
     pic_items.push(MenuItem::note("Bitrate limit"));
     let bitrate_now = s.n("bitrate") as u32;
-    let can_configure = offers("configure");
     let bitrates = v.state.a("bitrates");
     for &mbps in BITRATE_CHOICES {
         let step = bitrates.iter().position(|b| b.as_u64() == Some(mbps as u64)).unwrap_or(bitrates.len().saturating_sub(1));

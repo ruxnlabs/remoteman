@@ -715,7 +715,7 @@ mod jni_bridge {
     ) {
         guard((), || {
             if let Some(handle) = get_handle(h) {
-                let rtt_us = wan::latest_rtt_us(&handle.client);
+                let rtt_us = wan::effective_rtt_us(&handle.client);
                 handle.pointer.push_absolute(x, y, rtt_us);
             }
         })
@@ -733,7 +733,7 @@ mod jni_bridge {
     ) {
         guard((), || {
             if let Some(handle) = get_handle(h) {
-                let rtt_us = wan::latest_rtt_us(&handle.client);
+                let rtt_us = wan::effective_rtt_us(&handle.client);
                 handle.pointer.push_relative(dx, dy, rtt_us);
             }
         })
@@ -751,7 +751,7 @@ mod jni_bridge {
     ) {
         guard((), || {
             if let Some(handle) = get_handle(h) {
-                let rtt_us = wan::latest_rtt_us(&handle.client);
+                let rtt_us = wan::effective_rtt_us(&handle.client);
                 handle.pointer.push_relative(dx, dy, rtt_us);
             }
         })

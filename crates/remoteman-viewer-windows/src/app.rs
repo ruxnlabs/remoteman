@@ -2617,13 +2617,13 @@ fn client_host_clock(client: &Client) -> Option<(u64, u64)> {
     (host_us > 0).then_some((host_us, rtt_us))
 }
 
-/// Latest measured path RTT in microseconds for `client`, preferring the fresh ping RTT and
-/// falling back to `Client::stats().round_trip_us`.
+/// Effective path RTT in microseconds for `client`, ignoring stale connect-burst P50 spikes on a
+/// verified healthy LAN link while preserving real WAN P50 and sustained LAN congestion.
 pub(crate) fn client_rtt_us(client: &Client) -> u64 {
-    if let Some(rtt) = client.latest_round_trip_us() {
-        return u64::from(rtt);
-    }
-    u64::from(client.stats().round_trip_us)
+    let ws = client.wan_stats();
+    let latest_us = client.latest_round_trip_us().map_or(0, u64::from);
+    let min_us = if ws.rtt_min_us > 0 { ws.rtt_min_us } else { u64::from(client.stats().round_trip_us) };
+    remoteman_core::wan_input::effective_rtt_us(min_us, ws.rtt_p50_us, latest_us)
 }
 
 /// Build the Gaming Mode 2.0 `Message::Configure` payload (and optional downscaled display)
