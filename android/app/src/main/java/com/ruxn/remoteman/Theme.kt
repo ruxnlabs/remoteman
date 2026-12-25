@@ -44,9 +44,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Color tokens matched to `crates/remoteman-ui/src/theme.rs` (the shared PC GPUI interface):
- * deep OLED dark (`#09090c` canvas, `#111116` cards, 10% hairline borders), crisp light
- * (`#eff1f5` canvas, `#ffffff` cards), and Blue / Mauve / Lavender accents.
+ * Color tokens matched to Guesthouse's neutral-grey Dark and Light palettes:
+ * Dark (`#0C0C0E` base, `#1D1D20` cards, `#29292D` float, ink-alpha borders/surfaces),
+ * Light (`#F3F4F8` base, `#FFFFFF` cards, `#E2E4EB` float), and Blue / Mauve / Lavender accents.
  */
 @Immutable
 data class RmPalette(
@@ -54,6 +54,7 @@ data class RmPalette(
     val mantle: Color,
     val base: Color,
     val card: Color,
+    val float: Color,
     val surface0: Color,
     val surface1: Color,
     val border: Color,
@@ -66,6 +67,8 @@ data class RmPalette(
     val onAccent: Color,
     val green: Color,
     val greenBg: Color,
+    val live: Color,
+    val liveBg: Color,
     val amber: Color,
     val amberBg: Color,
     val red: Color,
@@ -73,15 +76,16 @@ data class RmPalette(
     val well: Color,
 ) {
     /** Always-dark translucent glass used for overlays floating over the remote picture. */
-    val glassBg: Color get() = Color(0xD80E0E13)
-    val glassTile: Color get() = Color(0x16FFFFFF)
-    val glassBorder: Color get() = Color(0x28FFFFFF)
-    val glassText: Color get() = Color(0xFFF2F4F8)
-    val glassMuted: Color get() = Color(0xFF9095A5)
+    val glassBg: Color get() = Color(0xDC0E0E11)
+    val glassTile: Color get() = Color(0x14FFFFFF)
+    val glassBorder: Color get() = Color(0x26FFFFFF)
+    val glassText: Color get() = Color(0xFFF4F4F6)
+    val glassMuted: Color get() = Color(0xFFA3A3AB)
     val glassGreen: Color get() = Color(0xFFA6E3A1)
-    val glassRed: Color get() = Color(0xFFF38BA8)
-    val glassRedBg: Color get() = Color(0x2EF38BA8)
-    val glassRedBorder: Color get() = Color(0x52F38BA8)
+    val glassAmber: Color get() = Color(0xFFF9E2AF)
+    val glassRed: Color get() = Color(0xFFF58FAB)
+    val glassRedBg: Color get() = Color(0x2EF58FAB)
+    val glassRedBorder: Color get() = Color(0x52F58FAB)
     val glassAccent: Color get() = if (isDark) accent else Color(0xFF89B4FA)
     val glassAccentBg: Color get() = glassAccent.copy(alpha = 0.20f)
 }
@@ -94,55 +98,61 @@ fun rmPalette(dark: Boolean, accent: AccentChoice): RmPalette = if (dark) {
     }
     RmPalette(
         isDark = true,
-        mantle = Color(0xFF050507),
-        base = Color(0xFF09090C),
-        card = Color(0xFF111116),
-        surface0 = Color(0xFF191920),
-        surface1 = Color(0xFF24242E),
+        mantle = Color(0xFF070709),
+        base = Color(0xFF0C0C0E),
+        card = Color(0xFF1D1D20),
+        float = Color(0xFF29292D),
+        surface0 = Color(0x14FFFFFF),
+        surface1 = Color(0x26FFFFFF),
         border = Color(0x1AFFFFFF),
         borderStrong = Color(0x2EFFFFFF),
-        text = Color(0xFFF2F4F8),
-        subtext = Color(0xFFC8CCD8),
-        muted = Color(0xFF9095A5),
+        text = Color(0xFFF4F4F6),
+        subtext = Color(0xFFD2D2D7),
+        muted = Color(0xFFA3A3AB),
         accent = ac,
         accentBg = ac.copy(alpha = 0.18f),
-        onAccent = Color(0xFF050507),
+        onAccent = Color(0xFF08090D),
         green = Color(0xFFA6E3A1),
         greenBg = Color(0x29A6E3A1),
+        live = Color(0xFF7FD08A),
+        liveBg = Color(0x297FD08A),
         amber = Color(0xFFF9E2AF),
         amberBg = Color(0x29F9E2AF),
-        red = Color(0xFFF38BA8),
-        redBg = Color(0x2EF38BA8),
-        well = Color(0xD9050507),
+        red = Color(0xFFF58FAB),
+        redBg = Color(0x2EF58FAB),
+        well = Color(0x0FFFFFFF),
     )
 } else {
     val ac = when (accent) {
         AccentChoice.Blue -> Color(0xFF1E66F5)
-        AccentChoice.Mauve -> Color(0xFF8839EF)
-        AccentChoice.Lavender -> Color(0xFF7287FD)
+        AccentChoice.Mauve -> Color(0xFF7D33E0)
+        AccentChoice.Lavender -> Color(0xFF5566DD)
     }
     RmPalette(
         isDark = false,
-        mantle = Color(0xFFE6E9EF),
-        base = Color(0xFFEFF1F5),
+        mantle = Color(0xFFEAECF2),
+        base = Color(0xFFF3F4F8),
         card = Color(0xFFFFFFFF),
-        surface0 = Color(0xFFDCE0E8),
-        surface1 = Color(0xFFCCD0DA),
-        border = Color(0x1A000000),
-        borderStrong = Color(0x2E000000),
-        text = Color(0xFF1C1F2E),
-        subtext = Color(0xFF4C4F69),
-        muted = Color(0xFF6C6F85),
+        float = Color(0xFFE2E4EB),
+        surface0 = Color(0x14181A28),
+        surface1 = Color(0x26181A28),
+        border = Color(0x1A181A28),
+        borderStrong = Color(0x2E181A28),
+        text = Color(0xFF181A28),
+        subtext = Color(0xFF40435A),
+        muted = Color(0xFF53576E),
         accent = ac,
         accentBg = ac.copy(alpha = 0.13f),
         onAccent = Color(0xFFFFFFFF),
-        green = Color(0xFF2C8A2E),
-        greenBg = Color(0x2440A02B),
-        amber = Color(0xFFB86E00),
-        amberBg = Color(0x24DF8E1D),
-        red = Color(0xFFD20F39),
-        redBg = Color(0x1FD20F39),
-        well = Color(0xFFE6E9EF),
+        green = Color(0xFF17652A),
+        greenBg = Color(0x1F17652A),
+        live = Color(0xFF2FA84F),
+        liveBg = Color(0x1F2FA84F),
+        amber = Color(0xFF8A5200),
+        amberBg = Color(0x1F8A5200),
+        red = Color(0xFFB30B2F),
+        redBg = Color(0x1AB30B2F),
+        well = Color(0x0F181A28),
     )
 }
 
@@ -253,22 +263,25 @@ fun RemotemanMark(size: Dp = 28.dp) {
     }
 }
 
-/** OS-tinted header gradient for computer preview cards (matches desktop/Windows artboards). */
+/** OS-tinted header gradient aligned with Guesthouse card accents softened into rich dark surfaces. */
 fun osPreviewBrush(os: String?): Brush = when (os?.lowercase()) {
-    "windows" -> Brush.linearGradient(listOf(Color(0xFF122244), Color(0xFF1D3566)))
-    "macos" -> Brush.linearGradient(listOf(Color(0xFF221A3A), Color(0xFF342654)))
-    "linux" -> Brush.linearGradient(listOf(Color(0xFF122A2A), Color(0xFF1D423E)))
-    else -> Brush.linearGradient(listOf(Color(0xFF191C26), Color(0xFF252A38)))
+    // Windows (#1E66F5 softened)
+    "windows" -> Brush.linearGradient(listOf(Color(0xFF10192A), Color(0xFF172846)))
+    // macOS (#7287FD softened)
+    "macos" -> Brush.linearGradient(listOf(Color(0xFF16192B), Color(0xFF232748)))
+    // Linux (#FE640B softened)
+    "linux" -> Brush.linearGradient(listOf(Color(0xFF231610), Color(0xFF3A2116)))
+    // Other (#179299 softened)
+    else -> Brush.linearGradient(listOf(Color(0xFF101E20), Color(0xFF172E31)))
 }
 
-/** Compact live / asleep / offline status pill. */
+/** Compact live / asleep / saved status pill using Guesthouse live / amber / neutral tones. */
 @Composable
 fun StatusPill(online: Boolean, canWake: Boolean = false) {
-    val p = LocalRmPalette.current
-    val (bg, fg, label) = when {
-        online -> Triple(Color(0x36A6E3A1), Color(0xFFA6E3A1), "Online")
-        canWake -> Triple(Color(0x36F9E2AF), Color(0xFFF9E2AF), "Asleep")
-        else -> Triple(Color(0x70050507), Color(0xFFC8CCD8), "Saved")
+    val (bg, borderColor, dot, fg, label) = when {
+        online -> StatusStyle(Color(0x337FD08A), Color(0x477FD08A), Color(0xFF7FD08A), Color(0xFF7FD08A), "Online")
+        canWake -> StatusStyle(Color(0x33F9E2AF), Color(0x47F9E2AF), Color(0xFFF9E2AF), Color(0xFFF9E2AF), "Asleep")
+        else -> StatusStyle(Color(0x88070709), Color(0x1AFFFFFF), Color(0xFFA3A3AB), Color(0xFFD2D2D7), "Saved")
     }
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -276,12 +289,21 @@ fun StatusPill(online: Boolean, canWake: Boolean = false) {
         modifier = Modifier
             .clip(CircleShape)
             .background(bg)
+            .border(1.dp, borderColor, CircleShape)
             .padding(horizontal = 8.dp, vertical = 3.dp),
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(if (online || canWake) fg else p.muted))
+        Box(Modifier.size(6.dp).clip(CircleShape).background(dot))
         Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = fg)
     }
 }
+
+private data class StatusStyle(
+    val bg: Color,
+    val border: Color,
+    val dot: Color,
+    val fg: Color,
+    val label: String,
+)
 
 /** OS chip shown inside the preview banner of a computer card. */
 @Composable
@@ -289,48 +311,54 @@ fun OsChip(label: String) {
     Box(
         Modifier
             .clip(CircleShape)
-            .background(Color(0x94050507))
-            .border(1.dp, Color(0x1FFFFFFF), CircleShape)
+            .background(Color(0x88070709))
+            .border(1.dp, Color(0x1AFFFFFF), CircleShape)
             .padding(horizontal = 9.dp, vertical = 3.dp),
     ) {
-        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Color(0xFFF2F4F8))
+        Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium, color = Color(0xFFF4F4F6))
     }
 }
 
 /**
- * Structured 3-column statistics HUD matching the Linux/macOS/Windows viewer overlay
- * (`docs/linux-session-pill.png`): uppercase micro-labels + tabular monospace metrics.
+ * Structured 3-column statistics HUD overlay with clean sentence-case labels
+ * and tabular monospace metrics.
  */
 @Composable
 fun StatsHudCard(snapshot: StatsSnapshot, stream: String, compact: Boolean, modifier: Modifier = Modifier) {
     val p = LocalRmPalette.current
+    val shape = RoundedCornerShape(16.dp)
     Column(
         modifier
             .widthIn(min = if (compact) 216.dp else 284.dp, max = if (compact) 276.dp else 336.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(shape)
             .background(p.glassBg)
-            .border(1.dp, p.glassBorder, RoundedCornerShape(14.dp))
+            .border(1.dp, p.glassBorder, shape)
             .padding(if (compact) 10.dp else 13.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             HudMetric("FPS", snapshot.fpsLabel, p.glassText, Modifier.weight(1f))
-            HudMetric("PICTURE AGE", snapshot.ageLabel, p.glassGreen, Modifier.weight(1f))
-            HudMetric("ROUND TRIP", snapshot.rttLabel, p.glassText, Modifier.weight(1f))
+            HudMetric("Age", snapshot.ageLabel, p.glassGreen, Modifier.weight(1f))
+            HudMetric("Round trip", snapshot.rttLabel, p.glassText, Modifier.weight(1f))
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            HudMetric("BITRATE", snapshot.bitrateLabel, p.glassText, Modifier.weight(1f))
-            HudMetric("LOST / DROP", "${snapshot.lost} / ${snapshot.dropped}", if (snapshot.lost > 0 || snapshot.dropped > 0) Color(0xFFF9E2AF) else p.glassText, Modifier.weight(1f))
-            HudMetric("SOUND BUF", snapshot.soundLabel, p.glassText, Modifier.weight(1f))
+            HudMetric("Bitrate", snapshot.bitrateLabel, p.glassText, Modifier.weight(1f))
+            HudMetric(
+                "Lost / Drop",
+                "${snapshot.lost} / ${snapshot.dropped}",
+                if (snapshot.lost > 0 || snapshot.dropped > 0) p.glassAmber else p.glassText,
+                Modifier.weight(1f),
+            )
+            HudMetric("Sound", snapshot.soundLabel, p.glassText, Modifier.weight(1f))
         }
         if (snapshot.hasWanTelemetry) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                HudMetric("P95 / JIT", snapshot.wanP95JitterLabel, p.glassText, Modifier.weight(1f))
+                HudMetric("P95 / Jitter", snapshot.wanP95JitterLabel, p.glassText, Modifier.weight(1f))
                 val recColor = if (snapshot.wanRepaired + snapshot.wanNackRepaired + snapshot.wanReorderSaved > 0L) p.glassGreen else p.glassText
                 HudMetric("FEC / OOO", snapshot.wanRecoveryLabel, recColor, Modifier.weight(1f))
-                val thirdLabel = if (snapshot.wanFreezeMs > 0L) "FREEZE" else "EST BW"
+                val thirdLabel = if (snapshot.wanFreezeMs > 0L) "Freeze" else "Est. BW"
                 val thirdVal = if (snapshot.wanFreezeMs > 0L) snapshot.wanFreezeLabel else snapshot.wanEstBpsLabel
-                val thirdColor = if (snapshot.wanFreezeMs > 0L) Color(0xFFF9E2AF) else p.glassText
+                val thirdColor = if (snapshot.wanFreezeMs > 0L) p.glassAmber else p.glassText
                 HudMetric(thirdLabel, thirdVal, thirdColor, Modifier.weight(1f))
             }
         }
@@ -350,7 +378,7 @@ fun StatsHudCard(snapshot: StatsSnapshot, stream: String, compact: Boolean, modi
                     footerText,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = Color(0xFFC8CCD8),
+                    color = Color(0xFFD2D2D7),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -361,13 +389,12 @@ fun StatsHudCard(snapshot: StatsSnapshot, stream: String, compact: Boolean, modi
                             .clip(CircleShape)
                             .background(p.glassAccentBg)
                             .border(1.dp, p.glassAccent, CircleShape)
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
                     ) {
                         Text(
-                            "GAME",
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
+                            "Gaming",
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = p.glassAccent,
                             maxLines = 1,
                         )
@@ -380,8 +407,9 @@ fun StatsHudCard(snapshot: StatsSnapshot, stream: String, compact: Boolean, modi
 
 @Composable
 private fun HudMetric(label: String, value: String, valueColor: Color, modifier: Modifier) {
+    val p = LocalRmPalette.current
     Column(modifier) {
-        Text(label, fontSize = 9.sp, letterSpacing = 0.6.sp, color = Color(0xFF9095A5), maxLines = 1)
+        Text(label, fontSize = 10.sp, fontWeight = FontWeight.Medium, color = p.glassMuted, maxLines = 1)
         Spacer(Modifier.height(1.dp))
         Text(value, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace, color = valueColor, maxLines = 1)
     }

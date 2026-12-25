@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -76,20 +77,27 @@ private fun SettingsPage(model: AppModel, title: String, content: @Composable ()
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(
-            Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier.widthIn(max = 720.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
-                    .background(p.card)
-                    .border(1.dp, p.border, CircleShape)
                     .clickable { model.pop() },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = p.text, modifier = Modifier.size(18.dp))
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(p.card)
+                        .border(1.dp, p.border, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = p.text, modifier = Modifier.size(18.dp))
+                }
             }
             Text(title, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = p.text)
         }
@@ -112,10 +120,9 @@ private fun SettingsGroup(title: String, footer: String? = null, content: @Compo
     val p = LocalRmPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            title.uppercase(),
-            fontSize = 11.sp,
+            title,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.8.sp,
             color = p.muted,
             modifier = Modifier.padding(horizontal = 4.dp),
         )
@@ -148,8 +155,9 @@ private fun SettingsRow(
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -306,7 +314,7 @@ fun SettingsScreen(model: AppModel) {
             )
             GroupDivider()
             ToggleRow(
-                title = "Show statistics HUD",
+                title = "Show stats",
                 subtitle = "FPS, latency, bitrate, and sound buffer over the picture",
                 checked = prefs.showStats,
                 onToggle = { prefs.showStats(it) },

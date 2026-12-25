@@ -9,7 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -70,20 +70,27 @@ fun AddScreen(model: AppModel) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Row(
-            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
                 Modifier
-                    .size(38.dp)
+                    .size(48.dp)
                     .clip(CircleShape)
-                    .background(p.card)
-                    .border(1.dp, p.border, CircleShape)
                     .clickable { model.pop() },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = p.text, modifier = Modifier.size(18.dp))
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(p.card)
+                        .border(1.dp, p.border, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = p.text, modifier = Modifier.size(18.dp))
+                }
             }
             Text("Pair a computer", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = p.text)
         }
@@ -100,9 +107,9 @@ fun AddScreen(model: AppModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.card)
-                    .border(1.dp, p.border, RoundedCornerShape(20.dp))
+                    .border(1.dp, p.border, RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
@@ -114,13 +121,20 @@ fun AddScreen(model: AppModel) {
                 )
                 Box(
                     Modifier
+                        .heightIn(min = 48.dp)
                         .clip(CircleShape)
-                        .background(p.accentBg)
-                        .border(1.dp, p.accent.copy(alpha = 0.4f), CircleShape)
-                        .clickable { model.push(Screen.Scan) }
-                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                        .clickable { model.push(Screen.Scan) },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Text("Scan QR code", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
+                    Box(
+                        Modifier
+                            .clip(CircleShape)
+                            .background(p.accentBg)
+                            .border(1.dp, p.accent.copy(alpha = 0.4f), CircleShape)
+                            .padding(horizontal = 18.dp, vertical = 10.dp),
+                    ) {
+                        Text("Scan QR code", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = p.accent)
+                    }
                 }
             }
 
@@ -128,9 +142,9 @@ fun AddScreen(model: AppModel) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.card)
-                    .border(1.dp, p.border, RoundedCornerShape(20.dp))
+                    .border(1.dp, p.border, RoundedCornerShape(18.dp))
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -173,7 +187,7 @@ fun AddScreen(model: AppModel) {
                 Button(
                     onClick = add,
                     enabled = ok,
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
                 ) {

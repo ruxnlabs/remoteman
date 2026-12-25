@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
@@ -120,9 +121,9 @@ private fun Backdrop(content: @Composable () -> Unit) {
                 .padding(20.dp)
                 .widthIn(max = 460.dp)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(18.dp))
                 .background(p.card)
-                .border(1.dp, p.border, RoundedCornerShape(28.dp))
+                .border(1.dp, p.border, RoundedCornerShape(18.dp))
                 .verticalScroll(rememberScrollState())
                 .padding(22.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
@@ -169,7 +170,7 @@ private fun Connecting(model: AppModel, st: Phase.Connecting) {
 
     OutlinedButton(
         onClick = { model.leaveSession() },
-        modifier = Modifier.fillMaxWidth().height(44.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         shape = CircleShape,
     ) { Text("Cancel") }
 }
@@ -187,7 +188,7 @@ private fun PairingCode(code: String, name: String) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text("PAIRING CODE", fontSize = 10.sp, letterSpacing = 1.6.sp, color = p.muted)
+        Text("Pairing code", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.muted)
         Text(
             code,
             color = p.text,
@@ -258,11 +259,11 @@ private fun SecondFactor(model: AppModel, left: Int) {
     Button(
         onClick = send,
         enabled = code.isNotBlank(),
-        modifier = Modifier.fillMaxWidth().height(44.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         shape = CircleShape,
         colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
     ) { Text("Continue", fontWeight = FontWeight.SemiBold) }
-    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth().height(44.dp), shape = CircleShape) { Text("Cancel") }
+    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CircleShape) { Text("Cancel") }
 }
 
 @Composable
@@ -274,7 +275,7 @@ private fun Ended(model: AppModel, end: Phase.Ended) {
     if (c != null && end.retry) {
         Button(
             onClick = { if (end.keyChanged) model.pairAgain(c) else model.connect(c) },
-            modifier = Modifier.fillMaxWidth().height(44.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             shape = CircleShape,
             colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
         ) {
@@ -290,11 +291,11 @@ private fun Ended(model: AppModel, end: Phase.Ended) {
         }
     }
     if (c != null && end.noAnswer && model.canWake(c)) {
-        OutlinedButton(onClick = { model.wake(c) }, modifier = Modifier.fillMaxWidth().height(44.dp), shape = CircleShape) {
+        OutlinedButton(onClick = { model.wake(c) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CircleShape) {
             Text("Wake it and connect")
         }
     }
-    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth().height(44.dp), shape = CircleShape) {
+    OutlinedButton(onClick = { model.leaveSession() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = CircleShape) {
         Text("Back to computers")
     }
 }
@@ -325,26 +326,33 @@ private fun Controls(model: AppModel) {
         }
 
         // Compact translucent trigger pill (top-right, clear of punch-hole camera)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            modifier = Modifier
+        Box(
+            Modifier
                 .align(Alignment.TopEnd)
+                .heightIn(min = 48.dp)
                 .clip(CircleShape)
-                .background(p.glassBg)
-                .border(1.dp, p.glassBorder, CircleShape)
                 .clickable { model.controls = !model.controls }
-                .padding(horizontal = 12.dp, vertical = 7.dp)
                 .semantics { contentDescription = "Session controls" },
+            contentAlignment = Alignment.Center,
         ) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(p.glassGreen))
-            Text(
-                if (model.controls) "Hide" else (session.computer?.name ?: "Controls"),
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = p.glassText,
-                maxLines = 1,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(p.glassBg)
+                    .border(1.dp, p.glassBorder, CircleShape)
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(p.glassGreen))
+                Text(
+                    if (model.controls) "Hide" else (session.computer?.name ?: "Controls"),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = p.glassText,
+                    maxLines = 1,
+                )
+            }
         }
 
         // Thumb-reachable dark-glass bottom sheet (matching iOS SessionScreen)
@@ -358,11 +366,11 @@ private fun Controls(model: AppModel) {
                 Modifier
                     .widthIn(max = 500.dp)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(28.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.glassBg)
-                    .border(1.dp, p.glassBorder, RoundedCornerShape(28.dp))
+                    .border(1.dp, p.glassBorder, RoundedCornerShape(18.dp))
                     .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 // Sheet grabber
                 Box(
@@ -378,9 +386,9 @@ private fun Controls(model: AppModel) {
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
+                    Column(Modifier.weight(1f).padding(end = 6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                             Box(Modifier.size(8.dp).clip(CircleShape).background(p.glassGreen))
                             Text(
@@ -405,24 +413,38 @@ private fun Controls(model: AppModel) {
 
                     Box(
                         Modifier
+                            .heightIn(min = 48.dp)
                             .clip(CircleShape)
-                            .background(p.glassRedBg)
-                            .border(1.dp, p.glassRedBorder, CircleShape)
-                            .clickable { model.leaveSession() }
-                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                            .clickable { model.leaveSession() },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.glassRed)
+                        Box(
+                            Modifier
+                                .clip(CircleShape)
+                                .background(p.glassRedBg)
+                                .border(1.dp, p.glassRedBorder, CircleShape)
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                        ) {
+                            Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.glassRed)
+                        }
                     }
 
                     Box(
                         Modifier
-                            .size(34.dp)
+                            .size(48.dp)
                             .clip(CircleShape)
-                            .background(p.glassTile)
                             .clickable { model.controls = false },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Default.Close, contentDescription = "Hide controls", tint = p.glassText, modifier = Modifier.size(16.dp))
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(p.glassTile),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(Icons.Default.Close, contentDescription = "Hide controls", tint = p.glassText, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
 
@@ -453,15 +475,15 @@ private fun Controls(model: AppModel) {
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassTile(
-                        title = "Capture",
-                        subtitle = if (model.prefs.pointerCapture) "Relative" else "Mouse",
+                        title = "Relative mouse",
+                        subtitle = if (model.prefs.pointerCapture) "On" else "Off",
                         active = model.prefs.pointerCapture,
                         modifier = Modifier.weight(1f),
                         onClick = { model.pointerCapture(!model.prefs.pointerCapture) },
                     )
                     GlassTile(
-                        title = "Stats",
-                        subtitle = if (model.prefs.showStats) "Visible" else "Hidden",
+                        title = "Show stats",
+                        subtitle = if (model.prefs.showStats) "On" else "Off",
                         active = model.prefs.showStats,
                         modifier = Modifier.weight(1f),
                         onClick = { model.prefs.showStats(!model.prefs.showStats) },
@@ -481,6 +503,7 @@ private fun Controls(model: AppModel) {
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(14.dp))
                         .background(
                             when {
@@ -534,7 +557,7 @@ private fun Controls(model: AppModel) {
                 // Quick desktop modifier/special key strip (matching iOS)
                 Row(
                     Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     val keys = listOf(
                         "Esc" to 0x29,
@@ -547,13 +570,20 @@ private fun Controls(model: AppModel) {
                     for ((label, usage) in keys) {
                         Box(
                             Modifier
+                                .heightIn(min = 48.dp)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(p.glassTile)
-                                .border(1.dp, Color(0x16FFFFFF), RoundedCornerShape(10.dp))
-                                .clickable { model.tapKey(usage) }
-                                .padding(horizontal = 13.dp, vertical = 7.dp),
+                                .clickable { model.tapKey(usage) },
+                            contentAlignment = Alignment.Center,
                         ) {
-                            Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.glassText)
+                            Box(
+                                Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(p.glassTile)
+                                    .border(1.dp, Color(0x16FFFFFF), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 13.dp, vertical = 7.dp),
+                            ) {
+                                Text(label, fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.glassText)
+                            }
                         }
                     }
                 }
@@ -572,7 +602,7 @@ private fun GlassTile(
     onClick: () -> Unit,
 ) {
     val p = LocalRmPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(14.dp)
     val bg = when {
         !enabled -> Color(0x0BFFFFFF)
         active -> p.glassAccentBg
@@ -586,15 +616,17 @@ private fun GlassTile(
     }
     Column(
         modifier
+            .heightIn(min = 52.dp)
             .clip(shape)
             .background(bg)
             .border(1.dp, border, shape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 10.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.Center,
     ) {
-        Text(title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(title, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Spacer(Modifier.height(2.dp))
         Text(subtitle, fontSize = 10.sp, color = if (active && enabled) fg.copy(alpha = 0.85f) else p.glassMuted, maxLines = 1)
     }
 }

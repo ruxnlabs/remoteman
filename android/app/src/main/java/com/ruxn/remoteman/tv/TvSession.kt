@@ -87,9 +87,9 @@ private fun Panel(content: @Composable () -> Unit) {
             Modifier
                 .widthIn(max = 780.dp)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(18.dp))
                 .background(p.card)
-                .border(1.dp, p.border, RoundedCornerShape(28.dp))
+                .border(1.dp, p.border, RoundedCornerShape(18.dp))
                 .padding(28.dp),
         ) { content() }
     }
@@ -127,14 +127,14 @@ private fun Connecting(model: AppModel, st: Phase.Connecting) {
             Column(
                 Modifier
                     .weight(2f)
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.well)
-                    .border(1.dp, p.border, RoundedCornerShape(20.dp))
+                    .border(1.dp, p.border, RoundedCornerShape(18.dp))
                     .padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text("PAIRING CODE", fontSize = 11.sp, letterSpacing = 1.6.sp, color = p.muted)
+                Text("Pairing code", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = p.muted)
                 Text(code, color = p.text, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 40.sp, letterSpacing = 3.sp)
                 Text("Confirm on ${name.replaceFirstChar { it.uppercase() }}", fontSize = 12.sp, color = p.muted)
             }
@@ -230,8 +230,8 @@ private fun Overlay(model: AppModel) {
         }
         if (model.controls) {
             val focus = rememberInitialFocus()
-            val pillShape = RoundedCornerShape(22.dp)
-            val btnPad = PaddingValues(horizontal = 14.dp, vertical = 7.dp)
+            val pillShape = RoundedCornerShape(18.dp)
+            val btnPad = PaddingValues(horizontal = 11.dp, vertical = 7.dp)
             @Composable
             fun toggleBtn(label: String, active: Boolean, onClick: () -> Unit) {
                 OutlinedButton(
@@ -247,7 +247,7 @@ private fun Overlay(model: AppModel) {
                         border = Border(BorderStroke(1.dp, if (active) p.glassAccent else Color(0x22FFFFFF)), shape = CircleShape),
                         focusedBorder = Border(BorderStroke(2.dp, p.accent), shape = CircleShape),
                     ),
-                ) { Text(label, fontSize = 13.sp, maxLines = 1) }
+                ) { Text(label, fontSize = 12.sp, maxLines = 1) }
             }
             Row(
                 modifier = Modifier
@@ -256,21 +256,21 @@ private fun Overlay(model: AppModel) {
                     .clip(pillShape)
                     .background(p.glassBg)
                     .border(1.dp, p.glassBorder, pillShape)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                // Live host indicator matching docs/mac-session-pill.png
+                // Live host indicator
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.widthIn(max = 170.dp).padding(start = 4.dp, end = 4.dp),
+                    modifier = Modifier.widthIn(max = 148.dp).padding(start = 4.dp, end = 4.dp),
                 ) {
                     Box(Modifier.size(8.dp).clip(CircleShape).background(p.glassGreen))
                     Column {
                         Text(
                             session.computer?.name ?: "Connected",
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = p.glassText,
                             maxLines = 1,
@@ -294,16 +294,16 @@ private fun Overlay(model: AppModel) {
                         focusedContainerColor = p.accent,
                         focusedContentColor = p.onAccent,
                     ),
-                ) { Text("Resume", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+                ) { Text("Resume", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
 
                 if (session.soundOffered) {
                     toggleBtn(if (model.prefs.sound) "Sound" else "Muted", model.prefs.sound) { model.sound(!model.prefs.sound) }
                 }
                 if (session.configureOffered) {
-                    toggleBtn("Gaming", session.gamingOn) { model.gamingMode(!session.gamingOn) }
+                    toggleBtn("Gaming Mode", session.gamingOn) { model.gamingMode(!session.gamingOn) }
                 }
-                toggleBtn("Capture", model.prefs.pointerCapture) { model.pointerCapture(!model.prefs.pointerCapture) }
-                toggleBtn("Stats", model.prefs.showStats) { model.prefs.showStats(!model.prefs.showStats) }
+                toggleBtn("Relative mouse", model.prefs.pointerCapture) { model.pointerCapture(!model.prefs.pointerCapture) }
+                toggleBtn("Show stats", model.prefs.showStats) { model.prefs.showStats(!model.prefs.showStats) }
                 val codecShort = when (model.prefs.codec) {
                     com.ruxn.remoteman.CodecChoice.Auto -> "Auto"
                     com.ruxn.remoteman.CodecChoice.Hevc -> "HEVC"
@@ -320,9 +320,9 @@ private fun Overlay(model: AppModel) {
                         containerColor = p.glassRedBg,
                         contentColor = p.glassRed,
                         focusedContainerColor = p.glassRed,
-                        focusedContentColor = Color(0xFF050507),
+                        focusedContentColor = Color(0xFF08090D),
                     ),
-                ) { Text("Disconnect", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+                ) { Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
             }
         }
     }

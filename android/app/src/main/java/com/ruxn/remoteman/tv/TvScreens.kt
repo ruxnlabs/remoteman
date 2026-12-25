@@ -131,9 +131,9 @@ fun TvComputers(model: AppModel) {
             Box(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.redBg)
-                    .border(1.dp, p.red.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                    .border(1.dp, p.red.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
                     .padding(14.dp),
             ) { Text(it, color = p.red, fontSize = 14.sp) }
         }
@@ -142,9 +142,9 @@ fun TvComputers(model: AppModel) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.accentBg)
-                    .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+                    .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(18.dp))
                     .padding(horizontal = 16.dp, vertical = 10.dp),
             ) {
                 Text(info, fontSize = 14.sp, color = p.text)
@@ -154,7 +154,7 @@ fun TvComputers(model: AppModel) {
 
         // Paired computers row
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("YOUR COMPUTERS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = p.muted)
+            Text("Your computers", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
             LazyRow(horizontalArrangement = Arrangement.spacedBy(18.dp), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 12.dp)) {
                 items(computers, key = { it.id }) { c ->
                     ComputerCard(
@@ -196,9 +196,9 @@ fun TvComputers(model: AppModel) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.SpaceBetween) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("NEARBY", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = p.muted)
+                    Text("Nearby", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
                     if (model.nearby.looking && !model.nearbyNeedsPermission) {
-                        Box(Modifier.size(6.dp).clip(CircleShape).background(p.green))
+                        Box(Modifier.size(6.dp).clip(CircleShape).background(p.live))
                     }
                 }
                 Text(
@@ -241,7 +241,7 @@ fun TvComputers(model: AppModel) {
 @Composable
 private fun NearbyCard(f: Found, onClick: () -> Unit) {
     val p = LocalRmPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(18.dp)
     Card(
         onClick = { if (f.address != null) onClick() },
         shape = CardDefaults.shape(shape),
@@ -350,9 +350,9 @@ fun TvAdd(model: AppModel) {
         Column(
             Modifier
                 .weight(1f)
-                .clip(RoundedCornerShape(22.dp))
+                .clip(RoundedCornerShape(18.dp))
                 .background(p.card)
-                .border(1.dp, p.border, RoundedCornerShape(22.dp))
+                .border(1.dp, p.border, RoundedCornerShape(18.dp))
                 .padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
@@ -475,7 +475,7 @@ fun TvSettings(model: AppModel) {
             Column(Modifier.fillMaxSize()) {
                 Title("WAN Relay", "Direct LAN is always tried first; relay is used when unreachable")
                 Column(
-                    Modifier.width(560.dp).clip(RoundedCornerShape(22.dp)).background(p.card).border(1.dp, p.border, RoundedCornerShape(22.dp)).padding(24.dp),
+                    Modifier.width(560.dp).clip(RoundedCornerShape(18.dp)).background(p.card).border(1.dp, p.border, RoundedCornerShape(18.dp)).padding(24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     TvTextField(value = rAddr, onValueChange = { rAddr = it }, label = "Relay address (host:3478 or tls://host:443)", keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false, imeAction = ImeAction.Next), onDone = {}, modifier = Modifier.fillMaxWidth().focusRequester(rf))
@@ -570,7 +570,7 @@ fun TvSettings(model: AppModel) {
                 item {
                     ListItem(
                         selected = false, onClick = { prefs.showStats(!prefs.showStats) }, colors = itemColors, border = itemBorder, shape = itemShape, scale = itemScale,
-                        headlineContent = { Text("Show statistics HUD") },
+                        headlineContent = { Text("Show stats") },
                         supportingContent = { Text("FPS, latency, bitrate, and sound buffer over the picture") },
                         trailingContent = { Switch(checked = prefs.showStats, onCheckedChange = null) },
                     )
@@ -603,14 +603,14 @@ fun TvSettings(model: AppModel) {
             Column(
                 Modifier
                     .weight(2f)
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(p.card)
-                    .border(1.dp, p.border, RoundedCornerShape(20.dp))
+                    .border(1.dp, p.border, RoundedCornerShape(18.dp))
                     .padding(20.dp),
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("HARDWARE DECODERS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = p.muted)
+                    Text("Hardware decoders", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.muted)
                     for (c in caps) {
                         Column(
                             Modifier
@@ -705,7 +705,7 @@ fun TvComputer(model: AppModel, id: String) {
             }
         }
         Column(Modifier.weight(1f)) {
-            Text("ON ${c.name.uppercase()}, THIS TV IS", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp, color = p.muted, modifier = Modifier.padding(bottom = 12.dp))
+            Text("On ${c.name}, this TV is", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = p.muted, modifier = Modifier.padding(bottom = 12.dp))
             val choices: List<Placement?> = listOf(null) + Placement.entries
             LazyColumn(
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
