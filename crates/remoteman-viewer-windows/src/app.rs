@@ -2820,9 +2820,9 @@ mod tests {
         assert_eq!(effective_bitrate_bps(0, true, 2560, 1440, 60, 30_000), 50_000_000);
         assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 120, 30_000), 65_000_000);
 
-        // Gaming Mode ON on LAN (2 ms RTT -> 80 Mbps ceiling):
-        assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 60, 2_000), 80_000_000);
-        assert_eq!(effective_bitrate_bps(300, true, 3840, 2160, 60, 2_000), 80_000_000);
+        // Gaming Mode ON on LAN (2 ms RTT -> 150 Mbps ceiling):
+        assert_eq!(effective_bitrate_bps(0, true, 3840, 2160, 60, 2_000), 150_000_000);
+        assert_eq!(effective_bitrate_bps(300, true, 3840, 2160, 60, 2_000), 150_000_000);
         assert_eq!(effective_bitrate_bps(50, true, 3840, 2160, 60, 2_000), 50_000_000);
     }
 

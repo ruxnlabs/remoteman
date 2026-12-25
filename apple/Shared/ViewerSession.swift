@@ -1543,7 +1543,7 @@ final class ViewerSession: ObservableObject {
                             #endif
                             let changedDisplay = self.hostCursorAt?.visible != visible
                             self.hostCursorAt = (x, y, visible)
-                            if changedDisplay, self.client?.host.os == "macos" { self.cursorShapeChanged?() }
+                            if changedDisplay, self.client?.host.os == "macos" || self.client?.host.os == "windows" { self.cursorShapeChanged?() }
                             self.cursorMoved?(x, y, visible)
                         }
                     }

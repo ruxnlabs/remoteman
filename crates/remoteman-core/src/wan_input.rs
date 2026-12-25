@@ -22,8 +22,8 @@ pub const MODERATE_WAN_COALESCE: Duration = Duration::from_micros(2_000);
 /// Pointer coalescing interval on higher-latency WAN (`>= 20 ms` RTT): 4 ms (250 Hz).
 pub const HIGH_WAN_COALESCE: Duration = Duration::from_micros(4_000);
 
-/// Gaming Mode LAN bitrate ceiling (80 Mbps).
-pub const GAMING_LAN_BITRATE_CEILING: u32 = 80_000_000;
+/// Gaming Mode LAN bitrate ceiling (150 Mbps).
+pub const GAMING_LAN_BITRATE_CEILING: u32 = 150_000_000;
 /// Gaming Mode WAN bitrate ceiling for up to 1080p60 (25 Mbps).
 pub const GAMING_WAN_1080P60_CEILING: u32 = 25_000_000;
 /// Gaming Mode WAN bitrate ceiling for up to 1200p60 or 1080p120 (35 Mbps).
@@ -315,7 +315,7 @@ impl GamingModePolicy {
 
     /// Resolution- and refresh-aware Gaming Mode bitrate ceiling in bits/s before user-cap clamping.
     ///
-    /// - LAN (`rtt_us < 8 ms`): 80 Mbps.
+    /// - LAN (`rtt_us < 8 ms`): 150 Mbps.
     /// - WAN (`rtt_us >= 8 ms`):
     ///   - `<= 1080p60`: 25 Mbps
     ///   - `<= 1200p60` or `<= 1080p120`: 35 Mbps
@@ -647,8 +647,8 @@ mod tests {
     #[test]
     fn gaming_plan_bitrate_ceilings_across_resolutions_and_cap_clamping() {
         // Direct ceiling verification across all LAN and WAN tiers.
-        assert_eq!(GamingModePolicy::target_bitrate_ceiling(1920, 1080, 60, 2_000), 80_000_000);
-        assert_eq!(GamingModePolicy::target_bitrate_ceiling(3840, 2160, 120, 7_999), 80_000_000);
+        assert_eq!(GamingModePolicy::target_bitrate_ceiling(1920, 1080, 60, 2_000), 150_000_000);
+        assert_eq!(GamingModePolicy::target_bitrate_ceiling(3840, 2160, 120, 7_999), 150_000_000);
         assert_eq!(GamingModePolicy::target_bitrate_ceiling(1920, 1080, 60, 8_000), 25_000_000);
         assert_eq!(GamingModePolicy::target_bitrate_ceiling(1662, 1080, 60, 35_000), 25_000_000);
         assert_eq!(GamingModePolicy::target_bitrate_ceiling(1920, 1200, 60, 35_000), 35_000_000);
@@ -809,7 +809,7 @@ mod tests {
             prefer_8bit_sdr: false,
         });
         assert_eq!(qhd_lan.downscale_size, None);
-        assert_eq!(qhd_lan.bitrate_limit, 80_000_000);
+        assert_eq!(qhd_lan.bitrate_limit, 150_000_000);
 
         // 1920x1200 (<= 2.6 MP) does NOT downscale on WAN.
         assert_eq!(GamingModePolicy::wan_downscale_size(1920, 1200, 35_000), None);

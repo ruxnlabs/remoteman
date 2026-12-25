@@ -30,6 +30,7 @@ pub fn read(dpi: u32, refresh: u32) -> remoteman_core::Message {
     };
 
     const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as isize;
+    const HKEY_USERS: isize = 0x8000_0003u32 as isize;
     const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
 
     #[link(name = "advapi32")]
@@ -45,14 +46,14 @@ pub fn read(dpi: u32, refresh: u32) -> remoteman_core::Message {
         ) -> i32;
     }
 
-    fn read_reg_curve(name: &str) -> Option<[f32; 5]> {
-        let subkey: Vec<u16> = "Control Panel\\Mouse\0".encode_utf16().collect();
+    fn read_reg_curve(root: isize, subkey_str: &str, name: &str) -> Option<[f32; 5]> {
+        let subkey: Vec<u16> = subkey_str.encode_utf16().chain(std::iter::once(0)).collect();
         let value: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut buf = [0u8; 64];
         let mut len = buf.len() as u32;
         let status = unsafe {
             RegGetValueW(
-                HKEY_CURRENT_USER,
+                root,
                 subkey.as_ptr(),
                 value.as_ptr(),
                 RRF_RT_REG_BINARY,
@@ -66,6 +67,9 @@ pub fn read(dpi: u32, refresh: u32) -> remoteman_core::Message {
         }
         parse_smooth_curve(&buf[..len as usize])
     }
+
+    // Read pointer settings from the interactive input desktop rather than SYSTEM's default.
+    let _ = crate::desk::follow();
 
     let mut speed_raw: u32 = 10;
     let _ = unsafe {
@@ -89,7 +93,19 @@ pub fn read(dpi: u32, refresh: u32) -> remoteman_core::Message {
     };
 
     let (smooth_x, smooth_y) = if params[2] > 0 {
-        match (read_reg_curve("SmoothMouseXCurve"), read_reg_curve("SmoothMouseYCurve")) {
+        let (root, subkey) = if crate::desk::is_system() {
+            if let Some(sid) = crate::desk::console_user_sid() {
+                (HKEY_USERS, format!("{sid}\\Control Panel\\Mouse"))
+            } else {
+                (HKEY_CURRENT_USER, "Control Panel\\Mouse".to_string())
+            }
+        } else {
+            (HKEY_CURRENT_USER, "Control Panel\\Mouse".to_string())
+        };
+        match (
+            read_reg_curve(root, &subkey, "SmoothMouseXCurve"),
+            read_reg_curve(root, &subkey, "SmoothMouseYCurve"),
+        ) {
             (Some(x), Some(y)) => (Some(x), Some(y)),
             _ => (None, None),
         }
@@ -97,13 +113,26 @@ pub fn read(dpi: u32, refresh: u32) -> remoteman_core::Message {
         (None, None)
     };
 
+    let dpi = dpi.max(96);
+    let refresh = refresh.max(30);
+    tracing::info!(
+        speed,
+        threshold1 = params[0],
+        threshold2 = params[1],
+        accel = params[2],
+        dpi,
+        refresh,
+        smooth = smooth_x.is_some(),
+        "pointer curve"
+    );
+
     remoteman_core::Message::PointerCurve {
         speed,
         threshold1: params[0],
         threshold2: params[1],
         accel: params[2],
-        dpi: dpi.max(96),
-        refresh: refresh.max(30),
+        dpi,
+        refresh,
         smooth_x,
         smooth_y,
     }

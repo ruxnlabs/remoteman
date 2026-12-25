@@ -473,7 +473,7 @@ impl Host {
             let mut a = area.lock().unwrap();
             (a.width, a.height) = (started.width, started.height);
         }
-        let cursor = Cursor::start(cursor_apart.then(|| link.clone()), area.clone(), (!cursor_apart).then(|| drawn.clone())).inspect_err(|e| tracing::warn!("couldn't start following the cursor: {e}")).ok();
+        let cursor = Cursor::start(cursor_apart.then(|| link.clone()), area.clone(), (!cursor_apart).then(|| drawn.clone()), (!started.desktop_copy).then_some(monitor)).inspect_err(|e| tracing::warn!("couldn't start following the cursor: {e}")).ok();
         if !cursor_apart {
             tracing::info!("this client doesn't draw the pointer: it is drawn into the picture");
         }
@@ -607,7 +607,7 @@ impl Host {
         };
         match Pipeline::start(settings, second) {
             Ok((pipeline, _)) => {
-                let cursor = Cursor::start(None, area.clone(), Some(drawn)).inspect_err(|e| tracing::warn!("couldn't follow the cursor for the second display: {e}")).ok();
+                let cursor = Cursor::start(None, area.clone(), Some(drawn), Some(monitor)).inspect_err(|e| tracing::warn!("couldn't follow the cursor for the second display: {e}")).ok();
                 let mut injector = Injector::new(area);
                 self.input.devices(|d| {
                     if let Some((mut pressed, target)) = pressed {
@@ -782,10 +782,14 @@ impl Host {
             });
             match resized {
                 Ok(Some(at)) => {
+                    let scale_changed = (l.screen.scale - screen.scale).abs() > f32::EPSILON;
                     l.screen = screen;
                     l.decoders = decoders;
                     if let Some(now) = self.allowed.now.lock().unwrap().as_mut() {
                         (now.width, now.height) = (at.width, at.height);
+                    }
+                    if scale_changed {
+                        Self::send_pointer_curve_to(&l.link, screen, refresh);
                     }
                     tracing::info!(?target, monitor = l.monitor, "resized the running picture on the same monitor");
                     return;
@@ -818,17 +822,32 @@ impl Host {
         }
     }
 
+    fn send_pointer_curve_to(link: &Link, screen: Display, refresh: u32) {
+        if link.wants_pointer_curve() {
+            let dpi = (screen.scale.max(1.0) * 96.0).round() as u32;
+            link.send_message(crate::pointer_curve::read(dpi, refresh));
+        }
+    }
+
+    fn send_pointer_curve(&self, screen: Display, refresh: u32) {
+        if let Some(live) = self.live.as_ref() {
+            Self::send_pointer_curve_to(&live.link, screen, refresh);
+        }
+    }
+
     /// Start a picture for a client that already has one. The core numbers frames from 0 again
     /// when the client is told of the new picture, and what the picture is (its real size) is
     /// only known once it has started; so it starts held back, the client is told, and then
     /// it is let go.
     fn restart(&mut self, name: String, screen: Display, decoders: Vec<Mode>, cursor_apart: bool, ceiling: u32, link: Link, pressed: &mut Option<Injector>) -> Result<(), String> {
         let accept = self.start(name, screen, decoders, cursor_apart, ceiling, link.clone(), true)?;
+        let refresh = accept.refresh;
         if !link.restart(accept) {
             drop(pressed.take());
             self.end(true);
             return Ok(());
         }
+        self.send_pointer_curve(screen, refresh);
         if let Some(l) = &mut self.live {
             self.input.devices(|d| {
                 if let Some(mut pressed) = pressed.take() {
@@ -893,12 +912,7 @@ impl HostHandler for Host {
             tracing::error!("couldn't start the picture: {e}");
             self.awake = None;
         })?;
-        if let Some(live) = self.live.as_ref() {
-            if live.link.wants_pointer_curve() {
-                let dpi = (screen.scale.max(1.0) * 96.0).round() as u32;
-                live.link.send_message(crate::pointer_curve::read(dpi, accepted.refresh));
-            }
-        }
+        self.send_pointer_curve(screen, accepted.refresh);
         if !hid::supervised() {
             self.input.devices(|d| d.primary.injector.wake_pointer());
             hid::status::set("active", Some("sendinput"), None);

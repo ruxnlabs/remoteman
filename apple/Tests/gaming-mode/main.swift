@@ -70,7 +70,7 @@ private func check(_ ok: Bool, _ why: String, line: Int = #line) {
 let original = ["hevc/444/10", "av1/420/10", "hevc/420/10"]
 let sdrGamingOffer = ["av1/420/8", "hevc/420/8", "av1/420/10", "hevc/420/10"]
 
-// 1. LAN 80 Mbps preservation, SDR 8-bit ahead of 10-bit fallback, gaming hints, and restore lifecycle.
+// 1. LAN 150 Mbps preservation, SDR 8-bit ahead of 10-bit fallback, gaming hints, and restore lifecycle.
 do {
     let host = Session()
     host.wanRttUs = 2_000  // LAN (< 8 ms)
@@ -79,7 +79,7 @@ do {
     check(mode.toggle(host, now: 0) == nil && mode.state == .turningOn && host.isGamingMode, "wait for the host")
     check(host.modes == sdrGamingOffer, "SDR offers 8-bit AV1/HEVC ahead of 10-bit fallbacks")
     check(mode.pendingRestore, "pendingRestore set when changing chroma/depth")
-    check(host.requests.last?.limit == 80_000_000, "LAN preserves 80 Mbps ceiling")
+    check(host.requests.last?.limit == 150_000_000, "LAN preserves 150 Mbps ceiling")
     check(host.requests.last?.gaming == true, "sends gaming: true hint")
     check(host.requests.last?.displayOverride == nil, "LAN does not downscale Retina display")
     host.hostBitrate = 75_000_000
@@ -195,7 +195,7 @@ do {
     lanHost.bitrateLimit = 20_000_000
     var lanMode = GamingMode()
     check(lanMode.toggle(lanHost, now: 0) == nil, "LAN with 20 Mbps cap")
-    check(lanHost.requests.last?.limit == 20_000_000, "LAN Gaming Mode never raises 20 Mbps cap to 80 Mbps")
+    check(lanHost.requests.last?.limit == 20_000_000, "LAN Gaming Mode never raises 20 Mbps cap to 150 Mbps")
 
     let wanHost = Session()
     wanHost.wanRttUs = 35_000
@@ -231,7 +231,7 @@ do {
     check(GamingMode.targetCeiling(rttUs: 35_000, size: (1440, 1080, 120)) == 35_000_000, "WAN iPad Pro downscale 120 -> 35 Mbps")
     check(GamingMode.targetCeiling(rttUs: 35_000, size: (2560, 1440, 60)) == 50_000_000, "WAN 1440p60 -> 50 Mbps")
     check(GamingMode.targetCeiling(rttUs: 35_000, size: (2560, 1440, 120)) == 50_000_000, "WAN 1440p120 -> 50 Mbps")
-    check(GamingMode.targetCeiling(rttUs: 7_999, size: (1920, 1080, 60)) == 80_000_000, "LAN (<8ms) -> 80 Mbps")
+    check(GamingMode.targetCeiling(rttUs: 7_999, size: (1920, 1080, 60)) == 150_000_000, "LAN (<8ms) -> 150 Mbps")
 }
 
 // 7. WAN Retina downscale (13" / 15" MBA and iPad Pro 120 Hz) + automatic restore on turn-off.
@@ -314,11 +314,11 @@ do {
     check(mode.toggle(host, now: 0) == nil && host.modes == nil, "already 4:2:0 8-bit AV1")
     check(mode.update(host, now: 1) == nil && mode.state == .turningOn, "allow a fresh status")
     check(mode.update(host, now: 1.5) == nil && mode.state == .on, "silence after settling")
-    host.hostBitrate = 150_000_000
+    host.hostBitrate = 200_000_000
     check(mode.update(host, now: 2) == nil && mode.state == .on, "allow a transient high report")
-    host.hostBitrate = 60_000_000
+    host.hostBitrate = 100_000_000
     check(mode.update(host, now: 3) == nil && mode.state == .on, "recovered")
-    host.hostBitrate = 90_000_000
+    host.hostBitrate = 180_000_000
     check(mode.update(host, now: 12) == nil && mode.state == .on, "new grace period")
     check(mode.update(host, now: 22) != nil && mode.state == .off && !host.isGamingMode, "persistent excess ends mode")
     check(host.requests.count == 2 && host.modes == nil && host.requests.last?.limit == nil && host.requests.last?.gaming == false,
@@ -338,7 +338,7 @@ do {
     check(mode.toggle(host, now: 12) == nil, "start again")
     host.primaryChroma = 420
     host.primaryDepth = 8
-    host.hostBitrate = 100_000_000
+    host.hostBitrate = 180_000_000
     host.accepts = false
     check(mode.update(host, now: 22) != nil && mode.state == .restoreFailed && !host.isGamingMode,
           "retry failed rollback explicitly")

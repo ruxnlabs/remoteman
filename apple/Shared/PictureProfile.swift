@@ -15,7 +15,7 @@ enum PictureProfile: String, CaseIterable, Identifiable {
     /// 4:4:4 first, at the display's full rate, with room for up to 300 Mbit/s: for a fast local
     /// network.
     case best
-    /// 4:2:0, at most 120 frames a second, and a ceiling that follows the picture's size and rate,
+    /// 4:2:0, at the display's full rate, and a ceiling that follows the picture's size and rate,
     /// so that a game keeps the card and the network to itself.
     case games
 
@@ -58,7 +58,7 @@ enum PictureProfile: String, CaseIterable, Identifiable {
     }
 
     /// The most frames a second asked for; nil: as many as the display shows.
-    var refreshCap: Int? { self == .games ? 120 : nil }
+    var refreshCap: Int? { nil }
 
     /// The ceiling asked for a picture this size and rate, in bits a second; 0 leaves it to the
     /// computer.
@@ -81,14 +81,14 @@ enum PictureProfile: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 20 Mbit/s for 1920 by 1080 at 60 Hz, in step with the pixels; with the rate in step up to
+    /// 35 Mbit/s for 1920 by 1080 at 60 Hz, in step with the pixels; with the rate in step up to
     /// 60 Hz and by its square root above (twice the frames don't take twice the bits). At least
-    /// 20 Mbit/s, at most 150. Close to what Moonlight asks for by default.
+    /// 20 Mbit/s, at most 150.
     static func gamesCeiling(width: Int, height: Int, refresh: Int) -> Int {
         let pixels = Double(max(0, width) * max(0, height)) / (1920 * 1080)
         let hz = Double(max(1, refresh))
         let rate = hz <= 60 ? hz / 60 : (hz / 60).squareRoot()
-        let megabits = (20 * pixels * rate).rounded()
+        let megabits = (35 * pixels * rate).rounded()
         return Int(min(150, max(20, megabits))) * 1_000_000
     }
 

@@ -404,7 +404,7 @@ struct CursorPrediction {
             stroke = Stroke()
             return
         }
-        if let curve = hostCurve, !curve.isLinear, source == .raw {
+        if let curve = hostCurve, source == .raw {
             var predX: Double = 0, predY: Double = 0
             for d in pending.prefix(count) {
                 let s = Double(curve.scale(dx: d.dx, dy: d.dy))
@@ -643,7 +643,7 @@ struct CursorPrediction {
         let scale: Float
         if source == .raw, let curve = hostCurve {
             let base = curve.scale(dx: dx, dy: dy)
-            scale = curve.isLinear ? base : min(8.0, max(0.03, base * Float(curveTrim)))
+            scale = min(8.0, max(0.03, base * Float(curveTrim)))
             byEvent = true
         } else {
             // Only use a calibrated event curve when at least six of the last

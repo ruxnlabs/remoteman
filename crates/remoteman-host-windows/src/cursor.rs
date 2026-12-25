@@ -20,12 +20,141 @@ use std::time::{Duration, Instant};
 
 use remoteman_core::CursorShape;
 use remoteman_core::host::Link;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ, ReleaseDC};
+use windows::Win32::System::Memory::{FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile};
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HICON, ICONINFO};
+use windows::core::HSTRING;
 
 use crate::display::Area;
 
 mod shape_cache;
+
+const VDD_CURSOR_MAGIC: u32 = 0x5A56_4355;
+const VDD_CURSOR_VERSION: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VddCursorMeta {
+    magic: u32,
+    version: u32,
+    is_visible: u32,
+    position_x: i32,
+    position_y: i32,
+    position_id: u32,
+    shape_id: u32,
+    shape_type: u32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    x_hot: i32,
+    y_hot: i32,
+    sdr_white_level_x1000: u32,
+    shape_buffer_size: u32,
+    publication_sequence: u32,
+    last_update_qpc: u64,
+}
+
+const _: () = assert!(size_of::<VddCursorMeta>() == 72);
+const _: () = assert!(std::mem::offset_of!(VddCursorMeta, magic) == 0);
+const _: () = assert!(std::mem::offset_of!(VddCursorMeta, version) == 4);
+const _: () = assert!(std::mem::offset_of!(VddCursorMeta, is_visible) == 8);
+const _: () = assert!(std::mem::offset_of!(VddCursorMeta, publication_sequence) == 60);
+
+/// Combine Win32 `GetCursorInfo` visibility with the display driver's hardware-cursor state.
+/// When the driver exports `IsVisible == 0`, DWM is compositing a software cursor into the
+/// frame (or the cursor is hidden), so sending it out-of-band would draw two cursors.
+fn combine_visibility(os_visible: bool, vdd_hw_visible: Option<bool>) -> bool {
+    os_visible && vdd_hw_visible.unwrap_or(true)
+}
+
+struct VddCursor {
+    monitor: u32,
+    mapping: Option<HANDLE>,
+    view: *const VddCursorMeta,
+    next_try: Instant,
+}
+
+// SAFETY: only accessed from the single cursor polling thread.
+unsafe impl Send for VddCursor {}
+
+impl VddCursor {
+    fn new(monitor: u32) -> Self {
+        Self { monitor, mapping: None, view: std::ptr::null(), next_try: Instant::now() }
+    }
+
+    fn ensure_open(&mut self) -> bool {
+        if !self.view.is_null() {
+            return true;
+        }
+        let now = Instant::now();
+        if now < self.next_try {
+            return false;
+        }
+        self.next_try = now + Duration::from_millis(500);
+        let name = HSTRING::from(format!("Global\\RemotemanDisplay_CursorMeta_{}", self.monitor));
+        // SAFETY: read-only mapping opened by name; handles are closed on Drop.
+        let Ok(mapping) = (unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, &name) }) else {
+            return false;
+        };
+        let mapped = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size_of::<VddCursorMeta>()) };
+        if mapped.Value.is_null() {
+            unsafe {
+                let _ = CloseHandle(mapping);
+            }
+            return false;
+        }
+        self.mapping = Some(mapping);
+        self.view = mapped.Value.cast::<VddCursorMeta>();
+        true
+    }
+
+    fn hw_visible(&mut self) -> Option<bool> {
+        if !self.ensure_open() {
+            return None;
+        }
+        // SAFETY: `self.view` maps at least `size_of::<VddCursorMeta>()` bytes for read.
+        unsafe {
+            let meta = self.view;
+            let seq_ptr = &raw const (*meta).publication_sequence;
+            for _ in 0..4 {
+                let s1 = std::ptr::read_volatile(seq_ptr);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                if s1 & 1 != 0 {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let magic = std::ptr::read_volatile(&raw const (*meta).magic);
+                let version = std::ptr::read_volatile(&raw const (*meta).version);
+                let is_visible = std::ptr::read_volatile(&raw const (*meta).is_visible);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                let s2 = std::ptr::read_volatile(seq_ptr);
+                if s1 != s2 || s2 & 1 != 0 {
+                    continue;
+                }
+                if magic == VDD_CURSOR_MAGIC && version == VDD_CURSOR_VERSION {
+                    return Some(is_visible != 0);
+                }
+                return None;
+            }
+        }
+        None
+    }
+}
+
+impl Drop for VddCursor {
+    fn drop(&mut self) {
+        if !self.view.is_null() {
+            // SAFETY: view returned by MapViewOfFile.
+            let _ = unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.view.cast_mut().cast() }) };
+            self.view = std::ptr::null();
+        }
+        if let Some(mapping) = self.mapping.take() {
+            // SAFETY: handle returned by OpenFileMappingW.
+            let _ = unsafe { CloseHandle(mapping) };
+        }
+    }
+}
 
 /// The hot spot in display fractions. A point on the right or bottom edge is
 /// already outside this display, even if Windows shows the cursor there.
@@ -144,8 +273,10 @@ impl Cursor {
     /// Report the cursor to `link` for as long as this lives. `area` is where the client's
     /// display is on the Windows desktop.
     /// Report the cursor to `link` (the client draws it), or draw it into a picture through
-    /// `drawn`, or both.
-    pub fn start(link: Option<Link>, area: Arc<Mutex<Area>>, drawn: Option<Arc<Drawn>>) -> std::io::Result<Self> {
+    /// `drawn`, or both. When `vdd_monitor` is set, IddCx hardware-cursor visibility from the
+    /// display driver gates out-of-band cursor reporting so software-composited cursors are
+    /// never drawn twice.
+    pub fn start(link: Option<Link>, area: Arc<Mutex<Area>>, drawn: Option<Arc<Drawn>>, vdd_monitor: Option<u32>) -> std::io::Result<Self> {
         let wake = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let wake_thread = wake.clone();
         let thread = std::thread::Builder::new().name("cursor".into()).spawn(move || {
@@ -153,6 +284,7 @@ impl Cursor {
             let mut images = shape_cache::ShapeCache::default();
             let mut sent = None::<CursorShape>;
             let mut failed = false;
+            let mut vdd = vdd_monitor.map(VddCursor::new);
             loop {
                 {
                     let (lock, _) = &*wake_thread;
@@ -173,8 +305,10 @@ impl Cursor {
                     Ok(()) => {
                         // The core skips unstable visible samples on tracked links.
                         let motion = before.filter(|&id| after == Some(id));
+                        let vdd_hw = vdd.as_mut().and_then(VddCursor::hw_visible);
                         let showing = info.flags.0 & CURSOR_SHOWING.0 != 0;
-                        let handle = showing.then_some(info.hCursor.0 as isize);
+                        let hw_showing = combine_visibility(showing, vdd_hw);
+                        let handle = hw_showing.then_some(info.hCursor.0 as isize);
                         if let Some(shape) = images.read(handle, Instant::now(), || shape(HICON(info.hCursor.0))) {
                             // Another handle isn't always another image. Seen with a viewer
                             // running on the desktop it shows: it wears the image it is sent
@@ -196,7 +330,16 @@ impl Cursor {
                             }
                         }
                         let a = *area.lock().unwrap();
-                        let (x, y, visible) = position_on(&info, a);
+                        let (x, y, os_visible) = position_on(&info, a);
+                        let visible = combine_visibility(os_visible, vdd_hw);
+                        if !visible && sent.as_ref().is_none_or(|s| s.width > 0 || s.height > 0) {
+                            images = shape_cache::ShapeCache::default();
+                            let empty = CursorShape { width: 0, height: 0, hot_x: 0, hot_y: 0, rgba: Vec::new() };
+                            if let Some(link) = &link {
+                                link.cursor_shape(empty.clone());
+                            }
+                            sent = Some(empty);
+                        }
                         if let Some(link) = &link {
                             link.cursor_at_motion(x, y, visible, motion);
                         }
@@ -386,5 +529,14 @@ mod tests {
         let hidden = CURSORINFO { ptScreenPos: POINT { x: -4, y: 12 }, ..Default::default() };
         assert!(!position_on(&hidden, area).2);
         assert!(!position_on(&at(-8, 10), Area { width: 0, ..area }).2);
+    }
+
+    #[test]
+    fn combine_visibility_hides_when_driver_reports_software_cursor() {
+        assert!(combine_visibility(true, None));
+        assert!(combine_visibility(true, Some(true)));
+        assert!(!combine_visibility(true, Some(false)));
+        assert!(!combine_visibility(false, Some(true)));
+        assert!(!combine_visibility(false, None));
     }
 }

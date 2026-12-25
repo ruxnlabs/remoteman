@@ -36,7 +36,7 @@ struct GamingMode {
     typealias DisplayOverride = (width: Int, height: Int, scale: Float, refresh: Int)
 
     private(set) var state = State.off
-    static let ceiling = 80_000_000
+    static let ceiling = 150_000_000
     static let wanRttThresholdUs: UInt64 = 8_000
     static let wanDownscaleMaxPixels = 2_600_000
     private static let timeout = 10.0
@@ -61,7 +61,7 @@ struct GamingMode {
         rttUs >= wanRttThresholdUs
     }
 
-    /// LAN stays at 80 Mb/s; WAN scales by effective gaming resolution and frame rate so UDP
+    /// LAN stays at 150 Mb/s; WAN scales by effective gaming resolution and frame rate so UDP
     /// bursts stay tight over Internet links.
     static func targetCeiling(rttUs: UInt64, size: (width: Int, height: Int, refresh: Int)?) -> Int {
         guard isWan(rttUs: rttUs) else { return ceiling }

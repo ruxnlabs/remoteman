@@ -29,7 +29,7 @@ for p in PictureProfile.allCases {
 }
 
 // The refresh rate.
-check(PictureProfile.games.refreshCap == 120, "Games: at most 120 Hz")
+check(PictureProfile.games.refreshCap == nil, "Games: uses the display's full rate")
 check(PictureProfile.balanced.refreshCap == nil && PictureProfile.best.refreshCap == nil, "others: the display's")
 
 // The ceiling.
@@ -37,11 +37,15 @@ func mbit(_ p: PictureProfile, _ w: Int, _ h: Int, _ hz: Int) -> Int { p.ceiling
 check(mbit(.balanced, 1920, 1080, 60) == 0, "Balanced leaves it to the computer")
 check(mbit(.sharpText, 3840, 2160, 120) == 0, "Sharp Text leaves it to the computer")
 check(mbit(.best, 1920, 1080, 60) == 300, "Best Picture: 300")
-check(mbit(.games, 1920, 1080, 60) == 20, "Games 1080p60: 20, got \(mbit(.games, 1920, 1080, 60))")
-check(mbit(.games, 1920, 1080, 120) == 28, "Games 1080p120: 28, got \(mbit(.games, 1920, 1080, 120))")
-check(mbit(.games, 2560, 1440, 120) == 50, "Games 1440p120: 50, got \(mbit(.games, 2560, 1440, 120))")
-check(mbit(.games, 3840, 2160, 60) == 80, "Games 2160p60: 80, got \(mbit(.games, 3840, 2160, 60))")
-check(mbit(.games, 1280, 800, 120) == 20, "Games 1280x800 at 120: the floor, got \(mbit(.games, 1280, 800, 120))")
+check(mbit(.games, 1920, 1080, 60) == 35, "Games 1080p60: 35, got \(mbit(.games, 1920, 1080, 60))")
+check(mbit(.games, 1920, 1080, 120) == 49, "Games 1080p120: 49, got \(mbit(.games, 1920, 1080, 120))")
+check(mbit(.games, 1920, 1080, 240) == 70, "Games 1080p240: 70, got \(mbit(.games, 1920, 1080, 240))")
+check(mbit(.games, 2560, 1440, 120) == 88, "Games 1440p120: 88, got \(mbit(.games, 2560, 1440, 120))")
+check(mbit(.games, 2560, 1440, 240) == 124, "Games 1440p240: 124, got \(mbit(.games, 2560, 1440, 240))")
+check(mbit(.games, 3840, 2160, 60) == 140, "Games 2160p60: 140, got \(mbit(.games, 3840, 2160, 60))")
+check(mbit(.games, 3840, 2160, 240) == 150, "Games 2160p240: capped at 150, got \(mbit(.games, 3840, 2160, 240))")
+check(mbit(.games, 1280, 800, 120) == 24, "Games 1280x800 at 120: 24, got \(mbit(.games, 1280, 800, 120))")
+check(mbit(.games, 1280, 720, 60) == 20, "Games 1280x720 at 60: the floor, got \(mbit(.games, 1280, 720, 60))")
 check(mbit(.games, 7680, 4320, 240) == 150, "Games: at most 150")
 check(mbit(.games, 0, 0, 0) == 20, "Games: nothing known, the floor")
 

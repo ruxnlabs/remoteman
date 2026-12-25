@@ -939,7 +939,7 @@ mod tests {
         // LAN with lower 20 Mbps user cap: never raises cap, no downscale.
         let (lan_enable, lan_snap) = build_gaming_enable(base_4k, Some((3840, 2160, 120)), 2_000, 20, &decoders, sharp_order.clone(), false).unwrap();
         assert_eq!(lan_snap.downscaled, None);
-        assert_eq!(lan_snap.ceiling_bps, 80_000_000);
+        assert_eq!(lan_snap.ceiling_bps, 150_000_000);
         assert_eq!(lan_snap.active_bitrate_bps, 20_000_000);
         match lan_enable {
             Message::Configure { display, bitrate, gaming, .. } => {

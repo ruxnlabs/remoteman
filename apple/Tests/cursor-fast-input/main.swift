@@ -186,7 +186,23 @@ do {
     let sSlow = epp.scale(dx: 1, dy: 0)
     let sFast = epp.scale(dx: 30, dy: 0)
     precondition(sFast > sSlow * 2.0, "EPP curve must accelerate with count size (slow=\(sSlow), fast=\(sFast))")
-    print("PASS White-Box PointerCurve linear 0.25x/3.5x, subpixel remainder and EPP curve")
+
+    // 2d. Stale linear PointerCurve (reports 1.0x while host moves at 2.25x) converges via curveTrim.
+    var stale = CursorPrediction()
+    stale.setPointerCurve(CursorPrediction.PointerCurve(speed: 10, accel: 0))
+    stale.confirm(x: 0.5, y: 0.5, visible: true, motion: 0, width: w, height: h, now: 0)
+    var staleHostX: Double = 2000.0
+    for i in 1...12 {
+        let t = UInt64(i) * 1_000_000
+        stale.move(dx: 10, dy: 0, motion: UInt64(i), now: t, source: .raw, inputNs: t)
+        staleHostX += 22.5
+        stale.confirm(x: Float(staleHostX / Double(w)), y: 0.5, visible: true, motion: UInt64(i), width: w, height: h, now: t)
+    }
+    let tFinal: UInt64 = 13_000_000
+    stale.move(dx: 10, dy: 0, motion: 13, now: tFinal, source: .raw, inputNs: tFinal)
+    let stalePredDx = Double(stale.position(now: tFinal)!.x) * Double(w) - staleHostX
+    precondition(abs(stalePredDx - 22.5) <= 22.5 * 0.15, "stale linear curveTrim should converge near 22.5 px, got \(stalePredDx)")
+    print("PASS White-Box PointerCurve linear 0.25x/3.5x, subpixel remainder, stale trim and EPP curve")
 }
 
 // MARK: 3. CursorPrediction bugfix regressions (burst speed, adaptive RTT timeout, no amnesia)

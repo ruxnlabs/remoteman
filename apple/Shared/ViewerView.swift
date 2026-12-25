@@ -154,7 +154,14 @@ final class RefreshMeter {
             on = false
             if let c = connected { NotificationCenter.default.removeObserver(c) }
             connected = nil
-            GCMouse.mice().forEach { $0.mouseInput?.mouseMovedHandler = nil }
+            GCMouse.mice().forEach { mouse in
+                guard let input = mouse.mouseInput else { return }
+                input.mouseMovedHandler = nil
+                input.leftButton.pressedChangedHandler = nil
+                input.rightButton?.pressedChangedHandler = nil
+                input.middleButton?.pressedChangedHandler = nil
+                input.auxiliaryButtons?.forEach { $0.pressedChangedHandler = nil }
+            }
             lock.withLock {
                 captureID = nil
                 client = nil
@@ -196,6 +203,17 @@ final class RefreshMeter {
         private func attach(_ mouse: GCMouse) {
             guard let captureID = lock.withLock({ self.captureID }) else { return }
             mouse.handlerQueue = queue
+            let noteButton: GCControllerButtonValueChangedHandler = { [weak self] _, _, _ in
+                guard let self else { return }
+                let now = DispatchTime.now().uptimeNanoseconds
+                self.lock.withLock {
+                    if self.captureID == captureID { self.lastNs = now }
+                }
+            }
+            mouse.mouseInput?.leftButton.pressedChangedHandler = noteButton
+            mouse.mouseInput?.rightButton?.pressedChangedHandler = noteButton
+            mouse.mouseInput?.middleButton?.pressedChangedHandler = noteButton
+            mouse.mouseInput?.auxiliaryButtons?.forEach { $0.pressedChangedHandler = noteButton }
             mouse.mouseInput?.mouseMovedHandler = { [weak self] _, dx, dy in
                 guard let self, dx != 0 || dy != 0 else { return }
                 let now = DispatchTime.now().uptimeNanoseconds
@@ -252,8 +270,8 @@ final class RefreshMeter {
         // Send each relative move exactly once. Only the overlay sees the estimate.
         private func send(dx: Float, dy: Float, source: CursorPrediction.Source, now: UInt64) {
             guard let client else { return }
-            guard let captureID, let output, hostCursorVisible, prediction.anchored else {
-                // Hidden cursor (3D FPS mouselook) or unanchored capture: send cumulative
+            guard let captureID, let output, hostCursorVisible else {
+                // Hidden cursor (3D FPS mouselook) or no cursor feedback: send cumulative
                 // unreliable PointerBy datagrams (zero HoL blocking, recovers arbitrary lost bursts).
                 client.pointerByFps(dx, dy)
                 return
@@ -261,10 +279,12 @@ final class RefreshMeter {
             let motion = client.trackedPointerBy(dx: dx, dy: dy)
             if motion == 0 {
                 prediction.reset()
-            } else {
+            } else if prediction.anchored {
                 prediction.move(dx: dx, dy: dy, motion: motion, now: now, source: source)
                 if let point = prediction.position(now: now), let stamp = stamp(),
                    output.moveCapturedCursor(x: point.x, y: point.y, stamp: stamp) { return }
+            } else {
+                return
             }
             guard !redrawPending, let redraw else { return }
             redrawPending = true
@@ -284,10 +304,12 @@ final class RefreshMeter {
             lock.withLock {
                 if client === target {
                     flushLocked()
-                    if down, hostCursorVisible, prediction.anchored {
+                    if down, hostCursorVisible, output != nil {
                         let id = target.trackedButton(button)
-                        if id == 0 { prediction.markClick() }
-                        else { prediction.markClick(id: id) }
+                        if prediction.anchored {
+                            if id == 0 { prediction.markClick() }
+                            else { prediction.markClick(id: id) }
+                        }
                         return
                     }
                 }
@@ -439,6 +461,8 @@ final class RefreshMeter {
             // display that shape belongs to another window (possibly this viewer itself).
             if session.pointerHere, session.client?.host.os == "macos", session.hostCursorAt?.visible != true {
                 hostCursor = .arrow
+            } else if session.pointerHere, session.input != nil, session.client?.host.os == "windows", session.hostCursorAt?.visible == false {
+                hostCursor = Self.noCursor
             } else if let known = session.hostCursor {
                 if let c = known, let r = renderer, let v = r.videoSize, v.width > 0 {
                     // The image is in the host display's pixels; draw it at the size it has there.
