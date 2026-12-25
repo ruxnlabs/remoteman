@@ -675,7 +675,7 @@ final class ViewerSession: ObservableObject {
     /// The ceiling this device asked for (0: the host chooses).
     @Published private(set) var bitrateLimit = 0
     private var manualBitrate = false
-    private(set) var activeProfile: PictureProfile = .balanced
+    @Published private(set) var activeProfile: PictureProfile = .auto
     private static let viewOnlyNotice = ViewerText(
         "View only: this computer shows its screen but takes no input from this device.",
         "Die VM zeigt ihren Bildschirm im Ansichtsmodus und nimmt keine Eingaben von diesem Gerät an."
@@ -1105,9 +1105,106 @@ final class ViewerSession: ObservableObject {
         return true
     }
 
+    /// Converts hardware decoder token names into `configure` message mode dictionaries.
+    static func decoderModes(for names: [String]) -> [[String: Any]] {
+        names.compactMap { name -> [String: Any]? in
+            switch name {
+            case "av1": return ["codec": "av1", "chroma": "420", "depth": 10]
+            case "av1_8": return ["codec": "av1", "chroma": "420", "depth": 8]
+            case "hevc444": return ["codec": "hevc", "chroma": "444", "depth": 10]
+            case "hevc": return ["codec": "hevc", "chroma": "420", "depth": 10]
+            case "hevc_8": return ["codec": "hevc", "chroma": "420", "depth": 8]
+            default: return nil
+            }
+        }
+    }
+
+    /// Builds a Gaming-compatible 4:2:0 decoder list ordered by `profile`, keeping 8-bit SDR
+    /// ahead of 10-bit fallbacks when not in HDR.
+    static func gamingDecoderModes(for profile: PictureProfile, hdr: Bool) -> [[String: Any]] {
+        let ordered = profile.order(hardwareDecoders)
+        var codecs: [String] = []
+        var hasTen: Set<String> = []
+        var hasEight: Set<String> = []
+        for name in ordered {
+            switch name {
+            case "av1":
+                if !codecs.contains("av1") { codecs.append("av1") }
+                hasTen.insert("av1")
+            case "av1_8":
+                if !codecs.contains("av1") { codecs.append("av1") }
+                hasEight.insert("av1")
+            case "hevc":
+                if !codecs.contains("hevc") { codecs.append("hevc") }
+                hasTen.insert("hevc")
+            case "hevc_8":
+                if !codecs.contains("hevc") { codecs.append("hevc") }
+                hasEight.insert("hevc")
+            default:
+                break
+            }
+        }
+        var out: [[String: Any]] = []
+        if !hdr {
+            for codec in codecs {
+                out.append(["codec": codec, "chroma": "420", "depth": 8])
+            }
+        }
+        for codec in codecs where hasTen.contains(codec) {
+            out.append(["codec": codec, "chroma": "420", "depth": 10])
+        }
+        if out.isEmpty {
+            for codec in codecs where hasEight.contains(codec) {
+                out.append(["codec": codec, "chroma": "420", "depth": 8])
+            }
+        }
+        return out
+    }
+
+    /// Switches the active video format live via `configure` without dropping the session.
+    /// When `exitGamingMode` is true (e.g. picking HEVC 4:4:4 while Gaming Mode is active),
+    /// atomically clears Gaming Mode, restores any temporary bitrate cap and display override,
+    /// and sends the new format's decoders in one message. When Gaming Mode stays active, keeps
+    /// bitrate and display overrides intact while updating `initialDecoders` to the new choice.
+    @discardableResult
+    func applyPictureProfile(_ profile: PictureProfile, exitGamingMode: Bool = false) -> Bool {
+        guard case .streaming = state, has("configure"), let client else { return false }
+        let ordered = profile.order(Self.hardwareDecoders)
+        guard !ordered.isEmpty else { return false }
+
+        if exitGamingMode {
+            let modes = Self.decoderModes(for: ordered)
+            guard !modes.isEmpty else { return false }
+            guard configurePicture(decoders: modes, temporaryLimit: nil, gaming: false, displayOverride: nil) else {
+                return false
+            }
+            activeProfile = profile
+            initialDecoders = ordered
+            return true
+        }
+
+        if isGamingMode {
+            let modes = Self.gamingDecoderModes(for: profile, hdr: streamHDR)
+            guard !modes.isEmpty else { return false }
+            guard client.send(["t": "configure", "decoders": modes, "gaming": true]) else { return false }
+            activeProfile = profile
+            initialDecoders = ordered
+            return true
+        }
+
+        let modes = Self.decoderModes(for: ordered)
+        guard !modes.isEmpty else { return false }
+        guard configurePicture(decoders: modes, temporaryLimit: nil, gaming: nil, displayOverride: nil) else {
+            return false
+        }
+        activeProfile = profile
+        initialDecoders = ordered
+        return true
+    }
+
     private func preferredBitrate(for d: Display) -> Int {
         let chosen = BitrateCap.saved(for: target) * 1_000_000
-        var bits = chosen > 0 ? chosen : activeProfile.ceiling(width: d.width, height: d.height, refresh: d.refresh)
+        var bits = chosen
         #if os(iOS)
             if Self.onMobileData, ViewerPrefs.saveData, bits == 0 || bits > ViewerPrefs.mobileLimit {
                 bits = ViewerPrefs.mobileLimit
@@ -1345,12 +1442,10 @@ final class ViewerSession: ObservableObject {
         #endif
     }
 
-    /// What is asked of a computer for this screen: the size chosen for it, and no faster than
-    /// its picture profile wants.
+    /// What is asked of a computer for this screen: the size chosen for it.
     static func asked(_ display: Display, for target: String, profile: PictureProfile) -> Display {
-        var d = PictureSize.saved(for: target).fit(display)
-        if let cap = profile.refreshCap { d.refresh = min(d.refresh, cap) }
-        return d
+        let _ = profile
+        return PictureSize.saved(for: target).fit(display)
     }
 
     /// Forget a computer's key, so that it has to be paired again. `host` as given to connect.

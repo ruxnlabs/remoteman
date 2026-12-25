@@ -66,6 +66,10 @@ final class SessionGamingController: ObservableObject {
         sync(session: session)
     }
 
+    func resetForFormatChange(session: ViewerSession) {
+        reset(session: session)
+    }
+
     private func update(session: ViewerSession) {
         guard case .streaming = session.state else { return }
         guard gaming.state != .off || gaming.pendingRestore else { return }
@@ -439,11 +443,33 @@ struct SessionScreen: View {
                     Row(title: "Display") { RowValue(text: placement.wrappedValue.label, chevron: true) }
                 }
                 Menu {
+                    Picker("Video format", selection: Binding(
+                        get: { session.activeProfile },
+                        set: { format in
+                            let exitGaming = format == .hevc444 && gaming.state != .off
+                            if session.applyPictureProfile(format, exitGamingMode: exitGaming) {
+                                ViewerPrefs.saveProfile(format, for: session.target)
+                                if exitGaming {
+                                    gaming.resetForFormatChange(session: session)
+                                    session.notice = "Gaming Mode turned off for HEVC 4:4:4."
+                                }
+                            } else if exitGaming {
+                                session.notice = "Could not switch to HEVC 4:4:4."
+                            }
+                        }
+                    )) {
+                        ForEach(PictureProfile.allCases) { Text($0.label).tag($0) }
+                    }
+                } label: {
+                    Row(title: "Video format") { RowValue(text: session.activeProfile.label, chevron: true) }
+                }
+                .available(session.has("configure"))
+                Menu {
                     Picker("The most the picture may use", selection: Binding(get: { session.bitrateLimit }, set: { session.setBitrateLimit($0) })) {
                         ForEach(PictureMenu.limits, id: \.self) { Text(PictureMenu.label($0)).tag($0) }
                     }
                 } label: {
-                    Row(title: "Picture") { RowValue(text: PictureMenu.label(session.bitrateLimit), chevron: true) }
+                    Row(title: "Bitrate limit") { RowValue(text: PictureMenu.label(session.bitrateLimit), chevron: true) }
                 }
                 .available(Features.bitrateLimit && session.has("configure"))
                 ChoiceRow(title: "Touch", value: $touchMode, choices: [("direct", "Direct"), ("trackpad", "Trackpad")])
@@ -630,6 +656,15 @@ struct PictureMenu: View {
     static let limits = [0, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
     static func label(_ bits: Int) -> String { bits == 0 ? "Automatic" : "Up to \(bits / 1_000_000) Mb/s" }
 
+    private var gamingTitle: String {
+        switch gaming.state {
+        case .turningOn: return "Starting Gaming Mode…"
+        case .turningOff: return "Restoring picture settings…"
+        case .restoreFailed: return "Retry restoring picture settings"
+        case .on, .off: return "Gaming Mode"
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Button {
@@ -638,9 +673,9 @@ struct PictureMenu: View {
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint)
-                        .opacity(gaming.isActive ? 1 : 0).frame(width: 20)
+                        .opacity(gaming.state == .on ? 1 : 0).frame(width: 20)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("Gaming Mode").font(Theme.body).foregroundStyle(Theme.label)
+                        Text(gamingTitle).font(Theme.body).foregroundStyle(Theme.label)
                         Text(session.streamHDR ? "4:2:0, 10-bit HDR, low latency" : "4:2:0, 8-bit SDR, low latency")
                             .font(.system(size: 13)).foregroundStyle(Theme.secondary)
                     }
@@ -649,8 +684,39 @@ struct PictureMenu: View {
                 .padding(.horizontal, 12).frame(minHeight: 46)
             }
             .buttonStyle(.plain)
+            .disabled(gaming.state == .turningOn || gaming.state == .turningOff)
             Divider().padding(.vertical, 4)
-            Text("The most the picture may use").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
+            Text("Video format").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
+                .padding(.horizontal, 12).padding(.vertical, 6)
+            ForEach(PictureProfile.allCases) { format in
+                Button {
+                    Haptics.choice()
+                    let exitGaming = format == .hevc444 && gaming.state != .off
+                    if format != session.activeProfile || exitGaming {
+                        if session.applyPictureProfile(format, exitGamingMode: exitGaming) {
+                            ViewerPrefs.saveProfile(format, for: session.target)
+                            if exitGaming {
+                                gaming.resetForFormatChange(session: session)
+                                session.notice = "Gaming Mode turned off for HEVC 4:4:4."
+                            }
+                        } else if exitGaming {
+                            session.notice = "Could not switch to HEVC 4:4:4."
+                        }
+                    }
+                    dismiss()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint)
+                            .opacity(session.activeProfile == format ? 1 : 0).frame(width: 20)
+                        Text(format.label).font(Theme.body).foregroundStyle(Theme.label)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 46)
+                }
+                .buttonStyle(.plain)
+            }
+            Divider().padding(.vertical, 4)
+            Text("Bitrate limit").font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.secondary)
                 .padding(.horizontal, 12).padding(.vertical, 6)
             ForEach(Self.limits, id: \.self) { bits in
                 Button {

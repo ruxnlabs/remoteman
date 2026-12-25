@@ -105,7 +105,7 @@ struct ComputerSettingsScreen: View {
                             )
                             .id(sideChanged)
                             ChoiceRow(
-                                title: "Picture",
+                                title: "Video format",
                                 value: Binding(
                                     get: { ViewerPrefs.ownProfile(for: target(c))?.rawValue ?? "" },
                                     set: { v in
@@ -333,7 +333,14 @@ struct SettingsScreen: View {
                         Row(title: "Show the session handle", last: true) { Toggle("", isOn: $showHandle).labelsHidden() }
                     }
                     InsetGroup(header: "Picture and sound") {
-                        ChoiceRow(title: "Picture", value: $quality, choices: PictureProfile.allCases.map { ($0.rawValue, $0.label) })
+                        ChoiceRow(
+                            title: "Video format",
+                            value: Binding(
+                                get: { PictureProfile(rawValue: quality)?.rawValue ?? PictureProfile.auto.rawValue },
+                                set: { quality = PictureProfile(rawValue: $0)?.rawValue ?? PictureProfile.auto.rawValue }
+                            ),
+                            choices: PictureProfile.allCases.map { ($0.rawValue, $0.label) }
+                        )
                             .available(Features.pictureQuality)
                         ChoiceRow(
                             title: "On mobile data",

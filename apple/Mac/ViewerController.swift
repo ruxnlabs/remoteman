@@ -1541,7 +1541,7 @@ final class ViewerController {
             }
         }()
 
-        let profile = hostKey.isEmpty ? ViewerPrefs.profile : ViewerPrefs.profile(for: hostKey)
+        let profile = hasPicture ? session.activeProfile : (hostKey.isEmpty ? ViewerPrefs.profile : ViewerPrefs.profile(for: hostKey))
         let adaptOn = hostKey.isEmpty ? true : ViewerSession.Adapt.saved(for: hostKey)
         let maxHz = overlay.window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
 
@@ -1803,9 +1803,29 @@ final class ViewerController {
                let c = activeComputer
             {
                 let hostKey = ViewerSession.key(for: c.address)
-                let prev = ViewerPrefs.profile(for: hostKey)
-                ViewerPrefs.saveProfile(profile, for: hostKey)
-                if profile != prev { reconnect(rejoin: true) }
+                let prev = hasPicture ? session.activeProfile : ViewerPrefs.profile(for: hostKey)
+                let gamingActive = gaming.state != .off || gaming.pendingRestore
+                let exitGaming = profile == .hevc444 && gamingActive
+                if profile != prev || exitGaming {
+                    if hasPicture && session.has("configure") {
+                        if session.applyPictureProfile(profile, exitGamingMode: exitGaming) {
+                            ViewerPrefs.saveProfile(profile, for: hostKey)
+                            if exitGaming {
+                                gaming = GamingMode()
+                                syncGamingModeState()
+                                session.notice = "Gaming Mode turned off for HEVC 4:4:4."
+                            }
+                        } else if !exitGaming {
+                            ViewerPrefs.saveProfile(profile, for: hostKey)
+                            reconnect(rejoin: true)
+                        } else {
+                            session.notice = "Could not switch to HEVC 4:4:4."
+                        }
+                    } else {
+                        ViewerPrefs.saveProfile(profile, for: hostKey)
+                        reconnect(rejoin: true)
+                    }
+                }
             }
         case "gaming-mode":
             if hasPicture, session.has("configure") {
