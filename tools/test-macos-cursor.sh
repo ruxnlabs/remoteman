@@ -14,3 +14,7 @@ xcrun --sdk macosx swiftc Shared/HIDKeys.swift \
 xcrun --sdk macosx swiftc Mac/AbsoluteCursor.swift \
     Tests/cursor-absolute/main.swift -o "$tmp/cursor-absolute"
 "$tmp/cursor-absolute"
+xcrun --sdk macosx swiftc -framework IOKit \
+    Mac/RawHidMouse.swift Shared/CursorAlpha.swift \
+    Tests/raw-hid-mouse/main.swift -o "$tmp/raw-hid-mouse"
+"$tmp/raw-hid-mouse"

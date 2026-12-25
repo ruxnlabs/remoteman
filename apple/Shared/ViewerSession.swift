@@ -2144,7 +2144,7 @@ final class ViewerSession: ObservableObject {
             private let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("Logs/remoteman-viewer.log")
             private var handle: FileHandle?
             private var half = false
-            private var mouse = (said: 0, sent: 0)
+            private var mouse = RawMouse.Counts()
             private var pendingPresentation = VideoRenderer.PresentationTelemetry()
             private let stamp: ISO8601DateFormatter = {
                 let f = ISO8601DateFormatter()
@@ -2200,7 +2200,7 @@ final class ViewerSession: ObservableObject {
                     + " gap_p99=\(f(gapP99, 2))ms gap_max=\(f(gapMax, 2))ms grid_runs=\(gridStr)"
                     + " metalfx=\(pres.metalFX ? 1 : 0) inflight_max=\(pres.inFlightLimit)"
                     + timing
-                    + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent)\n"
+                    + " mouse_said=\(mouse.said) mouse_sent=\(mouse.sent) mouse_hid=\(mouse.hid) mouse_gc=\(mouse.gc) mouse_fps=\(mouse.fps) mouse_tracked=\(mouse.tracked)\n"
                 if handle == nil {
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
                     if size > 4_000_000 { try? FileManager.default.removeItem(at: url) }

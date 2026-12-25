@@ -142,7 +142,8 @@ final class CoreClient: SharingLink {
                 : { ctx, rgba, width, height, hotX, hotY in
                     let me = Unmanaged<CoreClient>.fromOpaque(ctx!).takeUnretainedValue()
                     var image: CGImage?
-                    if let rgba, width > 0, height > 0 {
+                    if let rgba, width > 0, height > 0,
+                       CursorAlpha.hasVisiblePixel(rgba, count: Int(width) * Int(height) * 4) {
                         let data = Data(bytes: rgba, count: Int(width) * Int(height) * 4)
                         if let provider = CGDataProvider(data: data as CFData) {
                             image = CGImage(
