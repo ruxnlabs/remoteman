@@ -1,6 +1,6 @@
 //! The pages: the computers (paired and nearby), connecting and the pages that say why there is
-//! no session, Settings, and one computer's settings, beside the sidebar. The words are the
-//! design's (docs/design/windows/Viewer*.dc.html), as the WinUI view had them; the look is
+//! no session, Settings, and one computer's settings, inside `remoteman_ui::shell`. The words are
+//! the design's (docs/design/windows/Viewer*.dc.html), as the WinUI view had them; the look is
 //! Guesthouse's (remoteman-ui).
 
 use gpui::{
@@ -8,9 +8,8 @@ use gpui::{
     Styled, StyledImage, Window, div, img, px, rgba,
 };
 use remoteman_ui::app_window::{MenuItem, button, button_named, caption, dropdown, icon_button, menu, page_title, row, section, switch, words};
-use remoteman_ui::app_window::{nav_item, sidebar};
 use remoteman_ui::components::{BtnKind, pill_badge};
-use remoteman_ui::{Palette, drive, text_input};
+use remoteman_ui::{Palette, drive, shell, text_input};
 use serde_json::{Value, json};
 
 use crate::view::{J, Viewer, cmd, pc};
@@ -18,69 +17,120 @@ use crate::view::{J, Viewer, cmd, pc};
 use crate::localized_format;
 use crate::view::label;
 
-/// The thumbnail's colour for a computer's system.
-fn thumb(os: &str) -> Rgba {
+/// Guesthouse's OS icon tile tint for a computer's system.
+pub(crate) fn os_tint(os: &str) -> Rgba {
     match os.to_lowercase().as_str() {
-        "linux" => rgba(0x1E2A44FF),
-        "macos" | "mac" | "darwin" => rgba(0x3A3550FF),
-        "windows" => rgba(0x243B3AFF),
-        _ => rgba(0x333333FF),
+        "windows" => rgba(0x1e66f5ff),
+        "linux" => rgba(0xfe640bff),
+        "macos" | "mac" | "darwin" => rgba(0x7287fdff),
+        _ => rgba(0x179299ff),
     }
 }
 
-/// The window under the titlebar: the sidebar and the page.
-pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, foreground: Option<AnyElement>) -> AnyElement {
-    let p = v.palette;
-    let kind = v.state.o("screen").s("kind").to_owned();
-    let on_settings = kind == "settings" || foreground.is_some();
-    // The Mac's page of its own settings stands in for the launcher's state while it is open.
-    let platform_page = cfg!(target_os = "macos") && foreground.is_some();
-    // A Mac's session window is the picture alone.
-    let side = (!v.state.b("sessionWindow")).then(|| {
-        let to_computers = cx.listener(move |v, _: &ClickEvent, window, cx| match v.state.o("screen").s("kind") {
-            _ if platform_page => v.command(&cmd("computers", Value::Null), window, cx),
-            "" | "computers" => {}
-            "connecting" => v.command(&cmd("cancel-connect", Value::Null), window, cx),
-            _ => v.command(&cmd("back", Value::Null), window, cx),
-        });
-        let mut items = vec![nav_item("computers", label("Computers", "Computer"), !on_settings, &p, to_computers).into_any_element()];
-        items.push(nav_item("settings", label("Settings", "Einstellungen"), on_settings, &p, Viewer::act(cx, "settings", Value::Null)).into_any_element());
-        items.push(div().flex_1().into_any_element());
-        if let Some(notice) = sidebar_update_notice(cx, v.state.o("settings").get("updates").filter(|u| u.is_object()), &p) {
-            items.push(notice);
-        }
-        items.push(button("about", label("About remoteman", "Über remoteman"), BtnKind::Ghost, true, &p, Viewer::act(cx, "about", Value::Null)));
-        sidebar(items, &p)
-    });
-    let main = div().flex_1().min_w_0().h_full();
-    let main = if let Some(page) = foreground {
-        main.child(page)
-    } else {
-        let page = match kind.as_str() {
-            "connecting" | "problem" => status(v, window, cx),
-            "settings" => scroll(settings(v, cx), &p),
-            "computer" => scroll(computer(v, window, cx), &p),
-            _ => computers(v, cx),
-        };
-        main.bg(p.main_bg).child(page)
-    };
-    div().flex_1().min_h_0().flex().children(side).child(main).into_any_element()
+/// Short glyph shown inside an OS icon tile when no live thumbnail is available.
+pub(crate) fn os_glyph(os: &str) -> &'static str {
+    match os.to_lowercase().as_str() {
+        "windows" => "W",
+        "linux" => "L",
+        "macos" | "mac" | "darwin" => "M",
+        _ => "C",
+    }
 }
 
-/// A page that scrolls, as wide as reads well.
+/// Neutral dark surface behind computer preview cards.
+fn preview_bg() -> Rgba {
+    rgba(0x0a0a0bff)
+}
+
+/// The active page under the unified title bar (the single `main_bg` layer belongs to `shell_window`).
+pub fn body(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>, foreground: Option<AnyElement>) -> AnyElement {
+    let p = v.palette;
+    if let Some(page) = foreground {
+        return div().size_full().min_w_0().child(page).into_any_element();
+    }
+    let kind = v.state.o("screen").s("kind").to_owned();
+    let page = match kind.as_str() {
+        "connecting" | "problem" => status(v, window, cx),
+        "settings" => scroll(settings(v, cx), &p),
+        "computer" => scroll(computer(v, window, cx), &p),
+        _ => computers(v, cx),
+    };
+    div().size_full().min_w_0().child(page).into_any_element()
+}
+
+/// Floating bottom switcher bar for paired computers, with a trailing `+` button to pair another.
+pub fn floating_bar(v: &Viewer, cx: &mut Context<Viewer>) -> Option<Div> {
+    if v.state.b("sessionWindow") || v.failed.is_some() {
+        return None;
+    }
+    let computers = v.state.a("computers");
+    if computers.is_empty() {
+        return None;
+    }
+    let p = v.palette;
+    let kind = v.state.o("screen").s("kind");
+    let screen_addr = v.state.o("screen").s("address");
+    let items: Vec<shell::FloatingBarItem> = computers
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let name = c.s("name").to_owned();
+            let address = c.s("address").to_owned();
+            let reach = c.s("reach");
+            let selected = (kind == "computer" && screen_addr == address)
+                || (matches!(kind, "" | "computers") && v.selected == address);
+            let dot = if c.b("connected") || reach == "online" {
+                Some(p.live)
+            } else if reach == "asleep" {
+                Some(p.amber)
+            } else if reach == "unreachable" {
+                Some(p.red)
+            } else {
+                None
+            };
+            let target = address.clone();
+            let view = cx.entity().downgrade();
+            shell::FloatingBarItem {
+                id: format!("computer-{i}"),
+                label: Some(name.clone()),
+                aria_label: name,
+                icon: Some(shell::icon_tile(os_tint(c.s("os")), os_glyph(c.s("os")), 24.0, false).into_any_element()),
+                status_dot: dot,
+                selected,
+                muted: reach == "unreachable",
+                on_click: std::rc::Rc::new(move |_, window, cx| {
+                    let _ = view.update(cx, |v, cx| {
+                        v.selected.clone_from(&target);
+                        v.command(&cmd("connect", json!({"address": target})), window, cx);
+                    });
+                }),
+            }
+        })
+        .collect();
+    let trailing = shell::round_button("bar-pair", "+", label("Pair a computer", "Computer koppeln"), false, &p, Viewer::act(cx, "pair", Value::Null));
+    Some(shell::floating_bar(items, Some(trailing.into_any_element()), shell::FLOATING_BAR_OFFSET, &p))
+}
+
+/// A page that scrolls, as wide as reads well, with room at the bottom to clear the floating bar.
 fn scroll(children: Vec<AnyElement>, _p: &Palette) -> AnyElement {
     div()
         .id("page")
         .size_full()
         .overflow_y_scroll()
-        .child(div().w_full().max_w(px(880.0)).mx_auto().px(px(32.0)).pt(px(20.0)).pb(px(32.0)).flex().flex_col().gap(px(18.0)).children(children))
+        .child(div().w_full().max_w(px(880.0)).mx_auto().px(px(32.0)).pt(px(20.0)).pb(px(88.0)).flex().flex_col().gap(px(18.0)).children(children))
         .into_any_element()
 }
 
-/// A heading over a group, in the cards' style.
+/// A section heading above a group of cards, in Guesthouse's sentence-case style.
 fn heading(text: &str, p: &Palette) -> AnyElement {
     drive::text(text);
-    div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child(text.to_uppercase()).into_any_element()
+    div()
+        .pl(px(6.0))
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(p.text)
+        .child(text.to_owned())
+        .into_any_element()
 }
 
 /// A settings row whose control may not be available yet: greyed, with a tag saying so.
@@ -144,6 +194,9 @@ fn computers(v: &mut Viewer, cx: &mut Context<Viewer>) -> AnyElement {
     let cards: Vec<AnyElement> = list.iter().enumerate().map(|(i, c)| card(v, cx, i, c)).collect();
     let grid = div().grid().grid_cols(3).gap(px(12.0)).children(cards);
     let mut contents = vec![head.into_any_element()];
+    if let Some(notice) = update_notice_banner(cx, v.state.o("settings").get("updates").filter(|u| u.is_object()), &p) {
+        contents.push(notice);
+    }
     // Only computers on the network and none paired: no empty heading above them.
     if !list.is_empty() {
         contents.push(div().flex().flex_col().gap(px(8.0)).child(heading(label("Paired computers", "Gekoppelte Computer"), &p)).child(grid).into_any_element());
@@ -189,13 +242,17 @@ fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement
     let address = c.s("address").to_owned();
     let reach = c.s("reach");
     drive::text(&name);
-    let tag = div().px(px(8.0)).py(px(2.0)).rounded(px(4.0)).bg(rgba(0x00000073)).text_size(px(12.0)).text_color(rgba(0xFFFFFFFF)).child(c.s("os_name").to_owned());
+    let tag = div().px(px(8.0)).py(px(2.0)).rounded_full().bg(rgba(0x00000080)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(rgba(0xFFFFFFFF)).child(c.s("os_name").to_owned());
     let preview = v.platform.thumbnail(c.s("id")).map(|picture| {
-        img(picture).absolute().top_0().left_0().size_full().rounded(px(8.0)).object_fit(ObjectFit::Cover)
+        img(picture).absolute().top_0().left_0().size_full().rounded(px(10.0)).object_fit(ObjectFit::Cover)
+    });
+    let has_preview = preview.is_some();
+    let fallback = (!has_preview).then(|| {
+        div().absolute().inset_0().flex().items_center().justify_center().child(shell::icon_tile(os_tint(c.s("os")), os_glyph(c.s("os")), 44.0, false))
     });
     // Cover can draw past the image's layout box. Keep that crop inside the preview so the
     // card outline and the other content stay outside the image's paint bounds.
-    let thumbnail = div().relative().h(px(112.0)).flex_shrink_0().rounded(px(8.0)).overflow_hidden().bg(thumb(c.s("os"))).p(px(10.0)).flex().items_end().children(preview).child(tag);
+    let thumbnail = div().relative().h(px(116.0)).flex_shrink_0().rounded(px(10.0)).overflow_hidden().bg(preview_bg()).p(px(10.0)).flex().items_end().children(fallback).children(preview).child(div().relative().child(tag));
     let state = match reach {
         "unreachable" => label("Not reachable", "Nicht erreichbar"),
         "asleep" => label("Asleep", "Im Ruhezustand"),
@@ -212,11 +269,15 @@ fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement
         u[..1].make_ascii_uppercase();
         u
     };
-    let dot = match reach {
-        "online" => p.green,
-        "unreachable" => p.red,
-        "asleep" => p.amber,
-        _ => p.muted,
+    let dot = if c.b("connected") {
+        p.live
+    } else {
+        match reach {
+            "online" => p.live,
+            "unreachable" => p.red,
+            "asleep" => p.amber,
+            _ => p.muted,
+        }
     };
     let about = div()
         .flex()
@@ -261,7 +322,7 @@ fn card(v: &Viewer, cx: &mut Context<Viewer>, i: usize, c: &Value) -> AnyElement
     div()
         .id(SharedString::from(format!("card-{i}")))
         .min_w_0()
-        .rounded(px(12.0))
+        .rounded(px(18.0))
         .bg(p.card_bg)
         .border_1()
         .border_color(if selected { p.accent } else { p.border })
@@ -464,8 +525,11 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             &p,
         )
     });
-    let mut page = vec![
-        head,
+    let mut page = vec![head];
+    if let Some(notice) = update_notice_banner(cx, s.get("updates").filter(|u| u.is_object()), &p) {
+        page.push(notice);
+    }
+    page.extend([
         section(
             Some(label("Session window", "Sitzungsfenster")),
             vec![
@@ -570,7 +634,7 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
             ],
             &p,
         ),
-    ];
+    ]);
     if let Some(look) = look {
         page.insert(1, look);
     }
@@ -615,8 +679,8 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
     page
 }
 
-/// Compact update card in the sidebar when a newer version is available and not dismissed.
-fn sidebar_update_notice(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyElement> {
+/// Inline update banner card shown at the top of Computers and Settings when a newer version is available.
+fn update_notice_banner(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyElement> {
     let u = u?;
     if !u.b("sidebar_notice") {
         return None;
@@ -647,25 +711,36 @@ fn sidebar_update_notice(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -
     let mut actions: Vec<AnyElement> = Vec::new();
     if !busy && (u.b("can") || u.b("failed")) {
         let lbl = if u.b("failed") { "Try again" } else { "Install" };
-        actions.push(button("sidebar-update-install", lbl, BtnKind::Primary, true, p, Viewer::act(cx, "update-install", Value::Null)));
+        actions.push(button("update-notice-install", lbl, BtnKind::Primary, true, p, Viewer::act(cx, "update-install", Value::Null)));
     }
     if !busy {
-        actions.push(button("sidebar-update-later", "Later", BtnKind::Secondary, true, p, Viewer::act(cx, "update-later", Value::Null)));
+        actions.push(button("update-notice-later", "Later", BtnKind::Secondary, true, p, Viewer::act(cx, "update-later", Value::Null)));
     }
     Some(
         div()
             .w_full()
-            .p(px(10.0))
-            .rounded(px(9.0))
+            .px(px(18.0))
+            .py(px(14.0))
+            .rounded(px(18.0))
             .bg(p.card_bg)
             .border_1()
             .border_color(p.border)
             .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("remoteman {newer} is available")))
-            .child(div().text_size(px(11.0)).line_height(px(15.0)).text_color(p.subtext).child(words_text))
-            .children((!actions.is_empty()).then(|| div().flex().flex_wrap().gap(px(6.0)).children(actions)))
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(p.text).child(format!("remoteman {newer} is available")))
+                    .child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(p.subtext).child(words_text)),
+            )
+            .children((!actions.is_empty()).then(|| div().flex().items_center().gap(px(8.0)).children(actions)))
             .into_any_element(),
     )
 }
@@ -721,7 +796,7 @@ fn updates(cx: &Context<Viewer>, u: Option<&Value>, p: &Palette) -> Option<AnyEl
             p,
         ));
     }
-    let can_auto = u.b("can") && u.get("look").map_or(true, |l| l.as_bool().unwrap_or(true));
+    let can_auto = u.b("can") && u.get("look").is_none_or(|l| l.as_bool().unwrap_or(true));
     let about = if u.b("can") {
         if restarts {
             "When there is a new version and no session is running. remoteman quits and opens again.".to_owned()

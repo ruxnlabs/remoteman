@@ -1,6 +1,6 @@
-//! The one window: the page the engine's state calls for, in Guesthouse's look (a titlebar, a
-//! sidebar with Computers and Settings, the page), its dialogs, and a line of news. The words are
-//! the design's (docs/design/windows); what each control does is the engine's to decide, through
+//! The one window: Guesthouse's unified 52px title bar, the active page, a floating bottom switcher
+//! for paired computers, its dialogs, and a line of news. The words are the design's
+//! (docs/design/windows); what each control does is the engine's to decide, through its commands.
 //! its commands. The engine is the platform's ([`Platform`]): on Windows it shows a session itself,
 //! in a window of its own over this one's client area, and this one waits under it; on Linux the
 //! session's layer is drawn here (`Options::session`), over a picture the platform puts under the
@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, AppContext, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
+    AnyElement, App, AppContext, ClickEvent, Context, DisplayId, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Role, StatefulInteractiveElement,
+    Styled, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px,
 };
 use remoteman_ui::text_input::{self, TextInput};
-use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, window_placement};
+use remoteman_ui::{BackdropMode, Palette, ThemeFlavor, drive, shell, window_placement};
 use serde_json::{Value, json};
 
 /// What the process ends with, set when the window closes and the engine stops.
@@ -33,11 +34,7 @@ pub fn exit_code() -> i32 {
 pub const SIZE: (f32, f32) = (1180.0, 760.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 
-const LAUNCHER_BACKDROP: BackdropMode = if cfg!(target_os = "macos") {
-    BackdropMode::Solid
-} else {
-    BackdropMode::FrostedGlass
-};
+const LAUNCHER_BACKDROP: BackdropMode = BackdropMode::FrostedGlass;
 
 /// Says the engine's state has changed. It may be called on any thread.
 pub type Notify = Box<dyn Fn() + Send + Sync>;
@@ -261,11 +258,11 @@ pub fn open_viewer_window(
     let opened = cx.open_window(
         WindowOptions {
             window_bounds: Some(window_bounds),
-            // A Mac's window buttons sit in the shared titlebar, over the sidebar.
+            // A Mac's window buttons sit in the unified 52px title bar.
             titlebar: Some(TitlebarOptions {
                 title: Some("remoteman".into()),
                 appears_transparent: own_titlebar,
-                traffic_light_position: (cfg!(target_os = "macos") && own_titlebar).then(|| gpui::point(px(16.0), px(15.0))),
+                traffic_light_position: (cfg!(target_os = "macos") && own_titlebar).then(|| gpui::point(px(16.0), px(18.0))),
             }),
             app_owns_titlebar_drag: cfg!(target_os = "macos") && own_titlebar,
             window_background: LAUNCHER_BACKDROP.window_background(),
@@ -775,9 +772,10 @@ impl Render for Viewer {
             .font_family(".SystemUIFont")
             .text_color(p.text);
         if let Some(page) = self.platform.foreground_page(window, cx) {
-            #[cfg(target_os = "macos")]
-            { root = root.child(self.titlebar(window, cx)); }
-            root = root.child(crate::pages::body(self, window, cx, Some(page)));
+            let overlays = self.overlays(window, cx);
+            let content = crate::pages::body(self, window, cx, Some(page));
+            let titlebar = self.titlebar(true, window, cx);
+            root = root.child(shell::shell_window(titlebar, content, None, overlays, &p));
             drive::end_frame();
             return self.frame(root, window);
         }
@@ -795,24 +793,28 @@ impl Render for Viewer {
                     return root.into_any_element();
                 }
             }
-        } else {
-            #[cfg(not(target_os = "macos"))]
-            { root = root.child(self.titlebar(window, cx)); }
+            for overlay in self.overlays(window, cx) {
+                root = root.child(overlay);
+            }
+        } else if cfg!(target_os = "macos") && self.state.b("sessionWindow") {
             // A Mac's session window, while it connects, is the page alone under the system's bar.
-            #[cfg(target_os = "macos")]
-            if !self.state.b("sessionWindow") { root = root.child(self.titlebar(window, cx)); }
             let body: AnyElement = match &self.failed {
                 Some(why) => div().flex_1().bg(p.main_bg).p(px(32.0)).child(remoteman_ui::app_window::words(&format!("{} {why}", label("remoteman can't start:", "Remoteman kann nicht gestartet werden:")), &p)).into_any_element(),
-                None => crate::pages::body(self, window, cx, None),
+                None => div().size_full().bg(p.main_bg).child(crate::pages::body(self, window, cx, None)).into_any_element(),
             };
             root = root.child(body);
-        }
-        if let Some(toast) = self.state.get("toast").and_then(Value::as_str).filter(|t| self.toast_closed.as_deref() != Some(*t)) {
-            let toast = toast.to_owned();
-            root = root.child(remoteman_ui::app_window::toast(&toast, &p, cx.listener(|v, _: &ClickEvent, _, cx| v.dismiss_toast(cx))));
-        }
-        if let Some(dialog) = crate::dialogs::dialog(self, window, cx) {
-            root = root.child(dialog);
+            for overlay in self.overlays(window, cx) {
+                root = root.child(overlay);
+            }
+        } else {
+            let body: AnyElement = match &self.failed {
+                Some(why) => div().size_full().p(px(32.0)).child(remoteman_ui::app_window::words(&format!("{} {why}", label("remoteman can't start:", "Remoteman kann nicht gestartet werden:")), &p)).into_any_element(),
+                None => crate::pages::body(self, window, cx, None),
+            };
+            let titlebar = self.titlebar(false, window, cx);
+            let bar = crate::pages::floating_bar(self, cx);
+            let overlays = self.overlays(window, cx);
+            root = root.child(shell::shell_window(titlebar, body, bar, overlays, &p));
         }
         drive::end_frame();
         self.frame(root, window)
@@ -820,14 +822,109 @@ impl Render for Viewer {
 }
 
 impl Viewer {
+    fn overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = self.palette;
+        let mut out = Vec::new();
+        if let Some(toast) = self.state.get("toast").and_then(Value::as_str).filter(|t| self.toast_closed.as_deref() != Some(*t)) {
+            let toast = toast.to_owned();
+            out.push(remoteman_ui::app_window::toast(&toast, &p, cx.listener(|v, _: &ClickEvent, _, cx| v.dismiss_toast(cx))));
+        }
+        if let Some(dialog) = crate::dialogs::dialog(self, window, cx) {
+            out.push(dialog);
+        }
+        out
+    }
+
+    fn go_computers(platform_page: bool, cx: &mut Context<Self>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let is_platform = cfg!(target_os = "macos") && platform_page;
+        cx.listener(move |v, _: &ClickEvent, window, cx| match v.state.o("screen").s("kind") {
+            _ if is_platform => v.command(&cmd("computers", Value::Null), window, cx),
+            "" | "computers" => {}
+            "connecting" => v.command(&cmd("cancel-connect", Value::Null), window, cx),
+            _ => v.command(&cmd("back", Value::Null), window, cx),
+        })
+    }
+
+    fn titlebar(&mut self, platform_page: bool, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let p = self.palette;
+        let kind = self.state.o("screen").s("kind").to_owned();
+        let on_settings = kind == "settings" || platform_page;
+        let on_computers = !on_settings && matches!(kind.as_str(), "" | "computers");
+        let left = shell::bar_pill(
+            "all-computers",
+            label("All Computers", "Alle Computer"),
+            on_computers,
+            &p,
+            Self::go_computers(platform_page, cx),
+        );
+        let tabs = vec![
+            shell::TabItem::new("computers", label("Computers", "Computer"), !on_settings, Self::go_computers(platform_page, cx)),
+            shell::TabItem::new("settings", label("Settings", "Einstellungen"), on_settings, Viewer::act(cx, "settings", Value::Null)),
+        ];
+        let more_open = self.is_open("viewer.more");
+        let hover = p.surface1;
+        let more_btn = div()
+            .id("viewer-more-btn")
+            .role(Role::Button)
+            .aria_label(label("More", "Mehr").to_owned())
+            .occlude()
+            .size(px(shell::PILL_HEIGHT))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(if more_open { p.selected } else { p.surface0 })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(15.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(p.text)
+            .hover(move |s| s.bg(hover))
+            .child("⋯");
+        let more_items = vec![
+            remoteman_ui::app_window::MenuItem::new(label("Pair a computer…", "Computer koppeln …"), Viewer::act(cx, "pair", Value::Null)),
+            remoteman_ui::app_window::MenuItem::note(""),
+            remoteman_ui::app_window::MenuItem::new(label("About remoteman", "Über remoteman"), Viewer::act(cx, "about", Value::Null)),
+        ];
+        let more = remoteman_ui::app_window::menu(
+            "viewer.more",
+            label("More", "Mehr"),
+            more_btn,
+            more_items,
+            more_open,
+            true,
+            &p,
+            Viewer::menu_open(cx, "viewer.more"),
+        );
+        let mut right = Vec::new();
+        if self.state.a("computers").is_empty() {
+            right.push(shell::round_button("titlebar-pair", "+", label("Pair a computer", "Computer koppeln"), false, &p, Viewer::act(cx, "pair", Value::Null)).into_any_element());
+        }
+        right.push(more);
+        let chrome = self.title_bar_chrome(window, cx);
+        shell::title_bar(Some(left.into_any_element()), tabs, right, &chrome, &p)
+    }
+
     #[cfg(target_os = "macos")]
-    fn titlebar(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
-        remoteman_ui::app_window::titlebar("remoteman", &self.palette)
+    fn title_bar_chrome(&self, window: &Window, _cx: &mut Context<Self>) -> shell::TitleBarChrome {
+        shell::TitleBarChrome::macos(window.is_fullscreen())
     }
 
     #[cfg(windows)]
-    fn titlebar(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> gpui::Div {
-        remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &self.palette)
+    fn title_bar_chrome(&self, window: &Window, _cx: &mut Context<Self>) -> shell::TitleBarChrome {
+        shell::TitleBarChrome::windows(window.is_maximized())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn title_bar_chrome(&self, window: &Window, cx: &mut Context<Self>) -> shell::TitleBarChrome {
+        let layout = self.buttons.clone().unwrap_or_default();
+        let corner = if self.palette.main_bg.a < 1.0 { remoteman_ui::frame::corner_radius(window) } else { px(0.0) };
+        let view = cx.entity().downgrade();
+        let on_close: shell::OnClose = std::rc::Rc::new(move |window, cx| {
+            let _ = view.update(cx, |v, cx| v.close(window, cx));
+            window.remove_window();
+            cx.quit();
+        });
+        shell::TitleBarChrome::linux(layout, window.is_maximized(), corner, on_close)
     }
 
     /// Windows caption buttons for the floating session pill (hidden in full screen), wired to
@@ -847,18 +944,6 @@ impl Viewer {
             })
         };
         Some(window_buttons(&[WindowButton::Minimize, WindowButton::Maximize, WindowButton::Close], window.is_maximized(), &self.palette, &hook))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let layout = self.buttons.clone().unwrap_or_default();
-        let view = cx.entity().downgrade();
-        let on_close: remoteman_ui::app_window::OnClose = std::rc::Rc::new(move |window, cx| {
-            let _ = view.update(cx, |v, cx| v.close(window, cx));
-            window.remove_window();
-            cx.quit();
-        });
-        remoteman_ui::app_window::titlebar("remoteman", window.is_maximized(), &layout, on_close, &self.palette)
     }
 
     /// The window's own buttons, for the session's pill (which stands in for the title bar): all

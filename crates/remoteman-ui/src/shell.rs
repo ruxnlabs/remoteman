@@ -143,6 +143,8 @@ pub fn title_bar(
     p: &Palette,
 ) -> Div {
     let (left_inset, right_inset) = chrome.sides();
+    #[cfg(target_os = "linux")]
+    register_linux_close(chrome);
     let drag_area = moves_window(div().absolute().inset_0());
     let left_part = div()
         .relative()
@@ -204,12 +206,22 @@ fn render_tab_strip(tabs: Vec<TabItem>, p: &Palette) -> Stateful<Div> {
 }
 
 #[cfg(target_os = "linux")]
+fn register_linux_close(chrome: &TitleBarChrome) {
+    if chrome.buttons.left.is_empty() && chrome.buttons.right.is_empty() {
+        return;
+    }
+    let close_for_drive = chrome.on_close.clone();
+    drive::control(
+        "Close the window",
+        Some(Rc::new(move |_: &ClickEvent, w: &mut Window, cx: &mut App| close_for_drive(w, cx))),
+    );
+}
+
+#[cfg(target_os = "linux")]
 fn linux_buttons(side: &[WindowButton], maximized: bool, on_close: &OnClose, p: &Palette) -> Option<Div> {
     if side.is_empty() {
         return None;
     }
-    let close_for_drive = on_close.clone();
-    drive::control("Close the window", Some(Rc::new(move |_: &ClickEvent, w: &mut Window, cx: &mut App| close_for_drive(w, cx))));
     let on_close = on_close.clone();
     let hook = move |button: WindowButton, el: Stateful<Div>| {
         let on_close = on_close.clone();

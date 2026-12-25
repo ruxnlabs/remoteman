@@ -7,11 +7,15 @@
 //! With "Show when the pointer is at the top" (and in full screen) the pill hides until the
 //! pointer reaches the top edge or a menu is open.
 
-use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Styled, Window, div, px};
+use gpui::{AnyElement, Context, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement, Rgba, Styled, Window, div, px, rgba};
 use remoteman_ui::app_window::{MenuItem, button, icon_button, menu, menu_button, moves_window};
-use remoteman_ui::components::BtnKind;
+use remoteman_ui::components::{BtnKind, floating};
 use remoteman_viewer_app::{J, Viewer};
 use serde_json::{Value, json};
+
+fn glass_bg(p: &remoteman_ui::Palette) -> Rgba {
+    if p.is_dark { rgba(0x141418eb) } else { Rgba { a: 0.92, ..p.modal_bg } }
+}
 
 /// How close to the top edge the pointer must come for a hidden pill to reveal (logical px).
 const REACH: f32 = 6.0;
@@ -80,7 +84,7 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         }));
 
     if waiting {
-        root = root.bg(gpui::rgb(0x101010)).child(
+        root = root.bg(Rgba { a: 1.0, ..p.main_bg }).child(
             div()
                 .absolute()
                 .inset_0()
@@ -88,7 +92,7 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
                 .items_center()
                 .justify_center()
                 .text_size(px(13.0))
-                .text_color(gpui::rgb(0xb0b0b0))
+                .text_color(p.muted)
                 .child(format!("Waiting for {}'s picture…", s.s("name"))),
         );
     }
@@ -112,10 +116,10 @@ pub fn render(v: &mut Viewer, window: &mut Window, cx: &mut Context<Viewer>) -> 
         .items_center()
         .gap(px(6.0))
         .rounded_full()
-        .bg(gpui::Rgba { a: 0.94, ..p.modal_bg })
+        .bg(glass_bg(&p))
         .border_1()
         .border_color(p.border_strong)
-        .shadow_lg()
+        .shadow(floating())
         .cursor(gpui::CursorStyle::Arrow)
         .occlude()
         .child(
@@ -371,10 +375,13 @@ fn figures_pill(s: &Value, p: &remoteman_ui::Palette) -> gpui::Div {
     );
     div()
         .max_w_full()
-        .px(px(10.0))
-        .py(px(3.0))
-        .rounded(px(8.0))
-        .bg(gpui::Rgba { a: 0.82, ..p.modal_bg })
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded_full()
+        .bg(glass_bg(p))
+        .border_1()
+        .border_color(p.border_strong)
+        .shadow(floating())
         .overflow_hidden()
         .whitespace_nowrap()
         .text_ellipsis()
