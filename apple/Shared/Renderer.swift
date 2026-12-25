@@ -612,13 +612,13 @@ final class VideoRenderer {
         layer.isOpaque = true
         #if os(macOS)
             // Handed to the window server at once, not held for the next refresh (see `onArrival`).
-            // Keep at most 2 drawables in flight: with 3 drawables and onArrival presentation on a
-            // 120 Hz display, Metal queues 2-3 frames ahead of scanout (+22 ms latency, +50% jitter).
-            // Keep nextDrawable timeout enabled: our in-flight gate avoids blocking in steady state,
-            // while allowing timeout prevents an indefinite wedge if WindowServer holds drawables
-            // while the window is occluded, minimized, or asleep.
+            // Keep at most 2 unpresented drawables queued at WindowServer (`maxInFlightDrawables`),
+            // while giving the layer 3 swapchain buffers (1 scanning out + up to 2 queued) so
+            // `nextDrawable()` never blocks `presentQueue` and brief compositing windows don't
+            // halve framerate. Release the gate on actual display presentation
+            // (`addPresentedHandler`) with a 50 ms watchdog if occluded.
             layer.displaySyncEnabled = false
-            layer.maximumDrawableCount = Self.maxInFlightDrawables
+            layer.maximumDrawableCount = 3
             layer.allowsNextDrawableTimeout = true
         #endif
         #if canImport(MetalFX)
@@ -971,6 +971,24 @@ final class VideoRenderer {
             return
         }
         let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
+        #if os(macOS)
+            var released = false
+            let releaseDrawable: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                guard !released else {
+                    self.lock.unlock()
+                    return
+                }
+                released = true
+                self.inFlightDrawables = max(0, self.inFlightDrawables - 1)
+                if self.pending != nil || self.needsRedraw {
+                    self.scheduleDrawLocked()
+                }
+                self.lock.unlock()
+            }
+            drawable.addPresentedHandler { _ in releaseDrawable() }
+        #endif
         #if REMOTEMAN_METAL_STATS
             if let ticket, !keep.isEmpty {
                 drawable.addPresentedHandler { [weak self] d in
@@ -1015,14 +1033,13 @@ final class VideoRenderer {
             _ = keep
             if let cache { CVMetalTextureCacheFlush(cache, 0) }
             #if os(macOS)
-            if let self {
-                self.lock.lock()
-                self.inFlightDrawables = max(0, self.inFlightDrawables - 1)
-                if self.pending != nil || self.needsRedraw {
-                    self.scheduleDrawLocked()
+                if done.status != .completed {
+                    releaseDrawable()
+                } else {
+                    self?.presentQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                        releaseDrawable()
+                    }
                 }
-                self.lock.unlock()
-            }
             #endif
             // When the GPU had finished drawing it, against when it came.
             #if REMOTEMAN_METAL_STATS
