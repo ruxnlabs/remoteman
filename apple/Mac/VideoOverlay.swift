@@ -51,6 +51,7 @@ final class VideoHostView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
+        layer?.isOpaque = true
         autoresizingMask = [.width, .height]
         viewerView.frame = bounds
         viewerView.autoresizingMask = [.width, .height]
@@ -101,6 +102,17 @@ final class VideoOverlay {
     private var bareChrome = false
     private var lastOverlayCapturesAll = true
     private var lastHoverNear = false
+    private var opaqueForDirectScanout = false
+
+    private func setDirectScanoutWindow(_ on: Bool) {
+        guard on != opaqueForDirectScanout else { return }
+        opaqueForDirectScanout = on
+        refreshProbe?.isHidden = on
+        if let window {
+            window.isOpaque = on
+            window.backgroundColor = on ? .black : NSColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.0001)
+        }
+    }
 
     var capturesAll: Bool { OverlayQuery.current().capturesAll }
     var isGpuiHidden: Bool { gpuiView?.isHidden == true }
@@ -201,6 +213,7 @@ final class VideoOverlay {
             } else {
                 stopSyncTimer()
                 lastOverlayCapturesAll = true
+                setDirectScanoutWindow(false)
                 gpuiView?.isHidden = false
                 videoHost?.viewerView.releaseInput()
                 lastHoverNear = false
@@ -232,6 +245,7 @@ final class VideoOverlay {
     /// path instead of compositing every 4K/120 Hz frame through WindowServer.
     func syncOverlayFocus() {
         guard sessionActive, let window else {
+            setDirectScanoutWindow(false)
             gpuiView?.isHidden = false
             if let window, window.isKeyWindow, let gpuiView,
                window.firstResponder === videoHost?.viewerView || window.firstResponder === videoHost {
@@ -244,6 +258,7 @@ final class VideoOverlay {
         if let gpuiView, gpuiView.isHidden != hideGpui {
             gpuiView.isHidden = hideGpui
         }
+        setDirectScanoutWindow(hideGpui && isFullScreen)
         if q.capturesAll != lastOverlayCapturesAll {
             lastOverlayCapturesAll = q.capturesAll
             if q.capturesAll {
@@ -264,6 +279,7 @@ final class VideoOverlay {
     }
 
     func applyChrome(leavingFullScreen: Bool = false) {
+        if leavingFullScreen { setDirectScanoutWindow(false) }
         guard let window else { return }
         let automated = isAutomated()
         let hideButtons = bareChrome && !automated
@@ -283,6 +299,7 @@ final class VideoOverlay {
 
     func teardown() {
         stopSyncTimer()
+        setDirectScanoutWindow(false)
         MainActor.assumeIsolated {
             statistics?.setActive(false)
             statistics = nil
@@ -422,7 +439,10 @@ final class VideoOverlay {
             }
             if want != lastHoverNear {
                 lastHoverNear = want
-                if want { gpuiView?.isHidden = false }
+                if want {
+                    setDirectScanoutWindow(false)
+                    gpuiView?.isHidden = false
+                }
                 rm_viewer_window_set_hover(want)
                 invalidateCursors()
             }
