@@ -306,6 +306,7 @@ final class VideoOverlay {
             center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { [weak self] _ in
                 self?.lastHoverNear = false
                 rm_viewer_window_set_hover(false)
+                if let gpuiView = self?.gpuiView { self?.videoHost?.frame = gpuiView.frame }
                 self?.applyChrome()
                 self?.onFullScreenChanged?(true)
             }
@@ -314,6 +315,7 @@ final class VideoOverlay {
             center.addObserver(forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main) { [weak self] _ in
                 self?.lastHoverNear = false
                 rm_viewer_window_set_hover(false)
+                if let gpuiView = self?.gpuiView { self?.videoHost?.frame = gpuiView.frame }
                 self?.applyChrome()
                 self?.onFullScreenChanged?(false)
             }

@@ -84,7 +84,7 @@ impl Platform for Engine {
         attached
     }
 
-    fn close(&mut self, _window: &Window) -> i32 {
+    fn close(&mut self, _window: &Window, _cx: &App) -> i32 {
         if let Some(place) = Place::of(self.hwnd) {
             place.save(&self.state);
         }

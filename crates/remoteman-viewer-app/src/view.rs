@@ -77,7 +77,7 @@ pub trait Platform: 'static {
     /// The window is made: the engine is given it, and it goes where it was.
     fn shown(&mut self, window: &mut Window) -> Result<(), String>;
     /// The window closes: where it is is kept, and the engine stops. The process's exit code.
-    fn close(&mut self, window: &Window) -> i32;
+    fn close(&mut self, window: &Window, cx: &App) -> i32;
     /// What only the platform does with the window (`maximise`, `size`, full screen); false if
     /// it isn't the platform's.
     fn effect(&mut self, _e: &Value, _window: &mut Window) -> bool {
@@ -225,7 +225,7 @@ pub fn run(options: Options, mut platform: Box<dyn Platform>) {
         text_input::bind_keys(cx);
         platform.init(cx);
         let opened = open_viewer_window(options, platform, cx, |v, window, cx| {
-            v.close(window);
+            v.close(window, cx);
             cx.quit();
             true
         });
@@ -467,12 +467,12 @@ impl Viewer {
     }
 
     /// The window is closing: where it is is kept for the next start, and the engine stops.
-    pub fn close(&mut self, window: &Window) {
+    pub fn close(&mut self, window: &Window, cx: &App) {
         if self.closing {
             return;
         }
         self.closing = true;
-        let code = self.platform.close(window);
+        let code = self.platform.close(window, cx);
         self.platform.say(&format!("window: closed, leaving with {code}"));
         CODE.store(code, Ordering::Relaxed);
     }
@@ -603,7 +603,7 @@ impl Viewer {
             "minimise" => window.minimize_window(),
             "maximise" => window.zoom_window(),
             "close" | "quit" => {
-                self.close(window);
+                self.close(window, cx);
                 window.remove_window();
                 cx.quit();
             }
@@ -854,7 +854,7 @@ impl Viewer {
         let layout = self.buttons.clone().unwrap_or_default();
         let view = cx.entity().downgrade();
         let on_close: remoteman_ui::app_window::OnClose = std::rc::Rc::new(move |window, cx| {
-            let _ = view.update(cx, |v, _| v.close(window));
+            let _ = view.update(cx, |v, cx| v.close(window, cx));
             window.remove_window();
             cx.quit();
         });
@@ -879,7 +879,7 @@ impl Viewer {
                 WindowButton::Minimize => window.minimize_window(),
                 WindowButton::Maximize => window.zoom_window(),
                 WindowButton::Close => {
-                    let _ = view.update(cx, |v, _| v.close(window));
+                    let _ = view.update(cx, |v, cx| v.close(window, cx));
                     window.remove_window();
                     cx.quit();
                 }
