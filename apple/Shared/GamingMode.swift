@@ -10,6 +10,8 @@ protocol GamingSession: AnyObject {
     var primaryHdr: Bool { get }
     var hostBitrate: Int { get }
     var bitrateLimit: Int { get }
+    /// The user/profile bitrate limit saved before Gaming Mode applied a temporary override.
+    var preGamingBitrateLimit: Int? { get }
     var wanRttUs: UInt64 { get }
     var primarySize: (width: Int, height: Int, refresh: Int)? { get }
     var isGamingMode: Bool { get set }
@@ -19,14 +21,21 @@ protocol GamingSession: AnyObject {
         gaming: Bool?,
         displayOverride: (width: Int, height: Int, scale: Float, refresh: Int)?
     ) -> Bool
+    /// Lift a temporary WAN cap (and any WAN display downscale) back to a LAN ceiling while
+    /// keeping Gaming Mode active and preserving the user's pre-GamingMode bitrate limit.
+    func relaxWanOverride(toLimit: Int) -> Bool
 }
 
 extension GamingSession {
     var primaryCodec: String? { nil }
     var primaryDepth: Int? { nil }
     var primaryHdr: Bool { false }
+    var preGamingBitrateLimit: Int? { nil }
     var wanRttUs: UInt64 { 0 }
     var primarySize: (width: Int, height: Int, refresh: Int)? { nil }
+    func relaxWanOverride(toLimit: Int) -> Bool {
+        configurePicture(decoders: nil, temporaryLimit: toLimit, gaming: true, displayOverride: nil)
+    }
 }
 
 /// A live override, independent of the saved Games profile. Driven on the
@@ -38,12 +47,18 @@ struct GamingMode {
     private(set) var state = State.off
     static let ceiling = 150_000_000
     static let wanRttThresholdUs: UInt64 = 8_000
+    static let lanRecoveryThresholdUs: UInt64 = 5_000
+    static let lanRecoveryDelay: TimeInterval = 2.5
     static let wanDownscaleMaxPixels = 2_600_000
     private static let timeout = 10.0
     private var deadline = 0.0
     private var pictureSince: TimeInterval?
     private var overLimitSince: TimeInterval?
+    private var lanSince: TimeInterval?
     private var reported = false
+    /// Set when Gaming Mode started under a WAN RTT classification (e.g. from a transient
+    /// connect-time jitter spike) so `update` can relax back to LAN once RTT settles.
+    private(set) var appliedWanCap = false
 
     // The host may reject a restore even after accepting its configure.
     // Keep pendingRestore whenever Gaming Mode changed chroma, depth, or codec
@@ -59,6 +74,19 @@ struct GamingMode {
 
     static func isWan(rttUs: UInt64) -> Bool {
         rttUs >= wanRttThresholdUs
+    }
+
+    /// Effective path RTT for WAN classification (Gaming Mode, RawMouse, FastDesktopInput,
+    /// Gamepads). On a verified LAN link (`minUs < 5 ms`) whose latest pong is healthy (`< 8 ms`),
+    /// ignore early connect/keyframe burst spikes lingering in the 64-sample P50 ring.
+    static func effectiveRttUs(minUs: UInt64, p50Us: UInt64, latestUs: UInt64) -> UInt64 {
+        if minUs > 0 && minUs < lanRecoveryThresholdUs
+            && latestUs > 0 && latestUs < wanRttThresholdUs {
+            return latestUs
+        }
+        if p50Us > 0 { return p50Us }
+        if latestUs > 0 { return latestUs }
+        return minUs
     }
 
     /// LAN stays at 150 Mb/s; WAN scales by effective gaming resolution and frame rate so UDP
@@ -197,6 +225,8 @@ struct GamingMode {
             }
         }
         if displayOverride != nil { pendingDisplayRestore = true }
+        appliedWanCap = wan
+        lanSince = nil
         session.isGamingMode = true
         state = .turningOn
         deadline = now + Self.timeout
@@ -218,6 +248,8 @@ struct GamingMode {
         }
         session.isGamingMode = false
         pendingDisplayRestore = false
+        appliedWanCap = false
+        lanSince = nil
         if session.primaryChroma == 444 { restoreNeeds444 = false }
         if session.primaryDepth != 8 { restoreNeeds10Bit = false }
         let awaitingFormat = restoreNeeds444 || restoreNeeds10Bit
@@ -258,6 +290,27 @@ struct GamingMode {
             guard now >= deadline else { return nil }
         case .on:
             if chroma == 420 {
+                // If a transient connect jitter spike (or moving back to LAN) caused a WAN cap,
+                // relax back up to the LAN ceiling once RTT stays cleanly below 5 ms.
+                if appliedWanCap {
+                    let rtt = session.wanRttUs
+                    if rtt > 0 && rtt < Self.lanRecoveryThresholdUs {
+                        if lanSince == nil { lanSince = now }
+                        if let since = lanSince, now - since >= Self.lanRecoveryDelay {
+                            let baseLimit = session.preGamingBitrateLimit ?? 0
+                            let relaxedLimit = baseLimit > 0 ? min(baseLimit, Self.ceiling) : Self.ceiling
+                            if session.relaxWanOverride(toLimit: relaxedLimit) {
+                                appliedWanCap = false
+                                pendingDisplayRestore = false
+                                lanSince = nil
+                                overLimitSince = nil
+                                return nil
+                            }
+                        }
+                    } else {
+                        lanSince = nil
+                    }
+                }
                 guard above else { overLimitSince = nil; return nil }
                 if overLimitSince == nil { overLimitSince = now }
                 guard let since = overLimitSince, now - since >= Self.timeout else { return nil }

@@ -72,6 +72,10 @@ final class VideoDecoder {
     private var obus: [AV1OBU] = []
     private var parameterSets: [[UInt8]] = []
     private var nextFormatKey: [UInt8] = []
+    private let decodeQueue = DispatchQueue(label: "remoteman.video-decode", qos: .userInteractive)
+    private let decodeQueueKey = DispatchSpecificKey<Void>()
+    private let stateLock = NSLock()
+    private var invalidated = false
     private(set) var usingHardware = false
 
     /// `onFrame` and `onError` are called on VideoToolbox's threads.
@@ -79,6 +83,7 @@ final class VideoDecoder {
         self.info = info
         self.onFrame = onFrame
         self.onError = onError
+        decodeQueue.setSpecific(key: decodeQueueKey, value: ())
         #if os(macOS)
             if info.codec == .av1 { VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_AV1) }
         #endif
@@ -86,18 +91,50 @@ final class VideoDecoder {
 
     deinit { invalidate() }
 
-    func invalidate() {
-        if let s = session {
-            VTDecompressionSessionWaitForAsynchronousFrames(s)
-            VTDecompressionSessionInvalidate(s)
+    private func runOnDecodeQueueSync(_ body: () -> Void) {
+        if DispatchQueue.getSpecific(key: decodeQueueKey) != nil {
+            body()
+        } else {
+            decodeQueue.sync(execute: body)
         }
-        session = nil
-        format = nil
-        formatKey = []
+    }
+
+    func invalidate() {
+        stateLock.withLock { invalidated = true }
+        runOnDecodeQueueSync {
+            if let s = session {
+                VTDecompressionSessionWaitForAsynchronousFrames(s)
+                VTDecompressionSessionInvalidate(s)
+            }
+            session = nil
+            format = nil
+            formatKey = []
+        }
     }
 
     func finish() {
-        if let s = session { VTDecompressionSessionWaitForAsynchronousFrames(s) }
+        runOnDecodeQueueSync {
+            if let s = session { VTDecompressionSessionWaitForAsynchronousFrames(s) }
+        }
+    }
+
+    /// Queue one frame for ordered decoding on the decoder's dedicated real-time queue so
+    /// `VTDecompressionSessionDecodeFrame` XPC waits never block the caller's network thread.
+    func enqueue(_ data: UnsafeRawBufferPointer, key: Bool, number: UInt32, captureUs: UInt64, ageUs: Int64 = -1,
+                 receivedNs: UInt64 = DispatchTime.now().uptimeNanoseconds, hostTiming: HostFrameTiming = .init()) {
+        guard !stateLock.withLock({ invalidated }) else { return }
+        let copy = Data(data)
+        decodeQueue.async { [weak self] in
+            guard let self, !self.stateLock.withLock({ self.invalidated }) else { return }
+            do {
+                try copy.withUnsafeBytes { raw in
+                    try self.decode(raw, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
+                                    receivedNs: receivedNs, hostTiming: hostTiming)
+                }
+            } catch {
+                self.onError("\(error)")
+            }
+        }
     }
 
     /// Decode one frame. Call from one thread at a time, in stream order.
@@ -268,9 +305,9 @@ final class VideoDecoder {
         guard st == 0, let s else {
             throw BitstreamError("no hardware decoder for \(info.label): VTDecompressionSessionCreate \(st)")
         }
-        // Keep Apple silicon's media engine at full real-time clock (especially on fanless
-        // MacBook Air) instead of deferring or power-gating frames.
-        VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_MaximizePowerEfficiency, value: kCFBooleanFalse)
+        // Keep Apple silicon's media engine at real-time priority. Do NOT also set
+        // kVTDecompressionPropertyKey_MaximizePowerEfficiency: VTDecompressionProperties.h
+        // explicitly documents setting both keys as unsupported (undefined behavior).
         VTSessionSetProperty(s, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         var v: CFTypeRef?
         let pst = withUnsafeMutablePointer(to: &v) {

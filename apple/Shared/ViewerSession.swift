@@ -988,6 +988,7 @@ final class ViewerSession: ObservableObject {
     private(set) var primaryCodec: String?
     /// Whether the active primary stream is HDR (BT.2020 PQ).
     var primaryHdr: Bool { streamHDR }
+    var preGamingBitrateLimit: Int? { limitBeforeOverride }
     private var limitBeforeOverride: Int?
     private var displayBeforeOverride: Display?
 
@@ -1068,6 +1069,37 @@ final class ViewerSession: ObservableObject {
         displayBeforeOverride = nextDisplayBeforeOverride
         if let nextSentDisplay {
             sentDisplay = nextSentDisplay
+            sentHeadroom = currentHDRAsk
+        }
+        return true
+    }
+
+    /// Relax a temporary WAN bitrate cap and restore any WAN display downscale back to the
+    /// original display while staying in Gaming Mode and keeping `limitBeforeOverride`.
+    func relaxWanOverride(toLimit: Int) -> Bool {
+        guard case .streaming = state, has("configure"), let client else { return false }
+        var message: [String: Any] = ["t": "configure", "gaming": true, "bitrate": toLimit]
+        var restoredDisplay: Display?
+        if let saved = displayBeforeOverride {
+            var dispMsg: [String: Any] = [
+                "width": saved.width,
+                "height": saved.height,
+                "scale": Double(saved.scale),
+                "refresh": saved.refresh,
+                "placement": placement.rawValue,
+            ]
+            if let headroom = currentHDRAsk {
+                dispMsg["hdr"] = true
+                dispMsg["headroom"] = Double(headroom)
+            }
+            message["display"] = dispMsg
+            restoredDisplay = saved
+        }
+        guard client.send(message) else { return false }
+        bitrateLimit = toLimit
+        if let restoredDisplay {
+            displayBeforeOverride = nil
+            sentDisplay = restoredDisplay
             sentHeadroom = currentHDRAsk
         }
         return true
@@ -1892,12 +1924,8 @@ final class ViewerSession: ObservableObject {
         pipeLock.lock()
         defer { pipeLock.unlock() }
         guard primaryGeneration == gen, let decoder else { return }
-        do {
-            try decoder.decode(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
-                               receivedNs: receivedNs, hostTiming: hostTiming)
-        } catch {
-            note(error: "\(error)")
-        }
+        decoder.enqueue(data, key: key, number: number, captureUs: captureUs, ageUs: ageUs,
+                        receivedNs: receivedNs, hostTiming: hostTiming)
     }
 
     // MARK: Run summary (for unattended measurements)
@@ -2208,16 +2236,9 @@ final class ViewerSession: ObservableObject {
             let cs = c.stats
             let ws = c.wanStats()
             wanStats = ws
-            let rttUs: UInt64
-            if ws.rttP50Us > 0 {
-                rttUs = ws.rttP50Us
-            } else if cs.latestRoundTripUs > 0 {
-                rttUs = UInt64(cs.latestRoundTripUs)
-            } else if cs.roundTripUs > 0 {
-                rttUs = UInt64(cs.roundTripUs)
-            } else {
-                rttUs = ws.rttMinUs
-            }
+            let minUs = ws.rttMinUs > 0 ? ws.rttMinUs : UInt64(cs.roundTripUs)
+            let latestUs = UInt64(cs.latestRoundTripUs)
+            let rttUs = GamingMode.effectiveRttUs(minUs: minUs, p50Us: ws.rttP50Us, latestUs: latestUs)
             wanRttUs = rttUs
             gamepads?.setRoundTripUs(rttUs)
             #if os(macOS)
