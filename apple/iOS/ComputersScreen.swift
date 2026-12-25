@@ -6,6 +6,7 @@ struct ComputersScreen: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var store: ComputerStore
     @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.appAccent) private var accent
     @State private var pairing = false
     @State private var settings = false
     @State private var editing: Computer?
@@ -167,11 +168,11 @@ struct ComputersScreen: View {
                 Haptics.choice()
             } label: {
                 Thumbnail(computer: c).aspectRatio(4 / 3, contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(alignment: .topLeading) {
                         if selecting {
                             Image(systemName: selected.contains(c.id) ? "checkmark.circle.fill" : "circle")
-                                .font(.system(size: 26, weight: .medium)).foregroundStyle(selected.contains(c.id) ? Theme.tint : .white)
+                                .font(.system(size: 26, weight: .medium)).foregroundStyle(selected.contains(c.id) ? accent.color : .white)
                                 .shadow(radius: 2).padding(10)
                         }
                     }
@@ -187,7 +188,7 @@ struct ComputersScreen: View {
                 Spacer(minLength: 0)
                 Button { editing = c } label: {
                     Image(systemName: "slider.horizontal.3").font(.system(size: 18, weight: .medium)).foregroundStyle(Theme.label)
-                        .frame(width: 40, height: 44)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -204,6 +205,7 @@ struct ComputersScreen: View {
         }
         .padding(EdgeInsets(top: 10, leading: 10, bottom: 14, trailing: 10))
         .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -254,7 +256,7 @@ struct ComputersScreen: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("Connect to \(c.name)")
                         Button { editing = c } label: {
-                            Image(systemName: "slider.horizontal.3").font(.system(size: 19, weight: .medium)).foregroundStyle(Theme.tint)
+                            Image(systemName: "slider.horizontal.3").font(.system(size: 19, weight: .medium)).foregroundStyle(accent.color)
                                 .frame(width: 52, height: 57)
                                 .contentShape(Rectangle())
                         }
@@ -294,7 +296,7 @@ struct ComputersScreen: View {
                     // Looking is asked for: the first time, the system asks whether remoteman may.
                     Button { look.look() } label: {
                         Row(title: "Look on this network", subtitle: "\(device == "iPad" ? "iPadOS" : "iOS") asks once whether remoteman may find devices on your network", last: true) {
-                            Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(Theme.tint)
+                            Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(accent.color)
                         }
                     }
                     .buttonStyle(.plain)
@@ -332,10 +334,17 @@ struct Thumbnail: View {
         if let image = store.thumbnail(computer) {
             Color.black.overlay(Image(uiImage: image).resizable().scaledToFill()).clipped()
         } else {
-            (computer.os == "macos" ? Color(hex: 0x7A4A2B) : Color(hex: 0x27425E))
+            Theme.osTint(for: computer.os ?? "")
                 .overlay(
-                    Image(systemName: computer.os == "macos" ? "laptopcomputer" : "display")
-                        .font(.system(size: 28, weight: .light)).foregroundStyle(.white.opacity(0.7)))
+                    Image(systemName: symbolName)
+                        .font(.system(size: 28, weight: .light)).foregroundStyle(.white.opacity(0.9)))
+        }
+    }
+
+    private var symbolName: String {
+        switch computer.os?.lowercased() {
+        case "macos", "darwin": return "laptopcomputer"
+        default: return "display"
         }
     }
 }
@@ -350,7 +359,7 @@ struct StatusLine: View {
         HStack(spacing: 6) {
             // Seen on this network now. Not seen says nothing: it may be reached another way.
             if Features.presence, look.seen(fingerprint: computer.fingerprint) != nil {
-                Circle().fill(Theme.green).frame(width: 9, height: 9).accessibilityLabel("On this network now")
+                Circle().fill(Theme.live).frame(width: 9, height: 9).accessibilityLabel("On this network now")
             }
             Text(computer.usedLine(short: short) ?? (computer.paired ? "Paired" : "Not connected yet"))
                 .font(Theme.subhead).foregroundStyle(Theme.secondary).lineLimit(1)

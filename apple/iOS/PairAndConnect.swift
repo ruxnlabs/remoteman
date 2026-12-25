@@ -29,10 +29,10 @@ struct PairSheet: View {
             .padding(.top, 14)
 
             ZStack {
-                RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color(hex: 0x17181B))
+                RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(hex: 0x141417))
                 if scanning {
                     CodeScanner { link in scanned(link) }
-                        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
                 } else {
                     Button {
                         // The camera is asked for here, when the person wants to scan.
@@ -51,17 +51,18 @@ struct PairSheet: View {
                 }
             }
             .frame(maxWidth: .infinity).frame(height: 190)
+            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 1))
             .available(Features.qrPairing)
 
             VStack(spacing: 8) {
                 Text("Or add the computer by its address").font(Theme.title2).multilineTextAlignment(.center)
-                Text("On the computer, start remoteman with pairing on. The first connection from this \(device) pairs the two, and no code is needed after that.")
+                Text("On the computer, turn pairing on in remoteman. The first connection from this \(device) pairs the two, and no code is needed after that.")
                     .font(Theme.body).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
             }
 
-            InsetGroup(footer: "The address is the computer's name or number on your network, for example blackbox or 10.0.0.76. Add :port if it isn't 7791.") {
+            InsetGroup(footer: "The address is the computer's name or number on your network, for example desktop or 192.168.1.20. Add :port if it isn't 7791.") {
                 Row(title: "Address") {
-                    TextField("blackbox or 10.0.0.76", text: $address)
+                    TextField("desktop or 192.168.1.20", text: $address)
                         .multilineTextAlignment(.trailing).textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL).submitLabel(.go).onSubmit(add)
                 }
@@ -126,7 +127,7 @@ struct GettingInScreen: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(hex: 0x1B2430), Color(hex: 0x0B0D12)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [Color(hex: 0x141417), Color(hex: 0x070709)], startPoint: .top, endPoint: .bottom)
                 .ignoresSafeArea()
             VStack(spacing: 26) {
                 if let failure { failed(failure) } else { connecting }
@@ -135,8 +136,8 @@ struct GettingInScreen: View {
             .frame(maxWidth: 580)
             .background {
                 if sizeClass == .regular {
-                    RoundedRectangle(cornerRadius: 40, style: .continuous).fill(.white.opacity(0.06))
-                        .overlay(RoundedRectangle(cornerRadius: 40, style: .continuous).strokeBorder(.white.opacity(0.14), lineWidth: 1))
+                    RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color(hex: 0x1D1D20).opacity(0.72))
+                        .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.10), lineWidth: 1))
                 }
             }
             .padding(20)
@@ -205,7 +206,7 @@ struct GettingInScreen: View {
         HStack(alignment: .top, spacing: 12) {
             Group {
                 switch state {
-                case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Color(hex: 0x45D166))
+                case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Color(hex: 0xA6E3A1))
                 case .current: ProgressView().controlSize(.small)
                 case .pending: Image(systemName: "circle").foregroundStyle(.white.opacity(0.4))
                 }

@@ -291,7 +291,7 @@ struct SessionScreen: View {
             .available(Features.clipboard && session.has("clipboard"))
             icon("arrow.up.arrow.down", "Send files to the computer", active: false) { pickFiles() }
                 .available(Features.files && session.has("files"))
-            icon("gauge.with.dots.needle.33percent", "Show performance figures", active: session.showStats) { session.showStats.toggle() }
+            icon("gauge.with.dots.needle.33percent", "Show stats", active: session.showStats) { session.showStats.toggle() }
             icon("chevron.up", "Hide session controls", active: false) { withAnimation(.snappy) { expanded = false } }
         }
         .foregroundStyle(.white)
@@ -479,7 +479,7 @@ struct SessionScreen: View {
                 }
                 .id(adaptChanged)
                 .available(session.has("adapt"))
-                Row(title: "Show figures", last: true) { Toggle("", isOn: $session.showStats).labelsHidden() }
+                Row(title: "Show stats", last: true) { Toggle("", isOn: $session.showStats).labelsHidden() }
             }
             .background(Theme.fill, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
         }
@@ -490,7 +490,7 @@ struct SessionScreen: View {
         .presentationDragIndicator(.visible)
         // A dark, solid sheet whichever way the phone is held (on its side the sheet fills the
         // screen, and the system's own light background made the white labels unreadable).
-        .presentationBackground(Color(hex: 0x1C1C1E))
+        .presentationBackground(Color(hex: 0x1C1C1F))
         .preferredColorScheme(.dark)
         .environment(\.colorScheme, .dark)
     }
@@ -652,6 +652,7 @@ struct PictureMenu: View {
     @EnvironmentObject private var session: ViewerSession
     @ObservedObject var gaming: SessionGamingController
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appAccent) private var accent
 
     static let limits = [0, 500_000_000, 300_000_000, 200_000_000, 150_000_000, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
     static func label(_ bits: Int) -> String { bits == 0 ? "Automatic" : "Up to \(bits / 1_000_000) Mb/s" }
@@ -672,7 +673,7 @@ struct PictureMenu: View {
                 dismiss()
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint)
+                    Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(accent.color)
                         .opacity(gaming.state == .on ? 1 : 0).frame(width: 20)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(gamingTitle).font(Theme.body).foregroundStyle(Theme.label)
@@ -706,7 +707,7 @@ struct PictureMenu: View {
                     dismiss()
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint)
+                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(accent.color)
                             .opacity(session.activeProfile == format ? 1 : 0).frame(width: 20)
                         Text(format.label).font(Theme.body).foregroundStyle(Theme.label)
                         Spacer(minLength: 0)
@@ -725,7 +726,7 @@ struct PictureMenu: View {
                     dismiss()
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint)
+                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(accent.color)
                             .opacity(session.bitrateLimit == bits ? 1 : 0).frame(width: 20)
                         Text(Self.label(bits)).font(Theme.body).foregroundStyle(Theme.label)
                         Spacer(minLength: 0)
@@ -781,7 +782,7 @@ struct SessionNotes: View {
     }
 
     private func note(_ text: String, failed: Bool) -> some View {
-        Text(text).font(.system(size: 14, weight: .medium)).foregroundStyle(failed ? Color(hex: 0xFFA53D) : .white)
+        Text(text).font(.system(size: 14, weight: .medium)).foregroundStyle(failed ? Color(hex: 0xF9E2AF) : .white)
             .lineLimit(2).multilineTextAlignment(.center)
             .padding(.horizontal, 16).padding(.vertical, 10).frame(maxWidth: 520)
             .sessionGlass(radius: 20)
@@ -795,6 +796,7 @@ struct DisplayMenu: View {
     @EnvironmentObject private var session: ViewerSession
     @ObservedObject private var external = ExternalDisplay.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appAccent) private var accent
 
     private static let notes: [ViewerSession.Placement: String] = [
         .extend: "Beside the computer's own screens",
@@ -848,7 +850,7 @@ struct DisplayMenu: View {
     private func item(_ title: String, _ sub: String, checked: Bool, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
-                Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(Theme.tint).opacity(checked ? 1 : 0)
+                Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(accent.color).opacity(checked ? 1 : 0)
                     .frame(width: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title).font(Theme.body).foregroundStyle(Theme.label)
@@ -873,7 +875,7 @@ struct DisplayMenu: View {
     }
 }
 
-/// The performance figures: three across, two down, each a value over what it is.
+/// Connection stats overlay: three across, two down, each a value over its label.
 struct HUD: View {
     @EnvironmentObject private var session: ViewerSession
 
@@ -882,14 +884,14 @@ struct HUD: View {
         VStack(alignment: .leading, spacing: 6) {
             Grid(horizontalSpacing: 18, verticalSpacing: 6) {
                 GridRow {
-                    cell(number(s.shownFps, 0), "frames/s")
-                    cell(number(s.ageMs, 0, " ms"), "picture age")
-                    cell(number(s.megabitsPerSecond, 0, " Mb/s"), session.bitrateLimit > 0 ? "bitrate, up to \(session.bitrateLimit / 1_000_000)" : "bitrate")
+                    cell(number(s.shownFps, 0), "FPS")
+                    cell(number(s.ageMs, 0, " ms"), "Age")
+                    cell(number(s.roundTripMs, 0, " ms"), "Round trip")
                 }
                 GridRow {
-                    cell(s.codec.isEmpty ? "–" : s.codec, "codec, \(s.chroma.isEmpty ? "–" : s.chroma)")
-                    cell("\(s.lost)", "lost frames")
-                    cell(number(s.roundTripMs, 0, " ms"), "round trip")
+                    cell(number(s.megabitsPerSecond, 0, " Mb/s"), session.bitrateLimit > 0 ? "Bitrate (max \(session.bitrateLimit / 1_000_000))" : "Bitrate")
+                    cell("\(s.lost)", "Lost")
+                    cell(s.codec.isEmpty ? "–" : s.codec, s.chroma.isEmpty ? "Codec" : s.chroma)
                 }
             }
             // Where a picture's age went before it came: the computer (capture to sent, as the
@@ -911,13 +913,13 @@ struct HUD: View {
                     .font(.system(size: 11)).monospacedDigit().foregroundStyle(.white.opacity(0.8))
             }
             if s.wifiPausing {
-                Text("Wi-Fi is pausing about twice a second").font(.system(size: 11)).foregroundStyle(Color(hex: 0xFFA53D))
+                Text("Wi-Fi is pausing about twice a second").font(.system(size: 11)).foregroundStyle(Color(hex: 0xF9E2AF))
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
-        .background(Theme.hudGlass, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.16), lineWidth: 1))
+        .background(Theme.hudGlass, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(.white.opacity(0.16), lineWidth: 1))
         .allowsHitTesting(false)
         .environment(\.colorScheme, .dark)
     }

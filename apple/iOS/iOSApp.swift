@@ -28,13 +28,20 @@ struct WindowRoot: View {
     let connectTo: UUID?
     @StateObject private var model = AppModel()
     @State private var started = false
+    @AppStorage(AppAppearance.storageKey) private var themeRaw = AppAppearance.system.rawValue
+    @AppStorage(AppAccent.storageKey) private var accentRaw = AppAccent.blue.rawValue
+
+    private var appearance: AppAppearance { AppAppearance(rawValue: themeRaw) ?? .system }
+    private var accent: AppAccent { AppAccent(rawValue: accentRaw) ?? .blue }
 
     var body: some View {
         RootView()
             .environmentObject(model)
             .environmentObject(model.session)
             .environmentObject(model.store)
-            .tint(Theme.tint)
+            .environment(\.appAccent, accent)
+            .tint(accent.color)
+            .preferredColorScheme(appearance.colorScheme)
             .onAppear {
                 guard !started, let id = connectTo, let c = model.store.computer(id) else { return }
                 started = true

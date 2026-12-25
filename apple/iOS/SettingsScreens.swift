@@ -6,6 +6,7 @@ struct ComputerSettingsScreen: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var store: ComputerStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appAccent) private var accent
     let computerID: UUID
     @State private var forgetting = false
     @State private var sideChanged = 0
@@ -74,7 +75,7 @@ struct ComputerSettingsScreen: View {
                                     store.update(u)
                                 } label: {
                                     Row(title: p.label, subtitle: Self.notes[p], last: i == 2) {
-                                        Image(systemName: "checkmark").font(.system(size: 17, weight: .bold)).foregroundStyle(Theme.tint)
+                                        Image(systemName: "checkmark").font(.system(size: 17, weight: .bold)).foregroundStyle(accent.color)
                                             .opacity(c.placementChoice == p ? 1 : 0)
                                     }
                                 }
@@ -261,6 +262,8 @@ struct SettingsScreen: View {
     @Environment(\.openURL) private var openURL
     @AppStorage("figuresInNewSessions") private var figures = false
     @AppStorage(SessionHandle.shownKey) private var showHandle = true
+    @AppStorage(AppAppearance.storageKey) private var theme = AppAppearance.system.rawValue
+    @AppStorage(AppAccent.storageKey) private var accent = AppAccent.blue.rawValue
     @State private var editing: Computer?
     @AppStorage(InputSettings.commandKey) private var command = "super"
     @AppStorage(InputSettings.controlKey) private var control = "ctrl"
@@ -293,6 +296,19 @@ struct SettingsScreen: View {
             .padding(.horizontal, 20).padding(.top, 20).padding(.bottom, 8)
             ScrollView {
                 VStack(spacing: 22) {
+                    InsetGroup(header: "Appearance") {
+                        ChoiceRow(
+                            title: "Theme",
+                            value: $theme,
+                            choices: AppAppearance.allCases.map { ($0.rawValue, $0.label) }
+                        )
+                        ChoiceRow(
+                            title: "Accent",
+                            last: true,
+                            value: $accent,
+                            choices: AppAccent.allCases.map { ($0.rawValue, $0.label) }
+                        )
+                    }
                     InsetGroup(
                         header: "Keyboard",
                         footer: "For a keyboard connected to this \(device). A Mac gets the keys unchanged. Other keys go by position, so the computer's own layout decides what they type."
@@ -358,7 +374,7 @@ struct SettingsScreen: View {
                             choices: [("off", "Off until I turn them on"), ("left", "As I left them")]
                         )
                         .available(Features.soundChoice)
-                        Row(title: "Show figures in new sessions", last: true) { Toggle("", isOn: $figures).labelsHidden() }
+                        Row(title: "Show stats in new sessions", last: true) { Toggle("", isOn: $figures).labelsHidden() }
                     }
                     InsetGroup(
                         header: "WAN Relay",
@@ -469,6 +485,7 @@ struct ChoiceRow: View {
 /// Choosing the keys of the strip above the keyboard.
 struct KeyStripEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appAccent) private var accent
     @State private var chosen = KeyStrip.chosen
     private let sections: [(String, [KeyStrip.Key])] = [
         ("Keys", KeyStrip.all[0]), ("Modifiers", KeyStrip.all[1]), ("Arrows", KeyStrip.all[2]), ("Function keys", KeyStrip.all[3]),
@@ -504,7 +521,7 @@ struct KeyStripEditor: View {
                         UserDefaults.standard.removeObject(forKey: KeyStrip.shownKey)
                         chosen = KeyStrip.chosen
                     }
-                    .font(Theme.body).foregroundStyle(Theme.tint)
+                    .font(Theme.body).foregroundStyle(accent.color)
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
             }
