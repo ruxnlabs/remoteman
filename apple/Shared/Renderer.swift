@@ -302,6 +302,8 @@ final class VideoRenderer {
         var gridRuns: Int?
         var metalFX = false
         var inFlightLimit = 0
+        var inFlightAtCommit: [Int] = []
+        var presentCbLagMs: [Double] = []
 
         mutating func append(_ other: PresentationTelemetry) {
             pendingMs.append(contentsOf: other.pendingMs)
@@ -311,6 +313,8 @@ final class VideoRenderer {
             gridRuns = other.gridRuns ?? gridRuns
             metalFX = other.metalFX
             inFlightLimit = other.inFlightLimit
+            inFlightAtCommit.append(contentsOf: other.inFlightAtCommit)
+            presentCbLagMs.append(contentsOf: other.presentCbLagMs)
         }
     }
 
@@ -512,6 +516,32 @@ final class VideoRenderer {
     private var inFlightDrawables: Int { inFlightDeadlines.count }
     private var watchdogScheduled = false
     private var cursorDeadlineScheduled = false
+    private var inFlightLimitOverride: Int? = VideoRenderer.readInFlightLimitOverride()
+    private var vblankPaceEnabled: Bool = VideoRenderer.readVBlankPaceEnabled()
+
+    private static func readInFlightLimitOverride() -> Int? {
+        if let raw = ProcessInfo.processInfo.environment["REMOTEMAN_INFLIGHT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let v = Int(raw), (1...3).contains(v) {
+            return v
+        }
+        if let v = UserDefaults.standard.object(forKey: "video.inFlightLimit") as? Int,
+           (1...3).contains(v) {
+            return v
+        }
+        return nil
+    }
+
+    private static func readVBlankPaceEnabled() -> Bool {
+        if let raw = ProcessInfo.processInfo.environment["REMOTEMAN_VBLANK_PACE"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !raw.isEmpty {
+            switch raw {
+            case "0", "false", "off", "no": return false
+            case "1", "true", "on", "yes": return true
+            default: break
+            }
+        }
+        return UserDefaults.standard.object(forKey: "video.vblankPace") as? Bool ?? true
+    }
 
     deinit {
         vblankPaceTimer?.cancel()
@@ -555,6 +585,9 @@ final class VideoRenderer {
     }
 
     private func maxInFlightDrawablesLocked() -> Int {
+        if let override = inFlightLimitOverride {
+            return override
+        }
         if refreshDuration > 0 && refreshDuration <= Self.highRefreshPeriodThreshold {
             return Self.highRefreshMaxInFlightDrawables
         }
@@ -702,6 +735,8 @@ final class VideoRenderer {
     private var pendingMsLog: [Double] = []
     private var gpuDurationLog: [Double] = []
     private var gpuToDispLog: [Double] = []
+    private var inFlightAtCommitLog: [Int] = []
+    private var presentCbLagLog: [Double] = []
     private var presentedTimesNsLog: [UInt64] = []
     private var lastPresentedTimeNs: UInt64 = 0
     private var telemetryPairSeq: UInt64 = 0
@@ -715,16 +750,28 @@ final class VideoRenderer {
     }
 
     func takePresentationTelemetry() -> PresentationTelemetry {
+        #if os(macOS)
+            let nextOverride = Self.readInFlightLimitOverride()
+            let nextPace = Self.readVBlankPaceEnabled()
+        #endif
         lock.lock()
+        #if os(macOS)
+            inFlightLimitOverride = nextOverride
+            vblankPaceEnabled = nextPace
+        #endif
         var t = PresentationTelemetry()
         t.pendingMs = pendingMsLog
         t.gpuMs = gpuDurationLog
         t.gpuToDispMs = gpuToDispLog
+        t.inFlightAtCommit = inFlightAtCommitLog
+        t.presentCbLagMs = presentCbLagLog
         let rawTimes = presentedTimesNsLog
         let prevTime = lastPresentedTimeNs
         pendingMsLog = []
         gpuDurationLog = []
         gpuToDispLog = []
+        inFlightAtCommitLog = []
+        presentCbLagLog = []
         presentedTimesNsLog = []
         t.metalFX = lastFrameUsedMetalFX
         #if os(macOS)
@@ -1007,6 +1054,8 @@ final class VideoRenderer {
         pendingMsLog = []
         gpuDurationLog = []
         gpuToDispLog = []
+        inFlightAtCommitLog = []
+        presentCbLagLog = []
         presentedTimesNsLog = []
         lastPresentedTimeNs = 0
         telemetryPairs.removeAll(keepingCapacity: true)
@@ -1265,7 +1314,7 @@ final class VideoRenderer {
                 }
             }
             var prevCommittedVBlankTarget: Double = 0
-            if Self.onArrival && pending != nil {
+            if Self.onArrival && pending != nil && vblankPaceEnabled {
                 let nowCommitCheck = CACurrentMediaTime()
                 if let (target, lead) = nextVBlankTargetLocked(now: nowCommitCheck) {
                     let minSpacing = 0.70 * refreshDuration
@@ -1307,6 +1356,9 @@ final class VideoRenderer {
             return
         }
         #if os(macOS)
+            if fresh != nil && inFlightAtCommitLog.count < 2_000 {
+                inFlightAtCommitLog.append(inFlightDrawables)
+            }
             nextInFlightID &+= 1
             let flightID = nextInFlightID
             inFlightDeadlines[flightID] = drawStartNs &+ Self.inFlightWatchdogNs
@@ -1371,6 +1423,7 @@ final class VideoRenderer {
             #endif
             let trackTelemetry = fresh != nil && !keep.isEmpty
             drawable.addPresentedHandler { [weak self] d in
+                let handlerNow = CACurrentMediaTime()
                 guard let self else { return }
                 let presentedTime = d.presentedTime
                 let validTime = presentedTime.isFinite && presentedTime > 0
@@ -1387,8 +1440,12 @@ final class VideoRenderer {
                 #if !targetEnvironment(simulator)
                     if validTime {
                         if trackTelemetry, let ns = UInt64(exactly: (presentedTime * 1e9).rounded()), ns > 0 {
+                            let cbLagMs = (handlerNow - presentedTime) * 1000
                             self.lock.lock()
                             if self.presentedTimesNsLog.count < 2_000 { self.presentedTimesNsLog.append(ns) }
+                            if cbLagMs >= 0 && cbLagMs < 1_000 && self.presentCbLagLog.count < 2_000 {
+                                self.presentCbLagLog.append(cbLagMs)
+                            }
                             self.recordTelemetryPairLocked(seq: pairSeq, presented: presentedTime)
                             self.lock.unlock()
                         }
