@@ -381,32 +381,6 @@ pub fn notice_banner(message: &str, is_error: bool, p: &Palette) -> Div {
         .child(message.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor, contrast};
-    use gpui::WindowAppearance;
-
-    #[test]
-    fn the_words_on_red_can_be_read_whatever_the_accent_is() {
-        let rgb = |color: Rgba| u32::from(color) >> 8;
-        for preset in [CustomThemeColors::dark_preset(), CustomThemeColors::light_preset()] {
-            for accent in ["#1e66f5", "#ffb000"] {
-                let colors = CustomThemeColors { accent: accent.to_owned(), ..preset.clone() };
-                let p = Palette::build(
-                    ThemeFlavor::Custom,
-                    AccentColor::Blue,
-                    BackdropMode::Solid,
-                    &colors,
-                    WindowAppearance::Light,
-                );
-                let seen = contrast(rgb(on_red(&p)), rgb(p.red));
-                assert!(seen >= 4.5, "{accent} on {}: {seen:.2}", preset.bg);
-            }
-        }
-    }
-}
-
 /// Extension trait for clean conditional builder chains.
 pub trait DivWhenExt: Sized {
     fn when(self, cond: bool, f: impl FnOnce(Self) -> Self) -> Self {
@@ -438,4 +412,30 @@ pub fn copy_line(
         .hover(move |s| s.bg(hover))
         .on_click(on_click)
         .child(text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{AccentColor, BackdropMode, CustomThemeColors, ThemeFlavor, contrast};
+    use gpui::WindowAppearance;
+
+    #[test]
+    fn the_words_on_red_can_be_read_whatever_the_accent_is() {
+        let rgb = |color: Rgba| u32::from(color) >> 8;
+        for preset in [CustomThemeColors::dark_preset(), CustomThemeColors::light_preset()] {
+            for accent in ["#1e66f5", "#ffb000"] {
+                let colors = CustomThemeColors { accent: accent.to_owned(), ..preset.clone() };
+                let p = Palette::build(
+                    ThemeFlavor::Custom,
+                    AccentColor::Blue,
+                    BackdropMode::Solid,
+                    &colors,
+                    WindowAppearance::Light,
+                );
+                let seen = contrast(rgb(on_red(&p)), rgb(p.red));
+                assert!(seen >= 4.5, "{accent} on {}: {seen:.2}", preset.bg);
+            }
+        }
+    }
 }
