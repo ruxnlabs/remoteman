@@ -653,7 +653,7 @@ struct PictureMenu: View {
     @ObservedObject var gaming: SessionGamingController
     @Environment(\.dismiss) private var dismiss
 
-    static let limits = [0, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
+    static let limits = [0, 500_000_000, 300_000_000, 200_000_000, 150_000_000, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
     static func label(_ bits: Int) -> String { bits == 0 ? "Automatic" : "Up to \(bits / 1_000_000) Mb/s" }
 
     private var gamingTitle: String {

@@ -401,10 +401,32 @@ do {
     host.wanRttUs = 280
     check(mode.update(host, now: 5) == nil && mode.appliedWanCap, "restarted timer")
     check(mode.update(host, now: 7.4) == nil && mode.appliedWanCap, "still below 2.5s delay")
-    check(mode.update(host, now: 7.6) == nil && !mode.appliedWanCap && host.bitrateLimit == 150_000_000,
-          "relaxed back to 150 Mbps LAN ceiling after sustained <5ms RTT")
+    check(mode.update(host, now: 7.6) == nil && !mode.appliedWanCap && host.bitrateLimit == 300_000_000,
+          "relaxed back to original 300 Mbps user limit after sustained <5ms RTT")
     check(mode.toggle(host, now: 8) == nil && host.bitrateLimit == 300_000_000,
           "turning Gaming Mode off still restores original 300 Mbps user limit")
+
+    // On LAN, an explicit user bitrate override above 150 Mbps (e.g. 300 Mbps) is preserved
+    // when entering Gaming Mode and stays active while streaming.
+    let lanHigh = Session()
+    lanHigh.wanRttUs = 300
+    lanHigh.primaryChroma = 420
+    lanHigh.primaryCodec = "av1"
+    lanHigh.primaryDepth = 10
+    lanHigh.primaryHdr = true
+    lanHigh.primarySize = (2560, 1440, 240)
+    lanHigh.bitrateLimit = 300_000_000
+    var lanHighMode = GamingMode()
+    check(lanHighMode.toggle(lanHigh, now: 0) == nil && !lanHighMode.appliedWanCap,
+          "LAN Gaming Mode with 300 Mbps override starts without WAN cap")
+    check(lanHigh.bitrateLimit == 300_000_000 && lanHigh.requests.last?.limit == 300_000_000,
+          "LAN Gaming Mode preserves explicit 300 Mbps override")
+    lanHigh.hostBitrate = 300_000_000
+    lanHighMode.bitrateReported()
+    check(lanHighMode.update(lanHigh, now: 1) == nil && lanHighMode.state == .on,
+          "LAN Gaming Mode stays on at 300 Mbps")
+    check(lanHighMode.toggle(lanHigh, now: 2) == nil && lanHigh.bitrateLimit == 300_000_000,
+          "turning LAN Gaming Mode off restores 300 Mbps limit")
 
     // Respects a lower pre-existing user cap when relaxing WAN -> LAN.
     let capped = Session()

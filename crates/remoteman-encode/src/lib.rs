@@ -158,7 +158,7 @@ pub fn choose_wan_encode_tuning(input: EncodeTuningInput) -> WanEncodeTuning {
         aq_strength,
         split_mode,
         allow_refine: !input.gaming,
-        vbv_fps: if input.gaming { fps } else { fps.min(60) },
+        vbv_fps: if input.gaming && input.bitrate_bps <= 80_000_000 { fps } else { fps.min(60) },
         bitstream_restriction_vui: !input.codec_is_av1,
         first_key_scale: if input.gaming { 2 } else { 4 },
         depth: 10,
@@ -1148,7 +1148,8 @@ mod tests {
                 let input = EncodeTuningInput { wan_rtt_us, bitrate_bps, ..picture };
                 assert_eq!(choose_wan_encode_tuning(input), desktop);
                 let game = choose_wan_encode_tuning(EncodeTuningInput { gaming: true, ..input });
-                assert_eq!((game.vbv_fps, game.first_key_scale, game.allow_refine), (240, 2, false));
+                let expected_vbv = if bitrate_bps <= 80_000_000 { 240 } else { 60 };
+                assert_eq!((game.vbv_fps, game.first_key_scale, game.allow_refine), (expected_vbv, 2, false));
                 let video = EncodeTuningInput { is_444: false, ..input };
                 let got_video = choose_wan_encode_tuning(video);
                 let expected_mp = if bitrate_bps <= 80_000_000 && wan_rtt_us >= 8_000 { 1 } else { 0 };
@@ -1203,7 +1204,7 @@ mod tests {
         assert_eq!(gaming_lan.multi_pass, 0);
         assert!(!gaming_lan.spatial_aq);
         assert_eq!(gaming_lan.aq_strength, 0);
-        assert_eq!(gaming_lan.vbv_fps, 120);
+        assert_eq!(gaming_lan.vbv_fps, 60);
 
         // Constrained gaming mode (<= 80 Mbps) keeps P2/P3 + Spatial AQ 5.
         let gaming_wan = choose_wan_encode_tuning(EncodeTuningInput {

@@ -206,8 +206,15 @@ struct GamingMode {
         let displayOverride = Self.wanDisplayOverride(rttUs: session.wanRttUs, primarySize: session.primarySize)
         let effectiveSize = displayOverride.map { ($0.width, $0.height, $0.refresh) } ?? session.primarySize
         let targetCeiling = Self.targetCeiling(rttUs: session.wanRttUs, size: effectiveSize)
-        // Never raise an existing lower user/profile bitrate cap.
-        let limit = session.bitrateLimit > 0 ? min(session.bitrateLimit, targetCeiling) : targetCeiling
+        // On WAN, enforce the WAN ceiling (never raising a lower user cap).
+        // On LAN, preserve any explicit user bitrate choice (including 200/300/500 Mb/s overrides),
+        // falling back to the 150 Mb/s default ceiling when Automatic (0) is selected.
+        let limit: Int
+        if session.bitrateLimit > 0 {
+            limit = wan ? min(session.bitrateLimit, targetCeiling) : session.bitrateLimit
+        } else {
+            limit = targetCeiling
+        }
 
         guard session.configurePicture(
             decoders: decoders,
@@ -298,7 +305,7 @@ struct GamingMode {
                         if lanSince == nil { lanSince = now }
                         if let since = lanSince, now - since >= Self.lanRecoveryDelay {
                             let baseLimit = session.preGamingBitrateLimit ?? 0
-                            let relaxedLimit = baseLimit > 0 ? min(baseLimit, Self.ceiling) : Self.ceiling
+                            let relaxedLimit = baseLimit > 0 ? baseLimit : Self.ceiling
                             if session.relaxWanOverride(toLimit: relaxedLimit) {
                                 appliedWanCap = false
                                 pendingDisplayRestore = false

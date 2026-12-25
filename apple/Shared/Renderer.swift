@@ -521,7 +521,7 @@ final class VideoRenderer {
     // submission + MetalFX GPU lead time on high-refresh displays (>= ~118 Hz).
     private func nextVBlankTargetLocked(now: Double) -> (target: Double, lead: Double)? {
         guard refreshTarget > 0, refreshDuration > 0, refreshDuration <= 0.0085 else { return nil }
-        let lead = min(0.0020, 0.48 * refreshDuration)
+        let lead = min(0.0015, 0.36 * refreshDuration)
         var target = refreshTarget
         if target <= now + lead {
             let steps = floor((now + lead - target) / refreshDuration) + 1
@@ -1268,7 +1268,7 @@ final class VideoRenderer {
             if Self.onArrival && pending != nil {
                 let nowCommitCheck = CACurrentMediaTime()
                 if let (target, lead) = nextVBlankTargetLocked(now: nowCommitCheck) {
-                    let minSpacing = 0.80 * refreshDuration
+                    let minSpacing = 0.70 * refreshDuration
                     let tooSoon = lastVideoDrawCommitTime > 0
                         && nowCommitCheck >= lastVideoDrawCommitTime
                         && (nowCommitCheck - lastVideoDrawCommitTime) < minSpacing

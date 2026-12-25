@@ -1491,7 +1491,7 @@ final class ViewerController {
         }()
 
         // Bitrate menu choices
-        var ceilings = [0, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
+        var ceilings = [0, 500_000_000, 300_000_000, 200_000_000, 150_000_000, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
         if session.bitrateLimit > 0, !ceilings.contains(session.bitrateLimit) {
             ceilings.insert(session.bitrateLimit, at: ceilings.firstIndex { $0 > 0 && $0 < session.bitrateLimit } ?? ceilings.count)
         }
