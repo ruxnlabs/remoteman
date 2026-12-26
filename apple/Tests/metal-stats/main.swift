@@ -166,6 +166,31 @@ func exerciseCard() {
     card.setActive(false)
     session.showStats = true
     precondition(!card.visible)
+
+    let defaults = UserDefaults.standard
+    let savedMetalFX = defaults.object(forKey: VideoRenderer.metalFXKey)
+    defer {
+        if let savedMetalFX {
+            defaults.set(savedMetalFX, forKey: VideoRenderer.metalFXKey)
+        } else {
+            defaults.removeObject(forKey: VideoRenderer.metalFXKey)
+        }
+        VideoRenderer.syncMetalFXFromDefaults(defaults)
+    }
+    defaults.removeObject(forKey: VideoRenderer.metalFXKey)
+    VideoRenderer.syncMetalFXFromDefaults(defaults)
+    precondition(!VideoRenderer.metalFXEnabled && !ViewerPrefs.metalFX)
+    VideoRenderer.setMetalFXEnabled(true, defaults: defaults)
+    precondition(VideoRenderer.metalFXEnabled && ViewerPrefs.metalFX && defaults.bool(forKey: VideoRenderer.metalFXKey))
+    VideoRenderer.setMetalFXEnabled(false, defaults: defaults)
+    precondition(!VideoRenderer.metalFXEnabled && !ViewerPrefs.metalFX && !defaults.bool(forKey: VideoRenderer.metalFXKey))
+    defaults.set(true, forKey: VideoRenderer.metalFXKey)
+    VideoRenderer.syncMetalFXFromDefaults(defaults)
+    precondition(VideoRenderer.metalFXEnabled && ViewerPrefs.metalFX)
+    defaults.removeObject(forKey: VideoRenderer.metalFXKey)
+    VideoRenderer.syncMetalFXFromDefaults(defaults)
+    precondition(!VideoRenderer.metalFXEnabled && !ViewerPrefs.metalFX)
+
     print("PASS Metal card, captured events, observer isolation, fallback and recovery")
 }
 
