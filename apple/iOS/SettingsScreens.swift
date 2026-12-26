@@ -271,6 +271,7 @@ struct SettingsScreen: View {
     @AppStorage(InputSettings.naturalScrollKey) private var natural = true
     @AppStorage(InputSettings.pointerSpeedKey) private var pointerSpeed = "medium"
     @AppStorage(ViewerPrefs.qualityKey) private var quality = "auto"
+    @AppStorage(ViewerPrefs.metalFXKey) private var metalFX = false
     @AppStorage(ViewerPrefs.saveDataKey) private var saveData = true
     @AppStorage(ViewerPrefs.soundDefaultKey) private var soundDefault = false
     @AppStorage(ViewerPrefs.rememberMediaKey) private var rememberMedia = false
@@ -340,6 +341,10 @@ struct SettingsScreen: View {
                         )
                         .available(Features.soundChoice)
                         Row(title: "Show stats in new sessions") { Toggle("", isOn: $figures).labelsHidden() }
+                        Row(title: "MetalFX upscaling", subtitle: "Sharpen pictures streamed below this display's resolution") {
+                            Toggle("", isOn: $metalFX).labelsHidden()
+                                .onChange(of: metalFX) { _, new in VideoRenderer.setMetalFXEnabled(new) }
+                        }
                         Row(title: "Show the session handle", last: true) { Toggle("", isOn: $showHandle).labelsHidden() }
                     }
                     InsetGroup(

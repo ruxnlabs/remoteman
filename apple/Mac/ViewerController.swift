@@ -1327,7 +1327,7 @@ final class ViewerController {
         let scrollSpeedSteps = [0.0, 0.25, 0.5, 0.75, 1.0]
         let scrollSpeedIdx = scrollSpeedSteps.enumerated().min(by: { abs($0.element - scrollSpeedVal) < abs($1.element - scrollSpeedVal) })?.offset ?? 2
 
-        return [
+        var settings: [String: Any] = [
             "look": [
                 "theme": themeRaw,
                 "backdrop": backdropRaw,
@@ -1371,6 +1371,10 @@ final class ViewerController {
             "require_auth": ViewerPrefs.requireAuth, "relay": ViewerRelay.global().jsonDict(includeToken: true),
             "updates": buildUpdatesState(),
         ]
+        if session.renderer?.supportsMetalFX == true {
+            settings["metalfx"] = VideoRenderer.metalFXEnabled
+        }
+        return settings
     }
 
     private func buildUpdatesState() -> [String: Any] {
@@ -1588,6 +1592,8 @@ final class ViewerController {
             "can_hdr": ViewerSession.screenHeadroom(for: overlay.window?.screen) > 1.05,
             "hdr_pref": ViewerPrefs.hdr,
             "stream_hdr": session.streamHDR,
+            "can_metalfx": session.renderer?.supportsMetalFX ?? false,
+            "metalfx": VideoRenderer.metalFXEnabled,
             "max_hz": maxHz,
             "full_refresh": ViewerPrefs.fullRefresh,
             "has_configure": session.has("configure"),
@@ -1882,6 +1888,10 @@ final class ViewerController {
             }
         case "session-hdr":
             d.set(!ViewerPrefs.hdr, forKey: ViewerPrefs.hdrKey)
+        case "session-metalfx":
+            VideoRenderer.setMetalFXEnabled(!ViewerPrefs.metalFX)
+            session.renderer?.setNeedsRedraw()
+            session.renderer2?.setNeedsRedraw()
         case "session-refresh":
             if let full = cmd["full"] as? Bool, full != ViewerPrefs.fullRefresh {
                 d.set(full, forKey: ViewerPrefs.fullRefreshKey)
@@ -2107,6 +2117,10 @@ final class ViewerController {
             d.set(!ViewerPrefs.fullRefresh, forKey: ViewerPrefs.fullRefreshKey)
         case "hdr":
             d.set(!ViewerPrefs.hdr, forKey: ViewerPrefs.hdrKey)
+        case "metalfx":
+            VideoRenderer.setMetalFXEnabled(!ViewerPrefs.metalFX)
+            session.renderer?.setNeedsRedraw()
+            session.renderer2?.setNeedsRedraw()
         case "shortcuts":
             let next = !d.bool(forKey: SystemKeys.settingKey)
             let granted = next && SystemKeys.askForAccess()

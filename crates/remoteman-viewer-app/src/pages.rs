@@ -551,6 +551,27 @@ fn settings(v: &mut Viewer, cx: &mut Context<Viewer>) -> Vec<AnyElement> {
                 setting("HDR", label("When both the computer and this monitor support HDR.", "Wenn Computer und Monitor HDR unterstützen."), Some(toggle(cx, "hdr", "HDR", s.b("hdr"), f.b("hdr"), &p, flag("hdr"))), f.b("hdr"), false, &p),
             ]
             .into_iter()
+            .chain(s.get("metalfx").map(|_| {
+                setting(
+                    label("MetalFX upscaling", "MetalFX-Skalierung"),
+                    label(
+                        "Sharpen pictures streamed below this display's resolution.",
+                        "Schärft Bilder, die unterhalb der Bildschirmauflösung gestreamt werden.",
+                    ),
+                    Some(toggle(
+                        cx,
+                        "metalfx",
+                        label("MetalFX upscaling", "MetalFX-Skalierung"),
+                        s.b("metalfx"),
+                        true,
+                        &p,
+                        flag("metalfx"),
+                    )),
+                    true,
+                    false,
+                    &p,
+                )
+            }))
             .chain(s.get("picture_timing").map(|timing| {
                 setting("Picture timing", "Vsync off lowers latency but may tear in full screen.", Some(choice(v, cx, timing, "Picture timing", "picture-timing", None, true)), true, false, &p)
             }))

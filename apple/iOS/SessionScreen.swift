@@ -125,6 +125,7 @@ struct SessionScreen: View {
     @State private var pickingFiles = false
     @State private var leaving = false
     @AppStorage(InputSettings.touchModeKey) private var touchMode = "trackpad"
+    @AppStorage(ViewerPrefs.metalFXKey) private var metalFX = false
     @State private var confirmingCamera = false
     /// Redraws the "smaller" switch, whose choice is kept in the defaults, not in the session.
     @State private var adaptChanged = 0
@@ -479,6 +480,16 @@ struct SessionScreen: View {
                 }
                 .id(adaptChanged)
                 .available(session.has("adapt"))
+                if session.renderer?.supportsMetalFX == true {
+                    Row(title: "MetalFX upscaling") {
+                        Toggle("", isOn: $metalFX).labelsHidden()
+                            .onChange(of: metalFX) { _, new in
+                                VideoRenderer.setMetalFXEnabled(new)
+                                session.renderer?.setNeedsRedraw()
+                                session.renderer2?.setNeedsRedraw()
+                            }
+                    }
+                }
                 Row(title: "Show stats", last: true) { Toggle("", isOn: $session.showStats).labelsHidden() }
             }
             .background(Theme.fill, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
@@ -653,6 +664,7 @@ struct PictureMenu: View {
     @ObservedObject var gaming: SessionGamingController
     @Environment(\.dismiss) private var dismiss
     @Environment(\.appAccent) private var accent
+    @AppStorage(ViewerPrefs.metalFXKey) private var metalFX = false
 
     static let limits = [0, 500_000_000, 300_000_000, 200_000_000, 150_000_000, 80_000_000, 40_000_000, 20_000_000, 10_000_000, 5_000_000]
     static func label(_ bits: Int) -> String { bits == 0 ? "Automatic" : "Up to \(bits / 1_000_000) Mb/s" }
@@ -710,6 +722,25 @@ struct PictureMenu: View {
                         Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(accent.color)
                             .opacity(session.activeProfile == format ? 1 : 0).frame(width: 20)
                         Text(format.label).font(Theme.body).foregroundStyle(Theme.label)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 12).frame(minHeight: 46)
+                }
+                .buttonStyle(.plain)
+            }
+            if session.renderer?.supportsMetalFX == true {
+                Divider().padding(.vertical, 4)
+                Button {
+                    Haptics.choice()
+                    VideoRenderer.setMetalFXEnabled(!metalFX)
+                    session.renderer?.setNeedsRedraw()
+                    session.renderer2?.setNeedsRedraw()
+                    dismiss()
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark").font(.system(size: 15, weight: .bold)).foregroundStyle(accent.color)
+                            .opacity(metalFX ? 1 : 0).frame(width: 20)
+                        Text("MetalFX upscaling").font(Theme.body).foregroundStyle(Theme.label)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 12).frame(minHeight: 46)

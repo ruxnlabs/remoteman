@@ -128,4 +128,7 @@ enum ViewerPrefs {
     /// Ask a computer for HDR when this screen can show it (on unless switched off).
     static let hdrKey = "picture.hdr"
     static var hdr: Bool { d.object(forKey: hdrKey) as? Bool ?? true }
+    /// MetalFX spatial upscaling when the stream is smaller than the display (off by default).
+    static let metalFXKey = "video.metalFX"
+    static var metalFX: Bool { d.object(forKey: metalFXKey) as? Bool ?? false }
 }

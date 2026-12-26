@@ -216,6 +216,14 @@ private final class MetalFXCache {
         lock.unlock()
     }
 
+    func clearIfAllocated() {
+        lock.lock()
+        if scaler != nil || !inputs.isEmpty || !outputs.isEmpty {
+            clearLocked()
+        }
+        lock.unlock()
+    }
+
     private func clearLocked() {
         generation &+= 1
         key = nil
@@ -318,18 +326,60 @@ final class VideoRenderer {
         }
     }
 
-    /// Optional A/B toggle for MetalFX spatial upscaling: `REMOTEMAN_METALFX=0|1` overrides
-    /// `UserDefaults` key `video.metalFX` (default `true`).
-    static var metalFXEnabled: Bool {
-        if let raw = ProcessInfo.processInfo.environment["REMOTEMAN_METALFX"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-           !raw.isEmpty {
-            switch raw {
-            case "0", "false", "off", "no": return false
-            case "1", "true", "on", "yes": return true
-            default: break
-            }
+    /// `UserDefaults` key controlling MetalFX spatial upscaling (off by default).
+    static let metalFXKey = "video.metalFX"
+    private static let metalFXEnvOverride: Bool? = {
+        guard let raw = ProcessInfo.processInfo.environment["REMOTEMAN_METALFX"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !raw.isEmpty else { return nil }
+        switch raw {
+        case "0", "false", "off", "no": return false
+        case "1", "true", "on", "yes": return true
+        default: return nil
         }
-        return UserDefaults.standard.object(forKey: "video.metalFX") as? Bool ?? true
+    }()
+    private static let metalFXLock = NSLock()
+    private static var metalFXStored: Bool = UserDefaults.standard.object(forKey: metalFXKey) as? Bool ?? false
+    private static let metalFXDefaultsObserver: NSObjectProtocol = NotificationCenter.default.addObserver(
+        forName: UserDefaults.didChangeNotification,
+        object: UserDefaults.standard,
+        queue: nil
+    ) { _ in
+        syncMetalFXFromDefaults()
+    }
+
+    static func syncMetalFXFromDefaults(_ defaults: UserDefaults = .standard) {
+        let value = defaults.object(forKey: metalFXKey) as? Bool ?? false
+        metalFXLock.lock()
+        metalFXStored = value
+        metalFXLock.unlock()
+    }
+
+    static func setMetalFXEnabled(_ on: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(on, forKey: metalFXKey)
+        metalFXLock.lock()
+        metalFXStored = on
+        metalFXLock.unlock()
+    }
+
+    /// Optional toggle for MetalFX spatial upscaling: `REMOTEMAN_METALFX=0|1` overrides cached
+    /// `UserDefaults` key `video.metalFX` (default `false`).
+    static var metalFXEnabled: Bool {
+        _ = metalFXDefaultsObserver
+        if let override = metalFXEnvOverride { return override }
+        metalFXLock.lock()
+        let value = metalFXStored
+        metalFXLock.unlock()
+        return value
+    }
+
+    var supportsMetalFX: Bool {
+        #if canImport(MetalFX)
+        if #available(macOS 14.0, iOS 16.0, *) {
+            return MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        }
+        #endif
+        return false
     }
 
     let device: MTLDevice
@@ -1087,54 +1137,56 @@ final class VideoRenderer {
             keep = [ky, kc, pb]
 
             #if canImport(MetalFX)
-            if #available(macOS 14.0, iOS 16.0, *),
-               Self.metalFXEnabled,
-               (!zoomed || zoom <= 1),
-               (outW > videoW || outH > videoH), outW >= videoW, outH >= videoH,
-               videoW > 0, videoH > 0, outW <= target.width, outH <= target.height,
-               MTLFXSpatialScalerDescriptor.supportsDevice(device),
-               let fxCache = metalFXStorage as? MetalFXCache,
-               let lease = fxCache.acquire(
-                   device: device,
-                   key: MetalFXCache.Key(videoW: videoW, videoH: videoH, outW: outW, outH: outH, format: format, hdr: hdr)
-               ),
-               blitPipeline(format) != nil
-            {
-                // Pass 1: YCbCr -> RGB/HDR into cached video-resolution intermediate texture.
-                let colorPass = MTLRenderPassDescriptor()
-                colorPass.colorAttachments[0].texture = lease.input
-                colorPass.colorAttachments[0].loadAction = .dontCare
-                colorPass.colorAttachments[0].storeAction = .store
-                if let colorEnc = commandBuffer.makeRenderCommandEncoder(descriptor: colorPass) {
-                    var fullQuad = SIMD4<Float>(1, 1, 0, 0)
-                    colorEnc.setRenderPipelineState(p)
-                    colorEnc.setVertexBytes(&fullQuad, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
-                    colorEnc.setFragmentTexture(ty, index: 0)
-                    colorEnc.setFragmentTexture(tc, index: 1)
-                    if hdr {
-                        var light = SIMD2<Float>(max(sdrWhite, 1), float ? (room ?? max(headroom(), 1)) : 1)
-                        colorEnc.setFragmentBytes(&light, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
+            if #available(macOS 14.0, iOS 16.0, *) {
+                if !Self.metalFXEnabled {
+                    (metalFXStorage as? MetalFXCache)?.clearIfAllocated()
+                } else if (!zoomed || zoom <= 1),
+                   (outW > videoW || outH > videoH), outW >= videoW, outH >= videoH,
+                   videoW > 0, videoH > 0, outW <= target.width, outH <= target.height,
+                   MTLFXSpatialScalerDescriptor.supportsDevice(device),
+                   let fxCache = metalFXStorage as? MetalFXCache,
+                   let lease = fxCache.acquire(
+                       device: device,
+                       key: MetalFXCache.Key(videoW: videoW, videoH: videoH, outW: outW, outH: outH, format: format, hdr: hdr)
+                   ),
+                   blitPipeline(format) != nil
+                {
+                    // Pass 1: YCbCr -> RGB/HDR into cached video-resolution intermediate texture.
+                    let colorPass = MTLRenderPassDescriptor()
+                    colorPass.colorAttachments[0].texture = lease.input
+                    colorPass.colorAttachments[0].loadAction = .dontCare
+                    colorPass.colorAttachments[0].storeAction = .store
+                    if let colorEnc = commandBuffer.makeRenderCommandEncoder(descriptor: colorPass) {
+                        var fullQuad = SIMD4<Float>(1, 1, 0, 0)
+                        colorEnc.setRenderPipelineState(p)
+                        colorEnc.setVertexBytes(&fullQuad, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+                        colorEnc.setFragmentTexture(ty, index: 0)
+                        colorEnc.setFragmentTexture(tc, index: 1)
+                        if hdr {
+                            var light = SIMD2<Float>(max(sdrWhite, 1), float ? (room ?? max(headroom(), 1)) : 1)
+                            colorEnc.setFragmentBytes(&light, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
+                        }
+                        colorEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                        colorEnc.endEncoding()
+
+                        // Pass 2: MetalFX Spatial Scaler into cached output-resolution texture.
+                        lease.scaler.colorTexture = lease.input
+                        lease.scaler.outputTexture = lease.output
+                        lease.scaler.inputContentWidth = videoW
+                        lease.scaler.inputContentHeight = videoH
+                        lease.scaler.encode(commandBuffer: commandBuffer)
+
+                        let releaseFX = lease.release
+                        commandBuffer.addCompletedHandler { _ in releaseFX() }
+
+                        upscaledTexture = lease.output
+                        videoDims = (vw, vh, r)
+                        usedMetalFX = true
+                        keep.append(lease.input)
+                        keep.append(lease.output)
+                    } else {
+                        lease.release()
                     }
-                    colorEnc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                    colorEnc.endEncoding()
-
-                    // Pass 2: MetalFX Spatial Scaler into cached output-resolution texture.
-                    lease.scaler.colorTexture = lease.input
-                    lease.scaler.outputTexture = lease.output
-                    lease.scaler.inputContentWidth = videoW
-                    lease.scaler.inputContentHeight = videoH
-                    lease.scaler.encode(commandBuffer: commandBuffer)
-
-                    let releaseFX = lease.release
-                    commandBuffer.addCompletedHandler { _ in releaseFX() }
-
-                    upscaledTexture = lease.output
-                    videoDims = (vw, vh, r)
-                    usedMetalFX = true
-                    keep.append(lease.input)
-                    keep.append(lease.output)
-                } else {
-                    lease.release()
                 }
             }
             #endif

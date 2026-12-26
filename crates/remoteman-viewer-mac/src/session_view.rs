@@ -627,6 +627,12 @@ fn build_pill(
             .checked(s.b("hdr_pref") && can_hdr)
             .enabled(can_hdr),
     );
+    if s.b("can_metalfx") {
+        pic_items.push(
+            MenuItem::new("MetalFX upscaling", Viewer::act(cx, "session-metalfx", Value::Null))
+                .checked(s.b("metalfx")),
+        );
+    }
 
     let max_hz = s.n("max_hz") as i64;
     if max_hz > 60 {
