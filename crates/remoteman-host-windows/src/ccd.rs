@@ -103,6 +103,9 @@ fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Config> {
             if r != ERROR_SUCCESS {
                 bail!("GetDisplayConfigBufferSizes: error {}", r.0);
             }
+            if np == 0 || nm == 0 {
+                return Ok(Config { paths: Vec::new(), modes: Vec::new() });
+            }
             let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
             let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
             let r = QueryDisplayConfig(flags, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None);
@@ -349,7 +352,7 @@ fn validate(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]
 /// of the wanted size and place, and the target mode it has now where that is still right.
 fn supplied(wants: &[Want]) -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     let all = query(QDC_ALL_PATHS)?;
-    let active = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let active = query(QDC_ONLY_ACTIVE_PATHS).unwrap_or_else(|_| Config { paths: Vec::new(), modes: Vec::new() });
     let (mut paths, mut modes) = (Vec::new(), Vec::new());
     let (mut sources, mut targets) = (HashSet::new(), HashSet::new());
     for w in wants {

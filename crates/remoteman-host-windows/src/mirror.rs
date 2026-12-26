@@ -58,27 +58,58 @@ pub fn adapter_of(device: &str) -> Result<(u32, i32)> {
     locate(device).map(|(luid, _)| luid)
 }
 
-/// The LUID and DXGI description (e.g. `"NVIDIA GeForce RTX 5090"`) of the adapter driving
-/// `device` (`\\.\DISPLAY1`).
-pub fn adapter_info_of(device: &str) -> Result<((u32, i32), String)> {
+fn is_software_adapter(flags: u32, vendor_id: u32) -> bool {
+    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
+    flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || vendor_id == 0x1414
+}
+
+/// The LUID and DXGI description of the hardware adapter driving `device` (`\\.\DISPLAY1`).
+/// Returns an error if `device` is driven by a software adapter (such as Microsoft Basic Render
+/// Driver / WARP) or is not listed by DXGI.
+pub fn hardware_adapter_info_of(device: &str) -> Result<((u32, i32), String)> {
     // SAFETY: plain DXGI enumeration calls; out-parameters are live for each call.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(ad) = adapter.GetDesc1() else { continue };
+            if is_software_adapter(ad.Flags, ad.VendorId) {
+                continue;
+            }
             for j in 0.. {
                 let Ok(output) = adapter.EnumOutputs(j) else { break };
                 let desc = output.GetDesc().context("an output's description")?;
                 let name = String::from_utf16_lossy(&desc.DeviceName).trim_end_matches('\0').to_owned();
                 if name.eq_ignore_ascii_case(device) {
-                    let ad = adapter.GetDesc1().context("the adapter's description")?;
                     let gpu = String::from_utf16_lossy(&ad.Description).trim_end_matches('\0').trim().to_owned();
                     return Ok(((ad.AdapterLuid.LowPart, ad.AdapterLuid.HighPart), gpu));
                 }
             }
         }
     }
-    bail!("DXGI lists no output {device}")
+    bail!("DXGI lists no hardware adapter for output {device}")
+}
+
+/// Whether DXGI reports that `device` (`\\.\DISPLAY1`) is driven by a software adapter
+/// (such as Microsoft Basic Render Driver / WARP). Returns `false` if not found or on error.
+pub fn output_is_software_adapter(device: &str) -> bool {
+    // SAFETY: plain DXGI enumeration calls; out-parameters are live for each call.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(ad) = adapter.GetDesc1() else { continue };
+            for j in 0.. {
+                let Ok(output) = adapter.EnumOutputs(j) else { break };
+                let Ok(desc) = output.GetDesc() else { continue };
+                let name = String::from_utf16_lossy(&desc.DeviceName).trim_end_matches('\0').to_owned();
+                if name.eq_ignore_ascii_case(device) {
+                    return is_software_adapter(ad.Flags, ad.VendorId);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A hardware DXGI graphics adapter present on this PC.
@@ -93,7 +124,6 @@ pub struct GpuAdapter {
 /// All hardware DXGI adapters on this PC, deduplicated by LUID and sorted by dedicated VRAM
 /// descending. Software adapters (such as Microsoft Basic Render Driver / WARP) are skipped.
 pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
-    use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE;
     // SAFETY: plain DXGI enumeration calls.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
@@ -101,7 +131,7 @@ pub fn hardware_adapters() -> Result<Vec<GpuAdapter>> {
         for i in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(i) else { break };
             let Ok(ad) = adapter.GetDesc1() else { continue };
-            if ad.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || ad.VendorId == 0x1414 {
+            if is_software_adapter(ad.Flags, ad.VendorId) {
                 continue;
             }
             let luid = (ad.AdapterLuid.LowPart, ad.AdapterLuid.HighPart);

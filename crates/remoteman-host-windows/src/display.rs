@@ -218,19 +218,112 @@ pub fn outputs() -> Vec<Output> {
     all
 }
 
+fn is_driver_adapter(o: &Output) -> bool {
+    vdd::ADAPTER_HINTS.iter().any(|h| format!("{} {}", o.description, o.id).to_lowercase().contains(h))
+}
+
+/// True for Windows' boot/fallback software display driver (`Microsoft Basic Display Driver`,
+/// `Microsoft Basic Render Driver`, `ROOT\BASICDISPLAY\...`). Does NOT match
+/// `Microsoft Basic Display Adapter`, which is a real PCI GPU without a vendor driver.
+fn is_basic_display_output(o: &Output) -> bool {
+    let desc = o.description.to_lowercase();
+    let id = o.id.to_lowercase();
+    desc.contains("microsoft basic display driver")
+        || desc.contains("microsoft basic render driver")
+        || id.contains("basicdisplay")
+}
+
+fn is_own_pc_output(o: &Output, driver_list: &[String], software_adapter: bool, has_hardware_gpu: bool) -> bool {
+    !driver_list.iter().any(|d| d.eq_ignore_ascii_case(&o.device))
+        && !is_driver_adapter(o)
+        && !is_basic_display_output(o)
+        && !(software_adapter && has_hardware_gpu)
+}
+
 /// The driver's monitor among the outputs: the one whose adapter looks like the driver's, else
 /// the only display there is (in a guest where the driver's monitor is the only display, the
 /// same). Never one of several: on a PC with screens of its own, that would be one of them,
 /// switched to a device's size while the picture still came from the driver's monitor.
 pub fn find_output() -> Result<(Output, bool)> {
     let all = outputs();
+    let driver_list = driver_names();
+    let by_monitor = all.iter().find(|o| driver_list.iter().any(|d| d.eq_ignore_ascii_case(&o.device)));
     // The hints in their order, so that this driver's own hardware id wins over a name it shares.
     let by_name = vdd::ADAPTER_HINTS.iter().find_map(|h| all.iter().find(|o| format!("{} {}", o.description, o.id).to_lowercase().contains(h)));
-    match by_name.or_else(|| if all.len() == 1 { all.first() } else { None }) {
-        Some(o) => Ok((o.clone(), by_name.is_some())),
+    let single = (all.len() == 1 && !is_basic_display_output(&all[0])).then(|| &all[0]);
+    match by_monitor.or(by_name).or(single) {
+        Some(o) => Ok((o.clone(), by_monitor.is_some() || by_name.is_some())),
         None if all.is_empty() => bail!("Windows lists no display that is part of the desktop (is this process in a session with a desktop?)"),
         None => bail!("the display driver's monitor isn't part of the desktop, and this computer's own screens aren't used in its place (turn the driver's display back on in Settings > System > Display)"),
     }
+}
+
+/// For headless (`!pc`) startup: wait for the virtual display driver's output to settle after
+/// boot or `SETGPU`, plug/create monitor 0 if it is absent, and attach it at 1920x1080@60 if
+/// it is still detached from the desktop.
+fn ensure_driver_output(driver: &Driver) -> Result<(Output, bool)> {
+    crate::desk::follow();
+    if let Ok((o, true)) = find_output() {
+        return Ok((o, true));
+    }
+    let deadline = Instant::now() + Duration::from_millis(1500);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(150));
+        crate::desk::follow();
+        if let Ok((o, true)) = find_output() {
+            return Ok((o, true));
+        }
+    }
+    if driver_output(0).is_none() {
+        let _ = driver.command("PLUGMONITOR 0");
+        let asked = Instant::now();
+        while driver_output(0).is_none() && asked.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        if driver_output(0).is_none() {
+            let _ = driver.command("CREATEMONITOR");
+            let asked = Instant::now();
+            while driver_output(0).is_none() && asked.elapsed() < Duration::from_secs(4) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        crate::desk::follow();
+        if let Ok((o, true)) = find_output() {
+            return Ok((o, true));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if let Some(first) = driver_output(0)
+        && !attached(&first.device)
+    {
+        let mode = Mode { width: 1920, height: 1080, refresh: 60 };
+        if let Err(e) = set_first(mode) {
+            let want = ccd::Want {
+                device: first.device.clone(),
+                monitor: ccd::driver_monitor(0),
+                width: mode.width,
+                height: mode.height,
+                refresh: mode.refresh,
+                left: 0,
+                top: 0,
+            };
+            if let Err(e2) = ccd::arrange(&[want]) {
+                tracing::warn!("couldn't attach the driver's first monitor: {e:#}; CCD fallback failed: {e2:#}");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            crate::desk::follow();
+            if let Ok(found) = find_output() {
+                return Ok(found);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    find_output()
 }
 
 fn devmode() -> DEVMODEW {
@@ -781,11 +874,16 @@ impl Screen {
     pub fn open(state: &std::path::Path, preferred_gpu: Option<&str>) -> Result<Self> {
         let driver = Driver::open()?;
         driver.ping()?;
+        crate::desk::follow();
         let layout = state.join("screens.txt");
         let driver_list = driver_names();
+        let has_hardware_gpu = crate::mirror::hardware_adapters().is_ok_and(|a| !a.is_empty());
         // A PC with screens of its own; or one whose screens a dead host left off (its layout
         // file says so).
-        let pc = outputs().iter().any(|o| !driver_list.contains(&o.device)) || layout.exists();
+        let pc = outputs()
+            .iter()
+            .any(|o| is_own_pc_output(o, &driver_list, crate::mirror::output_is_software_adapter(&o.device), has_hardware_gpu))
+            || layout.exists();
         let active_gpu = match apply_gpu_preference(&driver, preferred_gpu, pc) {
             Ok(name) => name,
             Err(e) => {
@@ -819,7 +917,7 @@ impl Screen {
             tracing::info!(driver = %driver.path, first = %first, "display driver; this PC has screens of its own, so the driver's monitors are plugged in only while a device is here");
             return Ok(Self { driver: Arc::new(driver), pc, layout, device: first, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false, active_gpu });
         }
-        let (output, sure) = find_output()?;
+        let (output, sure) = ensure_driver_output(&driver)?;
         tracing::info!(driver = %driver.path, output = %output.device, adapter = %output.description, gpu = %active_gpu, recognised = sure, "display driver");
         Ok(Self { driver: Arc::new(driver), pc, layout, device: output.device, switched: false, own: None, layout_watch: None, first_was: None, second: None, busy, second_monitor: false, had_third: false, mirrored: false, mirror_only: false, active_gpu })
     }
@@ -869,7 +967,11 @@ impl Screen {
     /// Its Windows name, mode and place on the desktop.
     pub fn mirror_output(&self) -> Result<(String, Mode, Area)> {
         let driver = driver_names();
-        let all: Vec<Output> = outputs().into_iter().filter(|o| !driver.contains(&o.device)).collect();
+        let has_hardware_gpu = crate::mirror::hardware_adapters().is_ok_and(|a| !a.is_empty());
+        let all: Vec<Output> = outputs()
+            .into_iter()
+            .filter(|o| is_own_pc_output(o, &driver, crate::mirror::output_is_software_adapter(&o.device), has_hardware_gpu))
+            .collect();
         let Some(output) = all.iter().find(|o| o.primary).or(all.first()) else { bail!("the PC has no screen of its own on the desktop to show") };
         let (mode, area) = current(&output.device)?;
         Ok((output.device.clone(), mode, area))
@@ -964,27 +1066,38 @@ impl Screen {
             std::thread::sleep(Duration::from_millis(100));
         }
         if self.pc {
-            // The PC's screens as they are, the driver's monitors off, in one arrangement (a
-            // third monitor of the driver's may join a moment later: the watch between devices
-            // takes it off then).
-            if let Some(first) = driver_output(0) {
-                self.device = first.device;
-            }
-            {
-                let _alone = arranging();
-                if let Err(e) = ccd::drop_driver(None) {
-                    tracing::warn!("couldn't take the driver's monitors off the desktop: {e:#}");
-                }
-            }
-            // Which monitors the driver has to give, then all of them unplugged until a device
-            // comes (a driver that doesn't know how keeps them, off the desktop as before).
+            // Which monitors the driver has to give (a third may come a moment after the second).
             let seen = Instant::now();
             while driver_output(2).is_none() && seen.elapsed() < Duration::from_millis(2000) {
                 std::thread::sleep(Duration::from_millis(200));
             }
             self.second_monitor = true;
             self.had_third = driver_output(2).is_some();
-            self.unplug_all();
+            if let Some(first) = driver_output(0) {
+                self.device = first.device;
+            }
+            let can_unplug = {
+                let _alone = arranging();
+                crate::desk::follow();
+                let dropped = ccd::drop_driver(None);
+                if let Err(e) = &dropped {
+                    tracing::warn!("couldn't take the driver's monitors off the desktop: {e:#}");
+                }
+                dropped.is_ok() && !own_screens().is_empty()
+            };
+            if can_unplug {
+                self.unplug_all();
+            } else {
+                tracing::warn!("keeping the driver's first monitor plugged in because no physical screen is on the desktop");
+                for idx in [1, 2] {
+                    if let Some(extra) = driver_output(idx)
+                        && attached(&extra.device)
+                        && let Err(e) = detach(&extra.device)
+                    {
+                        tracing::warn!("couldn't take the driver's extra monitor {idx} off the desktop: {e:#}");
+                    }
+                }
+            }
             return true;
         }
         if attached(&own.device) {
@@ -1302,12 +1415,17 @@ impl Screen {
 
     /// [`Screen::give_pc`]'s work, with [`ARRANGING`] held.
     fn give_pc_arranging(&mut self, want: Mode, place: Place) -> Result<Mode> {
-        if !self.layout.exists() {
+        let screens = if self.layout.exists() {
+            load_layout(&self.layout)?
+        } else {
             let screens = own_screens();
-            anyhow::ensure!(!screens.is_empty(), "this PC's own screens aren't on the desktop");
-            save_layout(&self.layout, &screens)?;
-        }
-        let screens = load_layout(&self.layout)?;
+            if !screens.is_empty() {
+                save_layout(&self.layout, &screens)?;
+            } else {
+                tracing::info!("none of the PC's own screens are on the desktop right now (asleep or unplugged); giving the device a monitor of its own alone");
+            }
+            screens
+        };
         // The device's monitor: plugged in now (it was unplugged when the last device left).
         let mut index = if self.second_monitor { 1 } else { 0 };
         let plug = self.plug(index);
@@ -1343,7 +1461,7 @@ impl Screen {
         // PC's screens is the main display (seen: with one of the driver's monitors the main
         // display, Windows refused to set anything with ChangeDisplaySettingsEx).
         let individual = plug == Plug::Listed && !recreated;
-        if place == Place::Main {
+        if place == Place::Main && !layout_wants(&screens).is_empty() {
             let shown = ccd::shown().unwrap_or_default();
             let showing = single_driver_target(&shown, &own.device, index)
                 && shown.iter().any(|s| s.device.eq_ignore_ascii_case(&own.device) && (s.width, s.height, s.refresh) == (mode.width, mode.height, mode.refresh));
@@ -1571,46 +1689,61 @@ pub fn configured_vdd_gpu() -> Option<String> {
     vdd_friendly_gpu(&xml).map(str::to_owned)
 }
 
+fn select_vdd_gpu_target(
+    preferred: Option<&str>,
+    pc: bool,
+    hardware: &[crate::mirror::GpuAdapter],
+    primary_hardware: Option<((u32, i32), String)>,
+) -> Result<(String, String)> {
+    let explicit = preferred
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
+        .filter(|name| {
+            if !hardware.is_empty() && !hardware.iter().any(|g| g.name.eq_ignore_ascii_case(name)) {
+                tracing::warn!(configured = %name, "configured GPU is no longer present or is not a hardware adapter; falling back to automatic selection");
+                false
+            } else {
+                true
+            }
+        });
+    if let Some(name) = explicit {
+        anyhow::ensure!(!name.contains('"'), "invalid GPU name {name:?}");
+        return Ok((name.to_owned(), name.to_owned()));
+    }
+    let highest = hardware.first().map(|g| (g.luid, g.name.clone()));
+    if pc {
+        match (primary_hardware, highest) {
+            (Some((primary_luid, primary_name)), Some((highest_luid, _)))
+                if !primary_name.is_empty() && !primary_name.contains('"') && primary_luid != highest_luid =>
+            {
+                Ok((primary_name.clone(), primary_name))
+            }
+            (Some((_, primary_name)), _) if !primary_name.is_empty() => Ok(("default".to_owned(), primary_name)),
+            (_, Some((_, highest_name))) => Ok(("default".to_owned(), highest_name)),
+            _ => Ok(("default".to_owned(), String::new())),
+        }
+    } else {
+        Ok(("default".to_owned(), highest.map(|(_, n)| n).unwrap_or_default()))
+    }
+}
+
 /// Applies the requested GPU preference (`None` = Automatic, `Some(name)` = explicit adapter name)
 /// to the virtual display driver via `SETGPU` when it differs from `vdd_settings.xml`.
 /// Returns the displayable name of the GPU the driver is expected to render on.
 pub fn apply_gpu_preference(driver: &Driver, preferred: Option<&str>, pc: bool) -> Result<String> {
-    let explicit = preferred
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("default"))
-        .filter(|name| match crate::mirror::hardware_adapters() {
-            Ok(adapters) if !adapters.is_empty() && !adapters.iter().any(|g| g.name.eq_ignore_ascii_case(name)) => {
-                tracing::warn!(configured = %name, "configured GPU is no longer present; falling back to automatic selection");
-                false
-            }
-            _ => true,
-        });
-    let (target, active_name) = if let Some(name) = explicit {
-        anyhow::ensure!(!name.contains('"'), "invalid GPU name {name:?}");
-        (name.to_owned(), name.to_owned())
-    } else if pc {
+    crate::desk::follow();
+    let hardware = crate::mirror::hardware_adapters().unwrap_or_default();
+    let primary_hardware = if pc {
         let driver_list = driver_names();
-        let primary = outputs().into_iter().find(|o| o.primary && !driver_list.contains(&o.device));
-        let primary_info = primary.and_then(|p| crate::mirror::adapter_info_of(&p.device).ok());
-        let highest = crate::mirror::highest_vram_hardware_adapter().ok().flatten();
-        match (primary_info, highest) {
-            (Some((primary_luid, primary_name)), Some((highest_luid, _)))
-                if !primary_name.is_empty() && !primary_name.contains('"') && primary_luid != highest_luid =>
-            {
-                (primary_name.clone(), primary_name)
-            }
-            (Some((_, primary_name)), _) if !primary_name.is_empty() => ("default".to_owned(), primary_name),
-            (_, Some((_, highest_name))) => ("default".to_owned(), highest_name),
-            _ => ("default".to_owned(), String::new()),
-        }
+        let has_hardware_gpu = !hardware.is_empty();
+        let primary = outputs()
+            .into_iter()
+            .find(|o| o.primary && is_own_pc_output(o, &driver_list, crate::mirror::output_is_software_adapter(&o.device), has_hardware_gpu));
+        primary.and_then(|p| crate::mirror::hardware_adapter_info_of(&p.device).ok())
     } else {
-        let highest_name = crate::mirror::highest_vram_hardware_adapter()
-            .ok()
-            .flatten()
-            .map(|(_, n)| n)
-            .unwrap_or_default();
-        ("default".to_owned(), highest_name)
+        None
     };
+    let (target, active_name) = select_vdd_gpu_target(preferred, pc, &hardware, primary_hardware)?;
 
     let current = configured_vdd_gpu().unwrap_or_default();
     if current.eq_ignore_ascii_case(&target) || (target == "default" && current.is_empty()) {
@@ -1748,5 +1881,52 @@ mod tests {
         assert_eq!(super::vdd_friendly_gpu("<gpu><friendlyname>default</friendlyname></gpu>"), Some("default"));
         assert_eq!(super::vdd_friendly_gpu("<gpu><friendlyname>  NVIDIA GeForce RTX 5090 </friendlyname></gpu>"), Some("NVIDIA GeForce RTX 5090"));
         assert_eq!(super::vdd_friendly_gpu("<gpu></gpu>"), None);
+    }
+
+    #[test]
+    fn own_pc_output_ignores_vdd_and_software_adapters() {
+        let out = |device: &str, description: &str, id: &str| super::Output {
+            device: device.into(),
+            description: description.into(),
+            id: id.into(),
+            primary: true,
+        };
+        let driver_list = vec![r"\\.\DISPLAY6".to_string()];
+
+        assert!(!super::is_own_pc_output(&out(r"\\.\display6", "Some Monitor", "PCI\\VEN_10DE"), &driver_list, false, true));
+        assert!(!super::is_own_pc_output(&out(r"\\.\DISPLAY2", "RDPUDD Chained DD", "ROOT\\DISPLAY\\0000"), &[], false, true));
+        assert!(!super::is_own_pc_output(&out(r"\\.\DISPLAY2", "Generic", "ROOT\\REMOTEMANDISPLAY\\0000"), &[], false, true));
+        assert!(!super::is_own_pc_output(&out(r"\\.\DISPLAY1", "Microsoft Basic Display Driver", "PCI\\VEN_10DE"), &[], false, true));
+        assert!(!super::is_own_pc_output(&out(r"\\.\DISPLAY1", "Microsoft Basic Render Driver", "PCI\\VEN_1414"), &[], false, true));
+        assert!(!super::is_own_pc_output(&out(r"\\.\DISPLAY1", "Fallback", "ROOT\\BASICDISPLAY\\0000"), &[], false, true));
+        assert!(!super::is_own_pc_output(&out(r"\\.\DISPLAY1", "Unknown Software", "ROOT\\SW"), &[], true, true));
+
+        assert!(super::is_own_pc_output(&out(r"\\.\DISPLAY1", "NVIDIA GeForce RTX 5080", "PCI\\VEN_10DE&DEV_2C02"), &driver_list, false, true));
+        assert!(super::is_own_pc_output(&out(r"\\.\DISPLAY1", "Microsoft Basic Display Adapter", "PCI\\VEN_1002&DEV_7551"), &[], false, false));
+    }
+
+    #[test]
+    fn select_vdd_gpu_target_prefers_hardware_or_default() {
+        let rtx5080 = crate::mirror::GpuAdapter { name: "NVIDIA GeForce RTX 5080".into(), luid: (1, 0), vram_mb: 16384, vendor: 0x10DE };
+        let igpu = crate::mirror::GpuAdapter { name: "AMD Radeon(TM) Graphics".into(), luid: (2, 0), vram_mb: 512, vendor: 0x1002 };
+        let hw = vec![rtx5080.clone(), igpu.clone()];
+
+        assert_eq!(super::select_vdd_gpu_target(None, false, &hw, None).unwrap(), ("default".into(), rtx5080.name.clone()));
+        assert_eq!(super::select_vdd_gpu_target(None, true, &hw, None).unwrap(), ("default".into(), rtx5080.name.clone()));
+        assert_eq!(super::select_vdd_gpu_target(None, true, &hw, Some((igpu.luid, igpu.name.clone()))).unwrap(), (igpu.name.clone(), igpu.name.clone()));
+        assert_eq!(super::select_vdd_gpu_target(None, true, &hw, Some((rtx5080.luid, rtx5080.name.clone()))).unwrap(), ("default".into(), rtx5080.name.clone()));
+        assert_eq!(super::select_vdd_gpu_target(Some("Microsoft Basic Render Driver"), true, &hw, None).unwrap(), ("default".into(), rtx5080.name.clone()));
+        assert_eq!(super::select_vdd_gpu_target(Some(&igpu.name), false, &hw, None).unwrap(), (igpu.name.clone(), igpu.name.clone()));
+    }
+
+    #[test]
+    fn pc_arrangement_without_own_screens_places_at_origin() {
+        let mode = super::Mode { width: 2830, height: 1678, refresh: 120 };
+        let arrangement = super::pc_arrangement(&[], r"\\.\DISPLAY2", 1, mode);
+        for place in [super::Place::Beside, super::Place::Main, super::Place::Only] {
+            let wants = arrangement(place);
+            assert_eq!(wants.len(), 1);
+            assert_eq!((wants[0].left, wants[0].top, wants[0].width, wants[0].height, wants[0].refresh), (0, 0, 2830, 1678, 120));
+        }
     }
 }
