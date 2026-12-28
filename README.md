@@ -8,7 +8,7 @@
 
 Hardware-encoded remote desktop streaming at full quality with sound, microphone, camera, pen, and game controllers, straight from device to computer over TLS 1.3 and QUIC with no accounts.
 
-[Website](https://remoteman.ruxn.com) · [Download](https://remoteman.ruxn.com/#download) · [Privacy](https://remoteman.ruxn.com/privacy/) · [Protocol](docs/PROTOCOL.md) · [Enterprise](https://ruxn.com/enterprise/) · [Discord](https://discord.gg/rN3VARayZV)
+[Website](https://ruxn.com/remoteman/) · [Download](https://ruxn.com/remoteman/#download) · [Privacy](https://ruxn.com/remoteman/privacy/) · [Protocol](docs/PROTOCOL.md) · [Enterprise](https://ruxn.com/enterprise/) · [Discord](https://discord.gg/rN3VARayZV)
 
 [![Discord](https://img.shields.io/badge/discord-join-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/rN3VARayZV)
 [![Google Play](https://img.shields.io/badge/Android%20%26%20TV-Google%20Play-01875f?style=flat-square&logo=googleplay&logoColor=white)](https://play.google.com/store/apps/details?id=com.ruxn.remoteman)
@@ -43,7 +43,9 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 
 ## Install
 
-Grab installers and packages for every platform at **[remoteman.ruxn.com/#download](https://remoteman.ruxn.com/#download)**.
+Grab installers and packages for every platform at **[ruxn.com/remoteman/#download](https://ruxn.com/remoteman/#download)** (`files.ruxn.com`).
+
+User guides: [Linux host](docs/linux-host.md) · [WAN relay](docs/wan-relay.md) · [Headless CLI (`remoteman-ctl`)](docs/cli.md).
 
 ### Linux (`x86_64`)
 
@@ -72,8 +74,8 @@ Grab installers and packages for every platform at **[remoteman.ruxn.com/#downlo
 - **Hardware-encoded video up to 240 Hz and 10-bit HDR.** AV1, HEVC (4:2:0 and 4:4:4), and H.264 encoded on the host GPU (NVIDIA, AMD, Intel Arc, and Apple silicon).
 - **Virtual displays and flexible placement.** Extend as an extra display, take over as main or only display, mirror the host's screen, or open a second remote display.
 - **Full peripherals and sharing.** Bidirectional sound and microphone, device camera as host webcam, pressure-sensitive pen, touch, game controllers, clipboard, and file transfer.
-- **Private by design, no accounts.** Direct peer-to-peer TLS 1.3 over QUIC pinned by certificate fingerprint, optional TOTP second factor, multi-device watch or control modes, and Wake-on-LAN ([docs/PROTOCOL.md](docs/PROTOCOL.md), [privacy policy](https://remoteman.ruxn.com/privacy/)).
-- **Headless control and automation.** Ships `remoteman-ctl` for headless JSON-lines control and frame capture, and pairs with [Guesthouse](https://guesthouse.ruxn.com) for GPU virtual machines and [ruxn-mcp](https://github.com/ruxnlabs/ruxn-mcp) for MCP agent workflows.
+- **Private by design, no accounts.** Direct peer-to-peer TLS 1.3 over QUIC pinned by certificate fingerprint, optional TOTP second factor, multi-device watch or control modes, and Wake-on-LAN ([docs/PROTOCOL.md](docs/PROTOCOL.md), [privacy policy](https://ruxn.com/remoteman/privacy/)).
+- **Headless control and automation.** Ships `remoteman-ctl` for headless JSON-lines control and frame capture ([docs/cli.md](docs/cli.md)), and pairs with [Guesthouse](https://ruxn.com/guesthouse/) for GPU virtual machines and [ruxn-mcp](https://github.com/ruxnlabs/ruxn-mcp) for MCP agent workflows.
 
 ## Building from source
 
