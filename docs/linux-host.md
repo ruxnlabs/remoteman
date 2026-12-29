@@ -4,11 +4,11 @@ Run a `remoteman` host on Linux (`x86_64`) to stream a Wayland desktop at up to 
 
 ## Install
 
-Download the Linux `x86_64` host AppImage (`0.1.41`) and SHA-256 checksum from [ruxn.com/remoteman/#download](https://ruxn.com/remoteman/#download) (`https://files.ruxn.com/p/remoteman/`):
+Download the Linux `x86_64` host AppImage (`0.1.42`) and SHA-256 checksum from [ruxn.com/remoteman/#download](https://ruxn.com/remoteman/#download) (`https://files.ruxn.com/p/remoteman/`):
 
 ```sh
-chmod +x remoteman-host-0.1.41-x86_64.AppImage
-./remoteman-host-0.1.41-x86_64.AppImage
+chmod +x remoteman-host-0.1.42-x86_64.AppImage
+./remoteman-host-0.1.42-x86_64.AppImage
 ```
 
 The AppImage bundles GTK 4 and libadwaita for distributions without GTK 4.20 / libadwaita 1.6.

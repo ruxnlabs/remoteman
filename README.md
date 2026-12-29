@@ -39,7 +39,7 @@ Hardware-encoded remote desktop streaming at full quality with sound, microphone
 | <img src="site/public/shots/ios-card-1.jpg" alt="remoteman on iPhone showing a live Mac desktop and dark frosted session controls sheet with Trackpad, Keyboard, Sound, Clipboard, Files, and key strip"> | <img src="site/public/shots/ios-card-2.jpg" alt="remoteman's Computers list on iPhone with Studio Mac, Design PC, and Render Box desktop thumbnails"> | <img src="site/public/shots/ios-card-3.jpg" alt="remoteman streaming a Mac desktop full-screen in landscape on iPhone at up to 120 Hz over direct TLS 1.3 QUIC"> |
 
 > [!NOTE]
-> **Current releases.** macOS is on `0.1.42`, Windows on `0.1.41`, Linux on `0.1.41`, and Android on `0.1.29`. The iPhone and iPad viewer is in beta on TestFlight.
+> **Current releases.** macOS is on `0.1.42`, Windows on `0.1.41`, Linux on `0.1.42`, and Android on `0.1.29`. The iPhone and iPad viewer is in beta on TestFlight.
 
 ## Install
 
@@ -49,7 +49,7 @@ User guides: [Linux host](docs/linux-host.md) · [WAN relay](docs/wan-relay.md) 
 
 ### Linux (`x86_64`)
 
-- Host and Viewer AppImages (`0.1.41`) for GNOME or KDE Plasma 6.8; the host also runs on Hyprland 0.57 (output capture, input and the clipboard through its own Wayland protocols; signing in remotely is not supported there). GTK 4 and libadwaita come inside the AppImage for systems without GTK 4.20 / libadwaita 1.6.
+- Host and Viewer AppImages (`0.1.42`) for GNOME or KDE Plasma 6.8; the host also runs on Hyprland 0.57 (output capture, input and the clipboard through its own Wayland protocols; signing in remotely is not supported there). GTK 4 and libadwaita come inside the AppImage for systems without GTK 4.20 / libadwaita 1.6.
 - Sharing before anyone has signed in needs GDM, Plasma Login (`plasma-login-manager` instead of SDDM on KDE) or greetd with a Hyprland login screen.
 
 ### macOS (`Apple silicon`)
