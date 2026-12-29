@@ -393,6 +393,14 @@ struct St {
     cursor: Option<Cur>,
 }
 
+/// Resolve the DRM format modifier reported for an allocated buffer.
+/// Legacy `gbm_bo_create(..., USE_LINEAR)` can return `INVALID` on Mesa radeonsi even though the
+/// buffer is row-major linear; when only `LINEAR` was negotiated, report `LINEAR` explicitly so
+/// cross-GPU Vulkan imports honor the buffer's row pitch.
+fn resolved_modifier(linear_only: bool, raw_modifier: u64) -> u64 {
+    if linear_only && raw_modifier == INVALID { LINEAR } else { raw_modifier }
+}
+
 impl St {
     fn cancel_deferred(&mut self) {
         self.capture_due = None;
@@ -442,12 +450,15 @@ impl St {
         if both.is_empty() {
             bail!("no buffer layout both the compositor ({theirs:x?}) and the encoder ({:x?}) take", self.want);
         }
+        let linear_only = both == [LINEAR];
         let mut buffers = Vec::new();
         for _ in 0..2 {
             // SAFETY: a live device; the modifier list outlives the call.
             let bo = unsafe {
-                if both == [LINEAR] {
-                    gbm::gbm_bo_create(gbm.device, width, height, format, gbm::USE_RENDERING | gbm::USE_LINEAR)
+                if linear_only {
+                    let mods = [LINEAR];
+                    let bo = gbm::gbm_bo_create_with_modifiers2(gbm.device, width, height, format, mods.as_ptr(), mods.len() as u32, gbm::USE_RENDERING);
+                    if !bo.is_null() { bo } else { gbm::gbm_bo_create(gbm.device, width, height, format, gbm::USE_RENDERING | gbm::USE_LINEAR) }
                 } else {
                     let mods: Vec<u64> = both.iter().copied().filter(|&m| m != INVALID).collect();
                     gbm::gbm_bo_create_with_modifiers2(gbm.device, width, height, format, mods.as_ptr(), mods.len() as u32, gbm::USE_RENDERING)
@@ -457,7 +468,8 @@ impl St {
                 bail!("GBM couldn't make a {width}x{height} buffer in any of {both:x?}");
             }
             // SAFETY: `bo` is live; each value read is about it.
-            let (planes, modifier, raw_fd, stride, offset) = unsafe { (gbm::gbm_bo_get_plane_count(bo), gbm::gbm_bo_get_modifier(bo), gbm::gbm_bo_get_fd(bo), gbm::gbm_bo_get_stride_for_plane(bo, 0), gbm::gbm_bo_get_offset(bo, 0)) };
+            let (planes, raw_modifier, raw_fd, stride, offset) = unsafe { (gbm::gbm_bo_get_plane_count(bo), gbm::gbm_bo_get_modifier(bo), gbm::gbm_bo_get_fd(bo), gbm::gbm_bo_get_stride_for_plane(bo, 0), gbm::gbm_bo_get_offset(bo, 0)) };
+            let modifier = resolved_modifier(linear_only, raw_modifier);
             if planes != 1 || raw_fd < 0 {
                 // SAFETY: as above; nothing else holds it.
                 unsafe {
@@ -906,5 +918,13 @@ mod tests {
         let after_idle = t0 + Duration::from_secs(5);
         let next = p60.next_capture_at(after_idle).expect("must pace after idle wake");
         assert!(next > after_idle && next <= after_idle + period60);
+    }
+
+    #[test]
+    fn resolved_modifier_maps_invalid_to_linear_only_when_linear_negotiated() {
+        assert_eq!(resolved_modifier(true, INVALID), LINEAR);
+        assert_eq!(resolved_modifier(true, LINEAR), LINEAR);
+        assert_eq!(resolved_modifier(false, INVALID), INVALID);
+        assert_eq!(resolved_modifier(false, 0x1234), 0x1234);
     }
 }
