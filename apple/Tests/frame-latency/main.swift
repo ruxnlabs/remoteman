@@ -1,4 +1,4 @@
-// swiftc apple/Shared/{Bitstream,VideoDecoder,Renderer}.swift apple/Tests/frame-latency/main.swift -o /tmp/test-latency && /tmp/test-latency
+// swiftc apple/Shared/{Bitstream,VideoDecoder,VisiblePicture,Renderer}.swift apple/Tests/frame-latency/main.swift -o /tmp/test-latency && /tmp/test-latency
 import Foundation
 
 func close(_ value: Double, _ expected: Double) {

@@ -18,12 +18,12 @@ fi
 extra=()
 if grep -q REMOTEMAN_FRAME_TIMING project.yml; then extra+=(-D REMOTEMAN_FRAME_TIMING); fi
 if [[ -f Mac/CursorPrediction.swift ]]; then
-    extra+=(Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback,FastDesktopInput}.swift)
+    extra+=(Mac/{CursorGain,CursorQuality,CursorPrediction,CursorFeedback,FastDesktopInput,RawHidMouse}.swift)
 fi
 xcrun --sdk macosx swiftc -swift-version 5 -whole-module-optimization -Onone -target arm64-apple-macosx14.0 \
     -D REMOTEMAN_METAL_STATS ${extra[@]+"${extra[@]}"} -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework SystemConfiguration -framework Security -framework MetalFX \
-    Shared/{Bitstream,Recording,VideoDecoder,Renderer,CoreClient,RelayConfig,ViewerSession,ViewerView,HIDKeys}.swift \
+    Shared/{Bitstream,Recording,VideoDecoder,VisiblePicture,Renderer,CoreClient,RelayConfig,ViewerSession,ViewerView,HIDKeys,CursorAlpha}.swift \
     Shared/{InputSettings,Sharing,Sound,Camera,Gamepads,GamingMode,PictureProfile,PictureSizeMigration,DeviceDisplay,ViewerText,ViewerMediaRoute}.swift \
     Mac/{ConnectionHistory,ConnectionValues,FastCard,MetalStats,PresentationDiagnostics,StatsAccessibility,StatsTexture}.swift \
     Tests/metal-stats/main.swift -o "$tmp/card"
