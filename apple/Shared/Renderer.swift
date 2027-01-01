@@ -25,22 +25,27 @@ vertex VOut rm_vertex(uint vid [[vertex_id]], constant Uniforms &u [[buffer(0)]]
     return o;
 }
 
+// What of the planes is picture, and the last place to sample in each (`VisiblePicture.Sampling`).
+struct Picture { float2 visible; float2 lumaLast; float2 chromaLast; };
+
 // 8-bit limited-range BT.709 YCbCr (native 420v output for 8-bit SDR streams).
 fragment float4 rm_fragment_8bit(VOut in [[stage_in]], texture2d<float> luma [[texture(0)]],
-                                 texture2d<float> chroma [[texture(1)]]) {
+                                 texture2d<float> chroma [[texture(1)]], constant Picture &part [[buffer(1)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y = (luma.sample(s, in.uv).r - 16.0 / 255.0) * (255.0 / 219.0);
-    float2 c = (chroma.sample(s, in.uv).rg - 128.0 / 255.0) * (255.0 / 224.0);
+    float2 at = in.uv * part.visible;
+    float y = (luma.sample(s, min(at, part.lumaLast)).r - 16.0 / 255.0) * (255.0 / 219.0);
+    float2 c = (chroma.sample(s, min(at, part.chromaLast)).rg - 128.0 / 255.0) * (255.0 / 224.0);
     float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
     return float4(saturate(rgb), 1.0);
 }
 
 // 10 bits sit in the top of each 16-bit sample, so a sample reads as value/1023 (near enough).
 fragment float4 rm_fragment(VOut in [[stage_in]], texture2d<float> luma [[texture(0)]],
-                            texture2d<float> chroma [[texture(1)]]) {
+                            texture2d<float> chroma [[texture(1)]], constant Picture &part [[buffer(1)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y = (luma.sample(s, in.uv).r - 64.0 / 1023.0) * (1023.0 / 876.0);
-    float2 c = (chroma.sample(s, in.uv).rg - 512.0 / 1023.0) * (1023.0 / 896.0);
+    float2 at = in.uv * part.visible;
+    float y = (luma.sample(s, min(at, part.lumaLast)).r - 64.0 / 1023.0) * (1023.0 / 876.0);
+    float2 c = (chroma.sample(s, min(at, part.chromaLast)).rg - 512.0 / 1023.0) * (1023.0 / 896.0);
     float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y, y + 1.8556 * c.x);
     return float4(saturate(rgb), 1.0);
 }
@@ -52,10 +57,12 @@ struct Light { float sdrWhite; float headroom; };
 // goes into the screen's headroom. What is brighter than the screen can show is eased towards
 // the top instead of cut off; nothing at or under SDR white is touched.
 fragment float4 rm_fragment_hdr(VOut in [[stage_in]], texture2d<float> luma [[texture(0)]],
-                                texture2d<float> chroma [[texture(1)]], constant Light &l [[buffer(0)]]) {
+                                texture2d<float> chroma [[texture(1)]], constant Light &l [[buffer(0)]],
+                                constant Picture &part [[buffer(1)]]) {
     constexpr sampler s(filter::linear, address::clamp_to_edge);
-    float y = (luma.sample(s, in.uv).r - 64.0 / 1023.0) * (1023.0 / 876.0);
-    float2 c = (chroma.sample(s, in.uv).rg - 512.0 / 1023.0) * (1023.0 / 896.0);
+    float2 at = in.uv * part.visible;
+    float y = (luma.sample(s, min(at, part.lumaLast)).r - 64.0 / 1023.0) * (1023.0 / 876.0);
+    float2 c = (chroma.sample(s, min(at, part.chromaLast)).rg - 512.0 / 1023.0) * (1023.0 / 896.0);
     float3 e = saturate(float3(y + 1.4746 * c.y, y - 0.16455 * c.x - 0.57135 * c.y, y + 1.8814 * c.x));
     float3 p = pow(e, float3(1.0 / 78.84375));
     float3 nits = 10000.0 * pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), float3(1.0 / 0.1593017578125));
@@ -289,9 +296,17 @@ struct FrameLatency {
     }
 }
 
+private extension VisiblePicture {
+    init(filling pb: CVPixelBuffer) {
+        self.init(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+    }
+}
+
 final class VideoRenderer {
     struct Frame {
         let pixelBuffer: CVPixelBuffer
+        /// What of it is picture (nil: all of it).
+        var visible: VisiblePicture?
         let number: UInt32
         /// The frame's age when it was handed over by the core, and when that was (uptime ns).
         let ageUs: Int64
@@ -300,6 +315,12 @@ final class VideoRenderer {
         var decoding: Range<UInt64>?
         var hostTiming = HostFrameTiming()
         var submittedNs: UInt64 = 0
+
+        /// The picture's size in pixels, which everything but the textures goes by.
+        var size: CGSize {
+            let v = visible ?? VisiblePicture(filling: pixelBuffer)
+            return CGSize(width: v.width, height: v.height)
+        }
     }
 
     struct PresentationTelemetry {
@@ -414,13 +435,14 @@ final class VideoRenderer {
         lock.lock()
         let frame = pending ?? current
         lock.unlock()
-        guard let pb = frame?.pixelBuffer, let cb = queue.makeCommandBuffer() else { return nil }
-        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard let frame, let cb = queue.makeCommandBuffer() else { return nil }
+        let w = Int(frame.size.width), h = Int(frame.size.height)
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d) else { return nil }
-        let keep = encode(pb, into: target, format: .rgba16Float, commandBuffer: cb, zoomed: false, room: 1000, overlays: false)
+        let keep = encode(frame.pixelBuffer, visible: frame.visible, into: target, format: .rgba16Float, commandBuffer: cb,
+                          zoomed: false, room: 1000, overlays: false)
         cb.commit()
         cb.waitUntilCompleted()
         _ = keep
@@ -435,6 +457,7 @@ final class VideoRenderer {
     var drawableSize = CGSize.zero
     private var pending: Frame?
     private var current: Frame?
+    private var shown = ShownSize()
     private var needsRedraw = false
     #if REMOTEMAN_METAL_STATS
         let statsTexture = StatsTexture()
@@ -533,9 +556,7 @@ final class VideoRenderer {
         guard lock.try() else { return false }
         guard cursorOverlay.visible, let old = cursorStamp, old.capture == stamp.capture,
               old.sequence < stamp.sequence, old.size == stamp.size,
-              let pb = (pending ?? current)?.pixelBuffer,
-              CVPixelBufferGetWidth(pb) == Int(stamp.size.width),
-              CVPixelBufferGetHeight(pb) == Int(stamp.size.height) else {
+              shown.size(first: (current ?? pending)?.size) == stamp.size else {
             lock.unlock()
             return false
         }
@@ -867,9 +888,9 @@ final class VideoRenderer {
             #endif
         }
         let callback = validTiming ? onDisplayRefresh : nil
-        let pb = (pending ?? current)?.pixelBuffer
-        let hasFrame = pb != nil
-        let vSize = pb.map { CGSize(width: CVPixelBufferGetWidth($0), height: CVPixelBufferGetHeight($0)) }
+        let first = (current ?? pending)?.size
+        let vSize = shown.size(first: first)
+        let hasFrame = first != nil
         let wantedSize = hasFrame ? drawableSize : CGSize(width: 16, height: 16)
         if layerSize == wantedSize, needsRedraw || pending != nil {
             scheduleDrawLocked()
@@ -994,7 +1015,7 @@ final class VideoRenderer {
 
     /// Hand over a decoded frame. Any thread. The newest frame wins.
     func submit(_ f: DecodedFrame) {
-        submit(Frame(pixelBuffer: f.pixelBuffer, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs,
+        submit(Frame(pixelBuffer: f.pixelBuffer, visible: f.visible, number: f.number, ageUs: f.ageUs, receivedNs: f.receivedNs,
                      decoding: f.decodeStartNs..<f.decodedNs, hostTiming: f.hostTiming))
     }
 
@@ -1015,6 +1036,7 @@ final class VideoRenderer {
         lock.lock()
         pending = nil
         current = nil
+        shown.clear()
         #if REMOTEMAN_METAL_STATS
             presentationDiagnostics.reset()
             statsTexture.hide()
@@ -1059,12 +1081,12 @@ final class VideoRenderer {
         return (presented, superseded, lastAgeAtPresentUs)
     }
 
-    /// The size of the picture being shown, in pixels, if any.
+    /// The size of the picture on screen, in pixels, if any (`ShownSize`). A newer one that waits
+    /// to be drawn counts only once it has been: the pointer is on what is seen.
     var videoSize: CGSize? {
         lock.lock()
         defer { lock.unlock() }
-        guard let pb = (pending ?? current)?.pixelBuffer else { return nil }
-        return CGSize(width: CVPixelBufferGetWidth(pb), height: CVPixelBufferGetHeight(pb))
+        return shown.size(first: (current ?? pending)?.size)
     }
 
     /// The view's own magnification of the picture (1: the whole picture fits), and where the
@@ -1076,19 +1098,17 @@ final class VideoRenderer {
     /// Where the picture sits inside a view of `bounds` (aspect fit, centred; magnified if the
     /// view is zoomed), in the view's units.
     func videoRect(in bounds: CGSize, zoomed: Bool = true) -> CGRect {
-        guard let v = videoSize, v.width > 0, v.height > 0, bounds.width > 0, bounds.height > 0 else {
-            return CGRect(origin: .zero, size: bounds)
-        }
-        let s = min(bounds.width / v.width, bounds.height / v.height)
-        let z = zoomed ? max(1, zoom) : 1
-        let w = v.width * s * z, h = v.height * s * z
-        // A picture larger than the view covers it edge to edge; a smaller one is centred.
-        func place(_ origin: CGFloat, _ size: CGFloat, _ room: CGFloat) -> CGFloat {
-            size <= room ? (room - size) / 2 : min(0, max(room - size, origin))
-        }
-        return CGRect(
-            x: place(z > 1 ? zoomOrigin.x * bounds.width : 0, w, bounds.width), y: place(z > 1 ? zoomOrigin.y * bounds.height : 0, h, bounds.height),
-            width: w, height: h)
+        place(in: bounds, zoomed: zoomed)?.rect ?? CGRect(origin: .zero, size: bounds)
+    }
+
+    /// The same with the size of that picture, for what needs both: read one after the other they
+    /// could be two pictures'.
+    func place(in bounds: CGSize, zoomed: Bool = true) -> PicturePlace? {
+        videoSize.flatMap { place(of: $0, in: bounds, zoomed: zoomed) }
+    }
+
+    private func place(of size: CGSize, in bounds: CGSize, zoomed: Bool) -> PicturePlace? {
+        PicturePlace(size: size, in: bounds, zoom: zoomed ? zoom : 1, origin: zoomOrigin)
     }
 
     private func textures(_ pb: CVPixelBuffer) -> (MTLTexture, MTLTexture, CVMetalTexture, CVMetalTexture, Bool)? {
@@ -1109,10 +1129,10 @@ final class VideoRenderer {
     /// One pass for video and optional live controls (or 3-pass MetalFX spatial upscale when
     /// upscaling a lower-resolution stream to a high-DPI panel, while keeping the drawable
     /// `framebufferOnly = true` for direct-to-display scanout). Probes and saved images request
-    /// the video alone, independently of zoom.
+    /// the video alone, independently of zoom. `visible`: what of `pb` is picture (nil: all of it).
     func encode(
-        _ pb: CVPixelBuffer?, into target: MTLTexture, format: MTLPixelFormat, commandBuffer: MTLCommandBuffer, zoomed: Bool = true,
-        room: Float? = nil, overlays: Bool = true
+        _ pb: CVPixelBuffer?, visible: VisiblePicture? = nil, into target: MTLTexture, format: MTLPixelFormat,
+        commandBuffer: MTLCommandBuffer, zoomed: Bool = true, room: Float? = nil, overlays: Bool = true
     ) -> [Any] {
         // An HDR picture into a float target keeps its light; into any other (a screenshot) it is
         // eased down to SDR white.
@@ -1127,12 +1147,18 @@ final class VideoRenderer {
         var videoDims: (vw: Double, vh: Double, rect: CGRect)?
         var directVideo: (ty: MTLTexture, tc: MTLTexture, p: MTLRenderPipelineState, rect: CGRect, vw: Double, vh: Double)?
 
+        var sampling = VisiblePicture.Sampling(visible: .one, lumaLast: .one, chromaLast: .one)
+
         var usedMetalFX = false
 
         if let pb, let (ty, tc, ky, kc, eightBit) = textures(pb), let p = pipeline(format, hdr: hdr, eightBit: eightBit) {
-            let videoW = CVPixelBufferGetWidth(pb), videoH = CVPixelBufferGetHeight(pb)
+            let picture = visible ?? VisiblePicture(filling: pb)
+            let videoW = picture.width, videoH = picture.height
             let vw = Double(videoW), vh = Double(videoH)
-            let r = videoRect(in: CGSize(width: tw, height: th), zoomed: zoomed)
+            sampling = picture.sampling(luma: SIMD2(ty.width, ty.height), chroma: SIMD2(tc.width, tc.height))
+            // This picture's own place, not the newest one's: a picture of another size may be waiting.
+            let whole = CGRect(x: 0, y: 0, width: tw, height: th)
+            let r = place(of: CGSize(width: vw, height: vh), in: whole.size, zoomed: zoomed)?.rect ?? whole
             let outW = max(1, Int(r.width.rounded())), outH = max(1, Int(r.height.rounded()))
             keep = [ky, kc, pb]
 
@@ -1162,6 +1188,7 @@ final class VideoRenderer {
                         colorEnc.setVertexBytes(&fullQuad, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
                         colorEnc.setFragmentTexture(ty, index: 0)
                         colorEnc.setFragmentTexture(tc, index: 1)
+                        colorEnc.setFragmentBytes(&sampling, length: MemoryLayout<VisiblePicture.Sampling>.size, index: 1)
                         if hdr {
                             var light = SIMD2<Float>(max(sdrWhite, 1), float ? (room ?? max(headroom(), 1)) : 1)
                             colorEnc.setFragmentBytes(&light, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
@@ -1233,6 +1260,7 @@ final class VideoRenderer {
             enc.setVertexBytes(&uniforms, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
             enc.setFragmentTexture(dv.ty, index: 0)
             enc.setFragmentTexture(dv.tc, index: 1)
+            enc.setFragmentBytes(&sampling, length: MemoryLayout<VisiblePicture.Sampling>.size, index: 1)
             if hdr {
                 var light = SIMD2<Float>(max(sdrWhite, 1), float ? (room ?? max(headroom(), 1)) : 1)
                 enc.setFragmentBytes(&light, length: MemoryLayout<SIMD2<Float>>.size, index: 0)
@@ -1273,6 +1301,9 @@ final class VideoRenderer {
         return keep
     }
 
+    /// The layer's next drawable, or nil if none comes free in time. (The tests put another in.)
+    var nextDrawable: (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }
+
     /// Draw the newest frame if there is one that hasn't been shown. Call at each display refresh.
     func draw(sized: Bool = true) {
         let drawStartNs = DispatchTime.now().uptimeNanoseconds
@@ -1298,6 +1329,7 @@ final class VideoRenderer {
         pending = nil
         if let fresh { current = fresh }
         let frame = current
+        let round = shown.round
         let redraw = needsRedraw
         needsRedraw = false
         guard fresh != nil || redraw else {
@@ -1331,19 +1363,22 @@ final class VideoRenderer {
         #if MAC_GPUI_REPLAY
             let waiting = DispatchTime.now().uptimeNanoseconds
         #endif
-        let drawable = layer.nextDrawable()
+        let drawable = nextDrawable(layer)
         guard let drawable, let cb = queue.makeCommandBuffer() else {
             lock.lock()
             #if os(macOS)
                 inFlightDeadlines.removeValue(forKey: flightID)
             #endif
-            if let fresh, pending == nil { pending = fresh }
-            if redraw || fresh != nil { needsRedraw = true }
+            // Not a picture cleared away meanwhile (waiting for a drawable can take a second).
+            if round == shown.round {
+                if let fresh, pending == nil { pending = fresh }
+                if redraw || fresh != nil { needsRedraw = true }
+            }
             lock.unlock()
             if !reportedNoDrawable { reportedNoDrawable = true; print("remoteman: the layer gave no drawable (format \(layer.pixelFormat.rawValue))") }
             return
         }
-        let keep = encode(frame?.pixelBuffer, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
+        let keep = encode(frame?.pixelBuffer, visible: frame?.visible, into: drawable.texture, format: layer.pixelFormat, commandBuffer: cb)
         #if os(macOS)
             let hasPresentedWork = true
         #elseif !targetEnvironment(simulator)
@@ -1455,6 +1490,9 @@ final class VideoRenderer {
             }
         }
         cb.commit()
+        lock.lock()
+        shown.drawn(frame?.size, round: round)
+        lock.unlock()
         if let came {
             let nowNs = DispatchTime.now().uptimeNanoseconds
             let ms = Double(nowNs - came) / 1e6
@@ -1481,13 +1519,14 @@ final class VideoRenderer {
         lock.lock()
         let frame = pending ?? current
         lock.unlock()
-        guard let pb = frame?.pixelBuffer else { return nil }
-        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard let frame else { return nil }
+        let w = Int(frame.size.width), h = Int(frame.size.height)
         let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false)
         d.usage = [.renderTarget, .shaderRead]
         d.storageMode = .shared
         guard let target = device.makeTexture(descriptor: d), let cb = queue.makeCommandBuffer() else { return nil }
-        let keep = encode(pb, into: target, format: .bgra8Unorm, commandBuffer: cb, zoomed: false, overlays: false)
+        let keep = encode(frame.pixelBuffer, visible: frame.visible, into: target, format: .bgra8Unorm, commandBuffer: cb,
+                          zoomed: false, overlays: false)
         guard !keep.isEmpty else { return nil }
         withExtendedLifetime(keep) {
             cb.commit()

@@ -50,7 +50,7 @@ It prints the stats overlay once a second, saves what the shader drew, leaves th
 ## Time the decoder
 
 ```sh
-swiftc -O Shared/Bitstream.swift Shared/VideoDecoder.swift Shared/Recording.swift Shared/Bench.swift \
+swiftc -O Shared/Bitstream.swift Shared/VideoDecoder.swift Shared/VisiblePicture.swift Shared/Recording.swift Shared/Bench.swift \
     Tools/rmbench/main.swift -o build/rmbench
 build/rmbench recording.rmrec ...        # fed at the stream's rate; --flat-out for as fast as it goes
 ```
@@ -62,6 +62,7 @@ build/rmbench recording.rmrec ...        # fed at the stream's rate; --flat-out 
 | `Shared/CoreClient.swift` | The Rust core's C interface behind a Swift class. |
 | `Shared/VideoDecoder.swift`, `Bitstream.swift` | VideoToolbox, hardware only: HEVC Annex-B and AV1 OBUs to 10-bit pixel buffers. |
 | `Shared/Renderer.swift` | Metal: the pixel buffer's planes as textures, BT.709 to RGB, newest frame at each refresh. |
+| `Shared/VisiblePicture.swift` | What of a decoded picture is picture (an AV1 encoder may pad it, and only the agreed size says so), and where it sits in the view. |
 | `Shared/ViewerView.swift`, `HIDKeys.swift` | The view and its input: mouse and keyboard on macOS, touches and hardware keyboard on iOS. |
 | `Shared/ViewerSession.swift` | One session: source, decoder, renderer, stats. |
 | `Shared/AppUI.swift` | The SwiftUI app, the connect form, the overlay, the launch arguments. |

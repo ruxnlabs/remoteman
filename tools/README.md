@@ -24,7 +24,7 @@ sh apple/build-core.sh mac
 core=apple/build/RemotemanCore.xcframework/macos-arm64
 xcrun swiftc -O -I "$core/Headers" "$core/libremoteman_core.a" \
     -framework Security -framework SystemConfiguration \
-    apple/Shared/Bitstream.swift apple/Shared/VideoDecoder.swift \
+    apple/Shared/Bitstream.swift apple/Shared/VideoDecoder.swift apple/Shared/VisiblePicture.swift \
     tools/first-picture.swift -o /tmp/first-picture
 /tmp/first-picture HOST:PORT PAIRED_STATE only 1920 1080 60
 ```
@@ -51,6 +51,7 @@ Capture the previous scene first. Record the Mac host-clock time in nanoseconds 
 
 ## Mac viewer
 
+- `tools/test-macos-picture.sh` checks that the viewer draws the picture and nothing of an encoder's padding. No connection or window is needed.
 - `tools/test-macos-gaming.sh` checks live Gaming Mode transitions, decoder restoration and fullscreen exit fitting without starting the app or connecting to a host.
 
 ## What NVENC's split encoding costs the picture

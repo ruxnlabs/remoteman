@@ -558,9 +558,9 @@ final class RefreshMeter {
             } else if session.pointerHere, session.input != nil, session.client?.host.os == "windows", session.hostCursorAt?.visible == false {
                 hostCursor = Self.noCursor
             } else if let known = session.hostCursor {
-                if let c = known, let r = renderer, let v = r.videoSize, v.width > 0 {
+                if let c = known, let place = renderer?.place(in: bounds.size) {
                     // The image is in the host display's pixels; draw it at the size it has there.
-                    let k = r.videoRect(in: bounds.size).width / v.width
+                    let k = 1 / place.pixelsPerUnit
                     let size = NSSize(width: CGFloat(c.image.width) * k, height: CGFloat(c.image.height) * k)
                     hostCursor = NSCursor(
                         image: NSImage(cgImage: c.image, size: size),
@@ -711,8 +711,9 @@ final class RefreshMeter {
                 active = false
             }
 
-            let videoRect = renderer?.videoRect(in: bounds.size) ?? .zero
-            let videoSize = renderer?.videoSize ?? .zero
+            let place = renderer?.place(in: bounds.size)
+            let videoRect = place?.rect ?? .zero
+            let videoSize = place?.size ?? .zero
             let videoCG = (active && window != nil) ? cgScreenRect(for: videoRect, in: window!) : .zero
             var excluded: [CGRect] = []
             #if REMOTEMAN_METAL_STATS
@@ -985,7 +986,7 @@ final class RefreshMeter {
         func placeCapturedCursor(confirm: Bool = false) {
             guard index == 0, let known = session.hostCursor, let c = known,
                   let at = session.hostCursorAt, at.visible, let r = renderer,
-                  let v = r.videoSize, v.width > 0, v.height > 0 else {
+                  let place = r.place(in: bounds.size) else {
                 #if REMOTEMAN_METAL_STATS
                     statistics?.cursorHidden()
                 #endif
@@ -993,13 +994,14 @@ final class RefreshMeter {
                 renderer?.setCapturedCursor(image: nil, hotX: 0, hotY: 0, x: 0, y: 0, visible: false)
                 return
             }
+            let v = place.size
             let motion = session.cursorStreamSize == v ? session.cursorMotion : nil
             let point = rawMouse.cursor(x: at.x, y: at.y, motion: motion, size: v, confirm: confirm)
             var x = point.x, y = point.y
             var stamp = point.stamp
             #if REMOTEMAN_METAL_STATS
                 if !statisticsRect.isEmpty, let statistics {
-                    let rect = r.videoRect(in: bounds.size)
+                    let rect = place.rect
                     let drawn = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
                     if let local = statistics.capturedPoint(drawn, remoteDrag: !pressedButtons.isEmpty || swallowedDown),
                        rect.width > 0, rect.height > 0 {
@@ -1045,11 +1047,11 @@ final class RefreshMeter {
         private func freeDesktopWire(for e: NSEvent) -> SIMD2<Float>? {
             guard let r = renderer else { return nil }
             let p = convert(e.locationInWindow, from: nil)
+            if let place = r.place(in: bounds.size), place.size.width >= 1, place.size.height >= 1 {
+                return FastDesktopInput.pixelWire(at: p, in: place.rect, videoSize: place.size, clamp: true)
+            }
             let rect = r.videoRect(in: bounds.size)
             guard rect.width > 0, rect.height > 0 else { return nil }
-            if let v = r.videoSize, v.width >= 1, v.height >= 1 {
-                return FastDesktopInput.pixelWire(at: p, in: rect, videoSize: v, clamp: true)
-            }
             let x = Float(min(max((p.x - rect.minX) / rect.width, 0), 1))
             let y = Float(min(max((p.y - rect.minY) / rect.height, 0), 1))
             return SIMD2(x, y)
@@ -1060,13 +1062,13 @@ final class RefreshMeter {
         /// hardware-cursor input matches Windows HID absolute coordinates with zero drift.
         private func moved(_ e: NSEvent) {
             guard session.input != nil, let r = renderer else { return }
-            let rect = r.videoRect(in: bounds.size)
-            guard rect.width > 0, rect.height > 0 else { return }
+            let place = r.place(in: bounds.size)
+            guard bounds.width > 0, bounds.height > 0 else { return }
             if capturing {
                 // A mouse's own counts have gone already (RawMouse).
                 if rawMouse.speaking { return }
                 // Points moved here, as the computer's pixels.
-                let k = (r.videoSize?.width ?? rect.width) / rect.width
+                let k = place?.pixelsPerUnit ?? 1
                 if e.deltaX != 0 || e.deltaY != 0 { rawMouse.fallback(dx: Float(e.deltaX * k), dy: Float(e.deltaY * k)) }
                 return
             }
@@ -1146,10 +1148,9 @@ final class RefreshMeter {
         override func otherMouseUp(with e: NSEvent) { if (2...4).contains(e.buttonNumber) { button(e, UInt8(e.buttonNumber), down: false) } }
 
         override func scrollWheel(with e: NSEvent) {
-            guard let r = renderer, let v = r.videoSize else { return }
-            let rect = r.videoRect(in: bounds.size)
+            guard let r = renderer, r.videoSize != nil else { return }
             // View points to display pixels; a wheel click without precise deltas is a few lines.
-            let k = (rect.width > 0 ? v.width / rect.width : 1) * (e.hasPreciseScrollingDeltas ? 1 : 10)
+            let k = (r.place(in: bounds.size)?.pixelsPerUnit ?? 1) * (e.hasPreciseScrollingDeltas ? 1 : 10)
             flushPointer()
             session.aim(index)
             session.wheel(dx: Float(-e.scrollingDeltaX * k), dy: Float(-e.scrollingDeltaY * k))
@@ -1345,18 +1346,19 @@ final class RefreshMeter {
 
         private let cursorView = UIImageView()
         private var cursorHot = CGPoint.zero
-        private var pointerAt: CGPoint?
+        private var drawnPointer = PicturePointer()
         private var lastLocalMove: CFTimeInterval = 0
 
+        /// The cursor's shape and size, and its place on the picture: called when any of the cursor,
+        /// the picture's size, the view's or its magnification is another.
         private func updateCursorShape() {
-            guard let known = session.hostCursor, let c = known, let r = session.renderer, let v = r.videoSize,
-                v.width > 0
-            else {
+            if let r = session.renderer { drawnPointer.follow(r.videoRect(in: bounds.size)) }
+            guard let known = session.hostCursor, let c = known, let r = session.renderer, r.videoSize != nil else {
                 cursorView.image = nil
                 cursorView.isHidden = true
                 return
             }
-            let k = r.videoRect(in: bounds.size).width / v.width
+            let k = 1 / (r.place(in: bounds.size)?.pixelsPerUnit ?? 1)
             cursorView.image = UIImage(cgImage: c.image)
             cursorView.bounds = CGRect(x: 0, y: 0, width: CGFloat(c.image.width) * k, height: CGFloat(c.image.height) * k)
             cursorHot = CGPoint(x: CGFloat(c.hotX) * k, y: CGFloat(c.hotY) * k)
@@ -1364,7 +1366,7 @@ final class RefreshMeter {
         }
 
         private func placeCursor() {
-            guard let p = pointerAt, cursorView.image != nil else {
+            guard let p = drawnPointer.at, cursorView.image != nil else {
                 cursorView.isHidden = true
                 return
             }
@@ -1374,7 +1376,7 @@ final class RefreshMeter {
         }
 
         private func localPointer(at p: CGPoint?) {
-            pointerAt = p
+            drawnPointer.hold(at: p)
             lastLocalMove = CACurrentMediaTime()
             placeCursor()
         }
@@ -1384,10 +1386,9 @@ final class RefreshMeter {
         private func hostMovedCursor(x: Float, y: Float, visible: Bool) {
             guard CACurrentMediaTime() - lastLocalMove > 0.3, let r = session.renderer else { return }
             if !visible {
-                pointerAt = nil
+                drawnPointer.hold(at: nil)
             } else {
-                let rect = r.videoRect(in: bounds.size)
-                pointerAt = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
+                drawnPointer.put(on: CGPoint(x: CGFloat(x), y: CGFloat(y)), of: r.videoRect(in: bounds.size))
             }
             placeCursor()
         }
@@ -1547,9 +1548,8 @@ final class RefreshMeter {
         @objc private func scrolled(_ g: UIPanGestureRecognizer) {
             let t = g.translation(in: self)
             if g.state == .began { lastScroll = .zero }
-            guard g.state == .began || g.state == .changed, let r = session.renderer, let v = r.videoSize else { return }
-            let rect = r.videoRect(in: bounds.size)
-            let k = rect.width > 0 ? v.width / rect.width : 1
+            guard g.state == .began || g.state == .changed, let r = session.renderer, r.videoSize != nil else { return }
+            let k = r.place(in: bounds.size)?.pixelsPerUnit ?? 1
             flushPointer()
             session.wheel(dx: Float(-(t.x - lastScroll.x) * k), dy: Float(-(t.y - lastScroll.y) * k))
             lastScroll = t
@@ -1585,7 +1585,8 @@ final class RefreshMeter {
 
         private func trackpad(_ touches: Set<UITouch>, phase: UInt8) {
             guard let r = session.renderer, let c = session.input else { return }
-            let rect = r.videoRect(in: bounds.size)
+            let place = r.place(in: bounds.size)
+            let rect = place?.rect ?? CGRect(origin: .zero, size: bounds.size)
             let now = CACurrentMediaTime()
             switch phase {
             case 0:
@@ -1616,14 +1617,16 @@ final class RefreshMeter {
                 d.y /= n
                 padTravel += hypot(d.x, d.y)
                 if pad.count >= 2 {
-                    let k = (r.videoSize?.width ?? rect.width) / rect.width
+                    let k = place?.pixelsPerUnit ?? 1
                     session.wheel(dx: Float(-d.x * k), dy: Float(-d.y * k))
                 } else {
                     let speed = InputSettings.pointerFactor
-                    var p = pointerAt ?? CGPoint(x: rect.midX, y: rect.midY)
+                    var p = drawnPointer.at ?? CGPoint(x: rect.midX, y: rect.midY)
                     p.x = min(max(p.x + d.x * speed, rect.minX), rect.maxX)
                     p.y = min(max(p.y + d.y * speed, rect.minY), rect.maxY)
-                    localPointer(at: p)
+                    drawnPointer.push(to: p, over: rect)
+                    lastLocalMove = CACurrentMediaTime()
+                    placeCursor()
                     if let f = fraction(p) { c.pointerTo(x: f.0, y: f.1) }
                 }
             default:
@@ -1634,7 +1637,7 @@ final class RefreshMeter {
                     c.button(0, down: false)
                 } else if now - padBegan < 0.3, padTravel < 8 {
                     // Where the pointer is: the tap itself is not a place.
-                    if let p = pointerAt, let f = fraction(p) { c.pointerTo(x: f.0, y: f.1) }
+                    if let p = drawnPointer.at, let f = fraction(p) { c.pointerTo(x: f.0, y: f.1) }
                     if padMost == 1, InputSettings.tapToClick {
                         c.button(0, down: true)
                         c.button(0, down: false)

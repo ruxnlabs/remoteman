@@ -22,6 +22,14 @@ struct StreamInfo: Equatable {
     var label: String {
         "\(codec == .av1 ? "AV1" : "HEVC") \(chroma == 444 ? "4:4:4" : "4:2:0") \(depth)-bit \(width)×\(height) @\(refresh)"
     }
+
+    /// What of this stream's decoded picture is picture. HEVC says it itself (its conformance
+    /// window), and the decoder has already cut it out.
+    func visible(in image: CVImageBuffer) -> VisiblePicture {
+        let w = CVPixelBufferGetWidth(image), h = CVPixelBufferGetHeight(image)
+        guard codec == .av1 else { return VisiblePicture(width: w, height: h) }
+        return VisiblePicture(decodedWidth: w, decodedHeight: h, agreedWidth: width, agreedHeight: height)
+    }
 }
 
 /// Host intervals use a single monotonic clock. The RTT is the sample used
@@ -48,6 +56,9 @@ struct HostFrameTiming {
 
 struct DecodedFrame {
     let pixelBuffer: CVPixelBuffer
+    /// What of it is picture. Worked out from the stream it came in, not from the latest one:
+    /// a picture from before a change of size can still arrive after it.
+    let visible: VisiblePicture
     let number: UInt32
     let captureUs: UInt64
     /// From handing the frame to VideoToolbox to getting the picture back.
@@ -243,6 +254,7 @@ final class VideoDecoder {
         guard st == 0, let sample else { throw BitstreamError("CMSampleBufferCreateReady: \(st)") }
 
         let started = DispatchTime.now().uptimeNanoseconds
+        let info = self.info
         let onFrame = self.onFrame
         let onError = self.onError
         st = VTDecompressionSessionDecodeFrame(
@@ -260,7 +272,7 @@ final class VideoDecoder {
             #endif
             onFrame(
                 DecodedFrame(
-                    pixelBuffer: image, number: number, captureUs: captureUs, decodeStartNs: started,
+                    pixelBuffer: image, visible: info.visible(in: image), number: number, captureUs: captureUs, decodeStartNs: started,
                     decodedNs: decoded, ageUs: ageUs, receivedNs: receivedNs, hostTiming: hostTiming))
         }
         guard st == 0 else { throw BitstreamError("VTDecompressionSessionDecodeFrame(\(number)): \(st)") }
