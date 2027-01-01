@@ -8,6 +8,11 @@
 //!   the portal has no option for its size. KWin then resizes it to the size the PipeWire
 //!   stream's consumer fixes, as Mutter does; refresh rate and scale are set afterwards
 //!   through KScreen, as for any monitor.
+//! - A mode of our own (KScreen's custom modes) is a CVT one, made by libxcvt, which rounds the
+//!   width down to a multiple of 8 (6.8.4: 2212 becomes 2208) and makes 1366x768 of 1360x768.
+//!   A size it can't make can only come from the stream: as that connects, KWin replaces the
+//!   monitor's preferred mode by one of just that size, at 60 Hz, and takes it if the monitor was
+//!   in the preferred one. In one of our own, from an earlier session, it would go back to that.
 //! - The monitor is called `Virtual-virtual-xdp-kde-<app id>` (with `-1`, `-2` added while
 //!   one of that name exists); the stream's `mapping_id` says which.
 //! - Without a dialog only if the app is "mega-authorised": the permission store's table
@@ -111,6 +116,23 @@ pub async fn present() -> bool {
     dbus.name_has_owner(name).await.unwrap_or(false)
 }
 
+/// What KWin makes of a mode of our own asked for at this size (libxcvt's `gen_mode_info`).
+fn own_mode_size(width: u32, height: u32) -> (u32, u32) {
+    match (width - width % 8, height) {
+        (1360, 768) => (1366, 768),
+        size => size,
+    }
+}
+
+/// The rate a monitor of this size runs at, where that isn't ours to choose: KWin can't make a
+/// mode of our own of just this size (see above), only its preferred one, at 60 Hz. Not for a
+/// size the stream can't have either: KWin offers it from 200x200 up, and PipeWire compares sizes
+/// by area, then by width. The monitor would keep the size it has.
+pub fn fixed_refresh(width: u32, height: u32) -> Option<u32> {
+    let streams = (width as u64 * height as u64, width) >= (200 * 200, 200);
+    (streams && own_mode_size(width, height) != (width, height)).then_some(60)
+}
+
 /// Where the client's monitor is now, in the desktop's units, and the scale it is drawn at.
 #[derive(Clone, Copy, Debug, Default)]
 struct Geometry {
@@ -135,6 +157,9 @@ pub struct VirtualDisplay {
     single_output_at_origin: Arc<AtomicBool>,
     /// The scale the client asked for, set once the monitor is there.
     want_scale: Arc<Mutex<f64>>,
+    /// The size in pixels the monitor gets when its stream connects, where only that can give it
+    /// (see [`fixed_refresh`]).
+    stream_size: Arc<Mutex<Option<(i32, i32)>>>,
     /// The PipeWire node carrying the monitor's picture.
     pub node: u32,
     /// Not a monitor of the client's own but the computer's main one, as it is.
@@ -288,6 +313,7 @@ impl VirtualDisplay {
             geometry: Arc::default(),
             single_output_at_origin: Arc::new(AtomicBool::new(false)),
             want_scale: Arc::new(Mutex::new(initial_scale)),
+            stream_size: Arc::default(),
             node,
             mirrored,
             clipboard,
@@ -312,7 +338,9 @@ impl VirtualDisplay {
     /// Give the monitor the client's size, refresh rate and scale. Call it before the stream
     /// is connected: KWin offers the stream no faster than the monitor's refresh rate at the
     /// moment it is negotiated, and its virtual monitors start at 60 Hz. The mode is one of
-    /// our own (KScreen's custom modes), added once for each size and rate.
+    /// our own (KScreen's custom modes), added once for each size and rate. For a size KWin has
+    /// no such mode for ([`fixed_refresh`]) it is the preferred one, which takes the client's
+    /// size when the stream connects.
     pub async fn prepare(&self, width: u32, height: u32, scale: f32, refresh: u32) -> Result<()> {
         // A mirrored monitor is the computer's own, and stays as it is.
         if self.mirrored.is_some() {
@@ -320,13 +348,22 @@ impl VirtualDisplay {
         }
         let scale = scale.clamp(1.0, 4.0) as f64;
         *self.want_scale.lock().unwrap() = scale;
+        let fixed = fixed_refresh(width, height);
+        *self.stream_size.lock().unwrap() = fixed.map(|_| (width as i32, height as i32));
+        if let Some(rate) = fixed.filter(|&rate| refresh > rate) {
+            bail!("KWin runs a monitor of {width}x{height} at {rate} Hz, not {refresh}");
+        }
         let ours = wait_for(&self.output).await?;
         let mut args = vec![format!("output.{}.scale.{scale}", ours.id)];
         args.extend(adaptive_sync(&ours));
-        let wanted = (width as i32, height as i32);
+        let mut wanted = (width as i32, height as i32);
         // A mode is set for another size or a rate above the 60 Hz the monitor starts at.
         let set_mode = refresh > 60 || ours.pixels != wanted;
-        if set_mode {
+        if fixed.is_some() {
+            let mode = ours.preferred.as_ref().and_then(|id| ours.modes.iter().find(|m| m.0 == *id)).context("KScreen names no preferred mode for the virtual monitor")?;
+            args.push(format!("output.{}.mode.{}", ours.id, mode.0));
+            wanted = mode.1;
+        } else if set_mode {
             if find_mode(&self.output, width, height, refresh).await?.is_none() {
                 kscreen(&[format!("output.{}.addCustomMode.{width}.{height}.{}.full", ours.id, refresh * 1000)]).await?;
             }
@@ -342,32 +379,36 @@ impl VirtualDisplay {
         for _ in 0..20 {
             now = wait_for(&self.output).await?;
             // (A mode made for 120 Hz runs at 119.95, as in `find_mode`.)
-            let rate_right = !set_mode || (now.refresh - refresh as f64).abs() < 1.0;
+            let rate_right = match fixed {
+                Some(_) => now.mode == now.preferred,
+                None => !set_mode || (now.refresh - refresh as f64).abs() < 1.0,
+            };
             if now.pixels == wanted && rate_right && (now.scale - scale).abs() < 0.01 {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        bail!("the virtual monitor is {}x{} at {:.2} Hz and scale {}, not {width}x{height} at {refresh} Hz and scale {scale} as set", now.pixels.0, now.pixels.1, now.refresh, now.scale)
+        bail!("the virtual monitor is {}x{} at {:.2} Hz and scale {}, not {}x{} at {refresh} Hz and scale {scale} as set", now.pixels.0, now.pixels.1, now.refresh, now.scale, wanted.0, wanted.1)
     }
 
     fn place_at(&self, placement: Placement, side: Side) -> impl Future<Output = Result<()>> + Send + 'static {
-        let (output, geometry, single_output_at_origin, want_scale, scale, before, mirrored) = (
+        let (output, geometry, single_output_at_origin, want_scale, scale, stream_size, before, mirrored) = (
             self.output.clone(),
             self.geometry.clone(),
             self.single_output_at_origin.clone(),
             self.want_scale.clone(),
             *self.want_scale.lock().unwrap(),
+            *self.stream_size.lock().unwrap(),
             self.before.clone(),
             self.mirrored.is_some(),
         );
         async move {
-            let result = if mirrored { Ok(()) } else { place_once(&output, &before, placement, side, scale).await };
+            let result = if mirrored { Ok(()) } else { place_once(&output, &before, placement, side, scale, stream_size).await };
             let result = match result {
                 Ok(()) => Ok(()),
                 Err(_) => {
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    place_once(&output, &before, placement, side, scale).await
+                    place_once(&output, &before, placement, side, scale, stream_size).await
                 }
             };
             // Wherever it ended up, input goes there.
@@ -868,6 +909,9 @@ struct Output {
     refresh: f64,
     /// Every mode it has: KScreen's id, size in pixels, refresh rate.
     modes: Vec<(String, (i32, i32), f64)>,
+    /// The ids of the mode it is in and of its preferred one.
+    mode: Option<String>,
+    preferred: Option<String>,
     /// Its adaptive sync policy (0 never, 1 always, 2 automatic), if it can have adaptive sync.
     vrr_policy: Option<u64>,
 }
@@ -934,6 +978,8 @@ fn parse_outputs(json: &serde_json::Value) -> Vec<Output> {
                 .flatten()
                 .filter_map(|m| Some((m["id"].as_str()?.to_owned(), (m["size"]["width"].as_i64()? as i32, m["size"]["height"].as_i64()? as i32), m["refreshRate"].as_f64()?)))
                 .collect(),
+            mode: o["currentModeId"].as_str().map(str::to_owned),
+            preferred: o["preferredModes"][0].as_str().map(str::to_owned),
             vrr_policy: o["vrrPolicy"].as_u64(),
         });
     }
@@ -988,13 +1034,14 @@ async fn find_mode(name: &str, width: u32, height: u32, refresh: u32) -> Result<
 
 /// One go at [`VirtualDisplay::place`]. `before` is the computer's own screens as they were
 /// before ours: they are put back as they were (on, mode, scale, place, order), with ours added,
-/// or turned off for [`Placement::Only`].
-async fn place_once(name: &str, before: &[Output], placement: Placement, side: Side, scale: f64) -> Result<()> {
+/// or turned off for [`Placement::Only`]. `stream_size`: the size ours is about to get, if so.
+async fn place_once(name: &str, before: &[Output], placement: Placement, side: Side, scale: f64, stream_size: Option<(i32, i32)>) -> Result<()> {
     let ours = wait_for(name).await?;
     let list = outputs().await?;
     // Unplugged since? Then they aren't ours to place. (Ids can change; names don't.)
     let rest: Vec<(&Output, &Output)> = before.iter().filter_map(|b| Some((list.iter().find(|o| o.name == b.name)?, b))).collect();
-    let (w, h) = ((ours.pixels.0 as f64 / scale).round() as i32, (ours.pixels.1 as f64 / scale).round() as i32);
+    let pixels = stream_size.unwrap_or(ours.pixels);
+    let (w, h) = ((pixels.0 as f64 / scale).round() as i32, (pixels.1 as f64 / scale).round() as i32);
     let mut args = vec![format!("output.{}.scale.{scale}", ours.id), format!("output.{}.enable", ours.id)];
     if placement == Placement::Only {
         // Every other screen off, whatever turned it on since.
@@ -1066,6 +1113,26 @@ mod tests {
         assert_eq!(adaptive_sync(&list[1]).as_deref(), Some("output.2.vrrpolicy.automatic"));
         // Already automatic: nothing to change.
         assert_eq!(adaptive_sync(&list[2]), None);
+    }
+
+    #[test]
+    fn only_sizes_kwin_can_make_get_a_mode_of_our_own() {
+        for (w, h) in [(1280, 720), (1368, 768), (1920, 1080), (2208, 1152), (2328, 1152), (3840, 2160), (1360, 766)] {
+            assert_eq!(fixed_refresh(w, h), None, "{w}x{h}");
+        }
+        for (w, h) in [(1370, 1044), (2212, 1152), (2214, 1150), (2330, 1000), (1366, 1024)] {
+            assert_eq!(fixed_refresh(w, h), Some(60), "{w}x{h}");
+        }
+        // libxcvt's one exception: 1366x768 is what it makes of 1360x768, and so of itself.
+        assert_eq!(fixed_refresh(1366, 768), None);
+        assert_eq!(fixed_refresh(1360, 768), Some(60));
+        // Too small for KWin's stream, by area and then by width, and just large enough.
+        for (w, h) in [(198, 198), (198, 202), (100, 400), (100, 200)] {
+            assert_eq!(fixed_refresh(w, h), None, "{w}x{h}");
+        }
+        for (w, h) in [(198, 204), (250, 160), (202, 200)] {
+            assert_eq!(fixed_refresh(w, h), Some(60), "{w}x{h}");
+        }
     }
 
     #[test]

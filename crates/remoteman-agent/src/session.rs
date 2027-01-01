@@ -772,6 +772,27 @@ fn fast_kde_refresh(asked: u32) -> u32 {
     }
 }
 
+/// The rates of a picture whose display is made for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Rates {
+    /// What the client is told and the picture is encoded at.
+    pub(crate) picture: u32,
+    /// What the display runs at.
+    pub(crate) display: u32,
+    /// The most pictures a second asked of the compositor. Where the display is faster than the
+    /// picture only because its rate is fixed, the compositor spaces them: KWin gives a stream
+    /// capped at 52 of a 60 Hz display 52 even ones, where the pipeline's `CapturePacer` would
+    /// take every other of the 60.
+    pub(crate) stream: u32,
+}
+
+/// `fixed`: the display's own rate, where it can't be chosen; the picture is then no faster.
+pub(crate) fn rates(asked: u32, fixed: Option<u32>) -> Rates {
+    let asked = asked.clamp(1, 240);
+    let picture = asked.min(fixed.unwrap_or(asked));
+    Rates { picture, display: fixed.unwrap_or(asked), stream: picture }
+}
+
 /// A client being served.
 /// A second display in the same session: a monitor and a picture of its own.
 struct Second {
@@ -786,7 +807,8 @@ struct Live {
     second: Option<Second>,
     desktop: Arc<VirtualDisplay>,
     pipeline: Pipeline,
-    /// Actual refresh rate the virtual display runs at (`refresh` or `fast_kde_refresh`).
+    /// Actual refresh rate the virtual display runs at (`refresh`, `fast_kde_refresh`, or the
+    /// display's own where it is fixed).
     source_fps: u32,
     /// Avoid repeating display restarts if KDE could not activate a faster refresh rate.
     fast_attempted: bool,
@@ -1253,18 +1275,25 @@ impl Agent {
         // In gaming mode on KDE virtual displays (non-mirrored), try a fast integer multiple
         // refresh (e.g. 180 Hz for 60 Hz) so CapturePacer can slew onto the viewer's Vsync phase,
         // falling back cleanly to `refresh` if KScreen/KWin rejects the faster mode.
+        // Not where the display's rate is fixed: it then runs at that, and the client is told so.
         let is_kde = matches!(desktop, VirtualDisplay::Kde(_));
-        let want_fast = if self.gaming && !mirror && is_kde {
+        let fixed = desktop.fixed_refresh(screen.width, screen.height);
+        let asked = refresh;
+        let Rates { picture: picture_fps, display: mut source_fps, stream: mut stream_fps } = rates(asked, fixed);
+        refresh = picture_fps;
+        if refresh < asked {
+            tracing::info!(asked, refresh, width = screen.width, height = screen.height, "KWin runs a display of this size at a rate of its own (a width that is a multiple of 8 can go faster)");
+        }
+        let want_fast = if self.gaming && !mirror && is_kde && fixed.is_none() {
             fast_kde_refresh(refresh)
         } else {
             refresh
         };
-        let mut source_fps = refresh;
         let fast_attempted = want_fast > refresh;
         if want_fast > refresh {
             match self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, want_fast)) {
                 Ok(()) => {
-                    source_fps = want_fast;
+                    (source_fps, stream_fps) = (want_fast, want_fast);
                     tracing::info!(refresh, source_fps, "KDE virtual display running at fast gaming refresh");
                 }
                 Err(e) => {
@@ -1278,7 +1307,7 @@ impl Agent {
                     }
                 }
             }
-        } else if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+        } else if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, source_fps)) {
             if strict {
                 self.runtime.block_on(desktop.close());
                 return Err(format!("the display couldn't be given its size, refresh rate and scale: {e:#}"));
@@ -1326,7 +1355,7 @@ impl Agent {
                 width: screen.width,
                 height: screen.height,
                 fps: refresh,
-                capture_fps: source_fps,
+                capture_fps: stream_fps,
                 scale: clamped_scale,
                 mode,
                 bitrate,
@@ -1565,10 +1594,11 @@ impl Agent {
             Ok(d) => d,
             Err(e) => return gone(format!("{e:#}")),
         };
+        let Rates { picture: refresh, display: source_fps, stream: stream_fps } = rates(refresh, desktop.fixed_refresh(screen.width, screen.height));
         let second = l.link.second();
         // Said before its first frame can be sent.
         second.restart(Accept { mode: l.mode, width: screen.width, height: screen.height, refresh, colour: "bt709".into(), sdr_white: 0, peak: 0 });
-        if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, refresh)) {
+        if let Err(e) = self.runtime.block_on(desktop.prepare(screen.width, screen.height, screen.scale, source_fps)) {
             tracing::warn!("couldn't give the second display its refresh rate and scale: {e:#}");
         }
         let second_backend = desktop.layout_info().backend_name;
@@ -1577,7 +1607,7 @@ impl Agent {
             width: screen.width,
             height: screen.height,
             fps: refresh,
-            capture_fps: refresh,
+            capture_fps: stream_fps,
             scale: screen.scale.clamp(1.0, 4.0),
             mode: l.mode,
             bitrate: self.bitrate.min(40_000_000),
@@ -1930,7 +1960,7 @@ impl Agent {
             && screen.placement != remoteman_core::Placement::Mirror
             && l.second.is_none()
             && if self.gaming {
-                !l.fast_attempted && fast_kde_refresh(screen.refresh.clamp(1, 240)) > l.source_fps
+                l.desktop.fixed_refresh(screen.width, screen.height).is_none() && !l.fast_attempted && fast_kde_refresh(screen.refresh.clamp(1, 240)) > l.source_fps
             } else {
                 l.fast_attempted && l.source_fps > l.screen.refresh.clamp(1, 240)
             };
@@ -2623,6 +2653,20 @@ mod tests {
         assert_eq!(fast_kde_refresh(120), 240);
         assert_eq!(fast_kde_refresh(144), 144);
         assert_eq!(fast_kde_refresh(240), 240);
+    }
+
+    #[test]
+    fn a_display_with_a_fixed_rate_is_told_as_it_is() {
+        // The rate is ours to choose: as asked.
+        for (asked, rate) in [(60, 60), (240, 240), (500, 240), (52, 52)] {
+            assert_eq!(rates(asked, None), Rates { picture: rate, display: rate, stream: rate });
+        }
+        // KWin's 60 Hz for a size it has no mode of our own for: no more is promised.
+        assert_eq!(rates(60, Some(60)), Rates { picture: 60, display: 60, stream: 60 });
+        assert_eq!(rates(240, Some(60)), Rates { picture: 60, display: 60, stream: 60 });
+        // Less is the compositor's to space out, not picked out of 60 here.
+        assert_eq!(rates(52, Some(60)), Rates { picture: 52, display: 60, stream: 52 });
+        assert_eq!(rates(30, Some(60)), Rates { picture: 30, display: 60, stream: 30 });
     }
 
     #[test]

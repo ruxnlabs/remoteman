@@ -827,6 +827,18 @@ mod tests {
     }
 
     #[test]
+    fn a_rate_near_a_fixed_display_rate_is_kept() {
+        // A display fixed at 60 Hz. The compositor spaces the stream's pictures evenly at the
+        // rate it is capped at (measured on KWin 6.8.4), and the pacer lets them all through.
+        for asked in 24..=60u32 {
+            let rates = crate::session::rates(asked, Some(60));
+            let mut pacer = CapturePacer::new(rates.picture);
+            let kept = (0..10 * rates.stream as u64).filter(|i| pacer.should_capture(i * 1_000_000 / rates.stream as u64, None, 0, 0, 0)).count();
+            assert!(kept as u32 >= 10 * asked - asked / 2, "{asked} asked for: {} a second", kept / 10);
+        }
+    }
+
+    #[test]
     fn capture_pacer_compensates_wan_rtt_encode_and_pacer_lead_time() {
         // Legacy viewer sends margin_us = 2_500 -> floored to 3_500 us.
         // 32 ms RTT (16 ms one-way) + 4 ms encode + 4_166 us clean WAN pacer + 3_500 us margin = 27_666 us.
