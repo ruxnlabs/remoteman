@@ -122,6 +122,15 @@ impl VirtualDisplay {
         }
     }
 
+    /// The rate this display runs at with a picture of this size, where that isn't ours to choose
+    /// (KDE, for a size KWin has no mode of our own for): [`Self::prepare`] takes no higher one.
+    pub fn fixed_refresh(&self, width: u32, height: u32) -> Option<u32> {
+        match self {
+            Self::Kde(d) if d.mirrored.is_none() => kde::fixed_refresh(width, height),
+            _ => None,
+        }
+    }
+
     /// Get the monitor ready for a stream of this size, scale and refresh rate, before the
     /// stream is connected. Mutter takes all three from the stream; KDE needs them set.
     pub async fn prepare(&self, width: u32, height: u32, scale: f32, refresh: u32) -> Result<()> {
